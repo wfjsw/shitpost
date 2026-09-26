@@ -1,0 +1,12 @@
+pub mod get_matrix_client_login;
+pub mod get_matrix_client_login_sso_redirect;
+pub mod get_matrix_client_login_sso_redirect_idp_id;
+pub mod get_matrix_client_register_available;
+pub mod post_matrix_client_login;
+pub mod post_matrix_client_logout;
+pub mod post_matrix_client_logout_all;
+pub mod post_matrix_client_refresh;
+pub mod post_matrix_client_register;
+pub mod post_matrix_client_register_email_request_token;
+pub mod post_matrix_client_register_msisdn_request_token;
+pub mod post_matrix_client_user_user_id_openid_request_token;

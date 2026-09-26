@@ -1,0 +1,40 @@
+[package]
+name = "shitpost-client-server-keys"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "keys"
+operations = 20
+endpoints = 20
+
+[package.metadata.shitpost.source-categories."cross_signing"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Cross Signing API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."key_backup"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Key Backup API"
+operations = 14
+
+[package.metadata.shitpost.source-categories."keys"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Client Config API"
+operations = 4
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

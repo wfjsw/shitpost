@@ -1,0 +1,70 @@
+[package]
+name = "shitpost-client-server-room-events"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "room-events"
+operations = 13
+endpoints = 13
+
+[package.metadata.shitpost.source-categories."event_context"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Event Context API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."message_pagination"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Rooms API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."redaction"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server message redaction API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."relations"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Relations API"
+operations = 3
+
+[package.metadata.shitpost.source-categories."room_event_by_timestamp"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server events in room by date API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."room_initial_sync"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Rooms API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."room_send"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server message event send API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."tags"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server tag API"
+operations = 3
+
+[package.metadata.shitpost.source-categories."threads_list"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Threads List API"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

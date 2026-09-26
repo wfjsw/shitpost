@@ -1,0 +1,8 @@
+pub mod delete_matrix_client_user_user_id_rooms_room_id_tags_tag;
+pub mod get_matrix_client_rooms_room_id_context_event_id;
+pub mod get_matrix_client_rooms_room_id_initial_sync;
+pub mod get_matrix_client_rooms_room_id_messages;
+pub mod get_matrix_client_user_user_id_rooms_room_id_tags;
+pub mod put_matrix_client_rooms_room_id_redact_event_id_txn_id;
+pub mod put_matrix_client_rooms_room_id_send_event_type_txn_id;
+pub mod put_matrix_client_user_user_id_rooms_room_id_tags_tag;

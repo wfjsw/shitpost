@@ -1,0 +1,43 @@
+[workspace]
+members = ["crates/*", "operations/*/*", "tools/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8.9"
+jsonwebtoken = { version = "10.1", features = ["rust_crypto"] }
+getrandom = "0.3"
+mimalloc = "0.1.52"
+ruma = { version = "0.17.0", features = ["client-api-s", "federation-api-s"] }
+sea-orm = { version = "2.0.2", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-postgres", "sqlx-mysql", "sqlx-sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+toml = "0.9"
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+shitpost-core = { path = "crates/shitpost-core" }
+shitpost-http = { path = "crates/shitpost-http" }
+shitpost-data = { path = "crates/shitpost-data" }
+shitpost-server = { path = "crates/shitpost-server" }
+shitpost-access-token = { path = "crates/shitpost-access-token" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

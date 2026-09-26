@@ -1,0 +1,10 @@
+pub mod delete_matrix_client_directory_room_room_alias;
+pub mod get_matrix_client_directory_list_room_room_id;
+pub mod get_matrix_client_directory_room_room_alias;
+pub mod get_matrix_client_public_rooms;
+pub mod get_matrix_client_rooms_room_id_aliases;
+pub mod post_matrix_client_public_rooms;
+pub mod post_matrix_client_search;
+pub mod post_matrix_client_user_directory_search;
+pub mod put_matrix_client_directory_list_room_room_id;
+pub mod put_matrix_client_directory_room_room_alias;

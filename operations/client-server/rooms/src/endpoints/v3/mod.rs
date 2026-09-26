@@ -1,0 +1,8 @@
+pub mod get_matrix_client_rooms_room_id_event_event_id;
+pub mod get_matrix_client_rooms_room_id_joined_members;
+pub mod get_matrix_client_rooms_room_id_members;
+pub mod get_matrix_client_rooms_room_id_state;
+pub mod get_matrix_client_rooms_room_id_state_event_type_state_key;
+pub mod post_matrix_client_create_room;
+pub mod post_matrix_client_rooms_room_id_upgrade;
+pub mod put_matrix_client_rooms_room_id_state_event_type_state_key;

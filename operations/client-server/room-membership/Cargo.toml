@@ -1,0 +1,70 @@
+[package]
+name = "shitpost-client-server-room-membership"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "room-membership"
+operations = 12
+endpoints = 11
+
+[package.metadata.shitpost.source-categories."banning"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Banning API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."inviting"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Joining API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."joining"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Inviting API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."kicking"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Kicking API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."knocking"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Knocking API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."leaving"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Leaving API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."list_joined_rooms"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Listing API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."mutual_rooms"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Mutual Rooms API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."third_party_membership"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Membership API for third-party identifiers"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

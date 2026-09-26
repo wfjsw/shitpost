@@ -1,0 +1,55 @@
+[package]
+name = "shitpost-client-server-account"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "account"
+operations = 22
+endpoints = 22
+
+[package.metadata.shitpost.source-categories."account-data"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Client Config API"
+operations = 4
+
+[package.metadata.shitpost.source-categories."account_deactivation"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Account Deactivation API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."administrative_contact"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Account Administrative Contact API"
+operations = 8
+
+[package.metadata.shitpost.source-categories."device_management"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server device management API"
+operations = 5
+
+[package.metadata.shitpost.source-categories."password_management"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Password Management API"
+operations = 3
+
+[package.metadata.shitpost.source-categories."whoami"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Account Identification API"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

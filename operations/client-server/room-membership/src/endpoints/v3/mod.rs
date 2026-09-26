@@ -1,0 +1,10 @@
+pub mod get_matrix_client_joined_rooms;
+pub mod post_matrix_client_join_room_id_or_alias;
+pub mod post_matrix_client_knock_room_id_or_alias;
+pub mod post_matrix_client_rooms_room_id_ban;
+pub mod post_matrix_client_rooms_room_id_forget;
+pub mod post_matrix_client_rooms_room_id_invite;
+pub mod post_matrix_client_rooms_room_id_join;
+pub mod post_matrix_client_rooms_room_id_kick;
+pub mod post_matrix_client_rooms_room_id_leave;
+pub mod post_matrix_client_rooms_room_id_unban;

@@ -1,0 +1,1 @@
+pub mod get_matrix_client_room_summary_room_id_or_alias;

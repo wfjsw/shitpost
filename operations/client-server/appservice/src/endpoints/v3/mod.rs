@@ -1,0 +1,1 @@
+pub mod put_matrix_client_directory_list_appservice_network_id_room_id;

@@ -1,0 +1,24 @@
+//! Routes generated from Matrix OpenAPI service `authentication`.
+
+use axum::{Router, routing};
+use shitpost_server::ServiceState;
+
+use super::endpoints;
+
+pub fn routes() -> Router<ServiceState> {
+    Router::new()
+        .route("/_matrix/client/v1/auth_metadata", routing::get(endpoints::v1::get_matrix_client_auth_metadata::handle))
+        .route("/_matrix/client/v1/login/get_token", routing::post(endpoints::v1::post_matrix_client_login_get_token::handle))
+        .route("/_matrix/client/v1/register/m.login.registration_token/validity", routing::get(endpoints::v1::get_matrix_client_register_m_login_registration_token_validity::handle))
+        .route("/_matrix/client/v3/login", routing::get(endpoints::v3::get_matrix_client_login::handle).post(endpoints::v3::post_matrix_client_login::handle))
+        .route("/_matrix/client/v3/login/sso/redirect", routing::get(endpoints::v3::get_matrix_client_login_sso_redirect::handle))
+        .route("/_matrix/client/v3/login/sso/redirect/{idpId}", routing::get(endpoints::v3::get_matrix_client_login_sso_redirect_idp_id::handle))
+        .route("/_matrix/client/v3/logout", routing::post(endpoints::v3::post_matrix_client_logout::handle))
+        .route("/_matrix/client/v3/logout/all", routing::post(endpoints::v3::post_matrix_client_logout_all::handle))
+        .route("/_matrix/client/v3/refresh", routing::post(endpoints::v3::post_matrix_client_refresh::handle))
+        .route("/_matrix/client/v3/register", routing::post(endpoints::v3::post_matrix_client_register::handle))
+        .route("/_matrix/client/v3/register/available", routing::get(endpoints::v3::get_matrix_client_register_available::handle))
+        .route("/_matrix/client/v3/register/email/requestToken", routing::post(endpoints::v3::post_matrix_client_register_email_request_token::handle))
+        .route("/_matrix/client/v3/register/msisdn/requestToken", routing::post(endpoints::v3::post_matrix_client_register_msisdn_request_token::handle))
+        .route("/_matrix/client/v3/user/{userId}/openid/request_token", routing::post(endpoints::v3::post_matrix_client_user_user_id_openid_request_token::handle))
+}

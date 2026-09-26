@@ -1,0 +1,6 @@
+pub mod get_matrix_client_thirdparty_location;
+pub mod get_matrix_client_thirdparty_location_protocol;
+pub mod get_matrix_client_thirdparty_protocol_protocol;
+pub mod get_matrix_client_thirdparty_protocols;
+pub mod get_matrix_client_thirdparty_user;
+pub mod get_matrix_client_thirdparty_user_protocol;

@@ -1,0 +1,1 @@
+pub mod post_matrix_client_appservice_appservice_id_ping;

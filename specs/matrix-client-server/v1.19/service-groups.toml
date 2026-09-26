@@ -1,0 +1,129 @@
+[groups.account]
+categories = [
+    "account-data",
+    "account_deactivation",
+    "administrative_contact",
+    "device_management",
+    "password_management",
+    "whoami",
+]
+
+[groups.authentication]
+categories = [
+    "login",
+    "login_token",
+    "logout",
+    "oauth_server_metadata",
+    "openid",
+    "refresh",
+    "registration",
+    "registration_tokens",
+    "sso_login_redirect",
+]
+
+[groups.profile]
+categories = ["profile"]
+
+[groups.rooms]
+categories = [
+    "create_room",
+    "room_state",
+    "room_summary",
+    "room_upgrades",
+    "rooms",
+]
+
+[groups.room-membership]
+categories = [
+    "banning",
+    "inviting",
+    "joining",
+    "kicking",
+    "knocking",
+    "leaving",
+    "list_joined_rooms",
+    "mutual_rooms",
+    "third_party_membership",
+]
+
+[groups.room-events]
+categories = [
+    "event_context",
+    "message_pagination",
+    "redaction",
+    "relations",
+    "room_event_by_timestamp",
+    "room_initial_sync",
+    "room_send",
+    "tags",
+    "threads_list",
+]
+
+[groups.sync]
+categories = [
+    "filter",
+    "notifications",
+    "old_sync",
+    "peeking_events",
+    "read_markers",
+    "presence",
+    "receipts",
+    "sync",
+    "to_device",
+    "typing",
+]
+
+[groups.keys]
+categories = [
+    "cross_signing",
+    "key_backup",
+    "keys",
+]
+
+[groups.directory]
+categories = [
+    "directory",
+    "list_public_rooms",
+    "search",
+    "space_hierarchy",
+    "users",
+]
+
+[groups.media]
+categories = [
+    "authed-content-repo",
+    "content-repo",
+]
+
+[groups.push]
+categories = [
+    "pusher",
+    "pushrules",
+]
+
+[groups.third-party]
+categories = ["third_party_lookup"]
+
+[groups.appservice]
+categories = [
+    "appservice_ping",
+    "appservice_room_directory",
+]
+
+[groups.moderation]
+categories = [
+    "admin",
+    "report_content",
+    "support",
+]
+
+[groups.voip]
+categories = ["voip"]
+
+[groups.discovery]
+categories = [
+    "capabilities",
+    "policy_server",
+    "versions",
+    "wellknown",
+]

@@ -1,0 +1,4 @@
+pub mod get_matrix_client_admin_lock_user_id;
+pub mod get_matrix_client_admin_suspend_user_id;
+pub mod put_matrix_client_admin_lock_user_id;
+pub mod put_matrix_client_admin_suspend_user_id;

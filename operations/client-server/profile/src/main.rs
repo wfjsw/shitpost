@@ -1,0 +1,16 @@
+//! Generated from Matrix OpenAPI service `profile`.
+
+use shitpost_client_server_profile::{SERVICE, routes};
+use shitpost_core::Config;
+use shitpost_server::{OperationServer, ServiceState};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    shitpost_http::init_tracing()?;
+    let config = Config::from_env("SHITPOST_PROFILE_BIND", "127.0.0.1:18008")?;
+    let database = shitpost_data::connect_from_env().await?;
+    let state = ServiceState::new(SERVICE, database);
+    OperationServer::new(SERVICE)
+        .serve(config, state, routes())
+        .await
+}

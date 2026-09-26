@@ -1,0 +1,50 @@
+[package]
+name = "shitpost-client-server-rooms"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "rooms"
+operations = 9
+endpoints = 9
+
+[package.metadata.shitpost.source-categories."create_room"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Creation API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."room_state"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server state event send API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."room_summary"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Summary API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."room_upgrades"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Room Upgrades API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."rooms"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Rooms API"
+operations = 5
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

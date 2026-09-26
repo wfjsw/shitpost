@@ -1,0 +1,75 @@
+[package]
+name = "shitpost-client-server-sync"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "sync"
+operations = 14
+endpoints = 13
+
+[package.metadata.shitpost.source-categories."filter"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server filter API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."notifications"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Notifications API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."old_sync"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Sync API"
+operations = 3
+
+[package.metadata.shitpost.source-categories."peeking_events"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Sync Guest API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."read_markers"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Read Marker API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."presence"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Presence API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."receipts"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Receipts API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."sync"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server sync API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."to_device"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Send-to-device API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."typing"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Typing API"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

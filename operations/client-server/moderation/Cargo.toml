@@ -1,0 +1,40 @@
+[package]
+name = "shitpost-client-server-moderation"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "moderation"
+operations = 9
+endpoints = 9
+
+[package.metadata.shitpost.source-categories."admin"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Administration API"
+operations = 5
+
+[package.metadata.shitpost.source-categories."report_content"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Report Content API"
+operations = 3
+
+[package.metadata.shitpost.source-categories."support"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Support Discovery API"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

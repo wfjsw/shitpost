@@ -1,0 +1,13 @@
+pub mod get_matrix_client_events;
+pub mod get_matrix_client_events_event_id;
+pub mod get_matrix_client_initial_sync;
+pub mod get_matrix_client_notifications;
+pub mod get_matrix_client_presence_user_id_status;
+pub mod get_matrix_client_sync;
+pub mod get_matrix_client_user_user_id_filter_filter_id;
+pub mod post_matrix_client_rooms_room_id_read_markers;
+pub mod post_matrix_client_rooms_room_id_receipt_receipt_type_event_id;
+pub mod post_matrix_client_user_user_id_filter;
+pub mod put_matrix_client_presence_user_id_status;
+pub mod put_matrix_client_rooms_room_id_typing_user_id;
+pub mod put_matrix_client_send_to_device_event_type_txn_id;

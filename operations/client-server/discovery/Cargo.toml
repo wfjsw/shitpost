@@ -1,0 +1,45 @@
+[package]
+name = "shitpost-client-server-discovery"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "discovery"
+operations = 4
+endpoints = 4
+
+[package.metadata.shitpost.source-categories."capabilities"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Capabilities API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."policy_server"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Policy Server Discovery API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."versions"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Versions API"
+operations = 1
+
+[package.metadata.shitpost.source-categories."wellknown"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Server Discovery API"
+operations = 1
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

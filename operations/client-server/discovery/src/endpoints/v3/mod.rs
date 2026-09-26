@@ -1,0 +1,1 @@
+pub mod get_matrix_client_capabilities;

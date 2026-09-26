@@ -1,0 +1,35 @@
+[package]
+name = "shitpost-client-server-push"
+version = "1.19.0"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.shitpost]
+spec = "client-server"
+spec-version = "1.19.0"
+service = "push"
+operations = 11
+endpoints = 11
+
+[package.metadata.shitpost.source-categories."pusher"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Push API"
+operations = 2
+
+[package.metadata.shitpost.source-categories."pushrules"]
+openapi-version = "1.0.0"
+title = "Matrix Client-Server Push Rules API"
+operations = 9
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-http.workspace = true
+shitpost-server.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+pub mod delete_matrix_client_profile_user_id_key_name;
+pub mod get_matrix_client_profile_user_id;
+pub mod get_matrix_client_profile_user_id_key_name;
+pub mod put_matrix_client_profile_user_id_key_name;

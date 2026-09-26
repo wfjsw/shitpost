@@ -1,0 +1,11 @@
+pub mod delete_matrix_client_pushrules_global_kind_rule_id;
+pub mod get_matrix_client_pushers;
+pub mod get_matrix_client_pushrules;
+pub mod get_matrix_client_pushrules_global;
+pub mod get_matrix_client_pushrules_global_kind_rule_id;
+pub mod get_matrix_client_pushrules_global_kind_rule_id_actions;
+pub mod get_matrix_client_pushrules_global_kind_rule_id_enabled;
+pub mod post_matrix_client_pushers_set;
+pub mod put_matrix_client_pushrules_global_kind_rule_id;
+pub mod put_matrix_client_pushrules_global_kind_rule_id_actions;
+pub mod put_matrix_client_pushrules_global_kind_rule_id_enabled;
