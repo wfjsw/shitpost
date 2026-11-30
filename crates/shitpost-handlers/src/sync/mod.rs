@@ -2562,6 +2562,16 @@ async fn generate_device_lists(
     if since.device_list_key.stream == 0 {
         return Ok(out);
     }
+    // Synapse `get_user_ids_changed` splits the stream window into users we
+    // still share a room with (`changed`) and users who stopped sharing one
+    // (`left`); a changed user we no longer share a room with belongs in
+    // `left`, not `changed` (handlers/sync.py:2210-2226).
+    let shared: std::collections::HashSet<String> =
+        shitpost_data::repo::rooms::get_users_who_share_room_with_user(&ctx.database, user_id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .collect();
     let changed = shitpost_data::repo::devices::get_user_ids_changed_on_device_list_stream(
         &ctx.database,
         since.device_list_key.stream,
@@ -2570,7 +2580,21 @@ async fn generate_device_lists(
     .map_err(db)?;
     out.changed = changed
         .into_iter()
-        .filter(|other| other != user_id)
+        .filter(|other| other != user_id && shared.contains(other.as_str()))
+        .map(|id| {
+            id.parse()
+                .map_err(|error| ApiError::internal_error(format!("user_id {id}: {error}")))
+        })
+        .collect::<Result<Vec<OwnedUserId>>>()?;
+    let left = shitpost_data::repo::devices::get_users_left_shared_rooms(
+        &ctx.database,
+        user_id,
+        since.device_list_key.stream,
+    )
+    .await
+    .map_err(db)?;
+    out.left = left
+        .into_iter()
         .map(|id| {
             id.parse()
                 .map_err(|error| ApiError::internal_error(format!("user_id {id}: {error}")))
@@ -8561,5 +8585,79 @@ mod tests {
             body.get("next_batch").and_then(Value::as_str).is_some(),
             "appservice sync must return a batch token, got {body}"
         );
+    }
+
+    /// `_generate_sync_entry_for_device_list`: a user who stopped sharing a
+    /// room belongs in `device_lists.left`, not `changed`; past the window
+    /// both are empty.
+    #[tokio::test]
+    async fn device_lists_left_reports_users_who_stopped_sharing_a_room() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$alice",
+            "join",
+            1,
+        )
+        .await;
+        seed_membership(&db, "!room:example.org", "@bob:example.org", "$bob", "join", 2).await;
+        // Bob leaves at s60 and his device list moved at s70.
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@bob:example.org",
+            "$bobleave",
+            "leave",
+            60,
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO room_memberships (event_id, user_id, sender, room_id, membership, \
+             event_stream_ordering) VALUES ('$bobleave', '@bob:example.org', '@bob:example.org', \
+             '!room:example.org', 'leave', 60)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO device_lists_stream (stream_id, user_id, device_id, instance_name) \
+             VALUES (70, '@bob:example.org', 'BOBDEV', 'master')",
+        )
+        .await
+        .unwrap();
+
+        let before = StreamToken {
+            device_list_key: MultiWriterStreamToken {
+                stream: 10,
+                instance_map: BTreeMap::new(),
+            },
+            ..Default::default()
+        };
+        let lists = generate_device_lists(&ctx, "@alice:example.org", Some(&before))
+            .await
+            .expect("device lists");
+        let json = serde_json::to_value(&lists).unwrap();
+        assert_eq!(json["left"], json!(["@bob:example.org"]));
+        assert!(json.get("changed").is_none_or(|v| v == &json!([])));
+
+        // Second sync: `since` past the change window reports neither.
+        let after = StreamToken {
+            device_list_key: MultiWriterStreamToken {
+                stream: 80,
+                instance_map: BTreeMap::new(),
+            },
+            ..Default::default()
+        };
+        let lists = generate_device_lists(&ctx, "@alice:example.org", Some(&after))
+            .await
+            .expect("device lists");
+        let json = serde_json::to_value(&lists).unwrap();
+        assert!(json.get("left").is_none_or(|v| v == &json!([])));
+        assert!(json.get("changed").is_none_or(|v| v == &json!([])));
     }
 }

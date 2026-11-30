@@ -700,21 +700,67 @@ pub async fn get_user_ids_changed_on_device_list_stream<C: sea_orm::ConnectionTr
     conn: &C,
     from_stream_id: i64,
 ) -> Result<Vec<String>, DbErr> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
-    let rows = device_lists_stream::Entity::find()
-        .filter(device_lists_stream::Column::StreamId.gt(from_stream_id))
-        .select_only()
-        .column(device_lists_stream::Column::UserId)
-        .distinct()
-        .all(conn)
+    // Raw SQL: `select_only().column(UserId)` still materializes the whole
+    // `Model`, which fails on the columns it did not select.
+    let sql = "SELECT DISTINCT user_id FROM device_lists_stream WHERE stream_id > ?";
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            sql,
+            [from_stream_id.into()],
+        ))
         .await?;
-    let mut out: Vec<String> = rows.into_iter().map(|row| row.user_id).collect();
+    let mut out: Vec<String> = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get::<String>("", "user_id")?);
+    }
     out.sort();
     out.dedup();
     Ok(out)
 }
 
-/// Cached devices of one remote user as `DeviceRow` identity fields (the
+/// Users who stopped sharing a room with `user_id` after `from_stream_id`
+/// (Synapse `get_user_ids_changed`'s `left` half): a leave/ban membership
+/// event in a room `user_id` is currently joined to, after the from token,
+/// minus anyone still sharing any room and minus `user_id` itself. Feeds
+/// `/sync`'s `device_lists.left`.
+pub async fn get_users_left_shared_rooms<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: &str,
+    from_stream_id: i64,
+) -> Result<Vec<String>, DbErr> {
+    let sql = "SELECT DISTINCT rm.user_id FROM room_memberships rm \
+               INNER JOIN local_current_membership mine \
+                 ON mine.room_id = rm.room_id AND mine.user_id = ? \
+                AND mine.membership = 'join' \
+               WHERE rm.membership IN ('leave', 'ban') \
+                 AND rm.event_stream_ordering > ? \
+                 AND rm.user_id != ? \
+                 AND rm.user_id NOT IN ( \
+                     SELECT DISTINCT b.user_id FROM local_current_membership a \
+                     INNER JOIN local_current_membership b ON b.room_id = a.room_id \
+                     WHERE a.user_id = ? AND a.membership = 'join' \
+                       AND b.membership = 'join')";
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            sql,
+            [
+                user_id.into(),
+                from_stream_id.into(),
+                user_id.into(),
+                user_id.into(),
+            ],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get::<String>("", "user_id")?);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
 /// device-keys payload itself is served through
 /// [`get_cached_device_content_for_user`]).
 async fn cached_device_rows(
