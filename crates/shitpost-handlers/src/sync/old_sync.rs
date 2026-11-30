@@ -674,6 +674,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../../shitpost-data/src/migrations/1200_media.sql"),
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
         ] {
             let body: String = file
                 .lines()
