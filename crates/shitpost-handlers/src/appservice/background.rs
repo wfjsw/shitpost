@@ -482,6 +482,7 @@ async fn send_txn(
 
     let endpoint = outbound::as_endpoint(url, &format!("/transactions/{txn_id}"));
     match outbound::put_json(
+        &ctx.http,
         &endpoint,
         service.hs_token.as_deref().unwrap_or_default(),
         &Value::Object(body),

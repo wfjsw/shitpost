@@ -74,6 +74,7 @@ pub async fn ping_appservice(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     });
     let started = std::time::Instant::now();
     match outbound::post_json(
+        &ctx.http,
         &outbound::as_endpoint(url, "/_matrix/app/v1/ping"),
         &service.hs_token.unwrap_or_default(),
         &body,
