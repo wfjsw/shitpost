@@ -1,0 +1,74 @@
+# e2e
+
+Hermetic end-to-end harness for the Matrix client-server flow: real release
+binaries, real Postgres, real Redis, real nginx, one compose project.
+
+## Prerequisites
+
+- Docker engine + Docker Compose v2 (`docker version`, `docker compose version`).
+- ~2 GB free disk for the image and the cargo build layer cache.
+- Ports `18000-18015` (services) and `127.0.0.1:18080` (nginx) free.
+- Windows: run from git-bash (`bash e2e/run.sh`), not cmd/PowerShell.
+
+## Run
+
+```bash
+bash e2e/run.sh
+```
+
+The runner builds the image, starts the stack, waits for
+`GET /_matrix/client/versions` through nginx, executes `e2e/client/flow.sh`
+(register → login → createRoom → invite + join → send → sync → media
+upload/download → bad-token 401), prints `PASS`/`FAIL` per step, and exits
+non-zero if any step fails.
+
+Teardown always runs from a `trap`:
+
+```text
+docker compose down -v --remove-orphans --rmi local
+docker image rm -f <images labeled SHITPOST_E2E=1>
+docker ps -a / docker images residue report
+docker image prune -f   # dangling only
+```
+
+A second invocation starts from a clean slate: no containers, volumes, or
+project images survive.
+
+## Environment knobs
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPOSE_PROJECT_NAME` | `shitpost-e2e` | overridden by `-p` in run.sh |
+| `SHITPOST_E2E_CLIENT_IMAGE` | `shitpost-e2e-client:local` | client image name |
+
+Everything else is fixed in `compose.yaml`: `SHITPOST_SERVER_NAME=example.org`,
+registration without verification, short healthcheck timeouts, and
+`127.0.0.1:18080:8080` for nginx.
+
+## Layout
+
+- `Dockerfile` — `rust:1-slim-bookworm` builder → `debian:bookworm-slim`
+  runtime, one image with all sixteen service binaries.
+- `compose.yaml` — postgres:16, redis:7, one-shot `migrate`, sixteen service
+  containers, nginx, and an on-demand `client`.
+- `nginx/entrypoint.sh` — rewrites every `127.0.0.1:180NN` upstream in the
+  generated config to the owning compose service name.
+- `client/flow.sh` — curl + jq assertions.
+- `run.sh` — gate + cleanup.
+
+Migrations are mounted read-only from
+`crates/shitpost-data/src/migrations` and applied in filename order with
+`psql -v ON_ERROR_STOP=1`; every service waits for the one-shot job
+(`service_completed_successfully`).
+
+## Deliberately out of scope
+
+- Federation (no remote servers; invites must be local).
+- TLS termination (plain HTTP through nginx).
+- Email/SMS gateways, TURN, push gateways.
+- Multi-node scheduling: one container per service group, fixed ports.
+
+## Secrets
+
+None: the Postgres password (`shitpost`) is a throwaway compose literal.
+`e2e/.env` is optional and git-ignored if created.
