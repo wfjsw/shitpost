@@ -82,6 +82,12 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// `Auth.get_user_by_req`).
 pub(crate) async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
     let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
+    // Synapse tries the application service first: an `as_token` is not an
+    // access token (api/auth/base.py:get_appservice_user). MSC1144 lets that
+    // caller use /sync like any other user.
+    if let Some(session) = crate::auth::login::get_appservice_user(ctx, request, &token).await? {
+        return Ok(session);
+    }
     let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
         .await
         .map_err(db)?
@@ -369,11 +375,6 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         .and_then(|query| old_sync::query_pairs(query).get("filter").cloned());
     let parsed: SyncRequest = parse_request(request, "/_matrix/client/v3/sync")?;
     let filter = FilterCollection::resolve(ctx, &user_id, filter_arg.as_deref()).await?;
-
-    // Appservice users hitting /sync directly are rejected (MSC1144).
-    if session.appservice_id.is_some() {
-        return Err(ApiError::not_implemented(&["sync"]));
-    }
 
     let instances = stream_instances(ctx).await?;
     let now_token = current_stream_token(ctx).await?;
@@ -3210,6 +3211,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../../shitpost-data/src/migrations/1200_media.sql"),
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -3254,6 +3256,7 @@ mod tests {
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
             turn: shitpost_core::config::TurnConfig::default(),
+            threepid: shitpost_core::config::ThreepidConfig::default(),
             ephemeral: shitpost_core::config::EphemeralConfig {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),
@@ -8524,6 +8527,39 @@ mod tests {
             "without full_state the empty archived entry must not be emitted \
              (sync.py:170-180); got {:?}",
             rooms.leave.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// MSC1144 / `SyncRestServlet.on_GET`: an appservice caller authenticates
+    /// with its `as_token` and gets the ordinary sync surface instead of a 501.
+    #[tokio::test]
+    async fn appservice_users_can_sync_over_an_as_token() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@bot:example.org", "bot-token", "BOTDEV").await;
+        db.execute_unprepared(
+            "INSERT INTO application_services (id, token, sender, rate_limited) \
+             VALUES ('as1', 'as-token', '@bot:example.org', 0)",
+        )
+        .await
+        .unwrap();
+
+        let response = sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/sync",
+                Some("as-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("appservice sync");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert!(
+            body.get("next_batch").and_then(Value::as_str).is_some(),
+            "appservice sync must return a batch token, got {body}"
         );
     }
 }
