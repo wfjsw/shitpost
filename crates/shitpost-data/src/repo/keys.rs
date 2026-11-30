@@ -45,7 +45,7 @@ use crate::entity::{
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, Value,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Value,
 };
 use shitpost_core::types::{DeviceKeysRow, JsonDict, JsonValue, RoomKey, SignatureListItem};
 use std::collections::HashMap;
@@ -192,7 +192,7 @@ async fn visible_devices(
             "SELECT user_id, device_id, display_name FROM devices \
              WHERE user_id IN ({list}) AND NOT hidden"
         );
-        let stmt = Statement::from_sql_and_values(backend, sql, str_values(chunk));
+        let stmt = crate::repo::sql_stmt(backend, sql, str_values(chunk));
         for row in db.query_all_raw(stmt).await? {
             let user_id: String = row.try_get_by(0)?;
             let device_id: String = row.try_get_by(1)?;
@@ -230,7 +230,7 @@ async fn self_signatures_for(
         );
         let mut values: Vec<Value> = vec![user_id.to_owned().into(), user_id.to_owned().into()];
         values.extend(str_values(chunk));
-        let stmt = Statement::from_sql_and_values(backend, sql, values);
+        let stmt = crate::repo::sql_stmt(backend, sql, values);
         for row in db.query_all_raw(stmt).await? {
             let key_id: String = row.try_get_by(0)?;
             let target_device_id: String = row.try_get_by(1)?;
@@ -487,7 +487,7 @@ pub async fn count_e2e_one_time_keys(
         ph(backend, 0),
         ph(backend, 1),
     );
-    let stmt = Statement::from_sql_and_values(
+    let stmt = crate::repo::sql_stmt(
         backend,
         sql,
         vec![user_id.to_owned().into(), device_id.to_owned().into()],
@@ -628,7 +628,7 @@ pub async fn claim_e2e_one_time_keys_with_missing(
              RETURNING user_id, device_id, algorithm, key_id, key_json",
             tuples.join(", ")
         );
-        let stmt = Statement::from_sql_and_values(backend, sql, values);
+        let stmt = crate::repo::sql_stmt(backend, sql, values);
         for row in db.query_all_raw(stmt).await? {
             let user_id: String = row.try_get_by(0)?;
             let device_id: String = row.try_get_by(1)?;
@@ -900,7 +900,7 @@ pub async fn reserve_cross_signing_device_id(
         ph(backend, 0),
         ph(backend, 1),
     );
-    let stmt = Statement::from_sql_and_values(
+    let stmt = crate::repo::sql_stmt(
         backend,
         select,
         vec![user_id.to_owned().into(), device_id.to_owned().into()],
@@ -924,7 +924,7 @@ pub async fn reserve_cross_signing_device_id(
                 ph(backend, 1),
                 ph(backend, 2),
             );
-            let stmt = Statement::from_sql_and_values(
+            let stmt = crate::repo::sql_stmt(
                 backend,
                 insert,
                 vec![
@@ -1794,7 +1794,7 @@ pub async fn bump_e2e_room_keys_version_etag(
 ) -> Result<i64, DbErr> {
     let backend = db.get_database_backend();
     let updated = db
-        .execute_raw(Statement::from_sql_and_values(
+        .execute_raw(crate::repo::sql_stmt(
             backend,
             format!(
                 "UPDATE e2e_room_keys_versions SET etag = COALESCE(etag, 0) + 1 \
@@ -1809,7 +1809,7 @@ pub async fn bump_e2e_room_keys_version_etag(
         return Err(not_found("no live e2e_room_keys_version"));
     }
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             backend,
             format!(
                 "SELECT etag FROM e2e_room_keys_versions WHERE user_id = {} AND version = {}",
@@ -2379,7 +2379,7 @@ mod tests {
 
         let row: sea_orm::QueryResult = {
             let backend = db.get_database_backend();
-            let stmt = Statement::from_sql_and_values(
+            let stmt = crate::repo::sql_stmt(
                 backend,
                 "SELECT hidden, display_name FROM devices WHERE user_id = ? AND device_id = ?",
                 vec![user.to_owned().into(), "M1".to_owned().into()],

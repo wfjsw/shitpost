@@ -300,7 +300,7 @@ pub async fn store_room(
     room_version: &str,
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO rooms (room_id, creator, is_public, room_version, has_auth_chain_index) VALUES (?, ?, ?, ?, ?)";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [
@@ -319,7 +319,7 @@ pub async fn store_room(
 pub async fn get_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<RoomRow>, DbErr> {
     let sql = "SELECT room_id, is_public, creator, room_version, has_auth_chain_index FROM rooms WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -354,7 +354,7 @@ pub async fn get_room_with_stats(
         LEFT JOIN room_stats_current AS curr ON curr.room_id = rooms.room_id
         WHERE rooms.room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -456,7 +456,7 @@ pub async fn count_public_rooms(
         where_sql
     );
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             std::mem::take(&mut args),
@@ -488,11 +488,7 @@ pub async fn get_largest_public_rooms(
     );
     args.push(Value::from(limit as i64));
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -536,7 +532,7 @@ pub async fn get_rooms_paginate(
         order_column, direction, direction
     );
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [Value::from(limit as i64), Value::from(start as i64)],
@@ -571,7 +567,7 @@ pub async fn set_room_is_public(
     is_public: bool,
 ) -> Result<(), DbErr> {
     let sql = "UPDATE rooms SET is_public = ? WHERE room_id = ?";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [Value::from(is_public), v(room_id)],
@@ -592,7 +588,7 @@ pub async fn has_auth_chain_index(db: &impl ConnectionTrait, room_id: &str) -> R
     let count: i64 = {
         let sql = "SELECT COUNT(*) AS count FROM event_auth WHERE room_id = ?";
         let row = db
-            .query_one_raw(Statement::from_sql_and_values(
+            .query_one_raw(crate::repo::sql_stmt(
                 db.get_database_backend(),
                 sql,
                 [v(room_id)],
@@ -622,7 +618,7 @@ pub async fn upsert_room_version(
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO rooms (room_id, room_version, has_auth_chain_index) VALUES (?, ?, ?) \
                ON CONFLICT (room_id) DO UPDATE SET room_version = excluded.room_version";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_id), v(room_version), Value::from(true)],
@@ -639,7 +635,7 @@ pub async fn upsert_room_version(
 pub async fn is_room_blocked(db: &impl ConnectionTrait, room_id: &str) -> Result<bool, DbErr> {
     let sql = "SELECT room_id FROM blocked_rooms WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -655,7 +651,7 @@ pub async fn room_is_blocked_by(
 ) -> Result<Option<String>, DbErr> {
     let sql = "SELECT user_id FROM blocked_rooms WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -680,7 +676,7 @@ pub async fn block_room(
     user_id: &str,
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO blocked_rooms (room_id, user_id) VALUES (?, ?) ON CONFLICT (room_id) DO NOTHING";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_id), v(user_id)],
@@ -692,7 +688,7 @@ pub async fn block_room(
 /// Delete a `blocked_rooms` row (admin). Idempotent.
 pub async fn unblock_room(db: &impl ConnectionTrait, room_id: &str) -> Result<(), DbErr> {
     let sql = "DELETE FROM blocked_rooms WHERE room_id = ?";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_id)],
@@ -712,7 +708,7 @@ pub async fn get_association_from_room_alias(
 ) -> Result<Option<RoomAliasMapping>, DbErr> {
     let sql = "SELECT room_id, creator FROM room_aliases WHERE room_alias = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_alias)],
@@ -744,7 +740,7 @@ pub async fn get_aliases_for_room(
 ) -> Result<Vec<String>, DbErr> {
     let sql = "SELECT room_alias FROM room_aliases WHERE room_id = ? ORDER BY room_alias";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -766,7 +762,7 @@ pub async fn create_room_alias_association(
     creator: &str,
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO room_aliases (room_alias, room_id, creator) VALUES (?, ?, ?)";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_alias), v(room_id), v(creator)],
@@ -785,7 +781,7 @@ pub async fn delete_room_alias(
         return Ok(None);
     }
     let sql = "DELETE FROM room_aliases WHERE room_alias = ?";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_alias)],
@@ -801,7 +797,7 @@ pub async fn update_aliases_for_room(
     new_room_id: &str,
 ) -> Result<(), DbErr> {
     let sql = "UPDATE room_aliases SET room_id = ? WHERE room_id = ?";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(new_room_id), v(old_room_id)],
@@ -818,7 +814,7 @@ pub async fn update_aliases_for_room(
 pub async fn get_min_depth(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<i64>, DbErr> {
     let sql = "SELECT min_depth FROM room_depth WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -853,7 +849,7 @@ pub async fn upsert_min_depth(
     let sql = "INSERT INTO room_depth (room_id, min_depth) VALUES (?, ?) \
                ON CONFLICT (room_id) DO UPDATE SET min_depth = excluded.min_depth \
                WHERE excluded.min_depth < room_depth.min_depth";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_id), Value::from(min_depth)],
@@ -890,7 +886,7 @@ pub async fn upsert_room_retention(
                ON CONFLICT (room_id, event_id) DO UPDATE SET \
                  min_lifetime = excluded.min_lifetime, \
                  max_lifetime = excluded.max_lifetime";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [
@@ -915,7 +911,7 @@ pub async fn get_retention_policy_for_room(
                INNER JOIN current_state_events AS c ON c.event_id = r.event_id AND c.room_id = r.room_id \
                WHERE r.room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -968,11 +964,7 @@ pub async fn get_rooms_for_retention_period_in_range(
         where_sql
     );
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     let mut out = HashMap::new();
     for row in rows {
@@ -1085,7 +1077,7 @@ pub async fn update_room_state(
             .collect();
         sql.push_str(&sets.join(", "));
     }
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         values,
@@ -1101,7 +1093,7 @@ pub async fn get_earliest_token_for_stats(
 ) -> Result<Option<i64>, DbErr> {
     let sql = "SELECT token FROM room_stats_earliest_token WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1121,7 +1113,7 @@ pub async fn set_earliest_token_for_stats(
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO room_stats_earliest_token (room_id, token) VALUES (?, ?) \
                ON CONFLICT (room_id) DO UPDATE SET token = excluded.token";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(room_id), Value::from(token)],
@@ -1148,7 +1140,7 @@ pub async fn set_earliest_token_for_stats(
 /// SQLite the `FOR UPDATE` is omitted: the backend serialises write
 /// transactions wholesale (`repo/persist.rs` `lock_rooms_for_update`).
 pub async fn lock_stats_cursor_for_update(db: &impl ConnectionTrait) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         "INSERT INTO room_stats_earliest_token (room_id, token) VALUES (?, 0) \
          ON CONFLICT (room_id) DO NOTHING",
@@ -1164,7 +1156,7 @@ pub async fn lock_stats_cursor_for_update(db: &impl ConnectionTrait) -> Result<(
     } else {
         "SELECT 1 FROM room_stats_earliest_token WHERE room_id = ?"
     };
-    db.query_one_raw(Statement::from_sql_and_values(
+    db.query_one_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(STATS_CURSOR_KEY)],
@@ -1184,7 +1176,7 @@ pub async fn get_room_stats_current(
                banned_members, knocked_members, local_users_in_room, completed_delta_stream_id \
                FROM room_stats_current WHERE room_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1282,7 +1274,7 @@ async fn update_stats_delta_inner(
         set_clause.join(", "),
         where_clause
     );
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         values,
@@ -1323,7 +1315,7 @@ async fn get_members_of_membership(
 ) -> Result<Vec<String>, DbErr> {
     let sql = "SELECT user_id FROM local_current_membership WHERE room_id = ? AND membership = ? ORDER BY user_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id), v(membership)],
@@ -1350,7 +1342,7 @@ pub async fn get_user_in_room_with_profile(
                INNER JOIN room_memberships AS m ON m.event_id = c.event_id \
                WHERE c.room_id = ? AND c.user_id = ? AND c.membership = 'join'";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id), v(user_id)],
@@ -1408,11 +1400,7 @@ async fn profiles_for_room(
     }
     sql.push_str(" ORDER BY c.user_id");
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1444,7 +1432,7 @@ pub async fn get_room_summary(
                LEFT JOIN room_memberships AS m ON m.event_id = c.event_id \
                WHERE c.room_id = ?";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1476,7 +1464,7 @@ pub async fn get_member_counts(
     let sql = "SELECT membership, COUNT(*) AS count FROM local_current_membership \
                WHERE room_id = ? GROUP BY membership";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1498,7 +1486,7 @@ pub async fn get_number_joined_users_in_room(
 ) -> Result<i64, DbErr> {
     let sql = "SELECT COUNT(*) AS count FROM local_current_membership WHERE room_id = ? AND membership = 'join'";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1547,7 +1535,7 @@ pub async fn get_invite_for_local_user_in_room(
     let sql = "SELECT event_id FROM local_current_membership \
                WHERE user_id = ? AND room_id = ? AND membership = 'invite'";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id), v(room_id)],
@@ -1561,7 +1549,7 @@ pub async fn get_invite_for_local_user_in_room(
     let mut event_state: BTreeMap<(String, String), serde_json::Value> = BTreeMap::new();
     let sql = "SELECT json FROM event_json WHERE event_id = ?";
     if let Some(row) = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(&event_id)],
@@ -1624,11 +1612,7 @@ pub async fn get_rooms_for_local_user_where_membership_is(
     args.extend(membership_args);
 
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     let mut rooms_found: Vec<(String, i64, i64)> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1668,7 +1652,7 @@ pub async fn get_local_memberships_for_room(
 ) -> Result<Vec<(String, String)>, DbErr> {
     let sql = "SELECT user_id, membership FROM local_current_membership WHERE room_id = ? ORDER BY user_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -1691,7 +1675,7 @@ pub async fn get_local_current_membership_for_user_in_room(
 ) -> Result<Option<(String, String)>, DbErr> {
     let sql = "SELECT event_id, membership FROM local_current_membership WHERE room_id = ? AND user_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id), v(user_id)],
@@ -1734,7 +1718,7 @@ pub async fn get_users_server_still_shares_room_with(
                INNER JOIN (SELECT room_id, user_id FROM local_current_membership WHERE membership = 'join') AS b \
                USING (room_id) WHERE b.user_id != ?";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id), v(user_id)],
@@ -1756,7 +1740,7 @@ pub async fn get_rooms_user_currently_banned_from(
     let sql =
         "SELECT room_id FROM local_current_membership WHERE user_id = ? AND membership = 'ban'";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id)],
@@ -1776,7 +1760,7 @@ pub async fn get_memberships_for_user(
 ) -> Result<HashMap<String, String>, DbErr> {
     let sql = "SELECT room_id, membership FROM local_current_membership WHERE user_id = ?";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id)],
@@ -1797,7 +1781,7 @@ pub async fn get_rooms_for_user(
     let sql =
         "SELECT room_id FROM local_current_membership WHERE user_id = ? AND membership = 'join'";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id)],
@@ -1829,11 +1813,7 @@ pub async fn get_rooms_for_users(
     let (clause, args) = in_clause(" AND user_id IN (", user_ids);
     sql.push_str(&clause);
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     for row in rows {
         let user_id: String = row.try_get("", "user_id")?;
@@ -1898,11 +1878,7 @@ async fn share_a_room_inner(
     args.extend(m_args);
     sql.push_str(") AS b USING (room_id) LIMIT 1");
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_one_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     Ok(row.is_some())
 }
@@ -1919,7 +1895,7 @@ pub async fn get_users_who_share_room_with_user(
                INNER JOIN (SELECT room_id, user_id FROM local_current_membership WHERE membership = 'join') AS b \
                USING (room_id)";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id)],
@@ -1954,7 +1930,7 @@ pub async fn get_mutual_rooms_between_users(
                INNER JOIN (SELECT room_id FROM local_current_membership WHERE user_id = ? AND membership = 'join') AS b \
                USING (room_id) ORDER BY a.room_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id), v(other_user_id)],
@@ -1978,7 +1954,7 @@ pub async fn did_forget(
     let sql = "SELECT COUNT(*) AS count FROM room_memberships \
                WHERE user_id = ? AND room_id = ? AND COALESCE(forgotten, 0) = 0";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id), v(room_id)],
@@ -2004,7 +1980,7 @@ pub async fn get_forgotten_rooms_for_user(
                FROM room_memberships AS m WHERE user_id = ? AND forgotten = 1 \
                GROUP BY room_id, user_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(user_id)],
@@ -2028,7 +2004,7 @@ pub async fn forget_room_for_user(
     room_id: &str,
 ) -> Result<(), DbErr> {
     let sql = "UPDATE room_memberships SET forgotten = 1 WHERE user_id = ? AND room_id = ?";
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         [v(user_id), v(room_id)],
@@ -2048,7 +2024,7 @@ pub async fn store_room_memberships_txn(
         let sql = "INSERT INTO room_memberships \
              (event_id, user_id, sender, room_id, membership, forgotten, display_name, avatar_url, event_stream_ordering) \
              VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING";
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [
@@ -2083,7 +2059,7 @@ pub async fn upsert_local_current_membership(
          ON CONFLICT (user_id, room_id) DO UPDATE SET \
          event_id = excluded.event_id, membership = excluded.membership, \
          event_stream_ordering = excluded.event_stream_ordering";
-    txn.execute_raw(Statement::from_sql_and_values(
+    txn.execute_raw(crate::repo::sql_stmt(
         txn.get_database_backend(),
         sql,
         [
@@ -2106,7 +2082,7 @@ pub async fn delete_local_current_membership(
     user_id: &str,
 ) -> Result<(), DbErr> {
     let sql = "DELETE FROM local_current_membership WHERE room_id = ? AND user_id = ?";
-    txn.execute_raw(Statement::from_sql_and_values(
+    txn.execute_raw(crate::repo::sql_stmt(
         txn.get_database_backend(),
         sql,
         [v(room_id), v(user_id)],
@@ -2129,11 +2105,7 @@ pub async fn get_memberships_for_event_ids(
     let (clause, args) = in_clause("event_id IN (", event_ids);
     sql.push_str(&clause);
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     for row in rows {
         out.insert(
@@ -2158,7 +2130,7 @@ pub async fn insert_event_edges(
     for (event_id, prev_event_id, room_id, is_state) in edges {
         let sql = "INSERT INTO event_edges (event_id, prev_event_id, room_id, is_state) \
                    VALUES (?, ?, ?, ?) ON CONFLICT (event_id, prev_event_id) DO NOTHING";
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [
@@ -2180,7 +2152,7 @@ pub async fn get_prev_events_for_event(
 ) -> Result<Vec<String>, DbErr> {
     let sql = "SELECT prev_event_id FROM event_edges WHERE event_id = ? ORDER BY prev_event_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(event_id)],
@@ -2201,7 +2173,7 @@ pub async fn get_forward_extremities_for_room(
 ) -> Result<Vec<String>, DbErr> {
     let sql = "SELECT event_id FROM event_forward_extremities WHERE room_id = ? ORDER BY event_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -2225,7 +2197,7 @@ pub async fn get_prev_events_for_room(
                INNER JOIN events AS e USING (event_id) \
                WHERE f.room_id = ? ORDER BY e.depth DESC LIMIT 10";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(room_id)],
@@ -2250,14 +2222,14 @@ pub async fn update_forward_extremities(
     room_id: &str,
     new_extremities: &HashSet<String>,
 ) -> Result<(), DbErr> {
-    txn.execute_raw(Statement::from_sql_and_values(
+    txn.execute_raw(crate::repo::sql_stmt(
         txn.get_database_backend(),
         "DELETE FROM event_forward_extremities WHERE room_id = ?",
         [v(room_id)],
     ))
     .await?;
     for event_id in new_extremities {
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             "INSERT INTO event_forward_extremities (event_id, room_id) VALUES (?, ?) \
              ON CONFLICT (event_id, room_id) DO NOTHING",
@@ -2274,11 +2246,7 @@ pub async fn update_forward_extremities(
         let (clause, args) = in_clause("event_id IN (", &ids);
         sql.push_str(&clause);
         if let Some(row) = txn
-            .query_one_raw(Statement::from_sql_and_values(
-                txn.get_database_backend(),
-                sql,
-                args,
-            ))
+            .query_one_raw(crate::repo::sql_stmt(txn.get_database_backend(), sql, args))
             .await?
         {
             max_stream_order = row.try_get("", "max_so")?;
@@ -2288,7 +2256,7 @@ pub async fn update_forward_extremities(
     for event_id in new_extremities {
         let sql = "INSERT INTO stream_ordering_to_exterm (stream_ordering, room_id, event_id) \
                    VALUES (?, ?, ?) ON CONFLICT (stream_ordering, room_id, event_id) DO NOTHING";
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [Value::from(max_stream_order), v(room_id), v(event_id)],
@@ -2305,7 +2273,7 @@ pub async fn delete_forward_extremities_for_room(
     room_id: &str,
 ) -> Result<u64, DbErr> {
     let result = txn
-        .execute_raw(Statement::from_sql_and_values(
+        .execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             "DELETE FROM event_forward_extremities WHERE room_id = ?",
             [v(room_id)],
@@ -2320,7 +2288,7 @@ pub async fn delete_stream_ordering_to_exterm_for_room(
     room_id: &str,
 ) -> Result<u64, DbErr> {
     let result = txn
-        .execute_raw(Statement::from_sql_and_values(
+        .execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             "DELETE FROM stream_ordering_to_exterm WHERE room_id = ?",
             [v(room_id)],
@@ -2351,7 +2319,7 @@ pub async fn insert_event_auth_edges(
         // the room id in `auth_id`.
         let sql = "INSERT INTO event_auth (event_id, auth_id, room_id) VALUES (?, ?, ?) \
                    ON CONFLICT (event_id, auth_id) DO NOTHING";
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [v(event_id), v(auth_id), v(room_id)],
@@ -2368,7 +2336,7 @@ pub async fn get_auth_event_ids_for_event(
 ) -> Result<Vec<String>, DbErr> {
     let sql = "SELECT auth_id FROM event_auth WHERE event_id = ? ORDER BY auth_id";
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(event_id)],
@@ -2423,11 +2391,7 @@ async fn fetch_chain_info(
     let (clause, args) = in_clause("event_id IN (", &ids);
     sql.push_str(&clause);
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            db.get_database_backend(),
-            sql,
-            args,
-        ))
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
         .await?;
     for row in rows {
         out.insert(
@@ -2479,11 +2443,7 @@ async fn get_chain_links(
             placeholders = placeholders
         );
         let rows = db
-            .query_all_raw(Statement::from_sql_and_values(
-                db.get_database_backend(),
-                sql,
-                args,
-            ))
+            .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
             .await?;
         for row in rows {
             let origin: i64 = row.try_get("", "origin_chain_id")?;
@@ -2515,7 +2475,7 @@ pub async fn calculate_chain_cover_index_for_events(
     // rooms.has_auth_chain_index here).
     let sql = "SELECT has_auth_chain_index FROM rooms WHERE room_id = ?";
     if let Some(row) = txn
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [v(room_id)],
@@ -2575,11 +2535,7 @@ pub async fn calculate_chain_cover_index_for_events(
         let (clause, args) = in_clause("e.event_id IN (", &ids);
         sql.push_str(&clause);
         let rows = txn
-            .query_all_raw(Statement::from_sql_and_values(
-                txn.get_database_backend(),
-                sql,
-                args,
-            ))
+            .query_all_raw(crate::repo::sql_stmt(txn.get_database_backend(), sql, args))
             .await?;
         for row in rows {
             let event_id: String = row.try_get("", "event_id")?;
@@ -2772,11 +2728,7 @@ async fn allocate_chain_ids_for_events(
             placeholders = placeholders
         );
         let rows = txn
-            .query_all_raw(Statement::from_sql_and_values(
-                txn.get_database_backend(),
-                sql,
-                args,
-            ))
+            .query_all_raw(crate::repo::sql_stmt(txn.get_database_backend(), sql, args))
             .await?;
         for row in rows {
             chain_to_max_seq_no.insert(row.try_get("", "chain_id")?, row.try_get("", "max_seq")?);
@@ -2842,7 +2794,7 @@ pub async fn persist_chain_cover_index(
     for (event_id, links) in new_event_links {
         let sql = "INSERT INTO event_auth_chains (event_id, chain_id, sequence_number) VALUES (?, ?, ?) \
                    ON CONFLICT (event_id) DO NOTHING";
-        txn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [
@@ -2856,7 +2808,7 @@ pub async fn persist_chain_cover_index(
             let sql = "INSERT INTO event_auth_chain_links \
                  (origin_chain_id, origin_sequence_number, target_chain_id, target_sequence_number) \
                  VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING";
-            txn.execute_raw(Statement::from_sql_and_values(
+            txn.execute_raw(crate::repo::sql_stmt(
                 txn.get_database_backend(),
                 sql,
                 [
@@ -2887,7 +2839,7 @@ pub async fn insert_auth_chain_cover(
 ) -> Result<(), DbErr> {
     let sql = "SELECT type, state_key FROM events WHERE event_id = ?";
     let (event_type, state_key) = match txn
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             txn.get_database_backend(),
             sql,
             [v(event_id)],
@@ -2957,7 +2909,7 @@ pub async fn get_auth_chain(
         };
         for (chain_id, max_seq) in chains {
             let rows = db
-                .query_all_raw(Statement::from_sql_and_values(
+                .query_all_raw(crate::repo::sql_stmt(
                     db.get_database_backend(),
                     "SELECT event_id FROM event_auth_chains WHERE chain_id = ? AND sequence_number <= ?",
                     [Value::from(chain_id), Value::from(max_seq)],
@@ -2984,11 +2936,7 @@ pub async fn get_auth_chain(
         let (clause, args) = in_clause("event_id IN (", &ids);
         sql.push_str(&clause);
         let rows = db
-            .query_all_raw(Statement::from_sql_and_values(
-                db.get_database_backend(),
-                sql,
-                args,
-            ))
+            .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
             .await?;
         for row in rows {
             let auth_id: String = row.try_get("", "auth_id")?;
@@ -3108,7 +3056,7 @@ pub async fn get_auth_chain_difference(
     // Fill the remaining gaps from the table.
     for (chain_id, min_seq, max_seq) in gap_ranges {
         let rows = db
-            .query_all_raw(Statement::from_sql_and_values(
+            .query_all_raw(crate::repo::sql_stmt(
                 db.get_database_backend(),
                 "SELECT event_id FROM event_auth_chains \
                  WHERE chain_id = ? AND ? < sequence_number AND sequence_number <= ?",
@@ -3139,7 +3087,7 @@ pub async fn get_state_group_for_event(
 ) -> Result<Option<i64>, DbErr> {
     let sql = "SELECT state_group FROM event_to_state_groups WHERE event_id = ?";
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             sql,
             [v(event_id)],
@@ -3166,7 +3114,7 @@ pub async fn upsert_event_to_state_group(
 ) -> Result<(), DbErr> {
     let sql = "INSERT INTO event_to_state_groups (event_id, state_group) VALUES (?, ?) \
                ON CONFLICT (event_id) DO UPDATE SET state_group = excluded.state_group";
-    txn.execute_raw(Statement::from_sql_and_values(
+    txn.execute_raw(crate::repo::sql_stmt(
         txn.get_database_backend(),
         sql,
         [v(event_id), Value::from(state_group)],

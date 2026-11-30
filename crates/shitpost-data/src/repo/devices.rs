@@ -22,7 +22,7 @@ use crate::entity::{
 use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, UserId};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, Value, sea_query::OnConflict,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, Value, sea_query::OnConflict,
 };
 use shitpost_core::types::{DeviceRow, JsonDict};
 use std::collections::{HashMap, HashSet};
@@ -255,7 +255,7 @@ pub async fn update_device(
         ),
     };
     let res = conn
-        .execute_raw(Statement::from_sql_and_values(backend, sql, values))
+        .execute_raw(crate::repo::sql_stmt(backend, sql, values))
         .await?;
     Ok(res.rows_affected())
 }
@@ -280,7 +280,7 @@ pub async fn update_device_last_seen(
         ph(backend, 3),
         ph(backend, 4),
     );
-    conn.execute_raw(Statement::from_sql_and_values(
+    conn.execute_raw(crate::repo::sql_stmt(
         backend,
         sql,
         vec![
@@ -607,7 +607,7 @@ pub async fn get_user_ids_changed(
         ph(backend, 3),
     );
     let rows = conn
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             backend,
             sql,
             vec![
@@ -704,7 +704,7 @@ pub async fn get_user_ids_changed_on_device_list_stream<C: sea_orm::ConnectionTr
     // `Model`, which fails on the columns it did not select.
     let sql = "SELECT DISTINCT user_id FROM device_lists_stream WHERE stream_id > ?";
     let rows = conn
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             conn.get_database_backend(),
             sql,
             [from_stream_id.into()],
@@ -742,7 +742,7 @@ pub async fn get_users_left_shared_rooms<C: sea_orm::ConnectionTrait>(
                      WHERE a.user_id = ? AND a.membership = 'join' \
                        AND b.membership = 'join')";
     let rows = conn
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             conn.get_database_backend(),
             sql,
             [

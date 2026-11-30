@@ -53,7 +53,7 @@ pub struct EventToPersist {
 }
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// Take the per-room persist lock for every room in the batch, in `room_id`

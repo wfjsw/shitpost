@@ -60,7 +60,7 @@ pub const IGNORED_USER_LIST_TYPE: &str = "m.ignored_user_list";
 pub const DEFAULT_WRITER_INSTANCE: &str = "master";
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// Allocate the next account-data stream id (see the module docs).

@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 pub const TO_DEVICE_STREAM: &str = "to_device";
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// `device_inbox.message_json` is the serialized to-device event object

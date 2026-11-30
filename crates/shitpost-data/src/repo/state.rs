@@ -51,7 +51,7 @@ pub const STATE_GROUP_SEQ: &str = "state_group_id_seq";
 pub const MAX_STATE_DELTA_HOPS: usize = 100;
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// Whether `filter` wants the `(type, state_key)` entry. An empty filter

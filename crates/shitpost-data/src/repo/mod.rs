@@ -37,3 +37,31 @@ pub use events::plain_text_topic;
 pub use shitpost_core::types::{
     DeviceKeysRow, DeviceRow, PersistResult, ProfileInfo, StoredEvent, TokenLookupResult, UserInfo,
 };
+
+use sea_orm::{DbBackend, Statement, Value};
+
+/// Build a [`Statement`], rewriting `?` placeholders to `$n` on PostgreSQL.
+///
+/// Every raw query in the repository layer writes `?` and binds positionally,
+/// so the SQL text stays backend-neutral; PostgreSQL only accepts `$n`.
+pub fn sql_stmt(
+    backend: DbBackend,
+    sql: impl Into<String>,
+    values: impl IntoIterator<Item = Value>,
+) -> Statement {
+    let sql = sql.into();
+    let values: Vec<Value> = values.into_iter().collect();
+    if backend == DbBackend::Postgres {
+        let mut out = String::with_capacity(sql.len() + values.len() * 2);
+        for (index, part) in sql.split('?').enumerate() {
+            if index > 0 {
+                out.push('$');
+                out.push_str(&index.to_string());
+            }
+            out.push_str(part);
+        }
+        Statement::from_sql_and_values(backend, out, values)
+    } else {
+        Statement::from_sql_and_values(backend, sql, values)
+    }
+}

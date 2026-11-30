@@ -37,7 +37,7 @@ pub const EVENTS_STREAM_SEQ: &str = "events_stream_seq";
 pub const EVENTS_BACKFILL_STREAM_SEQ: &str = "events_backfill_stream_seq";
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// `event_json.json` is the persisted PDU; parse it as a ruma timeline event.

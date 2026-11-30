@@ -90,7 +90,7 @@ use ruma::{OwnedEventId, OwnedUserId, RoomId, UserId};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, Delete, EntityTrait,
-    IsolationLevel, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionSession,
+    IsolationLevel, QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession,
     TransactionTrait, Value,
 };
 #[cfg(test)]
@@ -262,7 +262,7 @@ async fn allocate_stream_ids(
             ph(backend, 1)
         );
         let row = txn
-            .query_one_raw(Statement::from_sql_and_values(backend, sql, [name.clone()]))
+            .query_one_raw(crate::repo::sql_stmt(backend, sql, [name.clone()]))
             .await?;
         row.map(|r| r.try_get::<i64>("", "last_id")).transpose()?
     } else {
@@ -272,7 +272,7 @@ async fn allocate_stream_ids(
             ph(backend, 1)
         );
         let res = txn
-            .execute_raw(Statement::from_sql_and_values(backend, sql, [name.clone()]))
+            .execute_raw(crate::repo::sql_stmt(backend, sql, [name.clone()]))
             .await?;
         if res.rows_affected() == 0 {
             None
@@ -282,7 +282,7 @@ async fn allocate_stream_ids(
                 ph(backend, 1)
             );
             let row = txn
-                .query_one_raw(Statement::from_sql_and_values(backend, sql, [name.clone()]))
+                .query_one_raw(crate::repo::sql_stmt(backend, sql, [name.clone()]))
                 .await?;
             row.map(|r| r.try_get::<i64>("", "last_id")).transpose()?
         }
@@ -298,7 +298,7 @@ async fn allocate_stream_ids(
                 "INSERT INTO stream_sequences (stream_name, last_id) VALUES ({}, {n_i64})",
                 ph(backend, 1)
             );
-            txn.execute_raw(Statement::from_sql_and_values(backend, sql, [name.clone()]))
+            txn.execute_raw(crate::repo::sql_stmt(backend, sql, [name.clone()]))
                 .await?;
             n_i64
         }
@@ -340,7 +340,7 @@ async fn advance_stream_position(
         instance_name.to_owned().into(),
     ];
     let res = txn
-        .execute_raw(Statement::from_sql_and_values(backend, sql, values.clone()))
+        .execute_raw(crate::repo::sql_stmt(backend, sql, values.clone()))
         .await?;
     if res.rows_affected() == 0 {
         let sql = format!(
@@ -352,7 +352,7 @@ async fn advance_stream_position(
             instance_name.to_owned().into(),
             stream_id.into(),
         ];
-        txn.execute_raw(Statement::from_sql_and_values(backend, sql, values))
+        txn.execute_raw(crate::repo::sql_stmt(backend, sql, values))
             .await?;
     }
     Ok(())
@@ -368,7 +368,7 @@ async fn current_stream_token(db: &impl ConnectionTrait, stream_name: &str) -> R
         ph(backend, 1)
     );
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             backend,
             sql,
             [stream_name.to_owned().into()],
@@ -395,7 +395,7 @@ async fn event_ordering(
         ph(backend, 1)
     );
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(crate::repo::sql_stmt(
             backend,
             sql,
             [event_id.to_owned().into()],
@@ -434,7 +434,7 @@ async fn graph_to_linear(
     }
     sql.push_str(") ORDER BY stream_ordering DESC LIMIT 1");
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(backend, sql, values))
+        .query_one_raw(crate::repo::sql_stmt(backend, sql, values))
         .await?;
     match row {
         Some(row) => Ok(row.try_get::<String>("", "event_id")?),
@@ -947,7 +947,7 @@ async fn receipts_for_user_by_type<C: ConnectionTrait>(
         ph(backend, 2),
     );
     let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(crate::repo::sql_stmt(
             backend,
             sql,
             [user_id.to_string().into(), receipt_type.to_owned().into()],
@@ -1220,7 +1220,7 @@ mod tests {
             room.to_owned().into(),
             stream.into(),
         ];
-        db.execute_raw(Statement::from_sql_and_values(backend, sql, values))
+        db.execute_raw(crate::repo::sql_stmt(backend, sql, values))
             .await
             .expect("seed event");
     }

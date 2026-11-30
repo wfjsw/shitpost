@@ -196,7 +196,7 @@ mod tests {
     //! real `0100_accounts.sql` (the `users` table) and `0200_auth.sql` DDL.
 
     use super::*;
-    use sea_orm::{ConnectOptions, Database, DatabaseBackend, DatabaseConnection, Statement};
+    use sea_orm::{ConnectOptions, Database, DatabaseBackend, DatabaseConnection};
 
     /// Strip `--` line comments and split on `;`.
     fn split_sql(sql: &str) -> Vec<String> {
@@ -241,7 +241,7 @@ mod tests {
         is_guest: i16,
         appservice: Option<&str>,
     ) {
-        db.execute_raw(Statement::from_sql_and_values(
+        db.execute_raw(shitpost_data::repo::sql_stmt(
             DatabaseBackend::Sqlite,
             "INSERT INTO users (name, is_guest, appservice_id) VALUES (?, ?, ?)",
             vec![
@@ -367,7 +367,7 @@ mod tests {
             .expect("issue");
         // Record the puppet target the way a puppeting request does
         // (`access_tokens.puppets_user_id`).
-        db.execute_raw(Statement::from_sql_and_values(
+        db.execute_raw(shitpost_data::repo::sql_stmt(
             DatabaseBackend::Sqlite,
             "UPDATE access_tokens SET puppets_user_id = ? WHERE token = ?",
             vec!["@alice:test".into(), token.as_str().into()],

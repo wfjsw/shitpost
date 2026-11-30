@@ -243,7 +243,7 @@ fn raw(backend: DbBackend, sql: &str, values: Vec<Value>) -> Statement {
         }
         _ => sql.to_owned(),
     };
-    Statement::from_sql_and_values(backend, sql, values)
+    crate::repo::sql_stmt(backend, sql, values)
 }
 
 fn now_ms() -> i64 {

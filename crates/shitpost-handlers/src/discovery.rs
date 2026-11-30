@@ -17,7 +17,7 @@ use ruma::api::client::discovery::{
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use serde_json::{Value as JsonValue, json};
 use shitpost_core::{ApiError, Result};
-use shitpost_data::sea_orm::{ConnectionTrait, DbErr, Statement, Value as DbValue};
+use shitpost_data::sea_orm::{ConnectionTrait, DbErr, Value as DbValue};
 
 use crate::Ctx;
 use crate::auth::login;
@@ -135,7 +135,7 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
 /// so `/versions` keeps serving; the query is still the only source of
 /// overrides.
 async fn per_user_enabled_features(ctx: &Ctx, user_id: &str) -> Result<BTreeSet<String>> {
-    let statement = Statement::from_sql_and_values(
+    let statement = shitpost_data::repo::sql_stmt(
         ctx.database.get_database_backend(),
         "SELECT feature FROM per_user_experimental_features \
          WHERE user_id = ? AND enabled = TRUE",

@@ -232,7 +232,7 @@ pub struct ReceiptForNotifs {
 // ---------------------------------------------------------------------------
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 fn v(s: &str) -> Value {

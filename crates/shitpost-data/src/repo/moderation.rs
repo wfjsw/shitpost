@@ -32,7 +32,7 @@ use sea_orm::{IntoActiveModel, Set, Statement};
 use shitpost_core::{ApiError, Result};
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
-    Statement::from_sql_and_values(db.get_database_backend(), sql, values)
+    crate::repo::sql_stmt(db.get_database_backend(), sql, values)
 }
 
 /// Bump the named `stream_sequences` row and return its new `last_id`.

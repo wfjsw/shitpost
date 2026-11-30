@@ -301,7 +301,7 @@ pub async fn get_users_by_id_case_insensitive(
         }
         _ => "SELECT name, password_hash FROM users WHERE lower(name) = lower(?)",
     };
-    let stmt = Statement::from_sql_and_values(
+    let stmt = crate::repo::sql_stmt(
         backend,
         sql,
         [sea_orm::Value::String(Some(user_id.to_owned()))],
@@ -1470,7 +1470,7 @@ pub async fn set_profile_field(
             ))));
         }
     };
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         params,
@@ -1505,7 +1505,7 @@ pub async fn delete_profile_field(
             ))));
         }
     };
-    db.execute_raw(Statement::from_sql_and_values(
+    db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
         sql,
         params,

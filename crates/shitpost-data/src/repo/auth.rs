@@ -250,9 +250,9 @@ fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
             }
             out.push_str(part);
         }
-        Statement::from_sql_and_values(backend, out, values)
+        crate::repo::sql_stmt(backend, out, values)
     } else {
-        Statement::from_sql_and_values(backend, sql.to_owned(), values)
+        crate::repo::sql_stmt(backend, sql.to_owned(), values)
     }
 }
 

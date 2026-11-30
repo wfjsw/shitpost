@@ -277,9 +277,7 @@ pub async fn random_token(
     };
     let values = [shitpost_data::sea_orm::Value::from(len as u32)];
     let row = db
-        .query_one_raw(shitpost_data::sea_orm::Statement::from_sql_and_values(
-            backend, sql, values,
-        ))
+        .query_one_raw(shitpost_data::repo::sql_stmt(backend, sql, values))
         .await?;
     let token: String = row
         .ok_or_else(|| DbErr::Custom("random token query returned no row".to_owned()))?
