@@ -1,0 +1,143 @@
+--- engine ---
+PASS: docker engine ready
+--- disk ---
+available: 228 MB
+FAIL: under 5 GB free on the workspace volume
+Filesystem               Size  Used Avail Use% Mounted on
+\Device\HarddiskVolume6  477G  477G  229M 100% D:\
+--- teardown: down -v --remove-orphans --rmi local ---
+ Container shitpost-e2e-client-1 Stopping 
+ Container shitpost-e2e-client-1 Stopped 
+ Container shitpost-e2e-client-1 Removing 
+ Container shitpost-e2e-client-1 Removed 
+ Container shitpost-e2e-nginx-1 Stopping 
+ Container shitpost-e2e-nginx-1 Stopped 
+ Container shitpost-e2e-nginx-1 Removing 
+ Container shitpost-e2e-nginx-1 Removed 
+ Container shitpost-e2e-room-membership-1 Stopping 
+ Container shitpost-e2e-moderation-1 Stopping 
+ Container shitpost-e2e-appservice-1 Stopping 
+ Container shitpost-e2e-discovery-1 Stopping 
+ Container shitpost-e2e-media-1 Stopping 
+ Container shitpost-e2e-rooms-1 Stopping 
+ Container shitpost-e2e-directory-1 Stopping 
+ Container shitpost-e2e-keys-1 Stopping 
+ Container shitpost-e2e-third-party-1 Stopping 
+ Container shitpost-e2e-authentication-1 Stopping 
+ Container shitpost-e2e-room-events-1 Stopping 
+ Container shitpost-e2e-push-1 Stopping 
+ Container shitpost-e2e-account-1 Stopping 
+ Container shitpost-e2e-profile-1 Stopping 
+ Container shitpost-e2e-sync-1 Stopping 
+ Container shitpost-e2e-voip-1 Stopping 
+ Container shitpost-e2e-room-events-1 Stopped 
+ Container shitpost-e2e-room-events-1 Removing 
+ Container shitpost-e2e-room-events-1 Removed 
+ Container shitpost-e2e-third-party-1 Stopped 
+ Container shitpost-e2e-third-party-1 Removing 
+ Container shitpost-e2e-third-party-1 Removed 
+ Container shitpost-e2e-rooms-1 Stopped 
+ Container shitpost-e2e-rooms-1 Removing 
+ Container shitpost-e2e-rooms-1 Removed 
+ Container shitpost-e2e-keys-1 Stopped 
+ Container shitpost-e2e-keys-1 Removing 
+ Container shitpost-e2e-keys-1 Removed 
+ Container shitpost-e2e-media-1 Stopped 
+ Container shitpost-e2e-media-1 Removing 
+ Container shitpost-e2e-media-1 Removed 
+ Container shitpost-e2e-voip-1 Stopped 
+ Container shitpost-e2e-voip-1 Removing 
+ Container shitpost-e2e-voip-1 Removed 
+ Container shitpost-e2e-authentication-1 Stopped 
+ Container shitpost-e2e-authentication-1 Removing 
+ Container shitpost-e2e-authentication-1 Removed 
+ Container shitpost-e2e-directory-1 Stopped 
+ Container shitpost-e2e-directory-1 Removing 
+ Container shitpost-e2e-directory-1 Removed 
+ Container shitpost-e2e-account-1 Stopped 
+ Container shitpost-e2e-account-1 Removing 
+ Container shitpost-e2e-account-1 Removed 
+ Container shitpost-e2e-profile-1 Stopped 
+ Container shitpost-e2e-profile-1 Removing 
+ Container shitpost-e2e-profile-1 Removed 
+ Container shitpost-e2e-appservice-1 Stopped 
+ Container shitpost-e2e-appservice-1 Removing 
+ Container shitpost-e2e-appservice-1 Removed 
+ Container shitpost-e2e-push-1 Stopped 
+ Container shitpost-e2e-push-1 Removing 
+ Container shitpost-e2e-push-1 Removed 
+ Container shitpost-e2e-discovery-1 Stopped 
+ Container shitpost-e2e-discovery-1 Removing 
+ Container shitpost-e2e-discovery-1 Removed 
+ Container shitpost-e2e-sync-1 Stopped 
+ Container shitpost-e2e-sync-1 Removing 
+ Container shitpost-e2e-room-membership-1 Stopped 
+ Container shitpost-e2e-room-membership-1 Removing 
+ Container shitpost-e2e-sync-1 Removed 
+ Container shitpost-e2e-room-membership-1 Removed 
+ Container shitpost-e2e-moderation-1 Stopped 
+ Container shitpost-e2e-moderation-1 Removing 
+ Container shitpost-e2e-moderation-1 Removed 
+ Container shitpost-e2e-redis-1 Stopping 
+ Container shitpost-e2e-migrate-1 Stopping 
+ Container shitpost-e2e-migrate-1 Stopped 
+ Container shitpost-e2e-migrate-1 Removing 
+ Container shitpost-e2e-migrate-1 Removed 
+ Container shitpost-e2e-postgres-1 Stopping 
+ Container shitpost-e2e-postgres-1 Stopped 
+ Container shitpost-e2e-postgres-1 Removing 
+ Container shitpost-e2e-postgres-1 Removed 
+ Container shitpost-e2e-redis-1 Stopped 
+ Container shitpost-e2e-redis-1 Removing 
+ Container shitpost-e2e-redis-1 Removed 
+ Image shitpost-e2e-client:local Removing 
+ Image shitpost-e2e:local Removing 
+ Volume shitpost-e2e_pgdata Removing 
+ Volume shitpost-e2e_media Removing 
+ Network shitpost-e2e_default Removing 
+ Image shitpost-e2e:local Removed 
+ Image shitpost-e2e-client:local Removed 
+ Volume shitpost-e2e_pgdata Removed 
+ Volume shitpost-e2e_media Removed 
+ Network shitpost-e2e_default Removed 
+--- residue: project containers ---
+(none)
+--- residue: SHITPOST_E2E images ---
+(none)
+--- docker image prune -f (dangling only) ---
+Deleted Images:
+deleted: sha256:0ad19fd5c612e5698adf893094ce8b5229b55ed4552ac29db2a0e2eed666157d
+deleted: sha256:7e7a6370960c1b4eb609159c5757cc010b38a2b8d70e4e3920ab9d9cc70b1e82
+deleted: sha256:8207d56006e9399fcf23d609468c6e7b79c0641c569d78299af62c694e134a43
+deleted: sha256:25ae2d8b1131c067a83e434eff82017a40b7a882702fa2ccfac7eb2c64dff626
+deleted: sha256:c2e9212fe7538ccef105215608474bb64855b81d1970ad87c24fd3b7ecb80862
+deleted: sha256:6196655371894a6fddc216238d409b5d5771a5586473f2262815cd38014ee78d
+deleted: sha256:c6a59db956340764f43636f20c83a558f31e6ef45d7b5632cbc300b07400078e
+deleted: sha256:b26db8a7057eed00f13598ef6c817ea17f7bb6a7db36b3802cd95e9361d60642
+deleted: sha256:9f4c9ac2cff3ee1555a835168d1520a795064242d944687ac42967bbdce7a665
+deleted: sha256:0729e41ff11b6a5eaae544d019547d2b5c97a0a45a2a57be1794b89e14fa0823
+deleted: sha256:32a784ff1e8de41ef05b25882e64fed87521c495bf896c550640c5e142ae97bc
+deleted: sha256:59e0a5382cfe5f2d743c6e3e221dde5ded2eebdd70492c73c3295d4f40678323
+deleted: sha256:14a57ea0f2f5d5f1659df22e1dc1c878a003095b124050f9968afc2a10458d2d
+deleted: sha256:ca351e080ffaf2635bf1728e83eaecc73be03ee68ea08be7450806d320c12190
+deleted: sha256:877be5a797808f577895b1c9b45bef9d59246d10d05963dc2d7d10c036b4d87c
+deleted: sha256:edda50dac6535eb706480e483e0ca4097dbc846abf7802d9fea3e260d793074a
+deleted: sha256:448403ec8efb64f728e8d8018e58e100ce0ea09122deac573bedd9cb333de6ef
+deleted: sha256:625873ff0339be379ad47cb16c732306a780d9b5515532529e47ffd54c308391
+deleted: sha256:c4c0db4aa70a372ad95019529a71895577d0b092450dd9063baed7627f002a88
+deleted: sha256:3c811bb56cb729e7b463dc6d1a100b3a67cfb139d402fd05821528cc42769ef4
+deleted: sha256:3ab6888a01fc328900db93bfd6225f14cd74f32c60877cbace637614b73e9c3f
+deleted: sha256:81d9d47c76bec376b9066d828ac0081faebd5d87ca6cf67283126bea94b675d3
+deleted: sha256:be4d1f718396a3b86ddd86c304961e1d2f3fef768a3bebbf56b9822794b78b9f
+deleted: sha256:30f953555922a24b1e78dbc43f4ae35d12ae48af80d2abe807dac687bbb63bba
+deleted: sha256:f58147e20e3332b06fde0f99f65194e0c63e2fc007af5391b232beb9b537c24a
+deleted: sha256:006a919e4a22c8461281dbf5dbb84f1aa271b804f19b5b61d5acc1f043669f1f
+deleted: sha256:ed3ce73e4ae0bb6c7142de1357e593bd7ae4ab02d70834db587fcd0dfe9ddf6b
+deleted: sha256:05b36d05e86fdfe882723567d47a49486202af65f6cf357c72c2c390a1e7f2c2
+deleted: sha256:5536b1ee6bdb4319efd1369ed29013916d0379b968076a7f6de9c76100405667
+deleted: sha256:7f7334225795a29f934b8f6485f93a0bd010b4b5205e29d2b92adb2451132c50
+deleted: sha256:7bc5e7697cb6ddd9863fc87be9d97a56a5108d94ebf7d04a5ae893fdaf9ced88
+
+Total reclaimed space: 0B
+--- residue after prune ---
+(none)

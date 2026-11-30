@@ -1,0 +1,818 @@
+--- engine ---
+PASS: docker engine ready
+--- disk ---
+available: 8552 MB
+--- pre-clean ---
+--- build ---
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e-client:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 7.08kB done
+#1 DONE 0.0s
+
+#2 [client internal] load build definition from Dockerfile
+#2 transferring dockerfile: 174B done
+#2 DONE 0.0s
+
+#3 [third-party internal] load build definition from Dockerfile
+#3 transferring dockerfile: 2.70kB done
+#3 DONE 0.0s
+
+#4 [sync] resolve image config for docker-image://docker.io/docker/dockerfile:1
+#4 ...
+
+#5 [client internal] load metadata for docker.io/library/alpine:3.20
+#5 DONE 0.4s
+
+#6 [client internal] load .dockerignore
+#6 transferring context: 2B done
+#6 DONE 0.0s
+
+#7 [client 1/3] FROM docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+#7 DONE 0.0s
+
+#8 [client 2/3] RUN apk add --no-cache curl jq
+#8 CACHED
+
+#9 [client 3/3] WORKDIR /flow
+#9 CACHED
+
+#10 [client] exporting to image
+#10 exporting layers done
+#10 writing image sha256:dfe8c25ae2a8924470e46d3c80c4f602e08b49edd052ac8e95d807d90888ff58 done
+#10 naming to docker.io/library/shitpost-e2e-client:local done
+#10 DONE 0.0s
+
+#11 [client] resolving provenance for metadata file
+#11 DONE 0.0s
+
+#4 [directory] resolve image config for docker-image://docker.io/docker/dockerfile:1
+#4 DONE 0.6s
+
+#12 [discovery] docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#12 CACHED
+
+#13 [media internal] load metadata for docker.io/library/debian:bookworm-slim
+#13 DONE 0.0s
+
+#14 [keys internal] load metadata for docker.io/library/rust:1-slim-bookworm
+#14 DONE 0.3s
+
+#15 [directory internal] load .dockerignore
+#15 transferring context: 131B done
+#15 DONE 0.0s
+
+#16 [room-events internal] load build context
+#16 DONE 0.0s
+
+#17 [room-events builder  1/11] FROM docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+#17 DONE 0.0s
+
+#18 [room-events runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#18 DONE 0.0s
+
+#17 [voip builder  1/11] FROM docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+#17 DONE 0.0s
+
+#18 [voip runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#18 DONE 0.0s
+
+#16 [voip internal] load build context
+#16 transferring context: 57.31kB 0.0s done
+#16 transferring context: 57.31kB 0.0s done
+#16 DONE 0.1s
+
+#19 [profile builder  3/11] COPY Cargo.toml Cargo.lock ./
+#19 CACHED
+
+#20 [profile builder 10/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-profile     -p shitpost-client-server-push     -p shitpost-client-server-room-events     -p shitpost-client-server-room-membership
+#20 CACHED
+
+#21 [profile builder  6/11] COPY specs ./specs
+#21 CACHED
+
+#22 [profile builder  7/11] COPY operations ./operations
+#22 CACHED
+
+#23 [profile builder  4/11] COPY crates ./crates
+#23 CACHED
+
+#24 [profile builder  5/11] COPY tools ./tools
+#24 CACHED
+
+#25 [profile runtime 3/4] COPY --from=builder /src/target/release/shitpost-client-server-* /usr/local/bin/
+#25 CACHED
+
+#26 [profile builder  8/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-account     -p shitpost-client-server-appservice     -p shitpost-client-server-authentication     -p shitpost-client-server-directory
+#26 CACHED
+
+#27 [profile runtime 2/4] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl     && rm -rf /var/lib/apt/lists/*
+#27 CACHED
+
+#28 [profile builder  9/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-discovery     -p shitpost-client-server-keys     -p shitpost-client-server-media     -p shitpost-client-server-moderation
+#28 CACHED
+
+#29 [profile builder  2/11] WORKDIR /src
+#29 CACHED
+
+#30 [profile builder 11/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-rooms     -p shitpost-client-server-sync     -p shitpost-client-server-third-party     -p shitpost-client-server-voip
+#30 CACHED
+
+#31 [profile runtime 4/4] WORKDIR /app
+#31 CACHED
+
+#32 [voip] exporting to image
+#32 exporting layers done
+#32 writing image sha256:8fb1c29dc330d06dec05c4cef4dbb21727d7392a99d53ba8f214743ae29cde20 done
+#32 naming to docker.io/library/shitpost-e2e:local done
+#32 DONE 0.0s
+
+#33 [room-events] exporting to image
+#33 exporting layers done
+#33 writing image sha256:5ebef98410b893d5189b1fb803d782a098637025c1ab656a47e3cb061c128dcb done
+#33 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#33 DONE 0.0s
+
+#34 [push] exporting to image
+#34 exporting layers done
+#34 writing image sha256:47f430a5cc59ba4b0ddd4ebaeeaf902825a5167505226ec34dd503bc71f0080e done
+#34 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#34 DONE 0.0s
+
+#35 [discovery] exporting to image
+#35 exporting layers done
+#35 writing image sha256:497dafcc7f1fd0e5bc2d652fd33686e2aa18d42b739a765a221cf05db5691dbd done
+#35 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#35 DONE 0.0s
+
+#36 [account] exporting to image
+#36 exporting layers done
+#36 writing image sha256:0bb48a72ee256a36681dc48a3d0bedf478a07d59c90e9ca84912bd2a6eec1ca9 0.0s done
+#36 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#36 DONE 0.1s
+
+#37 [media] exporting to image
+#37 exporting layers done
+#37 writing image sha256:c9d8e1bf96d47b68b6f39b7b801ce3e57aa159b8c30f21ce22f4fe0dcd0d7224 done
+#37 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#37 DONE 0.1s
+
+#38 [profile] exporting to image
+#38 exporting layers done
+#38 writing image sha256:2d6aaba68d93519e6dacee87537b76a0eb794de993d0211320d0ffa8063a03b7 0.0s done
+#38 naming to docker.io/library/shitpost-e2e:local done
+#38 DONE 0.1s
+
+#39 [sync] exporting to image
+#39 exporting layers done
+#39 writing image sha256:ec2b8f5bb8da4a411d4198819ebc528ddd559aaa5bc6228a6f78ce5d12d5648f 0.0s done
+#39 naming to docker.io/library/shitpost-e2e:local done
+#39 DONE 0.1s
+
+#40 [directory] exporting to image
+#40 exporting layers done
+#40 writing image sha256:ec78d7d46c0d55bebcdcdfecd3f7b9a314c4bb698c10423a2d24ed0e7735b462 0.0s done
+#40 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#40 DONE 0.1s
+
+#41 [moderation] exporting to image
+#41 exporting layers done
+#41 writing image sha256:7ade4157eeae0b266cdc5fca2439d52e1af12556c094110682a55290ff43df16 0.0s done
+#41 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#41 DONE 0.1s
+
+#42 [third-party] exporting to image
+#42 exporting layers done
+#42 writing image sha256:fc7b0d913b4d439baa272da3d9195468115d6fc56f673d95042cfc4fa34ffe81 0.0s done
+#42 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#42 DONE 0.1s
+
+#43 [authentication] exporting to image
+#43 exporting layers done
+#43 writing image sha256:3dccd1dbd798d8baadb19895f041ce141b4da34ad3ddbd8d22fdffaba2e7bbed 0.0s done
+#43 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#43 DONE 0.1s
+
+#44 [rooms] exporting to image
+#44 exporting layers done
+#44 writing image sha256:92f5d9f0098e220c3a28618e68c21f7dff829a196bff948322b8af2d922968fc 0.0s done
+#44 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#44 DONE 0.1s
+
+#45 [appservice] exporting to image
+#45 exporting layers done
+#45 writing image sha256:d741f398b4885309a6acacad18a0f5418253a4b703ff20f902422181151127dc 0.0s done
+#45 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#45 DONE 0.1s
+
+#46 [keys] exporting to image
+#46 exporting layers done
+#46 writing image sha256:3d0a323c360943018d368fe26be557ef1fbd643bf58f0f05b727e619001c826d 0.0s done
+#46 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#46 DONE 0.1s
+
+#47 [room-membership] exporting to image
+#47 exporting layers done
+#47 writing image sha256:6972aeb76299a0a9f9eca0f5656f680a1f5331d8e6d83acc96e43fc2cd1cbd57 0.0s done
+#47 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#47 DONE 0.1s
+
+#48 [voip] resolving provenance for metadata file
+#48 DONE 0.0s
+
+#49 [appservice] resolving provenance for metadata file
+#49 DONE 0.1s
+
+#50 [account] resolving provenance for metadata file
+#50 DONE 0.0s
+
+#51 [keys] resolving provenance for metadata file
+#51 DONE 0.1s
+
+#52 [directory] resolving provenance for metadata file
+#52 DONE 0.0s
+
+#53 [discovery] resolving provenance for metadata file
+#53 DONE 0.1s
+
+#54 [moderation] resolving provenance for metadata file
+#54 DONE 0.2s
+
+#55 [rooms] resolving provenance for metadata file
+#55 DONE 0.1s
+
+#56 [room-membership] resolving provenance for metadata file
+#56 DONE 0.1s
+
+#57 [push] resolving provenance for metadata file
+#57 DONE 0.1s
+
+#58 [sync] resolving provenance for metadata file
+#58 DONE 0.0s
+
+#59 [room-events] resolving provenance for metadata file
+#59 DONE 0.2s
+
+#60 [third-party] resolving provenance for metadata file
+#60 DONE 0.2s
+
+#61 [authentication] resolving provenance for metadata file
+#61 DONE 0.2s
+
+#62 [media] resolving provenance for metadata file
+#62 DONE 0.1s
+
+#63 [profile] resolving provenance for metadata file
+#63 DONE 0.0s
+ Image shitpost-e2e-client:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+PASS: image build
+--- up ---
+ Network shitpost-e2e_default Creating 
+ Network shitpost-e2e_default Created 
+ Volume shitpost-e2e_media Creating 
+ Volume shitpost-e2e_media Created 
+ Volume shitpost-e2e_pgdata Creating 
+ Volume shitpost-e2e_pgdata Created 
+ Container shitpost-e2e-postgres-1 Creating 
+ Container shitpost-e2e-redis-1 Creating 
+ Container shitpost-e2e-redis-1 Created 
+ Container shitpost-e2e-postgres-1 Created 
+ Container shitpost-e2e-migrate-1 Creating 
+ Container shitpost-e2e-migrate-1 Created 
+ Container shitpost-e2e-discovery-1 Creating 
+ Container shitpost-e2e-keys-1 Creating 
+ Container shitpost-e2e-directory-1 Creating 
+ Container shitpost-e2e-push-1 Creating 
+ Container shitpost-e2e-voip-1 Creating 
+ Container shitpost-e2e-moderation-1 Creating 
+ Container shitpost-e2e-media-1 Creating 
+ Container shitpost-e2e-room-membership-1 Creating 
+ Container shitpost-e2e-sync-1 Creating 
+ Container shitpost-e2e-third-party-1 Creating 
+ Container shitpost-e2e-appservice-1 Creating 
+ Container shitpost-e2e-account-1 Creating 
+ Container shitpost-e2e-room-events-1 Creating 
+ Container shitpost-e2e-rooms-1 Creating 
+ Container shitpost-e2e-profile-1 Creating 
+ Container shitpost-e2e-authentication-1 Creating 
+ Container shitpost-e2e-moderation-1 Created 
+ Container shitpost-e2e-voip-1 Created 
+ Container shitpost-e2e-sync-1 Created 
+ Container shitpost-e2e-account-1 Created 
+ Container shitpost-e2e-push-1 Created 
+ Container shitpost-e2e-third-party-1 Created 
+ Container shitpost-e2e-media-1 Created 
+ Container shitpost-e2e-authentication-1 Created 
+ Container shitpost-e2e-keys-1 Created 
+ Container shitpost-e2e-discovery-1 Created 
+ Container shitpost-e2e-profile-1 Created 
+ Container shitpost-e2e-room-membership-1 Created 
+ Container shitpost-e2e-directory-1 Created 
+ Container shitpost-e2e-rooms-1 Created 
+ Container shitpost-e2e-room-events-1 Created 
+ Container shitpost-e2e-appservice-1 Created 
+ Container shitpost-e2e-nginx-1 Creating 
+ Container shitpost-e2e-nginx-1 Created 
+ Container shitpost-e2e-postgres-1 Starting 
+ Container shitpost-e2e-redis-1 Starting 
+ Container shitpost-e2e-postgres-1 Started 
+ Container shitpost-e2e-postgres-1 Waiting 
+ Container shitpost-e2e-redis-1 Started 
+ Container shitpost-e2e-postgres-1 Healthy 
+ Container shitpost-e2e-migrate-1 Starting 
+ Container shitpost-e2e-migrate-1 Started 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-authentication-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-sync-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-appservice-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-room-membership-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-third-party-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-moderation-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-push-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-voip-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-directory-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-media-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-profile-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-keys-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-discovery-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-room-events-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-account-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-rooms-1 Starting 
+ Container shitpost-e2e-moderation-1 Started 
+ Container shitpost-e2e-voip-1 Started 
+ Container shitpost-e2e-sync-1 Started 
+ Container shitpost-e2e-push-1 Started 
+ Container shitpost-e2e-authentication-1 Started 
+ Container shitpost-e2e-third-party-1 Started 
+ Container shitpost-e2e-discovery-1 Started 
+ Container shitpost-e2e-media-1 Started 
+ Container shitpost-e2e-keys-1 Started 
+ Container shitpost-e2e-profile-1 Started 
+ Container shitpost-e2e-account-1 Started 
+ Container shitpost-e2e-room-events-1 Started 
+ Container shitpost-e2e-directory-1 Started 
+ Container shitpost-e2e-appservice-1 Started 
+ Container shitpost-e2e-room-membership-1 Started 
+ Container shitpost-e2e-rooms-1 Started 
+ Container shitpost-e2e-third-party-1 Waiting 
+ Container shitpost-e2e-moderation-1 Waiting 
+ Container shitpost-e2e-room-events-1 Waiting 
+ Container shitpost-e2e-discovery-1 Waiting 
+ Container shitpost-e2e-media-1 Waiting 
+ Container shitpost-e2e-sync-1 Waiting 
+ Container shitpost-e2e-account-1 Waiting 
+ Container shitpost-e2e-push-1 Waiting 
+ Container shitpost-e2e-authentication-1 Waiting 
+ Container shitpost-e2e-profile-1 Waiting 
+ Container shitpost-e2e-voip-1 Waiting 
+ Container shitpost-e2e-keys-1 Waiting 
+ Container shitpost-e2e-appservice-1 Waiting 
+ Container shitpost-e2e-room-membership-1 Waiting 
+ Container shitpost-e2e-rooms-1 Waiting 
+ Container shitpost-e2e-directory-1 Waiting 
+ Container shitpost-e2e-voip-1 Healthy 
+ Container shitpost-e2e-sync-1 Healthy 
+ Container shitpost-e2e-moderation-1 Healthy 
+ Container shitpost-e2e-third-party-1 Healthy 
+ Container shitpost-e2e-media-1 Healthy 
+ Container shitpost-e2e-authentication-1 Healthy 
+ Container shitpost-e2e-push-1 Healthy 
+ Container shitpost-e2e-keys-1 Healthy 
+ Container shitpost-e2e-discovery-1 Healthy 
+ Container shitpost-e2e-account-1 Healthy 
+ Container shitpost-e2e-room-membership-1 Healthy 
+ Container shitpost-e2e-profile-1 Healthy 
+ Container shitpost-e2e-directory-1 Healthy 
+ Container shitpost-e2e-room-events-1 Healthy 
+ Container shitpost-e2e-appservice-1 Healthy 
+ Container shitpost-e2e-rooms-1 Healthy 
+ Container shitpost-e2e-nginx-1 Starting 
+ Container shitpost-e2e-nginx-1 Started 
+PASS: compose up
+--- wait for /versions through nginx ---
+PASS: GET /versions via nginx
+--- CS flow ---
+ Container shitpost-e2e-postgres-1 Running 
+ Container shitpost-e2e-redis-1 Running 
+ Container shitpost-e2e-push-1 Running 
+ Container shitpost-e2e-account-1 Running 
+ Container shitpost-e2e-authentication-1 Running 
+ Container shitpost-e2e-third-party-1 Running 
+ Container shitpost-e2e-moderation-1 Running 
+ Container shitpost-e2e-discovery-1 Running 
+ Container shitpost-e2e-sync-1 Running 
+ Container shitpost-e2e-keys-1 Running 
+ Container shitpost-e2e-voip-1 Running 
+ Container shitpost-e2e-room-events-1 Running 
+ Container shitpost-e2e-room-membership-1 Running 
+ Container shitpost-e2e-appservice-1 Running 
+ Container shitpost-e2e-rooms-1 Running 
+ Container shitpost-e2e-directory-1 Running 
+ Container shitpost-e2e-profile-1 Running 
+ Container shitpost-e2e-media-1 Running 
+ Container shitpost-e2e-nginx-1 Running 
+ Container shitpost-e2e-postgres-1 Waiting 
+ Container shitpost-e2e-postgres-1 Healthy 
+ Container shitpost-e2e-migrate-1 Starting 
+ Container shitpost-e2e-migrate-1 Started 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-discovery-1 Waiting 
+ Container shitpost-e2e-appservice-1 Waiting 
+ Container shitpost-e2e-rooms-1 Waiting 
+ Container shitpost-e2e-sync-1 Waiting 
+ Container shitpost-e2e-moderation-1 Waiting 
+ Container shitpost-e2e-directory-1 Waiting 
+ Container shitpost-e2e-profile-1 Waiting 
+ Container shitpost-e2e-third-party-1 Waiting 
+ Container shitpost-e2e-push-1 Waiting 
+ Container shitpost-e2e-media-1 Waiting 
+ Container shitpost-e2e-room-membership-1 Waiting 
+ Container shitpost-e2e-voip-1 Waiting 
+ Container shitpost-e2e-account-1 Waiting 
+ Container shitpost-e2e-authentication-1 Waiting 
+ Container shitpost-e2e-room-events-1 Waiting 
+ Container shitpost-e2e-keys-1 Waiting 
+ Container shitpost-e2e-sync-1 Healthy 
+ Container shitpost-e2e-voip-1 Healthy 
+ Container shitpost-e2e-third-party-1 Healthy 
+ Container shitpost-e2e-moderation-1 Healthy 
+ Container shitpost-e2e-profile-1 Healthy 
+ Container shitpost-e2e-appservice-1 Healthy 
+ Container shitpost-e2e-account-1 Healthy 
+ Container shitpost-e2e-rooms-1 Healthy 
+ Container shitpost-e2e-authentication-1 Healthy 
+ Container shitpost-e2e-media-1 Healthy 
+ Container shitpost-e2e-discovery-1 Healthy 
+ Container shitpost-e2e-directory-1 Healthy 
+ Container shitpost-e2e-keys-1 Healthy 
+ Container shitpost-e2e-room-events-1 Healthy 
+ Container shitpost-e2e-push-1 Healthy 
+ Container shitpost-e2e-room-membership-1 Healthy 
+ Container shitpost-e2e-nginx-1 Waiting 
+ Container shitpost-e2e-nginx-1 Healthy 
+ Container shitpost-e2e-client-run-966e1fd98b33 Creating 
+ Container shitpost-e2e-client-run-966e1fd98b33 Created 
+PASS: register alice
+PASS: register bob
+PASS: login alice
+PASS: login bob
+FAIL: createRoom (status 500: {"errcode":"M_UNKNOWN","error":"database error: Execution Error: error returned from database: syntax error at or near \",\" at line 1244"})
+
+FAIL: CS flow (exit 1)
+--- project state after flow ---
+NAME                             IMAGE                COMMAND                  SERVICE           CREATED          STATUS                     PORTS
+shitpost-e2e-account-1           shitpost-e2e:local   "/usr/local/bin/shit…"   account           17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18000->18000/tcp
+shitpost-e2e-appservice-1        shitpost-e2e:local   "/usr/local/bin/shit…"   appservice        17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18001->18001/tcp
+shitpost-e2e-authentication-1    shitpost-e2e:local   "/usr/local/bin/shit…"   authentication    17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18002->18002/tcp
+shitpost-e2e-directory-1         shitpost-e2e:local   "/usr/local/bin/shit…"   directory         17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18003->18003/tcp
+shitpost-e2e-discovery-1         shitpost-e2e:local   "/usr/local/bin/shit…"   discovery         17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18004->18004/tcp
+shitpost-e2e-keys-1              shitpost-e2e:local   "/usr/local/bin/shit…"   keys              17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18005->18005/tcp
+shitpost-e2e-media-1             shitpost-e2e:local   "/usr/local/bin/shit…"   media             17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18006->18006/tcp
+shitpost-e2e-migrate-1           postgres:16          "/bin/sh /migrate.sh"    migrate           17 seconds ago   Exited (0) 2 seconds ago   
+shitpost-e2e-moderation-1        shitpost-e2e:local   "/usr/local/bin/shit…"   moderation        17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18007->18007/tcp
+shitpost-e2e-nginx-1             nginx:alpine         "/bin/sh /entrypoint…"   nginx             17 seconds ago   Up 5 seconds (healthy)     127.0.0.1:18080->8080/tcp
+shitpost-e2e-postgres-1          postgres:16          "docker-entrypoint.s…"   postgres          17 seconds ago   Up 16 seconds (healthy)    5432/tcp
+shitpost-e2e-profile-1           shitpost-e2e:local   "/usr/local/bin/shit…"   profile           17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18008->18008/tcp
+shitpost-e2e-push-1              shitpost-e2e:local   "/usr/local/bin/shit…"   push              17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18009->18009/tcp
+shitpost-e2e-redis-1             redis:7              "docker-entrypoint.s…"   redis             17 seconds ago   Up 16 seconds (healthy)    6379/tcp
+shitpost-e2e-room-events-1       shitpost-e2e:local   "/usr/local/bin/shit…"   room-events       17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18010->18010/tcp
+shitpost-e2e-room-membership-1   shitpost-e2e:local   "/usr/local/bin/shit…"   room-membership   17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18011->18011/tcp
+shitpost-e2e-rooms-1             shitpost-e2e:local   "/usr/local/bin/shit…"   rooms             17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18012->18012/tcp
+shitpost-e2e-sync-1              shitpost-e2e:local   "/usr/local/bin/shit…"   sync              17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18013->18013/tcp
+shitpost-e2e-third-party-1       shitpost-e2e:local   "/usr/local/bin/shit…"   third-party       17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18014->18014/tcp
+shitpost-e2e-voip-1              shitpost-e2e:local   "/usr/local/bin/shit…"   voip              17 seconds ago   Up 9 seconds (healthy)     0.0.0.0:18015->18015/tcp
+--- last client output ---
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-discovery-1 Waiting 
+ Container shitpost-e2e-appservice-1 Waiting 
+ Container shitpost-e2e-rooms-1 Waiting 
+ Container shitpost-e2e-sync-1 Waiting 
+ Container shitpost-e2e-moderation-1 Waiting 
+ Container shitpost-e2e-directory-1 Waiting 
+ Container shitpost-e2e-profile-1 Waiting 
+ Container shitpost-e2e-third-party-1 Waiting 
+ Container shitpost-e2e-push-1 Waiting 
+ Container shitpost-e2e-media-1 Waiting 
+ Container shitpost-e2e-room-membership-1 Waiting 
+ Container shitpost-e2e-voip-1 Waiting 
+ Container shitpost-e2e-account-1 Waiting 
+ Container shitpost-e2e-authentication-1 Waiting 
+ Container shitpost-e2e-room-events-1 Waiting 
+ Container shitpost-e2e-keys-1 Waiting 
+ Container shitpost-e2e-sync-1 Healthy 
+ Container shitpost-e2e-voip-1 Healthy 
+ Container shitpost-e2e-third-party-1 Healthy 
+ Container shitpost-e2e-moderation-1 Healthy 
+ Container shitpost-e2e-profile-1 Healthy 
+ Container shitpost-e2e-appservice-1 Healthy 
+ Container shitpost-e2e-account-1 Healthy 
+ Container shitpost-e2e-rooms-1 Healthy 
+ Container shitpost-e2e-authentication-1 Healthy 
+ Container shitpost-e2e-media-1 Healthy 
+ Container shitpost-e2e-discovery-1 Healthy 
+ Container shitpost-e2e-directory-1 Healthy 
+ Container shitpost-e2e-keys-1 Healthy 
+ Container shitpost-e2e-room-events-1 Healthy 
+ Container shitpost-e2e-push-1 Healthy 
+ Container shitpost-e2e-room-membership-1 Healthy 
+ Container shitpost-e2e-nginx-1 Waiting 
+ Container shitpost-e2e-nginx-1 Healthy 
+ Container shitpost-e2e-client-run-966e1fd98b33 Creating 
+ Container shitpost-e2e-client-run-966e1fd98b33 Created 
+PASS: register alice
+PASS: register bob
+PASS: login alice
+PASS: login bob
+FAIL: createRoom (status 500: {"errcode":"M_UNKNOWN","error":"database error: Execution Error: error returned from database: syntax error at or near \",\" at line 1244"})
+
+RESULT: FAIL
+--- teardown: down -v --remove-orphans --rmi local ---
+ Container shitpost-e2e-nginx-1 Stopping 
+ Container shitpost-e2e-nginx-1 Stopped 
+ Container shitpost-e2e-nginx-1 Removing 
+ Container shitpost-e2e-nginx-1 Removed 
+ Container shitpost-e2e-voip-1 Stopping 
+ Container shitpost-e2e-media-1 Stopping 
+ Container shitpost-e2e-account-1 Stopping 
+ Container shitpost-e2e-appservice-1 Stopping 
+ Container shitpost-e2e-keys-1 Stopping 
+ Container shitpost-e2e-rooms-1 Stopping 
+ Container shitpost-e2e-profile-1 Stopping 
+ Container shitpost-e2e-third-party-1 Stopping 
+ Container shitpost-e2e-push-1 Stopping 
+ Container shitpost-e2e-moderation-1 Stopping 
+ Container shitpost-e2e-directory-1 Stopping 
+ Container shitpost-e2e-sync-1 Stopping 
+ Container shitpost-e2e-authentication-1 Stopping 
+ Container shitpost-e2e-discovery-1 Stopping 
+ Container shitpost-e2e-room-membership-1 Stopping 
+ Container shitpost-e2e-room-events-1 Stopping 
+ Container shitpost-e2e-voip-1 Stopped 
+ Container shitpost-e2e-voip-1 Removing 
+ Container shitpost-e2e-voip-1 Removed 
+ Container shitpost-e2e-push-1 Stopped 
+ Container shitpost-e2e-push-1 Removing 
+ Container shitpost-e2e-push-1 Removed 
+ Container shitpost-e2e-directory-1 Stopped 
+ Container shitpost-e2e-directory-1 Removing 
+ Container shitpost-e2e-directory-1 Removed 
+ Container shitpost-e2e-appservice-1 Stopped 
+ Container shitpost-e2e-appservice-1 Removing 
+ Container shitpost-e2e-appservice-1 Removed 
+ Container shitpost-e2e-third-party-1 Stopped 
+ Container shitpost-e2e-third-party-1 Removing 
+ Container shitpost-e2e-third-party-1 Removed 
+ Container shitpost-e2e-profile-1 Stopped 
+ Container shitpost-e2e-profile-1 Removing 
+ Container shitpost-e2e-profile-1 Removed 
+ Container shitpost-e2e-room-events-1 Stopped 
+ Container shitpost-e2e-room-events-1 Removing 
+ Container shitpost-e2e-room-events-1 Removed 
+ Container shitpost-e2e-authentication-1 Stopped 
+ Container shitpost-e2e-authentication-1 Removing 
+ Container shitpost-e2e-authentication-1 Removed 
+ Container shitpost-e2e-keys-1 Stopped 
+ Container shitpost-e2e-keys-1 Removing 
+ Container shitpost-e2e-keys-1 Removed 
+ Container shitpost-e2e-discovery-1 Stopped 
+ Container shitpost-e2e-discovery-1 Removing 
+ Container shitpost-e2e-discovery-1 Removed 
+ Container shitpost-e2e-account-1 Stopped 
+ Container shitpost-e2e-account-1 Removing 
+ Container shitpost-e2e-account-1 Removed 
+ Container shitpost-e2e-moderation-1 Stopped 
+ Container shitpost-e2e-moderation-1 Removing 
+ Container shitpost-e2e-moderation-1 Removed 
+ Container shitpost-e2e-sync-1 Stopped 
+ Container shitpost-e2e-sync-1 Removing 
+ Container shitpost-e2e-sync-1 Removed 
+ Container shitpost-e2e-rooms-1 Stopped 
+ Container shitpost-e2e-rooms-1 Removing 
+ Container shitpost-e2e-rooms-1 Removed 
+ Container shitpost-e2e-media-1 Stopped 
+ Container shitpost-e2e-media-1 Removing 
+ Container shitpost-e2e-media-1 Removed 
+ Container shitpost-e2e-room-membership-1 Stopped 
+ Container shitpost-e2e-room-membership-1 Removing 
+ Container shitpost-e2e-room-membership-1 Removed 
+ Container shitpost-e2e-redis-1 Stopping 
+ Container shitpost-e2e-migrate-1 Stopping 
+ Container shitpost-e2e-migrate-1 Stopped 
+ Container shitpost-e2e-migrate-1 Removing 
+ Container shitpost-e2e-migrate-1 Removed 
+ Container shitpost-e2e-postgres-1 Stopping 
+ Container shitpost-e2e-redis-1 Stopped 
+ Container shitpost-e2e-redis-1 Removing 
+ Container shitpost-e2e-redis-1 Removed 
+ Container shitpost-e2e-postgres-1 Stopped 
+ Container shitpost-e2e-postgres-1 Removing 
+ Container shitpost-e2e-postgres-1 Removed 
+ Image shitpost-e2e-client:local Removing 
+ Image shitpost-e2e:local Removing 
+ Volume shitpost-e2e_media Removing 
+ Network shitpost-e2e_default Removing 
+ Volume shitpost-e2e_pgdata Removing 
+ Image shitpost-e2e:local Removed 
+ Image shitpost-e2e-client:local Removed 
+ Volume shitpost-e2e_pgdata Removed 
+ Volume shitpost-e2e_media Removed 
+ Network shitpost-e2e_default Removed 
+--- residue: project containers ---
+(none)
+--- residue: SHITPOST_E2E images ---
+(none)
+--- docker image prune -f (dangling only) ---
+Deleted Images:
+deleted: sha256:497dafcc7f1fd0e5bc2d652fd33686e2aa18d42b739a765a221cf05db5691dbd
+deleted: sha256:fc7b0d913b4d439baa272da3d9195468115d6fc56f673d95042cfc4fa34ffe81
+deleted: sha256:c9d8e1bf96d47b68b6f39b7b801ce3e57aa159b8c30f21ce22f4fe0dcd0d7224
+deleted: sha256:92f5d9f0098e220c3a28618e68c21f7dff829a196bff948322b8af2d922968fc
+deleted: sha256:5ebef98410b893d5189b1fb803d782a098637025c1ab656a47e3cb061c128dcb
+deleted: sha256:8fb1c29dc330d06dec05c4cef4dbb21727d7392a99d53ba8f214743ae29cde20
+deleted: sha256:3d0a323c360943018d368fe26be557ef1fbd643bf58f0f05b727e619001c826d
+deleted: sha256:d741f398b4885309a6acacad18a0f5418253a4b703ff20f902422181151127dc
+deleted: sha256:0bb48a72ee256a36681dc48a3d0bedf478a07d59c90e9ca84912bd2a6eec1ca9
+deleted: sha256:2d6aaba68d93519e6dacee87537b76a0eb794de993d0211320d0ffa8063a03b7
+deleted: sha256:ec78d7d46c0d55bebcdcdfecd3f7b9a314c4bb698c10423a2d24ed0e7735b462
+deleted: sha256:47f430a5cc59ba4b0ddd4ebaeeaf902825a5167505226ec34dd503bc71f0080e
+deleted: sha256:3dccd1dbd798d8baadb19895f041ce141b4da34ad3ddbd8d22fdffaba2e7bbed
+deleted: sha256:7ade4157eeae0b266cdc5fca2439d52e1af12556c094110682a55290ff43df16
+deleted: sha256:ec2b8f5bb8da4a411d4198819ebc528ddd559aaa5bc6228a6f78ce5d12d5648f
+
+Total reclaimed space: 0B
+--- residue after prune ---
+(none)

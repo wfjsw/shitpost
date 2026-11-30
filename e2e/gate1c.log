@@ -1,0 +1,1049 @@
+ Image redis:7 Pulling 
+ Image postgres:16 Pulling 
+ Image postgres:16 Pulling 
+ Image nginx:alpine Pulling 
+ b1dd3d113aab Already exists 0B
+ 40748add9f4f Already exists 0B
+ 40748add9f4f Already exists 0B
+ 1be8baae3c53 Pulling fs layer 0B
+ e91b6b814ba6 Pulling fs layer 0B
+ 46e4f78fd254 Pulling fs layer 0B
+ 111f378001d9 Pulling fs layer 0B
+ c362828e9ca3 Pulling fs layer 0B
+ 9be9d0609035 Pulling fs layer 0B
+ 72bd85048465 Pulling fs layer 0B
+ 3b9319a24e33 Pulling fs layer 0B
+ cc2ed79b34db Pulling fs layer 0B
+ c362828e9ca3 Waiting 0B
+ 9be9d0609035 Waiting 0B
+ 72bd85048465 Waiting 0B
+ 3b9319a24e33 Waiting 0B
+ 111f378001d9 Waiting 0B
+ cc2ed79b34db Waiting 0B
+ 34ff39ac908b Pulling fs layer 0B
+ 91d82016f303 Pulling fs layer 0B
+ cfa3776983f1 Pulling fs layer 0B
+ 34ff39ac908b Waiting 0B
+ 91d82016f303 Waiting 0B
+ cfa3776983f1 Waiting 0B
+ dcadfd589ed7 Pulling fs layer 0B
+ fb36845717af Pulling fs layer 0B
+ a13218a43344 Pulling fs layer 0B
+ 3ed90300cc1a Pulling fs layer 0B
+ 4f4fb700ef54 Pulling fs layer 0B
+ 817018563f08 Pulling fs layer 0B
+ dcadfd589ed7 Waiting 0B
+ fb36845717af Waiting 0B
+ a13218a43344 Waiting 0B
+ 3ed90300cc1a Waiting 0B
+ 4f4fb700ef54 Waiting 0B
+ 817018563f08 Waiting 0B
+ 1be8baae3c53 Pulling fs layer 0B
+ e91b6b814ba6 Pulling fs layer 0B
+ 46e4f78fd254 Pulling fs layer 0B
+ 111f378001d9 Pulling fs layer 0B
+ c362828e9ca3 Pulling fs layer 0B
+ 9be9d0609035 Pulling fs layer 0B
+ 72bd85048465 Pulling fs layer 0B
+ 3b9319a24e33 Pulling fs layer 0B
+ cc2ed79b34db Pulling fs layer 0B
+ 34ff39ac908b Pulling fs layer 0B
+ 91d82016f303 Pulling fs layer 0B
+ cfa3776983f1 Pulling fs layer 0B
+ cfa3776983f1 Waiting 0B
+ 111f378001d9 Waiting 0B
+ c362828e9ca3 Waiting 0B
+ 9be9d0609035 Waiting 0B
+ 72bd85048465 Waiting 0B
+ 3b9319a24e33 Waiting 0B
+ cc2ed79b34db Waiting 0B
+ 34ff39ac908b Waiting 0B
+ 91d82016f303 Waiting 0B
+ 881fc932939e Already exists 0B
+ 272cbe758287 Pulling fs layer 0B
+ fbbe454312b9 Pulling fs layer 0B
+ 96001c9779a1 Pulling fs layer 0B
+ 85b05bfd25bc Pulling fs layer 0B
+ e9820988621b Pulling fs layer 0B
+ 3623869d224d Pulling fs layer 0B
+ e5f8fe67c1e1 Pulling fs layer 0B
+ e9820988621b Waiting 0B
+ 3623869d224d Waiting 0B
+ e5f8fe67c1e1 Waiting 0B
+ 272cbe758287 Waiting 0B
+ fbbe454312b9 Waiting 0B
+ 96001c9779a1 Waiting 0B
+ 85b05bfd25bc Waiting 0B
+ 1be8baae3c53 Verifying Checksum 0B
+ 1be8baae3c53 Download complete 0B
+ 1be8baae3c53 Downloading 1.329kB
+ 1be8baae3c53 Verifying Checksum 0B
+ 1be8baae3c53 Download complete 0B
+ 1be8baae3c53 Extracting 1.329kB
+ 1be8baae3c53 Extracting 1.329kB
+ 1be8baae3c53 Extracting 1.329kB
+ 1be8baae3c53 Extracting 1.329kB
+ 1be8baae3c53 Pull complete 0B
+ 1be8baae3c53 Pull complete 0B
+ 46e4f78fd254 Downloading 15.78kB
+ 46e4f78fd254 Downloading 15.78kB
+ e91b6b814ba6 Downloading 64.93kB
+ e91b6b814ba6 Downloading 64.93kB
+ 111f378001d9 Downloading 97.7kB
+ 111f378001d9 Downloading 97.7kB
+ 46e4f78fd254 Downloading 523.7kB
+ 46e4f78fd254 Downloading 523.7kB
+ e91b6b814ba6 Downloading 523.7kB
+ e91b6b814ba6 Downloading 523.7kB
+ 46e4f78fd254 Downloading 1.081MB
+ 46e4f78fd254 Downloading 1.081MB
+ 111f378001d9 Downloading 687.5kB
+ 111f378001d9 Downloading 687.5kB
+ 46e4f78fd254 Downloading 1.258MB
+ 46e4f78fd254 Verifying Checksum 0B
+ 46e4f78fd254 Download complete 0B
+ 46e4f78fd254 Verifying Checksum 0B
+ 46e4f78fd254 Download complete 0B
+ e91b6b814ba6 Downloading 1.834MB
+ e91b6b814ba6 Downloading 1.834MB
+ c362828e9ca3 Downloading 15.78kB
+ c362828e9ca3 Downloading 15.78kB
+ 111f378001d9 Downloading 1.474MB
+ 111f378001d9 Downloading 1.474MB
+ e91b6b814ba6 Downloading 2.817MB
+ e91b6b814ba6 Downloading 2.817MB
+ c362828e9ca3 Downloading 1.097MB
+ c362828e9ca3 Downloading 1.097MB
+ 111f378001d9 Downloading 1.965MB
+ 111f378001d9 Downloading 1.965MB
+ c362828e9ca3 Download complete 0B
+ c362828e9ca3 Verifying Checksum 0B
+ c362828e9ca3 Download complete 0B
+ e91b6b814ba6 Downloading 4.521MB
+ e91b6b814ba6 Downloading 4.521MB
+ 9be9d0609035 Downloading 116B
+ 9be9d0609035 Verifying Checksum 0B
+ 9be9d0609035 Download complete 0B
+ 9be9d0609035 Verifying Checksum 0B
+ 9be9d0609035 Download complete 0B
+ 111f378001d9 Downloading 4.128MB
+ 111f378001d9 Downloading 4.128MB
+ e91b6b814ba6 Verifying Checksum 0B
+ e91b6b814ba6 Download complete 0B
+ e91b6b814ba6 Download complete 0B
+ e91b6b814ba6 Extracting 65.54kB
+ e91b6b814ba6 Extracting 65.54kB
+ 72bd85048465 Downloading 3.14kB
+ 72bd85048465 Verifying Checksum 0B
+ 72bd85048465 Download complete 0B
+ 72bd85048465 Downloading 3.14kB
+ 72bd85048465 Download complete 0B
+ 111f378001d9 Downloading 6.291MB
+ 111f378001d9 Downloading 6.291MB
+ cc2ed79b34db Downloading 3.496kB
+ cc2ed79b34db Downloading 10.11kB
+ cc2ed79b34db Download complete 0B
+ cc2ed79b34db Downloading 3.496kB
+ cc2ed79b34db Download complete 0B
+ e91b6b814ba6 Extracting 3.342MB
+ e91b6b814ba6 Extracting 3.342MB
+ 3b9319a24e33 Downloading 540.7kB
+ 3b9319a24e33 Downloading 540.7kB
+ 34ff39ac908b Downloading 164B
+ 34ff39ac908b Verifying Checksum 0B
+ 34ff39ac908b Download complete 0B
+ 34ff39ac908b Verifying Checksum 0B
+ 34ff39ac908b Download complete 0B
+ 111f378001d9 Downloading 8.159MB
+ 111f378001d9 Downloading 8.159MB
+ 111f378001d9 Download complete 0B
+ 111f378001d9 Download complete 0B
+ 3b9319a24e33 Downloading 2.698MB
+ 3b9319a24e33 Downloading 2.698MB
+ e91b6b814ba6 Extracting 6.423MB
+ e91b6b814ba6 Extracting 6.423MB
+ e91b6b814ba6 Extracting 6.443MB
+ e91b6b814ba6 Extracting 6.443MB
+ cfa3776983f1 Downloading 184B
+ cfa3776983f1 Download complete 0B
+ cfa3776983f1 Verifying Checksum 0B
+ cfa3776983f1 Download complete 0B
+ 91d82016f303 Downloading 3.497kB
+ 91d82016f303 Download complete 0B
+ 91d82016f303 Downloading 3.497kB
+ 91d82016f303 Download complete 0B
+ dcadfd589ed7 Downloading 1.1kB
+ dcadfd589ed7 Verifying Checksum 0B
+ dcadfd589ed7 Download complete 0B
+ dcadfd589ed7 Extracting 1.1kB
+ dcadfd589ed7 Extracting 1.1kB
+ 3b9319a24e33 Downloading 5.934MB
+ 3b9319a24e33 Downloading 5.934MB
+ dcadfd589ed7 Pull complete 0B
+ fb36845717af Downloading 873B
+ fb36845717af Verifying Checksum 0B
+ fb36845717af Download complete 0B
+ fb36845717af Extracting 873B
+ fb36845717af Extracting 873B
+ e91b6b814ba6 Pull complete 0B
+ e91b6b814ba6 Pull complete 0B
+ 46e4f78fd254 Extracting 32.77kB
+ 46e4f78fd254 Extracting 32.77kB
+ fb36845717af Pull complete 0B
+ 3b9319a24e33 Downloading 9.161MB
+ 3b9319a24e33 Downloading 9.161MB
+ 46e4f78fd254 Extracting 1.258MB
+ 46e4f78fd254 Extracting 1.258MB
+ a13218a43344 Downloading 163.2kB
+ 46e4f78fd254 Extracting 1.258MB
+ 46e4f78fd254 Extracting 1.258MB
+ 46e4f78fd254 Pull complete 0B
+ 46e4f78fd254 Pull complete 0B
+ 111f378001d9 Extracting 98.3kB
+ 111f378001d9 Extracting 98.3kB
+ 3ed90300cc1a Downloading 96B
+ 3ed90300cc1a Verifying Checksum 0B
+ 3ed90300cc1a Download complete 0B
+ 3b9319a24e33 Downloading 11.85MB
+ 3b9319a24e33 Downloading 11.85MB
+ a13218a43344 Downloading 1.638MB
+ 4f4fb700ef54 Downloading 32B
+ 4f4fb700ef54 Verifying Checksum 0B
+ 4f4fb700ef54 Download complete 0B
+ 111f378001d9 Extracting 1.671MB
+ 111f378001d9 Extracting 1.671MB
+ 3b9319a24e33 Downloading 14.01MB
+ 3b9319a24e33 Downloading 14.01MB
+ 817018563f08 Downloading 600B
+ 817018563f08 Verifying Checksum 0B
+ 817018563f08 Download complete 0B
+ a13218a43344 Downloading 3.604MB
+ 111f378001d9 Extracting 3.342MB
+ 111f378001d9 Extracting 3.342MB
+ a13218a43344 Downloading 5.406MB
+ 111f378001d9 Extracting 4.62MB
+ 111f378001d9 Extracting 4.62MB
+ 3b9319a24e33 Downloading 16.16MB
+ 3b9319a24e33 Downloading 16.16MB
+ a13218a43344 Downloading 7.372MB
+ 111f378001d9 Extracting 5.407MB
+ 111f378001d9 Extracting 5.407MB
+ 3b9319a24e33 Downloading 18.32MB
+ 3b9319a24e33 Downloading 18.32MB
+ a13218a43344 Downloading 9.502MB
+ 111f378001d9 Extracting 6.095MB
+ 111f378001d9 Extracting 6.095MB
+ 3b9319a24e33 Downloading 20.47MB
+ 3b9319a24e33 Downloading 20.47MB
+ 272cbe758287 Downloading 48.55kB
+ a13218a43344 Downloading 11.63MB
+ 111f378001d9 Extracting 6.98MB
+ 111f378001d9 Extracting 6.98MB
+ 3b9319a24e33 Downloading 22.62MB
+ 3b9319a24e33 Downloading 22.62MB
+ 272cbe758287 Downloading 785.8kB
+ a13218a43344 Downloading 13.27MB
+ 111f378001d9 Extracting 8.204MB
+ 111f378001d9 Extracting 8.204MB
+ 272cbe758287 Downloading 2.211MB
+ 3b9319a24e33 Downloading 24.24MB
+ 3b9319a24e33 Downloading 24.24MB
+ 111f378001d9 Pull complete 0B
+ 111f378001d9 Pull complete 0B
+ c362828e9ca3 Extracting 32.77kB
+ c362828e9ca3 Extracting 32.77kB
+ a13218a43344 Downloading 14.74MB
+ a13218a43344 Verifying Checksum 0B
+ a13218a43344 Download complete 0B
+ a13218a43344 Extracting 163.8kB
+ 272cbe758287 Downloading 3.637MB
+ 3b9319a24e33 Downloading 25.86MB
+ 3b9319a24e33 Downloading 25.86MB
+ c362828e9ca3 Extracting 1.312MB
+ c362828e9ca3 Extracting 1.312MB
+ 272cbe758287 Downloading 4.418MB
+ 272cbe758287 Verifying Checksum 0B
+ 272cbe758287 Download complete 0B
+ 272cbe758287 Extracting 65.54kB
+ fbbe454312b9 Downloading 629B
+ fbbe454312b9 Verifying Checksum 0B
+ fbbe454312b9 Download complete 0B
+ a13218a43344 Extracting 4.424MB
+ c362828e9ca3 Pull complete 0B
+ c362828e9ca3 Pull complete 0B
+ 9be9d0609035 Extracting 116B
+ 9be9d0609035 Extracting 116B
+ 9be9d0609035 Extracting 116B
+ 9be9d0609035 Extracting 116B
+ 96001c9779a1 Downloading 964B
+ 96001c9779a1 Download complete 0B
+ 3b9319a24e33 Downloading 29.09MB
+ 3b9319a24e33 Downloading 29.09MB
+ 9be9d0609035 Pull complete 0B
+ 9be9d0609035 Pull complete 0B
+ 72bd85048465 Extracting 3.14kB
+ 72bd85048465 Extracting 3.14kB
+ 72bd85048465 Extracting 3.14kB
+ 72bd85048465 Extracting 3.14kB
+ 272cbe758287 Extracting 2.228MB
+ 85b05bfd25bc Downloading 404B
+ 85b05bfd25bc Download complete 0B
+ 72bd85048465 Pull complete 0B
+ 72bd85048465 Pull complete 0B
+ a13218a43344 Extracting 9.175MB
+ e9820988621b Downloading 1.211kB
+ e9820988621b Verifying Checksum 0B
+ e9820988621b Download complete 0B
+ 272cbe758287 Extracting 4.418MB
+ 3623869d224d Downloading 1.398kB
+ 3623869d224d Verifying Checksum 0B
+ 3623869d224d Download complete 0B
+ 3b9319a24e33 Downloading 32.32MB
+ 3b9319a24e33 Downloading 32.32MB
+ a13218a43344 Extracting 15.07MB
+ a13218a43344 Extracting 15.36MB
+ e5f8fe67c1e1 Downloading 212.4kB
+ a13218a43344 Pull complete 0B
+ 3ed90300cc1a Extracting 96B
+ 3ed90300cc1a Extracting 96B
+ 3b9319a24e33 Downloading 35.01MB
+ 3b9319a24e33 Downloading 35.01MB
+ 3ed90300cc1a Pull complete 0B
+ 4f4fb700ef54 Extracting 32B
+ 4f4fb700ef54 Extracting 32B
+ 4f4fb700ef54 Pull complete 0B
+ e5f8fe67c1e1 Downloading 2.129MB
+ 817018563f08 Extracting 600B
+ 817018563f08 Extracting 600B
+ 817018563f08 Pull complete 0B
+ 3b9319a24e33 Downloading 37.17MB
+ 3b9319a24e33 Downloading 37.17MB
+ Image redis:7 Pulled 
+ e5f8fe67c1e1 Downloading 4.046MB
+ 272cbe758287 Pull complete 0B
+ fbbe454312b9 Extracting 629B
+ fbbe454312b9 Extracting 629B
+ fbbe454312b9 Pull complete 0B
+ 96001c9779a1 Extracting 964B
+ 96001c9779a1 Extracting 964B
+ 3b9319a24e33 Downloading 39.32MB
+ 3b9319a24e33 Downloading 39.32MB
+ 96001c9779a1 Pull complete 0B
+ 85b05bfd25bc Extracting 404B
+ 85b05bfd25bc Extracting 404B
+ e5f8fe67c1e1 Downloading 6.389MB
+ 85b05bfd25bc Pull complete 0B
+ e9820988621b Extracting 1.211kB
+ e9820988621b Extracting 1.211kB
+ e9820988621b Pull complete 0B
+ 3623869d224d Extracting 1.398kB
+ 3623869d224d Extracting 1.398kB
+ 3b9319a24e33 Downloading 41.47MB
+ 3b9319a24e33 Downloading 41.47MB
+ 3623869d224d Pull complete 0B
+ e5f8fe67c1e1 Downloading 8.306MB
+ 3b9319a24e33 Downloading 44.17MB
+ 3b9319a24e33 Downloading 44.17MB
+ e5f8fe67c1e1 Downloading 10.65MB
+ 3b9319a24e33 Downloading 46.32MB
+ 3b9319a24e33 Downloading 46.32MB
+ e5f8fe67c1e1 Downloading 12.78MB
+ 3b9319a24e33 Downloading 48.47MB
+ 3b9319a24e33 Downloading 48.47MB
+ e5f8fe67c1e1 Downloading 14.91MB
+ 3b9319a24e33 Downloading 50.63MB
+ 3b9319a24e33 Downloading 50.63MB
+ e5f8fe67c1e1 Downloading 16.83MB
+ 3b9319a24e33 Downloading 52.78MB
+ 3b9319a24e33 Downloading 52.78MB
+ e5f8fe67c1e1 Downloading 18.96MB
+ e5f8fe67c1e1 Download complete 0B
+ 3b9319a24e33 Downloading 55.47MB
+ 3b9319a24e33 Downloading 55.47MB
+ e5f8fe67c1e1 Extracting 229.4kB
+ 3b9319a24e33 Downloading 58.71MB
+ 3b9319a24e33 Downloading 58.71MB
+ e5f8fe67c1e1 Extracting 688.1kB
+ 3b9319a24e33 Downloading 62.48MB
+ 3b9319a24e33 Downloading 62.48MB
+ e5f8fe67c1e1 Extracting 5.734MB
+ 3b9319a24e33 Downloading 65.17MB
+ 3b9319a24e33 Downloading 65.17MB
+ e5f8fe67c1e1 Extracting 10.55MB
+ 3b9319a24e33 Downloading 68.41MB
+ 3b9319a24e33 Downloading 68.41MB
+ e5f8fe67c1e1 Extracting 14.22MB
+ 3b9319a24e33 Downloading 71.64MB
+ 3b9319a24e33 Downloading 71.64MB
+ e5f8fe67c1e1 Extracting 19.5MB
+ 3b9319a24e33 Downloading 74.87MB
+ 3b9319a24e33 Downloading 74.87MB
+ e5f8fe67c1e1 Extracting 20.54MB
+ 3b9319a24e33 Downloading 77.56MB
+ 3b9319a24e33 Downloading 77.56MB
+ 3b9319a24e33 Downloading 80.79MB
+ 3b9319a24e33 Downloading 80.79MB
+ e5f8fe67c1e1 Pull complete 0B
+ Image nginx:alpine Pulled 
+ 3b9319a24e33 Downloading 85.1MB
+ 3b9319a24e33 Downloading 85.1MB
+ 3b9319a24e33 Downloading 88.87MB
+ 3b9319a24e33 Downloading 88.87MB
+ 3b9319a24e33 Downloading 92.11MB
+ 3b9319a24e33 Downloading 92.11MB
+ 3b9319a24e33 Downloading 95.88MB
+ 3b9319a24e33 Downloading 95.88MB
+ 3b9319a24e33 Downloading 99.65MB
+ 3b9319a24e33 Downloading 99.65MB
+ 3b9319a24e33 Downloading 102.9MB
+ 3b9319a24e33 Downloading 102.9MB
+ 3b9319a24e33 Downloading 106.1MB
+ 3b9319a24e33 Downloading 106.1MB
+ 3b9319a24e33 Downloading 110.4MB
+ 3b9319a24e33 Downloading 110.4MB
+ 3b9319a24e33 Downloading 113.7MB
+ 3b9319a24e33 Downloading 113.7MB
+ 3b9319a24e33 Downloading 117.4MB
+ 3b9319a24e33 Downloading 117.4MB
+ 3b9319a24e33 Verifying Checksum 0B
+ 3b9319a24e33 Download complete 0B
+ 3b9319a24e33 Verifying Checksum 0B
+ 3b9319a24e33 Download complete 0B
+ 3b9319a24e33 Extracting 557.1kB
+ 3b9319a24e33 Extracting 557.1kB
+ 3b9319a24e33 Extracting 3.342MB
+ 3b9319a24e33 Extracting 3.342MB
+ 3b9319a24e33 Extracting 8.913MB
+ 3b9319a24e33 Extracting 8.913MB
+ 3b9319a24e33 Extracting 10.58MB
+ 3b9319a24e33 Extracting 10.58MB
+ 3b9319a24e33 Extracting 13.37MB
+ 3b9319a24e33 Extracting 13.37MB
+ 3b9319a24e33 Extracting 16.15MB
+ 3b9319a24e33 Extracting 16.15MB
+ 3b9319a24e33 Extracting 18.94MB
+ 3b9319a24e33 Extracting 18.94MB
+ 3b9319a24e33 Extracting 21.73MB
+ 3b9319a24e33 Extracting 21.73MB
+ 3b9319a24e33 Extracting 23.4MB
+ 3b9319a24e33 Extracting 23.4MB
+ 3b9319a24e33 Extracting 26.18MB
+ 3b9319a24e33 Extracting 26.18MB
+ 3b9319a24e33 Extracting 31.75MB
+ 3b9319a24e33 Extracting 31.75MB
+ 3b9319a24e33 Extracting 39.55MB
+ 3b9319a24e33 Extracting 39.55MB
+ 3b9319a24e33 Extracting 46.24MB
+ 3b9319a24e33 Extracting 46.24MB
+ 3b9319a24e33 Extracting 53.48MB
+ 3b9319a24e33 Extracting 53.48MB
+ 3b9319a24e33 Extracting 56.82MB
+ 3b9319a24e33 Extracting 56.82MB
+ 3b9319a24e33 Extracting 59.6MB
+ 3b9319a24e33 Extracting 59.6MB
+ 3b9319a24e33 Extracting 62.95MB
+ 3b9319a24e33 Extracting 62.95MB
+ 3b9319a24e33 Extracting 68.52MB
+ 3b9319a24e33 Extracting 68.52MB
+ 3b9319a24e33 Extracting 75.2MB
+ 3b9319a24e33 Extracting 75.2MB
+ 3b9319a24e33 Extracting 80.22MB
+ 3b9319a24e33 Extracting 80.22MB
+ 3b9319a24e33 Extracting 85.79MB
+ 3b9319a24e33 Extracting 85.79MB
+ 3b9319a24e33 Extracting 93.03MB
+ 3b9319a24e33 Extracting 93.03MB
+ 3b9319a24e33 Extracting 98.04MB
+ 3b9319a24e33 Extracting 98.04MB
+ 3b9319a24e33 Extracting 99.16MB
+ 3b9319a24e33 Extracting 99.16MB
+ 3b9319a24e33 Extracting 101.9MB
+ 3b9319a24e33 Extracting 101.9MB
+ 3b9319a24e33 Extracting 103.6MB
+ 3b9319a24e33 Extracting 103.6MB
+ 3b9319a24e33 Extracting 105.8MB
+ 3b9319a24e33 Extracting 105.8MB
+ 3b9319a24e33 Extracting 107.5MB
+ 3b9319a24e33 Extracting 107.5MB
+ 3b9319a24e33 Extracting 109.7MB
+ 3b9319a24e33 Extracting 109.7MB
+ 3b9319a24e33 Extracting 112MB
+ 3b9319a24e33 Extracting 112MB
+ 3b9319a24e33 Extracting 113.1MB
+ 3b9319a24e33 Extracting 113.1MB
+ 3b9319a24e33 Extracting 114.2MB
+ 3b9319a24e33 Extracting 114.2MB
+ 3b9319a24e33 Extracting 115.3MB
+ 3b9319a24e33 Extracting 115.3MB
+ 3b9319a24e33 Extracting 116.4MB
+ 3b9319a24e33 Extracting 116.4MB
+ 3b9319a24e33 Extracting 117.5MB
+ 3b9319a24e33 Extracting 117.5MB
+ 3b9319a24e33 Extracting 118.7MB
+ 3b9319a24e33 Extracting 118.7MB
+ 3b9319a24e33 Extracting 119.1MB
+ 3b9319a24e33 Extracting 119.1MB
+ 3b9319a24e33 Pull complete 0B
+ 3b9319a24e33 Pull complete 0B
+ cc2ed79b34db Extracting 10.11kB
+ cc2ed79b34db Extracting 10.11kB
+ cc2ed79b34db Extracting 10.11kB
+ cc2ed79b34db Extracting 10.11kB
+ cc2ed79b34db Pull complete 0B
+ cc2ed79b34db Pull complete 0B
+ 34ff39ac908b Extracting 164B
+ 34ff39ac908b Extracting 164B
+ 34ff39ac908b Extracting 164B
+ 34ff39ac908b Extracting 164B
+ 34ff39ac908b Pull complete 0B
+ 34ff39ac908b Pull complete 0B
+ 91d82016f303 Extracting 6.101kB
+ 91d82016f303 Extracting 6.101kB
+ 91d82016f303 Extracting 6.101kB
+ 91d82016f303 Extracting 6.101kB
+ 91d82016f303 Pull complete 0B
+ 91d82016f303 Pull complete 0B
+ cfa3776983f1 Extracting 184B
+ cfa3776983f1 Extracting 184B
+ cfa3776983f1 Extracting 184B
+ cfa3776983f1 Extracting 184B
+ cfa3776983f1 Pull complete 0B
+ cfa3776983f1 Pull complete 0B
+ Image postgres:16 Pulled 
+ Image postgres:16 Pulled 
+ Network shitpost-e2e_default Creating 
+ Network shitpost-e2e_default Created 
+ Volume shitpost-e2e_pgdata Creating 
+ Volume shitpost-e2e_pgdata Created 
+ Volume shitpost-e2e_media Creating 
+ Volume shitpost-e2e_media Created 
+ Container shitpost-e2e-redis-1 Creating 
+ Container shitpost-e2e-postgres-1 Creating 
+ Container shitpost-e2e-redis-1 Created 
+ Container shitpost-e2e-postgres-1 Created 
+ Container shitpost-e2e-migrate-1 Creating 
+ Container shitpost-e2e-migrate-1 Created 
+ Container shitpost-e2e-keys-1 Creating 
+ Container shitpost-e2e-third-party-1 Creating 
+ Container shitpost-e2e-appservice-1 Creating 
+ Container shitpost-e2e-rooms-1 Creating 
+ Container shitpost-e2e-media-1 Creating 
+ Container shitpost-e2e-voip-1 Creating 
+ Container shitpost-e2e-room-membership-1 Creating 
+ Container shitpost-e2e-discovery-1 Creating 
+ Container shitpost-e2e-account-1 Creating 
+ Container shitpost-e2e-push-1 Creating 
+ Container shitpost-e2e-profile-1 Creating 
+ Container shitpost-e2e-room-events-1 Creating 
+ Container shitpost-e2e-moderation-1 Creating 
+ Container shitpost-e2e-sync-1 Creating 
+ Container shitpost-e2e-directory-1 Creating 
+ Container shitpost-e2e-authentication-1 Creating 
+ Container shitpost-e2e-rooms-1 Created 
+ Container shitpost-e2e-appservice-1 Created 
+ Container shitpost-e2e-keys-1 Created 
+ Container shitpost-e2e-account-1 Created 
+ Container shitpost-e2e-third-party-1 Created 
+ Container shitpost-e2e-push-1 Created 
+ Container shitpost-e2e-media-1 Created 
+ Container shitpost-e2e-room-events-1 Created 
+ Container shitpost-e2e-room-membership-1 Created 
+ Container shitpost-e2e-authentication-1 Created 
+ Container shitpost-e2e-profile-1 Created 
+ Container shitpost-e2e-moderation-1 Created 
+ Container shitpost-e2e-directory-1 Created 
+ Container shitpost-e2e-voip-1 Created 
+ Container shitpost-e2e-discovery-1 Created 
+ Container shitpost-e2e-sync-1 Created 
+ Container shitpost-e2e-nginx-1 Creating 
+ Container shitpost-e2e-nginx-1 Created 
+ Container shitpost-e2e-postgres-1 Starting 
+ Container shitpost-e2e-redis-1 Starting 
+ Container shitpost-e2e-redis-1 Started 
+ Container shitpost-e2e-postgres-1 Started 
+ Container shitpost-e2e-postgres-1 Waiting 
+ Container shitpost-e2e-postgres-1 Healthy 
+ Container shitpost-e2e-migrate-1 Starting 
+ Container shitpost-e2e-migrate-1 Started 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-sync-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-media-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-voip-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-appservice-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-room-events-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-profile-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-authentication-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-account-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-moderation-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-room-membership-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-directory-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-keys-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-push-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-discovery-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-rooms-1 Starting 
+ Container shitpost-e2e-migrate-1 Exited 
+ Container shitpost-e2e-third-party-1 Starting 
+ Container shitpost-e2e-voip-1 Started 
+ Container shitpost-e2e-media-1 Started 
+ Container shitpost-e2e-room-membership-1 Started 
+ Container shitpost-e2e-profile-1 Started 
+ Container shitpost-e2e-room-events-1 Started 
+ Container shitpost-e2e-sync-1 Started 
+ Container shitpost-e2e-moderation-1 Started 
+ Container shitpost-e2e-appservice-1 Started 
+ Container shitpost-e2e-account-1 Started 
+ Container shitpost-e2e-discovery-1 Started 
+ Container shitpost-e2e-push-1 Started 
+ Container shitpost-e2e-rooms-1 Started 
+ Container shitpost-e2e-authentication-1 Started 
+ Container shitpost-e2e-keys-1 Started 
+ Container shitpost-e2e-directory-1 Started 
+ Container shitpost-e2e-third-party-1 Started 
+ Container shitpost-e2e-media-1 Waiting 
+ Container shitpost-e2e-voip-1 Waiting 
+ Container shitpost-e2e-account-1 Waiting 
+ Container shitpost-e2e-rooms-1 Waiting 
+ Container shitpost-e2e-profile-1 Waiting 
+ Container shitpost-e2e-directory-1 Waiting 
+ Container shitpost-e2e-push-1 Waiting 
+ Container shitpost-e2e-discovery-1 Waiting 
+ Container shitpost-e2e-keys-1 Waiting 
+ Container shitpost-e2e-moderation-1 Waiting 
+ Container shitpost-e2e-authentication-1 Waiting 
+ Container shitpost-e2e-third-party-1 Waiting 
+ Container shitpost-e2e-room-events-1 Waiting 
+ Container shitpost-e2e-sync-1 Waiting 
+ Container shitpost-e2e-room-membership-1 Waiting 
+ Container shitpost-e2e-appservice-1 Waiting 
+ Container shitpost-e2e-media-1 Healthy 
+ Container shitpost-e2e-room-membership-1 Healthy 
+ Container shitpost-e2e-voip-1 Healthy 
+ Container shitpost-e2e-appservice-1 Healthy 
+ Container shitpost-e2e-room-events-1 Healthy 
+ Container shitpost-e2e-profile-1 Healthy 
+ Container shitpost-e2e-sync-1 Healthy 
+ Container shitpost-e2e-moderation-1 Healthy 
+ Container shitpost-e2e-account-1 Healthy 
+ Container shitpost-e2e-discovery-1 Healthy 
+ Container shitpost-e2e-rooms-1 Healthy 
+ Container shitpost-e2e-directory-1 Healthy 
+ Container shitpost-e2e-keys-1 Healthy 
+ Container shitpost-e2e-push-1 Healthy 
+ Container shitpost-e2e-authentication-1 Healthy 
+ Container shitpost-e2e-third-party-1 Healthy 
+ Container shitpost-e2e-nginx-1 Starting 
+ Container shitpost-e2e-nginx-1 Started 
+ Container shitpost-e2e-redis-1 Running 
+ Container shitpost-e2e-postgres-1 Running 
+ Container shitpost-e2e-third-party-1 Running 
+ Container shitpost-e2e-appservice-1 Running 
+ Container shitpost-e2e-rooms-1 Running 
+ Container shitpost-e2e-voip-1 Running 
+ Container shitpost-e2e-media-1 Running 
+ Container shitpost-e2e-moderation-1 Running 
+ Container shitpost-e2e-sync-1 Running 
+ Container shitpost-e2e-push-1 Running 
+ Container shitpost-e2e-account-1 Running 
+ Container shitpost-e2e-room-events-1 Running 
+ Container shitpost-e2e-discovery-1 Running 
+ Container shitpost-e2e-profile-1 Running 
+ Container shitpost-e2e-room-membership-1 Running 
+ Container shitpost-e2e-directory-1 Running 
+ Container shitpost-e2e-keys-1 Running 
+ Container shitpost-e2e-authentication-1 Running 
+ Container shitpost-e2e-nginx-1 Running 
+ Container shitpost-e2e-postgres-1 Waiting 
+ Container shitpost-e2e-postgres-1 Healthy 
+ Container shitpost-e2e-migrate-1 Starting 
+ Container shitpost-e2e-migrate-1 Started 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Waiting 
+ Container shitpost-e2e-migrate-1 Waiting 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-redis-1 Healthy 
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-migrate-1 Error service "migrate" didn't complete successfully: exit 3
+service "migrate" didn't complete successfully: exit 3
+ Container shitpost-e2e-nginx-1 Stopping 
+ Container shitpost-e2e-nginx-1 Stopped 
+ Container shitpost-e2e-nginx-1 Removing 
+ Container shitpost-e2e-nginx-1 Removed 
+ Container shitpost-e2e-appservice-1 Stopping 
+ Container shitpost-e2e-push-1 Stopping 
+ Container shitpost-e2e-directory-1 Stopping 
+ Container shitpost-e2e-room-membership-1 Stopping 
+ Container shitpost-e2e-media-1 Stopping 
+ Container shitpost-e2e-discovery-1 Stopping 
+ Container shitpost-e2e-room-events-1 Stopping 
+ Container shitpost-e2e-moderation-1 Stopping 
+ Container shitpost-e2e-rooms-1 Stopping 
+ Container shitpost-e2e-keys-1 Stopping 
+ Container shitpost-e2e-sync-1 Stopping 
+ Container shitpost-e2e-account-1 Stopping 
+ Container shitpost-e2e-authentication-1 Stopping 
+ Container shitpost-e2e-voip-1 Stopping 
+ Container shitpost-e2e-profile-1 Stopping 
+ Container shitpost-e2e-third-party-1 Stopping 
+ Container shitpost-e2e-keys-1 Stopped 
+ Container shitpost-e2e-keys-1 Removing 
+ Container shitpost-e2e-keys-1 Removed 
+ Container shitpost-e2e-third-party-1 Stopped 
+ Container shitpost-e2e-third-party-1 Removing 
+ Container shitpost-e2e-third-party-1 Removed 
+ Container shitpost-e2e-rooms-1 Stopped 
+ Container shitpost-e2e-rooms-1 Removing 
+ Container shitpost-e2e-rooms-1 Removed 
+ Container shitpost-e2e-room-membership-1 Stopped 
+ Container shitpost-e2e-room-membership-1 Removing 
+ Container shitpost-e2e-room-membership-1 Removed 
+ Container shitpost-e2e-voip-1 Stopped 
+ Container shitpost-e2e-voip-1 Removing 
+ Container shitpost-e2e-voip-1 Removed 
+ Container shitpost-e2e-push-1 Stopped 
+ Container shitpost-e2e-push-1 Removing 
+ Container shitpost-e2e-push-1 Removed 
+ Container shitpost-e2e-media-1 Stopped 
+ Container shitpost-e2e-media-1 Removing 
+ Container shitpost-e2e-media-1 Removed 
+ Container shitpost-e2e-profile-1 Stopped 
+ Container shitpost-e2e-profile-1 Removing 
+ Container shitpost-e2e-profile-1 Removed 
+ Container shitpost-e2e-moderation-1 Stopped 
+ Container shitpost-e2e-moderation-1 Removing 
+ Container shitpost-e2e-moderation-1 Removed 
+ Container shitpost-e2e-directory-1 Stopped 
+ Container shitpost-e2e-directory-1 Removing 
+ Container shitpost-e2e-directory-1 Removed 
+ Container shitpost-e2e-sync-1 Stopped 
+ Container shitpost-e2e-sync-1 Removing 
+ Container shitpost-e2e-sync-1 Removed 
+ Container shitpost-e2e-account-1 Stopped 
+ Container shitpost-e2e-account-1 Removing 
+ Container shitpost-e2e-account-1 Removed 
+ Container shitpost-e2e-authentication-1 Stopped 
+ Container shitpost-e2e-authentication-1 Removing 
+ Container shitpost-e2e-authentication-1 Removed 
+ Container shitpost-e2e-appservice-1 Stopped 
+ Container shitpost-e2e-appservice-1 Removing 
+ Container shitpost-e2e-appservice-1 Removed 
+ Container shitpost-e2e-discovery-1 Stopped 
+ Container shitpost-e2e-discovery-1 Removing 
+ Container shitpost-e2e-discovery-1 Removed 
+ Container shitpost-e2e-room-events-1 Stopped 
+ Container shitpost-e2e-room-events-1 Removing 
+ Container shitpost-e2e-room-events-1 Removed 
+ Container shitpost-e2e-migrate-1 Stopping 
+ Container shitpost-e2e-redis-1 Stopping 
+ Container shitpost-e2e-migrate-1 Stopped 
+ Container shitpost-e2e-migrate-1 Removing 
+ Container shitpost-e2e-migrate-1 Removed 
+ Container shitpost-e2e-postgres-1 Stopping 
+ Container shitpost-e2e-redis-1 Stopped 
+ Container shitpost-e2e-redis-1 Removing 
+ Container shitpost-e2e-redis-1 Removed 
+ Container shitpost-e2e-postgres-1 Stopped 
+ Container shitpost-e2e-postgres-1 Removing 
+ Container shitpost-e2e-postgres-1 Removed 
+ Image shitpost-e2e-client:local Removing 
+ Image shitpost-e2e:local Removing 
+ Network shitpost-e2e_default Removing 
+ Volume shitpost-e2e_media Removing 
+ Volume shitpost-e2e_pgdata Removing 
+ Volume shitpost-e2e_media Removed 
+ Image shitpost-e2e-client:local Removed 
+ Image shitpost-e2e:local Removed 
+ Volume shitpost-e2e_pgdata Removed 
+ Network shitpost-e2e_default Removed 
+3251fbfc48a3eb0836c5c0f4ace6dcb054b0dd97ad2ce62754881b339cecbfe 0.0s done
+#35 naming to docker.io/library/shitpost-e2e:local 0.1s done
+#35 DONE 1.9s
+
+#36 [media] exporting to image
+#36 exporting layers 1.8s done
+#36 writing image sha256:6511f0f9d454eb9de80d036271a67d98002387bd557c8ae1c7521d83e96c9629 0.0s done
+#36 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#36 DONE 1.9s
+
+#37 [directory] exporting to image
+#37 exporting layers 1.8s done
+#37 writing image sha256:558b198ce8324d10d436ba1f4af5172ee14e6eb8e3a8410d98e8adef9ed7e4c8 0.0s done
+#37 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#37 DONE 2.0s
+
+#38 [third-party] exporting to image
+#38 exporting layers 1.8s done
+#38 writing image sha256:9045414a5d4c68c2b2af029227d45573fce22615d462ac104eaaf17f1b4a41d7 0.1s done
+#38 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#38 DONE 2.0s
+
+#39 [moderation] exporting to image
+#39 exporting layers 1.8s done
+#39 writing image sha256:a6356e25bf617c1ca90c8707987f7f7e2284f233f177b75d2221906c661155f1 0.1s done
+#39 naming to docker.io/library/shitpost-e2e:local done
+#39 DONE 2.0s
+
+#40 [sync] exporting to image
+#40 exporting layers 1.8s done
+#40 writing image sha256:3a4f12fa8f1e4403e06435c5dc8c281d9befcb5396d3928ce133fed608beca72 0.1s done
+#40 naming to docker.io/library/shitpost-e2e:local done
+#40 DONE 2.0s
+
+#41 [room-membership] exporting to image
+#41 exporting layers 1.8s done
+#41 writing image sha256:8b61b7432b1bce873bb91fb9751bdb3c58f8c190f3e9e5db7f6b61ebf0ae4919 0.1s done
+#41 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#41 DONE 2.0s
+
+#42 [keys] exporting to image
+#42 exporting layers 1.8s done
+#42 writing image sha256:aea554180f5d74d6129d70bb736d5cff18d864d97d47ac998372bbf94b9cea5e 0.1s done
+#42 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#42 DONE 2.0s
+
+#43 [push] exporting to image
+#43 exporting layers 1.8s done
+#43 writing image sha256:dfd34b944ad771d6fb4eac8c3ed167ea316af22e34c85fa3537f9437c55283cf 0.1s done
+#43 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#43 DONE 2.0s
+
+#44 [account] exporting to image
+#44 exporting layers 1.8s done
+#44 writing image sha256:a75833d2c5fdba553dd47fc29538bea9054ab54d47d505586d6689f58ed06741 0.1s done
+#44 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#44 DONE 2.0s
+
+#45 [voip] exporting to image
+#45 exporting layers 1.8s done
+#45 writing image sha256:0627f511c2b4b0eb48990e11bddbea5dd4e7e96ce53ce90cf697a8cb1750ee08 0.1s done
+#45 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#45 DONE 2.0s
+
+#46 [profile] exporting to image
+#46 exporting layers 1.8s done
+#46 writing image sha256:5f27fddbf959a15049a4d0e353e6431ce503c5d1846c2bd9aa8f25c7f10b62fa 0.1s done
+#46 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#46 DONE 2.0s
+
+#47 [rooms] exporting to image
+#47 exporting layers 1.8s done
+#47 writing image sha256:a8408599995804ac634a2b126f2295e33eb32a5ffb03dc3ec15b83d94ab7caf0 0.1s done
+#47 naming to docker.io/library/shitpost-e2e:local 0.0s done
+#47 DONE 2.1s
+
+#48 [authentication] resolving provenance for metadata file
+#48 DONE 0.4s
+
+#49 [appservice] resolving provenance for metadata file
+#49 DONE 0.4s
+
+#50 [sync] resolving provenance for metadata file
+#50 DONE 0.1s
+
+#51 [third-party] resolving provenance for metadata file
+#51 DONE 0.4s
+
+#52 [media] resolving provenance for metadata file
+#52 DONE 0.2s
+
+#53 [rooms] resolving provenance for metadata file
+#53 DONE 0.3s
+
+#54 [push] resolving provenance for metadata file
+#54 DONE 0.4s
+
+#55 [voip] resolving provenance for metadata file
+#55 DONE 0.3s
+
+#56 [discovery] resolving provenance for metadata file
+#56 DONE 0.2s
+
+#57 [keys] resolving provenance for metadata file
+#57 DONE 0.4s
+
+#58 [moderation] resolving provenance for metadata file
+#58 DONE 0.1s
+
+#59 [profile] resolving provenance for metadata file
+#59 DONE 0.3s
+
+#60 [room-events] resolving provenance for metadata file
+#60 DONE 0.2s
+
+#61 [room-membership] resolving provenance for metadata file
+#61 DONE 0.4s
+
+#62 [account] resolving provenance for metadata file
+#62 DONE 0.3s
+
+#63 [directory] resolving provenance for metadata file
+#63 DONE 0.2s
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e-client:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+ Image shitpost-e2e:local Built 
+PASS: image build
+--- up ---
+PASS: compose up
+--- wait for /versions through nginx ---
+PASS: GET /versions via nginx
+--- CS flow ---
+FAIL: CS flow
+RESULT: FAIL
+--- teardown: down -v --remove-orphans --rmi local ---
+--- residue: project containers ---
+(none)
+--- residue: SHITPOST_E2E images ---
+(none)
+--- docker image prune -f (dangling only) ---
+Deleted Images:
+deleted: sha256:dfd34b944ad771d6fb4eac8c3ed167ea316af22e34c85fa3537f9437c55283cf
+deleted: sha256:9045414a5d4c68c2b2af029227d45573fce22615d462ac104eaaf17f1b4a41d7
+deleted: sha256:138628f919cb0c7a16d4381617c354db09bc9417777cbf9a53d8156a49484be2
+deleted: sha256:a6356e25bf617c1ca90c8707987f7f7e2284f233f177b75d2221906c661155f1
+deleted: sha256:aea554180f5d74d6129d70bb736d5cff18d864d97d47ac998372bbf94b9cea5e
+deleted: sha256:0627f511c2b4b0eb48990e11bddbea5dd4e7e96ce53ce90cf697a8cb1750ee08
+deleted: sha256:a75833d2c5fdba553dd47fc29538bea9054ab54d47d505586d6689f58ed06741
+deleted: sha256:558b198ce8324d10d436ba1f4af5172ee14e6eb8e3a8410d98e8adef9ed7e4c8
+deleted: sha256:97a859e8706ed72df56cabcf909b208c8e4439380369c87257433e6070a5a734
+deleted: sha256:13251fbfc48a3eb0836c5c0f4ace6dcb054b0dd97ad2ce62754881b339cecbfe
+deleted: sha256:6511f0f9d454eb9de80d036271a67d98002387bd557c8ae1c7521d83e96c9629
+deleted: sha256:3a4f12fa8f1e4403e06435c5dc8c281d9befcb5396d3928ce133fed608beca72
+deleted: sha256:8b61b7432b1bce873bb91fb9751bdb3c58f8c190f3e9e5db7f6b61ebf0ae4919
+deleted: sha256:bcf38344accd211227cc06b86a7c4e1a7f7348b628f457882bd48b6e6383517b
+deleted: sha256:5f27fddbf959a15049a4d0e353e6431ce503c5d1846c2bd9aa8f25c7f10b62fa
+
+Total reclaimed space: 0B
+--- residue after prune ---
+(none)

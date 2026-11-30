@@ -1,0 +1,942 @@
+--- engine ---
+PASS: docker engine ready
+--- disk ---
+available: 9276 MB
+--- build ---
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e:local Building 
+ Image shitpost-e2e-client:local Building 
+ Image shitpost-e2e:local Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 7.08kB done
+#1 DONE 0.0s
+
+#2 [client internal] load build definition from Dockerfile
+#2 transferring dockerfile: 174B 0.0s done
+#2 DONE 0.0s
+
+#3 [sync internal] load build definition from Dockerfile
+#3 transferring dockerfile: 2.70kB done
+#3 DONE 0.1s
+
+#4 [moderation] resolve image config for docker-image://docker.io/docker/dockerfile:1
+#4 ...
+
+#5 [client internal] load metadata for docker.io/library/alpine:3.20
+#5 DONE 0.6s
+
+#6 [push] docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#6 CACHED
+
+#7 [client internal] load .dockerignore
+#7 transferring context: 2B done
+#7 DONE 0.0s
+
+#8 [client 1/3] FROM docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+#8 DONE 0.0s
+
+#9 [client 2/3] RUN apk add --no-cache curl jq
+#9 CACHED
+
+#10 [client 3/3] WORKDIR /flow
+#10 CACHED
+
+#11 [client] exporting to image
+#11 exporting layers done
+#11 writing image sha256:dfe8c25ae2a8924470e46d3c80c4f602e08b49edd052ac8e95d807d90888ff58 done
+#11 naming to docker.io/library/shitpost-e2e-client:local done
+#11 DONE 0.0s
+
+#4 [account] resolve image config for docker-image://docker.io/docker/dockerfile:1
+#4 DONE 0.7s
+
+#12 [client] resolving provenance for metadata file
+#12 DONE 0.0s
+
+#13 [authentication internal] load metadata for docker.io/library/debian:bookworm-slim
+#13 DONE 0.0s
+
+#14 [voip internal] load metadata for docker.io/library/rust:1-slim-bookworm
+#14 DONE 0.4s
+
+#15 [authentication runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#15 CACHED
+
+#16 [authentication runtime 2/4] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl     && rm -rf /var/lib/apt/lists/*
+#16 1.972 Get:1 http://deb.debian.org/debian bookworm InRelease [151 kB]
+#16 2.055 Get:2 http://deb.debian.org/debian bookworm-updates InRelease [55.4 kB]
+#16 2.213 Get:3 http://deb.debian.org/debian-security bookworm-security InRelease [34.8 kB]
+#16 2.309 Get:4 http://deb.debian.org/debian bookworm/main amd64 Packages [8790 kB]
+#16 4.679 Get:5 http://deb.debian.org/debian bookworm-updates/main amd64 Packages [6924 B]
+#16 4.680 Get:6 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages [384 kB]
+#16 6.281 Fetched 9423 kB in 4s (2147 kB/s)
+#16 6.281 Reading package lists...
+#16 7.269 Reading package lists...
+#16 9.110 Building dependency tree...
+#16 9.549 Reading state information...
+#16 10.43 The following additional packages will be installed:
+#16 10.43   libbrotli1 libcurl4 libgssapi-krb5-2 libk5crypto3 libkeyutils1 libkrb5-3
+#16 10.43   libkrb5support0 libldap-2.5-0 libnghttp2-14 libpsl5 librtmp1 libsasl2-2
+#16 10.43   libsasl2-modules-db libssh2-1 libssl3 openssl
+#16 10.44 Suggested packages:
+#16 10.44   krb5-doc krb5-user
+#16 10.44 Recommended packages:
+#16 10.44   krb5-locales libldap-common publicsuffix libsasl2-modules
+#16 11.19 The following NEW packages will be installed:
+#16 11.19   ca-certificates curl libbrotli1 libcurl4 libgssapi-krb5-2 libk5crypto3
+#16 11.19   libkeyutils1 libkrb5-3 libkrb5support0 libldap-2.5-0 libnghttp2-14 libpsl5
+#16 11.19   librtmp1 libsasl2-2 libsasl2-modules-db libssh2-1 libssl3 openssl
+#16 11.31 0 upgraded, 18 newly installed, 0 to remove and 6 not upgraded.
+#16 11.31 Need to get 5846 kB of archives.
+#16 11.31 After this operation, 14.8 MB of additional disk space will be used.
+#16 11.31 Get:1 http://deb.debian.org/debian-security bookworm-security/main amd64 libssl3 amd64 3.0.22-1~deb12u2 [2040 kB]
+#16 11.54 Get:2 http://deb.debian.org/debian-security bookworm-security/main amd64 openssl amd64 3.0.22-1~deb12u2 [1442 kB]
+#16 11.68 Get:3 http://deb.debian.org/debian-security bookworm-security/main amd64 ca-certificates all 20250419~deb12u2 [161 kB]
+#16 11.70 Get:4 http://deb.debian.org/debian-security bookworm-security/main amd64 libbrotli1 amd64 1.0.9-2+deb12u1 [275 kB]
+#16 11.72 Get:5 http://deb.debian.org/debian bookworm/main amd64 libkrb5support0 amd64 1.20.1-2+deb12u5 [33.2 kB]
+#16 11.72 Get:6 http://deb.debian.org/debian bookworm/main amd64 libk5crypto3 amd64 1.20.1-2+deb12u5 [79.7 kB]
+#16 11.73 Get:7 http://deb.debian.org/debian bookworm/main amd64 libkeyutils1 amd64 1.6.3-2 [8808 B]
+#16 11.73 Get:8 http://deb.debian.org/debian bookworm/main amd64 libkrb5-3 amd64 1.20.1-2+deb12u5 [332 kB]
+#16 11.78 Get:9 http://deb.debian.org/debian bookworm/main amd64 libgssapi-krb5-2 amd64 1.20.1-2+deb12u5 [135 kB]
+#16 11.80 Get:10 http://deb.debian.org/debian-security bookworm-security/main amd64 libsasl2-modules-db amd64 2.1.28+dfsg-10+deb12u1 [20.5 kB]
+#16 11.80 Get:11 http://deb.debian.org/debian-security bookworm-security/main amd64 libsasl2-2 amd64 2.1.28+dfsg-10+deb12u1 [59.9 kB]
+#16 11.81 Get:12 http://deb.debian.org/debian bookworm/main amd64 libldap-2.5-0 amd64 2.5.13+dfsg-5 [183 kB]
+#16 11.83 Get:13 http://deb.debian.org/debian bookworm/main amd64 libnghttp2-14 amd64 1.52.0-1+deb12u3 [72.4 kB]
+#16 11.84 Get:14 http://deb.debian.org/debian bookworm/main amd64 libpsl5 amd64 0.21.2-1 [58.7 kB]
+#16 11.84 Get:15 http://deb.debian.org/debian bookworm/main amd64 librtmp1 amd64 2.4+20151223.gitfa8646d.1-2+b2 [60.8 kB]
+#16 11.86 Get:16 http://deb.debian.org/debian-security bookworm-security/main amd64 libssh2-1 amd64 1.10.0-3+deb12u1 [176 kB]
+#16 11.88 Get:17 http://deb.debian.org/debian bookworm/main amd64 libcurl4 amd64 7.88.1-10+deb12u15 [392 kB]
+#16 11.90 Get:18 http://deb.debian.org/debian bookworm/main amd64 curl amd64 7.88.1-10+deb12u15 [316 kB]
+#16 13.13 debconf: delaying package configuration, since apt-utils is not installed
+#16 13.19 Fetched 5846 kB in 1s (8264 kB/s)
+#16 13.28 Selecting previously unselected package libssl3:amd64.
+#16 13.28 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 6096 files and directories currently installed.)
+#16 13.43 Preparing to unpack .../00-libssl3_3.0.22-1~deb12u2_amd64.deb ...
+#16 13.47 Unpacking libssl3:amd64 (3.0.22-1~deb12u2) ...
+#16 13.84 Selecting previously unselected package openssl.
+#16 13.84 Preparing to unpack .../01-openssl_3.0.22-1~deb12u2_amd64.deb ...
+#16 13.85 Unpacking openssl (3.0.22-1~deb12u2) ...
+#16 14.18 Selecting previously unselected package ca-certificates.
+#16 14.18 Preparing to unpack .../02-ca-certificates_20250419~deb12u2_all.deb ...
+#16 14.18 Unpacking ca-certificates (20250419~deb12u2) ...
+#16 14.38 Selecting previously unselected package libbrotli1:amd64.
+#16 14.38 Preparing to unpack .../03-libbrotli1_1.0.9-2+deb12u1_amd64.deb ...
+#16 14.38 Unpacking libbrotli1:amd64 (1.0.9-2+deb12u1) ...
+#16 14.55 Selecting previously unselected package libkrb5support0:amd64.
+#16 14.56 Preparing to unpack .../04-libkrb5support0_1.20.1-2+deb12u5_amd64.deb ...
+#16 14.57 Unpacking libkrb5support0:amd64 (1.20.1-2+deb12u5) ...
+#16 14.74 Selecting previously unselected package libk5crypto3:amd64.
+#16 14.74 Preparing to unpack .../05-libk5crypto3_1.20.1-2+deb12u5_amd64.deb ...
+#16 14.75 Unpacking libk5crypto3:amd64 (1.20.1-2+deb12u5) ...
+#16 14.86 Selecting previously unselected package libkeyutils1:amd64.
+#16 14.86 Preparing to unpack .../06-libkeyutils1_1.6.3-2_amd64.deb ...
+#16 14.87 Unpacking libkeyutils1:amd64 (1.6.3-2) ...
+#16 15.14 Selecting previously unselected package libkrb5-3:amd64.
+#16 15.14 Preparing to unpack .../07-libkrb5-3_1.20.1-2+deb12u5_amd64.deb ...
+#16 15.22 Unpacking libkrb5-3:amd64 (1.20.1-2+deb12u5) ...
+#16 15.46 Selecting previously unselected package libgssapi-krb5-2:amd64.
+#16 15.46 Preparing to unpack .../08-libgssapi-krb5-2_1.20.1-2+deb12u5_amd64.deb ...
+#16 15.50 Unpacking libgssapi-krb5-2:amd64 (1.20.1-2+deb12u5) ...
+#16 15.68 Selecting previously unselected package libsasl2-modules-db:amd64.
+#16 15.68 Preparing to unpack .../09-libsasl2-modules-db_2.1.28+dfsg-10+deb12u1_amd64.deb ...
+#16 15.77 Unpacking libsasl2-modules-db:amd64 (2.1.28+dfsg-10+deb12u1) ...
+#16 16.06 Selecting previously unselected package libsasl2-2:amd64.
+#16 16.07 Preparing to unpack .../10-libsasl2-2_2.1.28+dfsg-10+deb12u1_amd64.deb ...
+#16 16.08 Unpacking libsasl2-2:amd64 (2.1.28+dfsg-10+deb12u1) ...
+#16 16.19 Selecting previously unselected package libldap-2.5-0:amd64.
+#16 16.20 Preparing to unpack .../11-libldap-2.5-0_2.5.13+dfsg-5_amd64.deb ...
+#16 16.27 Unpacking libldap-2.5-0:amd64 (2.5.13+dfsg-5) ...
+#16 16.44 Selecting previously unselected package libnghttp2-14:amd64.
+#16 16.44 Preparing to unpack .../12-libnghttp2-14_1.52.0-1+deb12u3_amd64.deb ...
+#16 16.45 Unpacking libnghttp2-14:amd64 (1.52.0-1+deb12u3) ...
+#16 16.53 Selecting previously unselected package libpsl5:amd64.
+#16 16.53 Preparing to unpack .../13-libpsl5_0.21.2-1_amd64.deb ...
+#16 16.53 Unpacking libpsl5:amd64 (0.21.2-1) ...
+#16 16.61 Selecting previously unselected package librtmp1:amd64.
+#16 16.61 Preparing to unpack .../14-librtmp1_2.4+20151223.gitfa8646d.1-2+b2_amd64.deb ...
+#16 16.61 Unpacking librtmp1:amd64 (2.4+20151223.gitfa8646d.1-2+b2) ...
+#16 16.68 Selecting previously unselected package libssh2-1:amd64.
+#16 16.68 Preparing to unpack .../15-libssh2-1_1.10.0-3+deb12u1_amd64.deb ...
+#16 16.69 Unpacking libssh2-1:amd64 (1.10.0-3+deb12u1) ...
+#16 16.77 Selecting previously unselected package libcurl4:amd64.
+#16 16.77 Preparing to unpack .../16-libcurl4_7.88.1-10+deb12u15_amd64.deb ...
+#16 16.78 Unpacking libcurl4:amd64 (7.88.1-10+deb12u15) ...
+#16 16.91 Selecting previously unselected package curl.
+#16 16.91 Preparing to unpack .../17-curl_7.88.1-10+deb12u15_amd64.deb ...
+#16 16.92 Unpacking curl (7.88.1-10+deb12u15) ...
+#16 17.05 Setting up libkeyutils1:amd64 (1.6.3-2) ...
+#16 17.06 Setting up libpsl5:amd64 (0.21.2-1) ...
+#16 17.08 Setting up libbrotli1:amd64 (1.0.9-2+deb12u1) ...
+#16 17.10 Setting up libssl3:amd64 (3.0.22-1~deb12u2) ...
+#16 17.11 Setting up libnghttp2-14:amd64 (1.52.0-1+deb12u3) ...
+#16 17.13 Setting up libkrb5support0:amd64 (1.20.1-2+deb12u5) ...
+#16 17.15 Setting up libsasl2-modules-db:amd64 (2.1.28+dfsg-10+deb12u1) ...
+#16 17.94 Setting up librtmp1:amd64 (2.4+20151223.gitfa8646d.1-2+b2) ...
+#16 18.01 Setting up libk5crypto3:amd64 (1.20.1-2+deb12u5) ...
+#16 18.07 Setting up libsasl2-2:amd64 (2.1.28+dfsg-10+deb12u1) ...
+#16 18.14 Setting up libssh2-1:amd64 (1.10.0-3+deb12u1) ...
+#16 18.27 Setting up libkrb5-3:amd64 (1.20.1-2+deb12u5) ...
+#16 18.32 Setting up openssl (3.0.22-1~deb12u2) ...
+#16 18.38 Setting up libldap-2.5-0:amd64 (2.5.13+dfsg-5) ...
+#16 18.41 Setting up ca-certificates (20250419~deb12u2) ...
+#16 19.15 debconf: unable to initialize frontend: Dialog
+#16 19.15 debconf: (TERM is not set, so the dialog frontend is not usable.)
+#16 19.15 debconf: falling back to frontend: Readline
+#16 19.16 debconf: unable to initialize frontend: Readline
+#16 19.16 debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC contains: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.36.0 /usr/local/share/perl/5.36.0 /usr/lib/x86_64-linux-gnu/perl5/5.36 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.36 /usr/share/perl/5.36 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 7.)
+#16 19.16 debconf: falling back to frontend: Teletype
+#16 20.54 Updating certificates in /etc/ssl/certs...
+#16 22.20 148 added, 0 removed; done.
+#16 22.31 Setting up libgssapi-krb5-2:amd64 (1.20.1-2+deb12u5) ...
+#16 22.34 Setting up libcurl4:amd64 (7.88.1-10+deb12u15) ...
+#16 22.38 Setting up curl (7.88.1-10+deb12u15) ...
+#16 22.39 Processing triggers for libc-bin (2.36-9+deb12u14) ...
+#16 22.54 Processing triggers for ca-certificates (20250419~deb12u2) ...
+#16 22.57 Updating certificates in /etc/ssl/certs...
+#16 23.66 0 added, 0 removed; done.
+#16 23.66 Running hooks in /etc/ca-certificates/update.d...
+#16 23.66 done.
+#16 DONE 28.1s
+
+#17 [moderation internal] load .dockerignore
+#17 transferring context: 131B done
+#17 DONE 0.0s
+
+#15 [third-party runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#15 CACHED
+
+#16 [directory runtime 2/4] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl     && rm -rf /var/lib/apt/lists/*
+#16 DONE 28.1s
+
+#18 [directory builder  1/11] FROM docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+#18 resolve docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 0.0s done
+#18 sha256:5db42f781dd295f6808ff5b5b79dc8b2b8161b5183f5e2a787b078ef289ff4ad 3.11kB / 3.11kB done
+#18 sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 6.52kB / 6.52kB done
+#18 sha256:5d3170f8660a07782d5ff42abc55601d2df51d49e5397a8f22247341a658e128 1.37kB / 1.37kB done
+#18 sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 28.25MB / 28.25MB 2.2s done
+#18 extracting sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 3.7s done
+#18 sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 294.66MB / 294.66MB 18.0s done
+#18 extracting sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 34.0s done
+#18 DONE 52.6s
+
+#19 [directory builder  2/11] WORKDIR /src
+#19 DONE 12.7s
+
+#20 [directory internal] load build context
+#20 ...
+
+#15 [appservice runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#15 CACHED
+
+#16 [sync runtime 2/4] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl     && rm -rf /var/lib/apt/lists/*
+#16 DONE 28.1s
+
+#18 [sync builder  1/11] FROM docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+#18 resolve docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 0.0s done
+#18 sha256:5db42f781dd295f6808ff5b5b79dc8b2b8161b5183f5e2a787b078ef289ff4ad 3.11kB / 3.11kB done
+#18 sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 6.52kB / 6.52kB done
+#18 sha256:5d3170f8660a07782d5ff42abc55601d2df51d49e5397a8f22247341a658e128 1.37kB / 1.37kB done
+#18 sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 28.25MB / 28.25MB 2.2s done
+#18 extracting sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 3.7s done
+#18 sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 294.66MB / 294.66MB 18.0s done
+#18 extracting sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 34.0s done
+#18 DONE 52.6s
+
+#19 [sync builder  2/11] WORKDIR /src
+#19 DONE 12.7s
+
+#20 [sync internal] load build context
+#20 ...
+
+#15 [room-events runtime 1/4] FROM docker.io/library/debian:bookworm-slim
+#15 CACHED
+
+#16 [room-events runtime 2/4] RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates curl     && rm -rf /var/lib/apt/lists/*
+#16 DONE 28.1s
+
+#18 [room-events builder  1/11] FROM docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+#18 resolve docker.io/library/rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 0.0s done
+#18 sha256:5db42f781dd295f6808ff5b5b79dc8b2b8161b5183f5e2a787b078ef289ff4ad 3.11kB / 3.11kB done
+#18 sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 6.52kB / 6.52kB done
+#18 sha256:5d3170f8660a07782d5ff42abc55601d2df51d49e5397a8f22247341a658e128 1.37kB / 1.37kB done
+#18 sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 28.25MB / 28.25MB 2.2s done
+#18 extracting sha256:b1dd3d113aab1041fd80cc61d9db7ffbc058f756bf46fc149a0d9aa8b85935f4 3.7s done
+#18 sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 294.66MB / 294.66MB 18.0s done
+#18 extracting sha256:93378dcffe51ddb6f945bfbe0d56ea9eb31c7ca48b25ed525c7765c0dda562a4 34.0s done
+#18 DONE 52.6s
+
+#19 [room-events builder  2/11] WORKDIR /src
+#19 DONE 12.7s
+
+#20 [room-events internal] load build context
+#20 transferring context: 5.73MB 0.5s done
+#20 transferring context: 5.73MB 0.5s done
+#20 DONE 0.8s
+
+#21 [discovery builder  3/11] COPY Cargo.toml Cargo.lock ./
+#21 DONE 0.1s
+
+#22 [voip builder  4/11] COPY crates ./crates
+#22 DONE 0.3s
+
+#23 [keys builder  5/11] COPY tools ./tools
+#23 DONE 0.1s
+
+#24 [keys builder  6/11] COPY specs ./specs
+#24 DONE 0.2s
+
+#25 [keys builder  7/11] COPY operations ./operations
+#25 DONE 0.4s
+
+#26 [profile builder  8/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-account     -p shitpost-client-server-appservice     -p shitpost-client-server-authentication     -p shitpost-client-server-directory
+#26 0.893     Updating crates.io index
+#26 4.276  Downloading crates ...
+#26 4.455   Downloaded adler2 v2.0.1
+#26 4.468   Downloaded serde_spanned v1.1.1
+#26 4.530   Downloaded rustls-webpki v0.103.15
+#26 4.540   Downloaded scopeguard v1.2.0
+#26 4.545   Downloaded sea-bae v0.2.2
+#26 4.549   Downloaded sea-schema-derive v0.3.0
+#26 4.551   Downloaded serde_urlencoded v0.7.1
+#26 4.558   Downloaded sha1_smol v1.0.1
+#26 4.563   Downloaded sha1 v0.11.0
+#26 4.578   Downloaded subtle v2.6.1
+#26 4.595   Downloaded thread_local v1.1.10
+#26 4.602   Downloaded strum v0.28.0
+#26 4.610   Downloaded sync_wrapper v1.0.2
+#26 4.614   Downloaded stable_deref_trait v1.2.1
+#26 4.617   Downloaded tinyvec_macros v0.1.1
+#26 4.620   Downloaded try-lock v0.2.5
+#26 4.630   Downloaded unicode-xid v0.2.6
+#26 4.640   Downloaded version_check v0.9.5
+#26 4.651   Downloaded want v0.3.2
+#26 4.656   Downloaded tower-service v0.3.3
+#26 4.672   Downloaded wildmatch v2.6.1
+#26 4.680   Downloaded xxhash-rust v0.8.18
+#26 4.690   Downloaded parking v2.2.1
+#26 4.695   Downloaded signature v3.0.0
+#26 4.706   Downloaded parking_lot v0.12.5
+#26 4.719   Downloaded time-core v0.1.9
+#26 4.734   Downloaded tokio-macros v2.7.2
+#26 4.740   Downloaded quick-error v2.0.1
+#26 4.754   Downloaded untrusted v0.9.0
+#26 4.765   Downloaded utf8_iter v1.0.4
+#26 4.770   Downloaded powerfmt v0.2.0
+#26 4.774   Downloaded proc-macro-crate v3.5.0
+#26 4.779   Downloaded ruma-identifiers-validation v0.12.1
+#26 4.791   Downloaded hex v0.4.3
+#26 4.801   Downloaded assign v1.1.1
+#26 4.810   Downloaded async-stream v0.3.6
+#26 4.830   Downloaded atomic-waker v1.1.2
+#26 4.837   Downloaded http-body v1.1.0
+#26 4.845   Downloaded httpdate v1.0.3
+#26 4.851   Downloaded ordered-float v4.6.0
+#26 4.860   Downloaded atoi v2.0.0
+#26 4.871   Downloaded as_variant v1.3.0
+#26 4.875   Downloaded async-stream-impl v0.3.6
+#26 4.877   Downloaded cfg-if v1.0.4
+#26 4.893   Downloaded color_quant v1.1.0
+#26 4.909   Downloaded crypto-common v0.2.2
+#26 4.918   Downloaded curve25519-dalek-derive v0.1.1
+#26 4.925   Downloaded itoa v1.0.18
+#26 4.933   Downloaded matchers v0.2.0
+#26 4.937   Downloaded serde_html_form v0.4.1
+#26 4.951   Downloaded block-buffer v0.12.1
+#26 4.955   Downloaded cfg_aliases v0.2.2
+#26 4.970   Downloaded cpufeatures v0.2.17
+#26 4.988   Downloaded crc v3.4.0
+#26 5.001   Downloaded rustversion v1.0.23
+#26 5.018   Downloaded serde_path_to_error v0.1.20
+#26 5.025   Downloaded sha2 v0.10.9
+#26 5.051   Downloaded signal-hook-registry v1.4.8
+#26 5.058   Downloaded simd-adler32 v0.3.10
+#26 5.072   Downloaded slab v0.4.12
+#26 5.081   Downloaded thiserror v2.0.20
+#26 5.110   Downloaded thiserror-impl v2.0.20
+#26 5.125   Downloaded crypto-common v0.1.6
+#26 5.136   Downloaded percent-encoding v2.3.2
+#26 5.142   Downloaded potential_utf v0.1.6
+#26 5.149   Downloaded sqlx-macros v0.9.0
+#26 5.152   Downloaded stringprep v0.1.5
+#26 5.162   Downloaded synstructure v0.13.2
+#26 5.166   Downloaded tower-layer v0.3.3
+#26 5.169   Downloaded rustc-hash v2.1.3
+#26 5.182   Downloaded spki v0.8.0
+#26 5.201   Downloaded tokio-rustls v0.26.6
+#26 5.208   Downloaded toml_datetime v1.1.1+spec-1.1.0
+#26 5.225   Downloaded whoami v2.1.3
+#26 5.234   Downloaded writeable v0.6.4
+#26 5.246   Downloaded sea-query-sqlx v0.9.1
+#26 5.250   Downloaded byteorder-lite v0.1.0
+#26 5.255   Downloaded num-integer v0.1.47
+#26 5.260   Downloaded tinystr v0.8.4
+#26 5.276   Downloaded tracing-log v0.2.0
+#26 5.291   Downloaded errno v0.3.14
+#26 5.296   Downloaded quote v1.0.47
+#26 5.314   Downloaded web-time v1.1.0
+#26 5.319   Downloaded pluralizer v0.5.0
+#26 5.331   Downloaded ruma v0.17.0
+#26 5.335   Downloaded zerofrom-derive v0.1.7
+#26 5.350   Downloaded http-body-util v0.1.5
+#26 5.359   Downloaded zerofrom v0.1.8
+#26 5.371   Downloaded zune-core v0.5.3
+#26 5.392   Downloaded form_urlencoded v1.2.2
+#26 5.395   Downloaded lock_api v0.4.14
+#26 5.401   Downloaded once_cell v1.21.4
+#26 5.415   Downloaded yoke-derive v0.8.2
+#26 5.426   Downloaded axum-core v0.5.6
+#26 5.435   Downloaded byteorder v1.5.0
+#26 5.453   Downloaded autocfg v1.5.1
+#26 5.470   Downloaded block-buffer v0.10.4
+#26 5.475   Downloaded sea-query-derive v1.0.0
+#26 5.500   Downloaded cmov v0.5.4
+#26 5.507   Downloaded rustls-pki-types v1.15.1
+#26 5.526   Downloaded shlex v2.0.1
+#26 5.542   Downloaded smallvec v1.16.0
+#26 5.548   Downloaded cpufeatures v0.3.1
+#26 5.561   Downloaded crc-catalog v2.5.0
+#26 5.567   Downloaded pin-project-lite v0.2.17
+#26 5.601   Downloaded pkg-config v0.3.34
+#26 5.607   Downloaded rand_pcg v0.10.3
+#26 5.623   Downloaded tracing-attributes v0.1.31
+#26 5.647   Downloaded unicode-properties v0.1.4
+#26 5.664   Downloaded semver v1.0.28
+#26 5.682   Downloaded rustc_version v0.4.1
+#26 5.690   Downloaded zmij v1.0.23
+#26 5.707   Downloaded zerovec-derive v0.11.6
+#26 5.714   Downloaded tokio-stream v0.1.19
+#26 5.749   Downloaded arcstr v1.2.0
+#26 5.761   Downloaded toml_parser v1.1.3+spec-1.1.0
+#26 5.771   Downloaded pkcs8 v0.11.0
+#26 5.796   Downloaded serde_core v1.0.229
+#26 5.830   Downloaded ctutils v0.4.2
+#26 5.830   Downloaded ed25519 v3.0.0
+#26 5.844   Downloaded futures-sink v0.3.34
+#26 5.847   Downloaded http-auth v0.1.10
+#26 5.864   Downloaded num-traits v0.2.19
+#26 5.875   Downloaded parking_lot_core v0.9.12
+#26 5.884   Downloaded quinn-udp v0.5.16
+#26 5.900   Downloaded rand_core v0.10.1
+#26 5.905   Downloaded ruma-signatures v0.22.0
+#26 5.936   Downloaded zeroize v1.9.0
+#26 5.942   Downloaded matchit v0.8.4
+#26 5.951   Downloaded digest v0.11.3
+#26 5.963   Downloaded darling_macro v0.20.11
+#26 5.966   Downloaded find-msvc-tools v0.1.12
+#26 5.977   Downloaded sha2 v0.11.0
+#26 6.001   Downloaded spin v0.9.9
+#26 6.030   Downloaded js_int v0.2.2
+#26 6.039   Downloaded js_option v0.2.0
+#26 6.044   Downloaded unicode-ident v1.0.24
+#26 6.058   Downloaded async-lock v3.4.2
+#26 6.071   Downloaded async-trait v0.1.92
+#26 6.092   Downloaded crossbeam-queue v0.3.14
+#26 6.100   Downloaded darling v0.20.11
+#26 6.125   Downloaded tinyvec v1.13.2
+#26 6.142   Downloaded weezl v0.1.12
+#26 6.158   Downloaded serde_derive v1.0.229
+#26 6.182   Downloaded ryu v1.0.23
+#26 6.196   Downloaded sharded-slab v0.1.7
+#26 6.208   Downloaded socket2 v0.6.5
+#26 6.214   Downloaded base64ct v1.8.3
+#26 6.232   Downloaded backon v1.6.0
+#26 6.258   Downloaded chacha20 v0.10.2
+#26 6.269   Downloaded crc32fast v1.5.2
+#26 6.280   Downloaded crossbeam-utils v0.8.23
+#26 6.290   Downloaded lazy_static v1.5.0
+#26 6.299   Downloaded getrandom v0.2.17
+#26 6.321   Downloaded unicode-bidi v0.3.18
+#26 6.340   Downloaded event-listener-strategy v0.5.4
+#26 6.346   Downloaded foldhash v0.2.0
+#26 6.358   Downloaded httparse v1.10.1
+#26 6.373   Downloaded anyhow v1.0.104
+#26 6.400   Downloaded const_panic v0.2.17
+#26 6.424   Downloaded yoke v0.8.3
+#26 6.432   Downloaded hashlink v0.11.1
+#26 6.441   Downloaded proc-macro2 v1.0.107
+#26 6.463   Downloaded date_header v1.0.5
+#26 6.471   Downloaded ruma-federation-api v0.16.0
+#26 6.514   Downloaded equivalent v1.0.2
+#26 6.522   Downloaded ident_case v1.0.1
+#26 6.524   Downloaded sqlx-macros-core v0.9.0
+#26 6.539   Downloaded allocator-api2 v0.2.21
+#26 6.560   Downloaded bitflags v2.13.1
+#26 6.579   Downloaded bytemuck v1.25.2
+#26 6.590   Downloaded sqlx-mysql v0.9.0
+#26 6.608   Downloaded heck v0.5.0
+#26 6.614   Downloaded hyper-rustls v0.27.10
+#26 6.621   Downloaded idna_adapter v1.2.2
+#26 6.630   Downloaded sea-orm-macros v2.0.2
+#26 6.648   Downloaded tracing-core v0.1.36
+#26 6.655   Downloaded dotenvy v0.15.7
+#26 6.670   Downloaded fastrand v2.5.0
+#26 6.675   Downloaded fnv v1.0.7
+#26 6.678   Downloaded bytes v1.12.1
+#26 6.697   Downloaded const-oid v0.10.2
+#26 6.711   Downloaded toml_edit v0.25.13+spec-1.1.0
+#26 6.729   Downloaded typewit v1.15.2
+#26 6.783   Downloaded image-webp v0.2.4
+#26 6.789   Downloaded derive-where v1.6.1
+#26 6.800   Downloaded toml v1.1.5+spec-1.1.0
+#26 6.816   Downloaded hmac v0.13.0
+#26 6.824   Downloaded digest v0.10.7
+#26 6.839   Downloaded displaydoc v0.2.7
+#26 6.848   Downloaded ruma-state-res v0.18.0
+#26 6.866   Downloaded nu-ansi-term v0.50.3
+#26 6.875   Downloaded either v1.18.0
+#26 6.881   Downloaded fdeflate v0.3.7
+#26 6.887   Downloaded heck v0.4.1
+#26 6.893   Downloaded serde v1.0.229
+#26 6.924   Downloaded url v2.5.8
+#26 6.933   Downloaded quinn v0.11.12
+#26 6.942   Downloaded ruma-macros v0.20.0
+#26 6.958   Downloaded lru-slab v0.1.3
+#26 6.962   Downloaded zune-jpeg v0.5.15
+#26 6.976   Downloaded base64 v0.22.1
+#26 6.999   Downloaded mime v0.3.17
+#26 7.002   Downloaded zerotrie v0.2.5
+#26 7.013   Downloaded num-conv v0.2.2
+#26 7.016   Downloaded deranged v0.5.8
+#26 7.020   Downloaded gif v0.14.2
+#26 7.029   Downloaded arc-swap v1.9.2
+#26 7.046   Downloaded cc v1.4.5
+#26 7.061   Downloaded combine v4.6.8
+#26 7.072   Downloaded event-listener v5.4.2
+#26 7.079   Downloaded futures-executor v0.3.34
+#26 7.083   Downloaded sqlx-sqlite v0.9.0
+#26 7.099   Downloaded tower v0.5.3
+#26 7.148   Downloaded darling_core v0.20.11
+#26 7.161   Downloaded base64 v0.23.1
+#26 7.181   Downloaded md-5 v0.11.0
+#26 7.195   Downloaded futures-core v0.3.34
+#26 7.202   Downloaded rand v0.10.2
+#26 7.211   Downloaded getrandom v0.4.3
+#26 7.220   Downloaded icu_provider v2.3.1
+#26 7.227   Downloaded log v0.4.34
+#26 7.237   Downloaded hybrid-array v0.4.14
+#26 7.247   Downloaded flate2 v1.1.10
+#26 7.274   Downloaded flume v0.12.0
+#26 7.282   Downloaded zerovec v0.11.8
+#26 7.298   Downloaded futures-channel v0.3.34
+#26 7.303   Downloaded png v0.18.1
+#26 7.316   Downloaded typenum v1.20.1
+#26 7.336   Downloaded litemap v0.8.3
+#26 7.348   Downloaded futures-task v0.3.34
+#26 7.352   Downloaded generic-array v0.14.9
+#26 7.356   Downloaded futures-io v0.3.34
+#26 7.359   Downloaded maplit v1.0.2
+#26 7.362   Downloaded miniz_oxide v0.8.9
+#26 7.368   Downloaded hyper-util v0.1.20
+#26 7.412   Downloaded unicode-normalization v0.1.25
+#26 7.427   Downloaded derive_more v2.1.1
+#26 7.478   Downloaded konst v0.4.3
+#26 7.509   Downloaded reqwest v0.12.28
+#26 7.564   Downloaded regex v1.13.1
+#26 7.591   Downloaded aho-corasick v1.1.5
+#26 7.621   Downloaded ipnet v2.12.3
+#26 7.633   Downloaded http v1.5.0
+#26 7.648   Downloaded getrandom v0.3.4
+#26 7.667   Downloaded tokio-util v0.7.19
+#26 7.724   Downloaded serde_json v1.0.151
+#26 7.789   Downloaded icu_locale_core v2.3.0
+#26 7.856   Downloaded derive_more-impl v2.1.1
+#26 7.921   Downloaded icu_normalizer_data v2.3.0
+#26 7.946   Downloaded sqlx-core v0.9.0
+#26 8.072   Downloaded ed25519-dalek v3.0.0
+#26 8.111   Downloaded futures-intrusive v0.5.0
+#26 8.165   Downloaded itertools v0.14.0
+#26 8.228   Downloaded hashbrown v0.17.1
+#26 8.278   Downloaded icu_collections v2.3.0
+#26 8.317   Downloaded hyper v1.11.1
+#26 8.372   Downloaded icu_properties v2.3.0
+#26 8.401   Downloaded axum v0.8.9
+#26 8.468   Downloaded tower-http v0.6.11
+#26 8.536   Downloaded idna v1.1.0
+#26 8.567   Downloaded memchr v2.8.3
+#26 8.620   Downloaded sqlx-postgres v0.9.0
+#26 8.684   Downloaded der v0.8.2
+#26 8.764   Downloaded ruma-client-api v0.25.0
+#26 8.898   Downloaded ruma-common v0.20.0
+#26 8.979   Downloaded zlib-rs v0.6.8
+#26 9.078   Downloaded miniz_oxide v0.9.1
+#26 9.121   Downloaded num-bigint v0.5.1
+#26 9.140   Downloaded hashbrown v0.16.1
+#26 9.171   Downloaded winnow v1.0.4
+#26 9.339   Downloaded hkdf v0.13.0
+#26 9.349   Downloaded moxcms v0.8.1
+#26 9.402   Downloaded mio v1.2.3
+#26 9.446   Downloaded webpki-roots v1.0.9
+#26 9.456   Downloaded tracing-subscriber v0.3.23
+#26 9.499   Downloaded indexmap v2.14.2
+#26 9.528   Downloaded icu_properties_data v2.3.0
+#26 9.598   Downloaded ruma-events v0.35.0
+#26 9.702   Downloaded sqlx v0.9.0
+#26 9.813   Downloaded vcpkg v0.2.15
+#26 10.04   Downloaded futures-util v0.3.34
+#26 10.10   Downloaded quinn-proto v0.11.19
+#26 10.17   Downloaded time v0.3.55
+#26 10.34   Downloaded sea-query v1.0.2
+#26 10.48   Downloaded syn v2.0.119
+#26 10.60   Downloaded image v0.25.10
+#26 10.69   Downloaded syn v3.0.5
+#26 10.81   Downloaded rustls v0.23.43
+#26 10.89   Downloaded regex-syntax v0.8.11
+#26 10.96   Downloaded curve25519-dalek v5.0.0
+#26 11.01   Downloaded tracing v0.1.44
+#26 11.08   Downloaded redis v1.7.1
+#26 11.12   Downloaded regex-automata v0.4.18
+#26 11.22   Downloaded tokio v1.53.1
+#26 11.52   Downloaded icu_normalizer v2.3.0
+#26 11.59   Downloaded libc v0.2.189
+#26 11.97   Downloaded pxfm v0.1.30
+#26 12.13   Downloaded ring v0.17.14
+#26 12.50   Downloaded sea-schema v0.18.1
+#26 12.90   Downloaded sea-orm v2.0.2
+#26 13.20   Downloaded libsqlite3-sys v0.37.0
+#26 14.28    Compiling proc-macro2 v1.0.107
+#26 14.28    Compiling unicode-ident v1.0.24
+#26 14.46    Compiling quote v1.0.47
+#26 14.90    Compiling libc v0.2.189
+#26 16.24    Compiling syn v2.0.119
+#26 16.85    Compiling syn v3.0.5
+#26 21.72    Compiling cfg-if v1.0.4
+#26 21.74    Compiling pin-project-lite v0.2.17
+#26 21.77    Compiling synstructure v0.13.2
+#26 21.80    Compiling memchr v2.8.3
+#26 22.34    Compiling zerofrom-derive v0.1.7
+#26 22.97    Compiling bytes v1.12.1
+#26 23.23    Compiling zerofrom v0.1.8
+#26 23.32    Compiling yoke-derive v0.8.2
+#26 23.82    Compiling stable_deref_trait v1.2.1
+#26 23.86    Compiling serde_core v1.0.229
+#26 24.06    Compiling smallvec v1.16.0
+#26 24.09    Compiling yoke v0.8.3
+#26 24.25    Compiling zerovec-derive v0.11.6
+#26 25.25    Compiling zerovec v0.11.8
+#26 26.03    Compiling displaydoc v0.2.7
+#26 26.47    Compiling serde v1.0.229
+#26 26.63    Compiling once_cell v1.21.4
+#26 26.73    Compiling futures-core v0.3.34
+#26 26.80    Compiling log v0.4.34
+#26 26.82    Compiling typenum v1.20.1
+#26 26.97    Compiling itoa v1.0.18
+#26 27.13    Compiling zeroize v1.9.0
+#26 27.30    Compiling serde_derive v1.0.229
+#26 27.60    Compiling tracing-core v0.1.36
+#26 28.60    Compiling tinystr v0.8.4
+#26 28.75    Compiling percent-encoding v2.3.2
+#26 28.94    Compiling litemap v0.8.3
+#26 29.10    Compiling writeable v0.6.4
+#26 29.31    Compiling icu_locale_core v2.3.0
+#26 30.10    Compiling zerotrie v0.2.5
+#26 30.49    Compiling potential_utf v0.1.6
+#26 30.66    Compiling tracing-attributes v0.1.31
+#26 31.84    Compiling icu_normalizer_data v2.3.0
+#26 31.97    Compiling utf8_iter v1.0.4
+#26 32.16    Compiling icu_properties_data v2.3.0
+#26 32.35    Compiling icu_collections v2.3.0
+#26 32.59    Compiling tracing v0.1.44
+#26 32.98    Compiling icu_provider v2.3.1
+#26 33.66    Compiling thiserror v2.0.20
+#26 33.83    Compiling form_urlencoded v1.2.2
+#26 33.90    Compiling icu_properties v2.3.0
+#26 34.03    Compiling icu_normalizer v2.3.0
+#26 35.39    Compiling thiserror-impl v2.0.20
+#26 35.67    Compiling errno v0.3.14
+#26 35.79    Compiling const-oid v0.10.2
+#26 36.02    Compiling futures-sink v0.3.34
+#26 36.08    Compiling signal-hook-registry v1.4.8
+#26 36.37    Compiling idna_adapter v1.2.2
+#26 36.46    Compiling tokio-macros v2.7.2
+#26 36.61    Compiling socket2 v0.6.5
+#26 36.89    Compiling mio v1.2.3
+#26 37.61    Compiling tokio v1.53.1
+#26 37.70    Compiling idna v1.1.0
+#26 40.36    Compiling hybrid-array v0.4.14
+#26 40.85    Compiling find-msvc-tools v0.1.12
+#26 40.99    Compiling shlex v2.0.1
+#26 41.10    Compiling cc v1.4.5
+#26 42.34    Compiling url v2.5.8
+#26 44.69    Compiling cmov v0.5.4
+#26 44.90    Compiling equivalent v1.0.2
+#26 44.95    Compiling ctutils v0.4.2
+#26 45.18    Compiling crypto-common v0.2.2
+#26 46.41    Compiling block-buffer v0.12.1
+#26 46.52    Compiling subtle v2.6.1
+#26 46.61    Compiling digest v0.11.3
+#26 46.79    Compiling http v1.5.0
+#26 49.07    Compiling slab v0.4.12
+#26 49.23    Compiling futures-io v0.3.34
+#26 49.39    Compiling hashbrown v0.17.1
+#26 49.39    Compiling futures-task v0.3.34
+#26 49.72    Compiling futures-util v0.3.34
+#26 50.03    Compiling indexmap v2.14.2
+#26 50.87    Compiling cpufeatures v0.3.1
+#26 50.92    Compiling autocfg v1.5.1
+#26 51.17    Compiling num-traits v0.2.19
+#26 52.52    Compiling ring v0.17.14
+#26 52.91    Compiling zmij v1.0.23
+#26 54.31    Compiling rustls-pki-types v1.15.1
+#26 55.14    Compiling getrandom v0.2.17
+#26 55.31    Compiling winnow v1.0.4
+#26 56.35    Compiling version_check v0.9.5
+#26 56.53    Compiling untrusted v0.9.0
+#26 56.60    Compiling serde_json v1.0.151
+#26 56.71    Compiling generic-array v0.14.9
+#26 56.80    Compiling toml_parser v1.1.3+spec-1.1.0
+#26 57.29    Compiling toml_datetime v1.1.1+spec-1.1.0
+#26 57.52    Compiling futures-channel v0.3.34
+#26 57.75    Compiling aho-corasick v1.1.5
+#26 63.29    Compiling regex-syntax v0.8.11
+#26 64.46    Compiling rand_core v0.10.1
+#26 64.59    Compiling getrandom v0.4.3
+#26 65.21    Compiling rustls v0.23.43
+#26 65.84    Compiling regex-automata v0.4.18
+#26 70.16    Compiling rustls-webpki v0.103.15
+#26 77.83    Compiling sha2 v0.11.0
+#26 80.55    Compiling parking v2.2.1
+#26 80.74    Compiling scopeguard v1.2.0
+#26 80.83    Compiling base64 v0.22.1
+#26 81.58    Compiling lock_api v0.4.14
+#26 82.00    Compiling event-listener v5.4.2
+#26 89.63    Compiling toml_edit v0.25.13+spec-1.1.0
+#26 90.60    Compiling chacha20 v0.10.2
+#26 90.85    Compiling serde_spanned v1.1.1
+#26 91.01    Compiling js_int v0.2.2
+#26 91.20    Compiling typewit v1.15.2
+#26 91.52    Compiling parking_lot_core v0.9.12
+#26 91.66    Compiling semver v1.0.28
+#26 91.88    Compiling rustc_version v0.4.1
+#26 92.10    Compiling const_panic v0.2.17
+#26 93.25    Compiling ruma-identifiers-validation v0.12.1
+#26 93.83    Compiling toml v1.1.5+spec-1.1.0
+#26 94.68    Compiling rand v0.10.2
+#26 95.63    Compiling proc-macro-crate v3.5.0
+#26 96.00    Compiling webpki-roots v1.0.9
+#26 96.10    Compiling der v0.8.2
+#26 100.3    Compiling powerfmt v0.2.0
+#26 100.7    Compiling time-core v0.1.9
+#26 100.9    Compiling deranged v0.5.8
+#26 102.1    Compiling as_variant v1.3.0
+#26 102.1    Compiling crossbeam-utils v0.8.23
+#26 102.3    Compiling ruma-common v0.20.0
+#26 102.4    Compiling num-conv v0.2.2
+#26 102.5    Compiling bitflags v2.13.1
+#26 102.9    Compiling time v0.3.55
+#26 103.9    Compiling ruma-macros v0.20.0
+#26 108.3    Compiling spki v0.8.0
+#26 108.8    Compiling konst v0.4.3
+#26 109.4    Compiling curve25519-dalek v5.0.0
+#26 109.6    Compiling crypto-common v0.1.6
+#26 109.7    Compiling block-buffer v0.10.4
+#26 109.9    Compiling regex v1.13.1
+#26 111.9    Compiling serde_html_form v0.4.1
+#26 112.7    Compiling ruma-events v0.35.0
+#26 112.8    Compiling web-time v1.1.0
+#26 112.8    Compiling wildmatch v2.6.1
+#26 112.8    Compiling allocator-api2 v0.2.21
+#26 112.9    Compiling foldhash v0.2.0
+#26 113.1    Compiling date_header v1.0.5
+#26 113.3    Compiling base64 v0.23.1
+#26 113.3    Compiling hashbrown v0.16.1
+#26 114.0    Compiling digest v0.10.7
+#26 114.2    Compiling parking_lot v0.12.5
+#26 115.1    Compiling pkcs8 v0.11.0
+#26 116.7    Compiling http-body v1.1.0
+#26 116.8    Compiling js_option v0.2.0
+#26 116.9    Compiling curve25519-dalek-derive v0.1.1
+#26 117.3    Compiling either v1.18.0
+#26 117.5    Compiling crc-catalog v2.5.0
+#26 117.6    Compiling signature v3.0.0
+#26 117.7    Compiling cpufeatures v0.2.17
+#26 117.7    Compiling sha2 v0.10.9
+#26 131.7    Compiling ed25519 v3.0.0
+#26 132.8    Compiling crc v3.4.0
+#26 136.6    Compiling crossbeam-queue v0.3.14
+#26 136.8    Compiling futures-intrusive v0.5.0
+#26 137.4    Compiling hashlink v0.11.1
+#26 137.8    Compiling tokio-stream v0.1.19
+#26 138.2    Compiling pkg-config v0.3.34
+#26 138.7    Compiling tower-service v0.3.3
+#26 138.8    Compiling tinyvec_macros v0.1.1
+#26 138.8    Compiling ident_case v1.0.1
+#26 138.9    Compiling httparse v1.10.1
+#26 139.1    Compiling vcpkg v0.2.15
+#26 139.6    Compiling ruma-signatures v0.22.0
+#26 139.7    Compiling fnv v1.0.7
+#26 139.8    Compiling darling_core v0.20.11
+#26 142.5    Compiling libsqlite3-sys v0.37.0
+#26 142.8    Compiling tinyvec v1.13.2
+#26 143.1    Compiling sqlx-core v0.9.0
+#26 148.8    Compiling ed25519-dalek v3.0.0
+#26 150.0    Compiling try-lock v0.2.5
+#26 150.1    Compiling heck v0.4.1
+#26 150.2    Compiling mime v0.3.17
+#26 150.7    Compiling want v0.3.2
+#26 154.7    Compiling unicode-normalization v0.1.25
+#26 167.4    Compiling darling_macro v0.20.11
+#26 167.7    Compiling spin v0.9.9
+#26 167.8    Compiling atoi v2.0.0
+#26 167.9    Compiling hmac v0.13.0
+#26 168.0    Compiling sync_wrapper v1.0.2
+#26 168.1    Compiling unicode-bidi v0.3.18
+#26 171.7    Compiling dotenvy v0.15.7
+#26 172.5    Compiling atomic-waker v1.1.2
+#26 172.6    Compiling unicode-properties v0.1.4
+#26 172.8    Compiling ruma-federation-api v0.16.0
+#26 172.9    Compiling httpdate v1.0.3
+#26 173.3    Compiling byteorder v1.5.0
+#26 173.5    Compiling simd-adler32 v0.3.10
+#26 173.8    Compiling ruma-state-res v0.18.0
+#26 173.9    Compiling ruma-client-api v0.25.0
+#26 174.1    Compiling ryu v1.0.23
+#26 174.3    Compiling tower-layer v0.3.3
+#26 174.5    Compiling hyper v1.11.1
+#26 179.5    Compiling stringprep v0.1.5
+#26 186.6    Compiling hkdf v0.13.0
+#26 186.7    Compiling flume v0.12.0
+#26 187.0    Compiling darling v0.20.11
+#26 187.1    Compiling futures-executor v0.3.34
+#26 187.6    Compiling sha1 v0.11.0
+#26 188.1    Compiling md-5 v0.11.0
+#26 188.4    Compiling http-auth v0.1.10
+#26 188.9    Compiling maplit v1.0.2
+#26 188.9    Compiling hex v0.4.3
+#26 189.3    Compiling whoami v2.1.3
+#26 190.1    Compiling crc32fast v1.5.2
+#26 190.3    Compiling rustversion v1.0.23
+#26 190.5    Compiling assign v1.1.1
+#26 190.6    Compiling anyhow v1.0.104
+#26 190.8    Compiling ipnet v2.12.3
+#26 192.4    Compiling adler2 v2.0.1
+#26 192.5    Compiling hyper-util v0.1.20
+#26 242.2    Compiling sqlx-sqlite v0.9.0
+#26 246.3    Compiling sqlx-postgres v0.9.0
+#26 266.2    Compiling sqlx-mysql v0.9.0
+#26 273.6    Compiling sea-query-derive v1.0.0
+#26 277.5    Compiling tower v0.5.3
+#26 277.8    Compiling http-body-util v0.1.5
+#26 278.1    Compiling ordered-float v4.6.0
+#26 278.3    Compiling unicode-xid v0.2.6
+#26 278.4    Compiling derive_more-impl v2.1.1
+#26 278.4    Compiling pluralizer v0.5.0
+#26 278.7    Compiling itertools v0.14.0
+#26 279.5    Compiling sea-query v1.0.2
+#26 280.2    Compiling ruma v0.17.0
+#26 280.3    Compiling sqlx v0.9.0
+#26 281.7    Compiling miniz_oxide v0.9.1
+#26 283.2    Compiling serde_urlencoded v0.7.1
+#26 283.4    Compiling sea-bae v0.2.2
+#26 283.8    Compiling tokio-rustls v0.26.6
+#26 284.0    Compiling event-listener-strategy v0.5.4
+#26 284.1    Compiling num-integer v0.1.47
+#26 284.5    Compiling tokio-util v0.7.19
+#26 285.5    Compiling async-stream-impl v0.3.6
+#26 285.9    Compiling fastrand v2.5.0
+#26 286.0    Compiling lazy_static v1.5.0
+#26 286.1    Compiling heck v0.5.0
+#26 286.2    Compiling sea-orm-macros v2.0.2
+#26 289.1    Compiling sharded-slab v0.1.7
+#26 289.8    Compiling backon v1.6.0
+#26 290.0    Compiling async-stream v0.3.6
+#26 290.1    Compiling combine v4.6.8
+#26 291.1    Compiling num-bigint v0.5.1
+#26 294.5    Compiling async-lock v3.4.2
+#26 295.3    Compiling flate2 v1.1.10
+#26 295.4    Compiling sea-query-sqlx v0.9.1
+#26 295.9    Compiling shitpost-core v0.1.0 (/src/crates/shitpost-core)
+#26 297.4    Compiling arc-swap v1.9.2
+#26 297.7    Compiling derive_more v2.1.1
+#26 297.8    Compiling axum-core v0.5.6
+#26 298.6    Compiling tower-http v0.6.11
+#26 299.7    Compiling miniz_oxide v0.8.9
+#26 300.1    Compiling fdeflate v0.3.7
+#26 301.4    Compiling matchers v0.2.0
+#26 301.5    Compiling tracing-log v0.2.0
+#26 301.8    Compiling serde_path_to_error v0.1.20
+#26 302.3    Compiling thread_local v1.1.10
+#26 302.6    Compiling async-trait v0.1.92
+#26 302.7    Compiling derive-where v1.6.1
+#26 303.3    Compiling arcstr v1.2.0
+#26 303.6    Compiling nu-ansi-term v0.50.3
+#26 303.8    Compiling strum v0.28.0
+#26 303.9    Compiling matchit v0.8.4
+#26 304.1    Compiling quick-error v2.0.1
+#26 304.2    Compiling sha1_smol v1.0.1
+#26 304.4    Compiling zune-core v0.5.3
+#26 304.6    Compiling getrandom v0.3.4
+#26 304.7    Compiling byteorder-lite v0.1.0
+#26 304.7    Compiling xxhash-rust v0.8.18
+#26 305.0    Compiling weezl v0.1.12
+#26 305.1    Compiling pxfm v0.1.30
+#26 306.1    Compiling color_quant v1.1.0
+#26 306.3    Compiling gif v0.14.2
+#26 308.0    Compiling moxcms v0.8.1
+#26 321.9    Compiling image-webp v0.2.4
+#26 325.2    Compiling redis v1.7.1
+#26 326.9    Compiling zune-jpeg v0.5.15
+#26 328.6    Compiling axum v0.8.9
+#26 334.1    Compiling sea-orm v2.0.2
+#26 346.6    Compiling tracing-subscriber v0.3.23
+#26 352.9    Compiling png v0.18.1
+#26 355.6    Compiling hyper-rustls v0.27.10
+#26 356.3    Compiling bytemuck v1.25.2
+#26 356.6    Compiling image v0.25.10
+#26 382.0    Compiling reqwest v0.12.28
+#26 391.0    Compiling shitpost-data v0.1.0 (/src/crates/shitpost-data)
+#26 396.1    Compiling shitpost-http v0.1.0 (/src/crates/shitpost-http)
+#26 405.2    Compiling shitpost-ephemeral v0.1.0 (/src/crates/shitpost-ephemeral)
+#26 407.4    Compiling shitpost-handlers v0.1.0 (/src/crates/shitpost-handlers)
+#26 482.5    Compiling shitpost-server v0.1.0 (/src/crates/shitpost-server)
+#26 483.3    Compiling shitpost-client-server-appservice v1.19.0 (/src/operations/client-server/appservice)
+#26 484.3    Compiling shitpost-client-server-account v1.19.0 (/src/operations/client-server/account)
+#26 701.4    Compiling shitpost-client-server-authentication v1.19.0 (/src/operations/client-server/authentication)
+#26 1796.5    Compiling shitpost-client-server-directory v1.19.0 (/src/operations/client-server/directory)
+#26 2376.9     Finished `release` profile [optimized] target(s) in 39m 36s
+#26 DONE 2381.3s
+
+#27 [rooms builder  6/11] COPY specs ./specs
+#27 CACHED
+
+#28 [rooms builder  7/11] COPY operations ./operations
+#28 CACHED
+
+#29 [rooms builder  4/11] COPY crates ./crates
+#29 CACHED
+
+#30 [rooms builder  8/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-account     -p shitpost-client-server-appservice     -p shitpost-client-server-authentication     -p shitpost-client-server-directory
+#30 CACHED
+
+#31 [rooms builder  3/11] COPY Cargo.toml Cargo.lock ./
+#31 CACHED
+
+#32 [rooms builder  5/11] COPY tools ./tools
+#32 CACHED
+
+#33 [rooms builder  9/11] RUN cargo build --release --jobs 2     --config profile.release.lto=false     --config profile.release.codegen-units=16     --config profile.release.strip=true     -p shitpost-client-server-discovery     -p shitpost-client-server-keys     -p shitpost-client-server-media     -p shitpost-client-server-moderation
+#33 2.784    Compiling shitpost-client-server-discovery v1.19.0 (/src/operations/client-server/discovery)
+#33 2.785    Compiling shitpost-client-server-moderation v1.19.0 (/src/operations/client-server/moderation)
+#33 327.9    Compiling shitpost-client-server-keys v1.19.0 (/src/operations/client-server/keys)
+#33 708.0    Compiling shitpost-client-server-media v1.19.0 (/src/operations/client-server/media)
+--- teardown: down -v --remove-orphans --rmi local ---
+--- residue: project containers ---
+(none)
+--- residue: SHITPOST_E2E images ---
+(none)
+--- docker image prune -f (dangling only) ---
+Total reclaimed space: 0B
+--- residue after prune ---
+(none)
