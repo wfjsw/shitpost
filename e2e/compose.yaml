@@ -1,0 +1,329 @@
+name: shitpost-e2e
+
+# The CS flow this harness proves: register (verification off), login,
+# createRoom, invite + join, send, sync, media upload/download, negative auth.
+# Everything is hermetic: one compose project, one network, one media volume,
+# and a nginx front door on 127.0.0.1:18080.
+
+x-service-env: &service-env
+  SHITPOST_SERVER_NAME: example.org
+  SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres:5432/shitpost
+  SHITPOST_REDIS_URL: redis://redis:6379/0
+  SHITPOST_ENABLE_REGISTRATION_WITHOUT_VERIFICATION: "true"
+  SHITPOST_MEDIA_STORE_PATH: /media
+
+x-service: &service
+  build:
+    context: ..
+    dockerfile: e2e/Dockerfile
+  image: shitpost-e2e:local
+  restart: "no"
+  environment: *service-env
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    restart: "no"
+    environment:
+      POSTGRES_USER: shitpost
+      POSTGRES_PASSWORD: shitpost
+      POSTGRES_DB: shitpost
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shitpost -d shitpost"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # One-shot: apply every migration in filename order, stop on the first SQL
+  # error. postgres:16 is already the client the server speaks.
+  migrate:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: shitpost
+      PGPASSWORD: shitpost
+      PGDATABASE: shitpost
+    volumes:
+      - ../crates/shitpost-data/src/migrations:/migrations:ro
+      - ./migrate.sh:/migrate.sh:ro
+    entrypoint: ["/bin/sh", "/migrate.sh"]
+
+  account:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-account"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18000
+    ports: ["0.0.0.0:18000:18000"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18000/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  appservice:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-appservice"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18001
+    ports: ["0.0.0.0:18001:18001"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18001/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  authentication:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-authentication"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18002
+    ports: ["0.0.0.0:18002:18002"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18002/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  directory:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-directory"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18003
+    ports: ["0.0.0.0:18003:18003"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18003/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  discovery:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-discovery"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18004
+    ports: ["0.0.0.0:18004:18004"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18004/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  keys:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-keys"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18005
+    ports: ["0.0.0.0:18005:18005"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18005/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  media:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-media"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18006
+    ports: ["0.0.0.0:18006:18006"]
+    volumes:
+      - media:/media
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18006/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  moderation:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-moderation"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18007
+    ports: ["0.0.0.0:18007:18007"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18007/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  profile:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-profile"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18008
+    ports: ["0.0.0.0:18008:18008"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18008/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  push:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-push"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18009
+    ports: ["0.0.0.0:18009:18009"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18009/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  room-events:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-room-events"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18010
+    ports: ["0.0.0.0:18010:18010"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18010/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  room-membership:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-room-membership"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18011
+    ports: ["0.0.0.0:18011:18011"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18011/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rooms:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-rooms"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18012
+    ports: ["0.0.0.0:18012:18012"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18012/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  sync:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-sync"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18013
+    ports: ["0.0.0.0:18013:18013"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18013/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  third-party:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-third-party"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18014
+    ports: ["0.0.0.0:18014:18014"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18014/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  voip:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-voip"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18015
+    ports: ["0.0.0.0:18015:18015"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18015/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  nginx:
+    image: nginx:alpine
+    restart: "no"
+    depends_on:
+      account: {condition: service_healthy}
+      appservice: {condition: service_healthy}
+      authentication: {condition: service_healthy}
+      directory: {condition: service_healthy}
+      discovery: {condition: service_healthy}
+      keys: {condition: service_healthy}
+      media: {condition: service_healthy}
+      moderation: {condition: service_healthy}
+      profile: {condition: service_healthy}
+      push: {condition: service_healthy}
+      room-events: {condition: service_healthy}
+      room-membership: {condition: service_healthy}
+      rooms: {condition: service_healthy}
+      sync: {condition: service_healthy}
+      third-party: {condition: service_healthy}
+      voip: {condition: service_healthy}
+    ports: ["127.0.0.1:18080:8080"]
+    volumes:
+      - ../operations/client-server/nginx.conf:/etc/nginx/template.conf:ro
+      - ./nginx/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_matrix/client/versions"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  client:
+    build:
+      context: client
+    image: shitpost-e2e-client:local
+    profiles: ["client"]
+    restart: "no"
+    depends_on:
+      nginx: {condition: service_healthy}
+    environment:
+      BASE_URL: http://nginx:8080
+      SERVER_NAME: example.org
+    volumes:
+      - ./client/flow.sh:/flow.sh:ro
+    entrypoint: ["/bin/sh", "/flow.sh"]
+
+volumes:
+  pgdata:
+  media:
