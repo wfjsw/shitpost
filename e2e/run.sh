@@ -50,11 +50,40 @@ teardown() {
 }
 trap teardown EXIT INT TERM
 
+echo "--- engine ---"
+for _ in $(seq 1 120); do
+    docker info >/dev/null 2>&1 && break
+    sleep 1
+done
+if ! docker info >/dev/null 2>&1; then
+    echo "FAIL: docker engine not ready after 120s"
+    docker info 2>&1 | tail -20
+    exit 1
+fi
+ok "docker engine ready"
+
+echo "--- disk ---"
+avail_kb=$(df -Pk "$HERE" | awk 'NR==2 {print $4}')
+avail_kb=${avail_kb:-0}
+echo "available: $((avail_kb / 1024)) MB"
+if [ "$avail_kb" -lt $((5 * 1024 * 1024)) ]; then
+    echo "FAIL: under 5 GB free on the workspace volume"
+    df -h "$HERE"
+    exit 1
+fi
+
+export BUILDKIT_PROGRESS=plain
+build_log=$(mktemp)
+
 echo "--- build ---"
-if "${COMPOSE[@]}" --profile client build; then
+"${COMPOSE[@]}" --profile client build 2>&1 | tee "$build_log"
+build_rc=${PIPESTATUS[0]}
+if [ "$build_rc" -eq 0 ]; then
     ok "image build"
 else
-    no "image build"
+    no "image build (exit $build_rc)"
+    echo "--- last 40 build lines ---"
+    tail -40 "$build_log"
     exit 1
 fi
 
