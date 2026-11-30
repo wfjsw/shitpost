@@ -33,7 +33,7 @@ use ruma::api::client::reporting::report_user;
 use ruma::api::client::room::{report_content, report_room};
 use ruma::api::error::{Error as RumaError, ErrorBody, ErrorKind};
 use ruma::api::{IncomingRequestExt, OutgoingResponse, OutgoingResponseExt};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use shitpost_core::types::{Session, UserInfo};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo::{accounts, auth as auth_repo, moderation as moderation_repo, rooms};
@@ -345,7 +345,10 @@ pub async fn get_admin_lock_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
     require_admin(ctx, &session).await?;
     let target = admin_target(ctx, &request.user_id).await?;
     reject_admin_target(ctx, &request.user_id, &session.user_id).await?;
-    respond(is_user_locked::v1::Response::new(target.locked))
+    json_response(
+        StatusCode::OK,
+        &json!({"user_id": target.user_id, "locked": target.locked}),
+    )
 }
 
 /// `GET /_matrix/client/v1/admin/suspend/{userId}` — getAdminSuspendUser
@@ -361,7 +364,10 @@ pub async fn get_admin_suspend_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
     require_admin(ctx, &session).await?;
     let target = admin_target(ctx, &request.user_id).await?;
     reject_admin_target(ctx, &request.user_id, &session.user_id).await?;
-    respond(is_user_suspended::v1::Response::new(target.suspended))
+    json_response(
+        StatusCode::OK,
+        &json!({"user_id": target.user_id, "suspended": target.suspended}),
+    )
 }
 
 /// `PUT /_matrix/client/v1/admin/lock/{userId}` — setAdminLockUser

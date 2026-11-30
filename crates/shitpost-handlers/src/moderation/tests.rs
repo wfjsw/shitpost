@@ -600,7 +600,10 @@ async fn lock_user_follows_the_admin_yaml_contract() {
     )
     .await
     .unwrap();
-    assert_eq!(json_body(response).await, json!({"locked": true}));
+    assert_eq!(
+        json_body(response).await,
+        json!({"user_id": "@alice:example.org", "locked": true})
+    );
     assert!(
         auth_repo::get_user_by_access_token(&ctx.database, "alice-token")
             .await
@@ -668,7 +671,10 @@ async fn suspend_user_follows_the_admin_yaml_contract() {
     )
     .await
     .unwrap();
-    assert_eq!(json_body(response).await, json!({"suspended": true}));
+    assert_eq!(
+        json_body(response).await,
+        json!({"user_id": "@alice:example.org", "suspended": true})
+    );
 }
 
 // ---------------------------------------------------------------------------
