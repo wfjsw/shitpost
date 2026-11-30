@@ -1101,3 +1101,135 @@ async fn unban_restores_a_banned_user_and_rejects_a_non_banned_one() {
     );
 }
 
+#[tokio::test]
+async fn join_enters_a_public_room_and_404s_an_unknown_one() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = join_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &format!("/_matrix/client/v3/join/{MEMBER_ROOM}"),
+            Some("carol-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({"room_id": MEMBER_ROOM}));
+
+    let error = join_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            "/_matrix/client/v3/join/!nope:example.org",
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn join_by_id_enters_a_public_room_and_404s_an_unknown_one() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = join_room_by_id(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "join"),
+            Some("carol-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({"room_id": MEMBER_ROOM}));
+
+    let error = join_room_by_id(
+        &ctx,
+        request(
+            http::Method::POST,
+            "/_matrix/client/v3/rooms/!nope:example.org/join",
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn leave_removes_the_caller_and_rejects_a_non_member() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = leave_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "leave"),
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let error = leave_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "leave"),
+            Some("carol-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn knock_works_on_a_knock_room_and_rejects_a_public_one() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, KNOCK_ROOM, "knock").await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = knock_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &format!("/_matrix/client/v3/knock/{KNOCK_ROOM}"),
+            Some("carol-token"),
+            Some(json!({"reason": "let me in"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({"room_id": KNOCK_ROOM}));
+
+    let error = knock_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &format!("/_matrix/client/v3/knock/{MEMBER_ROOM}"),
+            Some("carol-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+}
+
