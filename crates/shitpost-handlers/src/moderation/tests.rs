@@ -1233,3 +1233,122 @@ async fn knock_works_on_a_knock_room_and_rejects_a_public_one() {
     assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn forget_clears_a_left_membership_and_rejects_a_joined_one() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let error = forget_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "forget"),
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+
+    leave_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "leave"),
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+    let response = forget_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "forget"),
+            Some("bob-token"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn invite_invites_a_newcomer_and_rejects_an_existing_member() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = invite_user(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "invite"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@carol:example.org"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let error = invite_user(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "invite"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn invite_by_3pid_validates_the_body_and_hits_the_identity_seam() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let error = invite_by_3pid(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "invite"),
+            Some("alice-token"),
+            Some(json!({"medium": "email", "address": "carol@example.org"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_json(&error)["errcode"].as_str().unwrap(),
+        "M_MISSING_PARAM"
+    );
+
+    let error = invite_by_3pid(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "invite"),
+            Some("alice-token"),
+            Some(json!({
+                "medium": "email",
+                "address": "carol@example.org",
+                "id_server": "identity.example.org",
+                "id_access_token": "idt",
+            })),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_json(&error)["error"],
+        "No identity server is configured"
+    );
+}
