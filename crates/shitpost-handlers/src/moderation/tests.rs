@@ -5,11 +5,18 @@
 //! admin.yaml's status/errcode table).
 
 use super::*;
+use crate::room_membership::{
+    ban, forget_room, invite_by_3pid, invite_user, join_room, join_room_by_id, kick, knock_room,
+    leave_room, unban,
+};
 use serde_json::json;
-use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+use shitpost_core::config::{
+    EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+};
 use shitpost_data::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait,
 };
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 fn split_sql(file: &str) -> Vec<String> {
@@ -35,7 +42,10 @@ async fn test_db() -> DatabaseConnection {
         include_str!("../../../shitpost-data/src/migrations/0200_auth.sql"),
         include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
         include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+        include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
         include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
+        include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
+        include_str!("../../../shitpost-data/src/migrations/1400_directory.sql"),
         include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
         include_str!("../../../shitpost-data/src/migrations/1600_moderation.sql"),
     ] {
@@ -50,6 +60,7 @@ async fn test_db() -> DatabaseConnection {
 
 async fn test_ctx() -> Ctx {
     let config = shitpost_core::Config {
+        threepid: ThreepidConfig::default(),
         server_name: "example.org".try_into().unwrap(),
         listen_addr: ([127, 0, 0, 1], 0).into(),
         database_url: "sqlite::memory:".to_owned(),
@@ -127,6 +138,176 @@ async fn seed_event(ctx: &Ctx, room_id: &str, event_id: &str) {
         ))
         .await
         .unwrap();
+}
+
+const MEMBER_ROOM: &str = "!member:example.org";
+const KNOCK_ROOM: &str = "!knock:example.org";
+static STATE_ORDERING: AtomicI64 = AtomicI64::new(100);
+
+/// One state event plus its `event_json` and current-state row. Every fixture
+/// event gets a unique `stream_ordering` so the DAG helpers can order them.
+async fn seed_state_event(
+    ctx: &Ctx,
+    room_id: &str,
+    event_type: &str,
+    state_key: &str,
+    sender: &str,
+    content: Value,
+    depth: i64,
+) -> String {
+    let ordering = STATE_ORDERING.fetch_add(1, Ordering::SeqCst);
+    let event_id = format!("$s{ordering}:example.org");
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+             depth, origin_server_ts, received_ts, sender, stream_ordering, state_key) \
+             VALUES ({ordering}, '{event_id}', '{event_type}', '{room_id}', 0, {depth}, \
+             1600000000000, 1600000000000, '{sender}', {ordering}, '{state_key}')"
+        ))
+        .await
+        .unwrap();
+    let json = json!({
+        "event_id": event_id,
+        "type": event_type,
+        "room_id": room_id,
+        "sender": sender,
+        "state_key": state_key,
+        "content": content,
+        "origin_server_ts": 1_600_000_000_000_u64,
+    });
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+             VALUES ('{event_id}', '{room_id}', '{{}}', '{}', 4)",
+            serde_json::to_string(&json).unwrap().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO current_state_events (event_id, room_id, type, state_key) \
+             VALUES ('{event_id}', '{room_id}', '{event_type}', '{state_key}')"
+        ))
+        .await
+        .unwrap();
+    event_id
+}
+
+/// `seed_user`, but a second room in the same test reuses the same accounts.
+async fn seed_member_user(ctx: &Ctx, user_id: &str, token: &str) {
+    if accounts::get_user_by_id(&ctx.database, user_id)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        seed_user(ctx, user_id, token).await;
+    }
+}
+
+/// A room with a public (or knocking) join rule, alice at power level 100,
+/// and alice + bob joined. The membership state group is attached to the tip,
+/// which is also the room's forward extremity, so `build_client_event` has a
+/// state snapshot and a prev event to build on.
+async fn seed_member_room(ctx: &Ctx, room_id: &str, join_rule: &str) {
+    seed_member_user(ctx, "@alice:example.org", "alice-token").await;
+    seed_member_user(ctx, "@bob:example.org", "bob-token").await;
+    seed_member_user(ctx, "@carol:example.org", "carol-token").await;
+    rooms::store_room(&ctx.database, room_id, "@alice:example.org", false, "10")
+        .await
+        .unwrap();
+
+    let create = seed_state_event(
+        ctx,
+        room_id,
+        "m.room.create",
+        "",
+        "@alice:example.org",
+        json!({"creator": "@alice:example.org", "room_version": "10"}),
+        1,
+    )
+    .await;
+    let power = seed_state_event(
+        ctx,
+        room_id,
+        "m.room.power_levels",
+        "",
+        "@alice:example.org",
+        json!({"users": {"@alice:example.org": 100}, "users_default": 0, "kick": 50, "ban": 50}),
+        2,
+    )
+    .await;
+    let alice_join = seed_state_event(
+        ctx,
+        room_id,
+        "m.room.member",
+        "@alice:example.org",
+        "@alice:example.org",
+        json!({"membership": "join"}),
+        3,
+    )
+    .await;
+    let bob_join = seed_state_event(
+        ctx,
+        room_id,
+        "m.room.member",
+        "@bob:example.org",
+        "@bob:example.org",
+        json!({"membership": "join"}),
+        4,
+    )
+    .await;
+    let rules = seed_state_event(
+        ctx,
+        room_id,
+        "m.room.join_rules",
+        "",
+        "@alice:example.org",
+        json!({"join_rule": join_rule}),
+        5,
+    )
+    .await;
+
+    let group = STATE_ORDERING.fetch_add(1, Ordering::SeqCst);
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO state_groups (id, room_id, event_id) VALUES ({group}, '{room_id}', '{rules}')"
+        ))
+        .await
+        .unwrap();
+    for (event_type, state_key, event_id) in [
+        ("m.room.create", "", create.as_str()),
+        ("m.room.power_levels", "", power.as_str()),
+        ("m.room.member", "@alice:example.org", alice_join.as_str()),
+        ("m.room.member", "@bob:example.org", bob_join.as_str()),
+        ("m.room.join_rules", "", rules.as_str()),
+    ] {
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) \
+                 VALUES ({group}, '{room_id}', '{event_type}', '{state_key}', '{event_id}')"
+            ))
+            .await
+            .unwrap();
+    }
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO event_to_state_groups (event_id, state_group) VALUES ('{rules}', {group})"
+        ))
+        .await
+        .unwrap();
+    ctx.database
+        .execute_unprepared(&format!(
+            "INSERT INTO event_forward_extremities (event_id, room_id) VALUES ('{rules}', '{room_id}')"
+        ))
+        .await
+        .unwrap();
+
+    seed_membership(ctx, room_id, "@alice:example.org", "join").await;
+    seed_membership(ctx, room_id, "@bob:example.org", "join").await;
+}
+
+fn room_uri(room_id: &str, action: &str) -> String {
+    format!("/_matrix/client/v3/rooms/{room_id}/{action}")
 }
 
 fn request(
@@ -800,3 +981,123 @@ async fn wellknown_support_is_404_when_unconfigured() {
         "No server support information available"
     );
 }
+
+// ---------------------------------------------------------------------------
+// room_membership: every operation, happy path and the handler's denial path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ban_removes_a_member_and_rejects_a_non_member_sender() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = ban(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "ban"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org", "reason": "spam"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({}));
+
+    let error = ban(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "ban"),
+            Some("carol-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn kick_removes_a_member_and_rejects_a_non_moderator() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    let response = kick(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "kick"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({}));
+
+    // bob has the default power level 0, below the fixture's kick level 50.
+    let error = kick(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "kick"),
+            Some("bob-token"),
+            Some(json!({"user_id": "@alice:example.org"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn unban_restores_a_banned_user_and_rejects_a_non_banned_one() {
+    let ctx = test_ctx().await;
+    seed_member_room(&ctx, MEMBER_ROOM, "public").await;
+
+    ban(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "ban"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let response = unban(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "unban"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let error = unban(
+        &ctx,
+        request(
+            http::Method::POST,
+            &room_uri(MEMBER_ROOM, "unban"),
+            Some("alice-token"),
+            Some(json!({"user_id": "@bob:example.org"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+    assert_eq!(
+        error_json(&error)["errcode"].as_str().unwrap(),
+        "M_BAD_STATE"
+    );
+}
+
