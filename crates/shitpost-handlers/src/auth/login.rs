@@ -266,7 +266,9 @@ pub async fn random_token(
     let backend = db.get_database_backend();
     let sql = match backend {
         shitpost_data::sea_orm::DbBackend::Postgres => {
-            "SELECT substr(replace(gen_random_uuid()::text, '-', ''), 1, $1)"
+            // A bare `$1` binds as bigint and Postgres has no
+            // substr(text, integer, bigint); pin the width.
+            "SELECT substr(replace(gen_random_uuid()::text, '-', ''), 1, $1::int)"
         }
         shitpost_data::sea_orm::DbBackend::MySql => {
             "SELECT substr(lower(hex(random_bytes(32))), 1, ?)"
