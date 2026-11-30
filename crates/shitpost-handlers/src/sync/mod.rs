@@ -569,12 +569,21 @@ async fn generate_rooms(
         }
     }
 
-    // Invites are always reported (Synapse `InvitedSyncResult.__bool__`).
-    let invited =
-        shitpost_data::repo::rooms::get_invited_rooms_for_local_user(&ctx.database, user_id)
-            .await
-            .map_err(db)?;
-    for room_id in invited {
+    // Synapse `_get_room_changes_for_incremental_sync` (sync.py:2463-2495):
+    // an invite (or knock) is only reported when its event `persisted_after`
+    // the `since` token; an initial sync reports every one. Reporting them
+    // unconditionally re-sent every standing invite on every /sync.
+    let invited = shitpost_data::repo::rooms::get_rooms_for_local_user_where_membership_is(
+        &ctx.database,
+        user_id,
+        &[MembershipState::Invite],
+    )
+    .await
+    .map_err(db)?;
+    for (room_id, stream, _) in invited {
+        if since.is_some_and(|since| stream <= since.room_key.stream) {
+            continue;
+        }
         let entry = generate_invited_room(ctx, user_id, &room_id).await?;
         if !entry.is_empty() {
             rooms.invite.insert(
@@ -586,11 +595,17 @@ async fn generate_rooms(
         }
     }
 
-    let knocked =
-        shitpost_data::repo::rooms::get_knocked_at_rooms_for_local_user(&ctx.database, user_id)
-            .await
-            .map_err(db)?;
-    for room_id in knocked {
+    let knocked = shitpost_data::repo::rooms::get_rooms_for_local_user_where_membership_is(
+        &ctx.database,
+        user_id,
+        &[MembershipState::Knock],
+    )
+    .await
+    .map_err(db)?;
+    for (room_id, stream, _) in knocked {
+        if since.is_some_and(|since| stream <= since.room_key.stream) {
+            continue;
+        }
         let entry = generate_knocked_room(ctx, user_id, &room_id).await?;
         if !entry.is_empty() {
             rooms.knock.insert(
@@ -8797,6 +8812,73 @@ mod tests {
                 "@bob:example.org".to_owned()
             ],
             "only the syncing user and the timeline sender survive lazy-loading"
+        );
+    }
+
+    /// `_get_room_changes_for_incremental_sync`: a standing invite older than
+    /// `since` is not re-sent; one inside the window is.
+    #[tokio::test]
+    async fn stale_invites_are_not_resent_on_incremental_sync() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$invite",
+            "invite",
+            60,
+        )
+        .await;
+        let filter = FilterCollection::new(FilterDefinition::default());
+        let now = StreamToken {
+            room_key: RoomStreamToken::live(100),
+            ..Default::default()
+        };
+        let room_id = ruma::room_id!("!room:example.org").to_owned();
+
+        let inside = StreamToken {
+            room_key: RoomStreamToken::live(10),
+            ..Default::default()
+        };
+        let rooms = generate_rooms(
+            &ctx,
+            "@alice:example.org",
+            &filter,
+            Some(&inside),
+            &now,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("rooms");
+        assert!(
+            rooms.invite.contains_key(&room_id),
+            "an invite inside the window must be present"
+        );
+
+        let after = StreamToken {
+            room_key: RoomStreamToken::live(70),
+            ..Default::default()
+        };
+        let rooms = generate_rooms(
+            &ctx,
+            "@alice:example.org",
+            &filter,
+            Some(&after),
+            &now,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("rooms");
+        assert!(
+            rooms.invite.is_empty(),
+            "a standing invite older than since must not be re-sent"
         );
     }
 }
