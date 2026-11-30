@@ -1,0 +1,2468 @@
+//! `rooms` service group. One function per operationId.
+//!
+//! Synapse cuts: `rest/client/room.py` (RoomSummaryRestServlet,
+//! RoomEventServlet, JoinedRoomMemberListRestServlet, RoomMemberListRestServlet,
+//! RoomStateRestServlet, RoomStateEventRestServlet, RoomCreateRestServlet),
+//! `rest/client/room_upgrade_rest_servlet.py`, and their handlers —
+//! `handlers/room_summary.py`, `handlers/events.py`, `handlers/message.py`,
+//! `handlers/room.py`.
+//!
+//! The shared summary builder lives in [`space`] (RESOLVED.md `space-hierarchy`).
+
+use std::collections::BTreeMap;
+
+use axum::body::Body;
+use axum::response::Response;
+use bytes::Bytes;
+use http::Request as HttpRequest;
+use ruma::api::IncomingRequestExt;
+use ruma::api::OutgoingResponseExt;
+use serde_json::{Value, json};
+use shitpost_core::types::{Session, StateMap};
+use shitpost_core::{ApiError, Result};
+use shitpost_data::sea_orm::TransactionTrait;
+
+use crate::Ctx;
+use crate::event_auth;
+use crate::message::{self, ClientEventRequest};
+
+pub mod background;
+pub mod space;
+
+// ---------------------------------------------------------------------------
+// request plumbing: auth, path args, responses
+// ---------------------------------------------------------------------------
+
+async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
+    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    if let Some(valid_until) = lookup.valid_until_ms
+        && valid_until <= shitpost_data::repo::auth::now_ms()
+    {
+        return Err(ApiError::unknown_token(true));
+    }
+    Ok(Session {
+        user_id: lookup
+            .user_id
+            .parse()
+            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
+        device_id: lookup.device_id.map(Into::into),
+        appservice_id: lookup.appservice_id,
+        is_guest: lookup.is_guest,
+    })
+}
+
+fn bearer_token(request: &HttpRequest<Bytes>) -> Option<String> {
+    if let Some(header) = request.headers().get(http::header::AUTHORIZATION)
+        && let Ok(value) = header.to_str()
+        && let Some(token) = value.strip_prefix("Bearer ")
+    {
+        return Some(token.to_owned());
+    }
+    let query = request.uri().query()?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "access_token").then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn path_args(route: &str, path: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut rest = path;
+    let mut pattern = route;
+    while let Some(brace) = pattern.find('{') {
+        let literal = &pattern[..brace];
+        if let Some(stripped) = rest.strip_prefix(literal) {
+            rest = stripped;
+        } else {
+            return Err(ApiError::unrecognized(format!(
+                "path {path:?} does not match {route:?}"
+            )));
+        }
+        let end = pattern[brace..]
+            .find('}')
+            .ok_or_else(|| ApiError::internal_error(format!("bad route pattern {route:?}")))?;
+        let close = brace + end;
+        let segment = rest.split('/').next().unwrap_or("");
+        args.push(percent_decode(segment));
+        rest = &rest[segment.len()..];
+        pattern = &pattern[close + 1..];
+    }
+    if rest != pattern
+        && !(rest.is_empty() && pattern.is_empty())
+        && rest.trim_end_matches('/') != pattern.trim_end_matches('/')
+    {
+        return Err(ApiError::unrecognized(format!(
+            "path {path:?} does not match {route:?}"
+        )));
+    }
+    Ok(args)
+}
+
+fn parse_request<R>(request: HttpRequest<Bytes>, route: &str) -> Result<R>
+where
+    R: IncomingRequestExt,
+{
+    let path = request.uri().path().to_owned();
+    let args = path_args(route, &path)?;
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (parts, body) = request.into_parts();
+    R::try_from_http_request(http::Request::from_parts(parts, body.as_ref()), &borrowed)
+        .map_err(Into::into)
+}
+
+fn respond<R: OutgoingResponseExt>(response: R) -> Result<Response> {
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(Body::from))
+}
+
+/// A response body that is plain JSON (MSC3266 fields ruma's types drop).
+fn respond_json(value: &Value) -> Result<Response> {
+    let body = serde_json::to_vec(value)
+        .map_err(|error| ApiError::internal_error(format!("response body: {error}")))?;
+    http::Response::builder()
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .map_err(|error| ApiError::internal_error(format!("response build: {error}")))
+}
+
+fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
+    ApiError::internal_error(format!("database error: {error}"))
+}
+
+fn now_ms() -> i64 {
+    shitpost_data::repo::auth::now_ms()
+}
+
+// ---------------------------------------------------------------------------
+// getRoomSummary
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v1/room_summary/{roomIdOrAlias}` — getRoomSummary
+///
+/// Synapse: synapse/rest/client/room.py:RoomSummaryRestServlet +
+/// synapse/handlers/room_summary.py:get_room_summary (MSC3266).
+pub async fn get_room_summary(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::room::get_summary::v1::Request>(
+        request,
+        "/_matrix/client/v1/room_summary/{room_id_or_alias}",
+    )?;
+
+    let room_id = resolve_room_id_or_alias(ctx, request.room_id_or_alias.as_str()).await?;
+    if !space::is_local_room_accessible(ctx, &room_id, Some(session.user_id.as_str())).await? {
+        return Err(ApiError::not_found("Room not found or is not accessible"));
+    }
+
+    let mut summary = space::build_room_entry(ctx, &room_id).await?;
+    let membership = shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
+        &ctx.database,
+        session.user_id.as_str(),
+        &room_id,
+    )
+    .await
+    .map_err(db)?
+    .map(|(_, membership)| membership)
+    .unwrap_or_else(|| "leave".to_owned());
+    summary
+        .as_object_mut()
+        .map(|object| object.insert("membership".to_owned(), json!(membership)));
+    respond_json(&summary)
+}
+
+async fn resolve_room_id_or_alias(ctx: &Ctx, room_id_or_alias: &str) -> Result<String> {
+    if room_id_or_alias.starts_with('!') {
+        return Ok(room_id_or_alias.to_owned());
+    }
+    let mapping = shitpost_data::repo::rooms::get_association_from_room_alias(
+        &ctx.database,
+        room_id_or_alias,
+    )
+    .await
+    .map_err(db)?
+    .ok_or_else(|| ApiError::not_found(format!("Room alias {room_id_or_alias} not found")))?;
+    Ok(mapping.room_id)
+}
+
+// ---------------------------------------------------------------------------
+// getOneRoomEvent
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}` — getOneRoomEvent
+///
+/// Synapse: synapse/rest/client/room.py:RoomEventServlet +
+/// synapse/handlers/events.py:EventHandler.get_event.
+pub async fn get_one_room_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::room::get_room_event::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
+    )?;
+
+    let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
+        ctx,
+        request.room_id.as_str(),
+        session.user_id.as_str(),
+        true,
+    )
+    .await?;
+
+    let Some(stored) =
+        shitpost_data::repo::events::get_event(&ctx.database, request.event_id.as_str())
+            .await
+            .map_err(db)?
+    else {
+        return Err(ApiError::not_found("Event not found."));
+    };
+    if stored.event.room_id() != request.room_id {
+        return Err(ApiError::not_found("Event not found."));
+    }
+
+    let visible = crate::visibility::filter_and_transform_events_for_client(
+        ctx,
+        session.user_id.as_str(),
+        vec![stored],
+        false,
+        &std::collections::HashSet::new(),
+    )
+    .await?;
+    let Some(event) = visible.into_iter().next() else {
+        return Err(ApiError::not_found("Event not found."));
+    };
+    let _ = (membership, member_event_id);
+
+    let json = crate::message::wire_json(&event.event, &Default::default())?;
+    let raw = serde_json::value::to_raw_value(&json)
+        .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
+    respond(ruma::api::client::room::get_room_event::v3::Response::new(
+        ruma::serde::Raw::from_json(raw),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// getJoinedMembersByRoom
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/joined_members` — getJoinedMembersByRoom
+///
+/// Synapse: rest/client/room.py:JoinedRoomMemberListRestServlet +
+/// handlers/message.py:get_joined_members.
+pub async fn get_joined_members_by_room(
+    ctx: &Ctx,
+    request: HttpRequest<Bytes>,
+) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::membership::joined_members::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/joined_members",
+    )?;
+
+    // Application services may see any room's joined members (Synapse's AS
+    // branch); a real user must currently be joined.
+    if session.appservice_id.is_none() {
+        let (membership, _) = event_auth::check_user_in_room(
+            ctx,
+            request.room_id.as_str(),
+            session.user_id.as_str(),
+            false,
+        )
+        .await?;
+        if membership != "join" {
+            return Err(ApiError::forbidden(
+                "Getting joined members while not being a current member of the room is forbidden.",
+            ));
+        }
+    }
+
+    let profiles = shitpost_data::repo::rooms::get_users_in_room_with_profiles(
+        &ctx.database,
+        request.room_id.as_str(),
+    )
+    .await
+    .map_err(db)?;
+    let mut joined: BTreeMap<
+        ruma::OwnedUserId,
+        ruma::api::client::membership::joined_members::v3::RoomMember,
+    > = BTreeMap::new();
+    for profile in profiles {
+        let Ok(user_id) = profile.user_id.parse::<ruma::OwnedUserId>() else {
+            continue;
+        };
+        let mut member = ruma::api::client::membership::joined_members::v3::RoomMember::new();
+        member.display_name = profile.display_name;
+        member.avatar_url = profile.avatar_url.as_deref().map(|url| url.into());
+        joined.insert(user_id, member);
+    }
+    respond(ruma::api::client::membership::joined_members::v3::Response::new(joined))
+}
+
+// ---------------------------------------------------------------------------
+// getMembersByRoom
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/members` — getMembersByRoom
+///
+/// Synapse: rest/client/room.py:RoomMemberListRestServlet (:741-745 parses
+/// `?at=`) -> handlers/message.py:get_state_events with a member-only state
+/// filter. With `at`, membership is served as of the last event at or before
+/// the token's room position and gated by `_user_can_see_state_at_event`
+/// (the documented use: membership as of a `/sync` `since` token). Without
+/// `at`, the current member set.
+pub async fn get_members_by_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::membership::get_member_events::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/members",
+    )?;
+
+    let member_events = match &request.at {
+        Some(at) => {
+            // Synapse `get_state_events(at_token=…)`: the state as of the
+            // last event at or before the token, if the user may see it.
+            let at_token = decode_stream_token(ctx, at).await?;
+            let Some(last_event_id) =
+                last_event_id_at_or_before(ctx, request.room_id.as_str(), &at_token.room_key)
+                    .await?
+            else {
+                return Err(ApiError::not_found(format!(
+                    "Can't find event for token {at}"
+                )));
+            };
+            if !user_can_see_state_at_event(
+                ctx,
+                session.user_id.as_str(),
+                request.room_id.as_str(),
+                &last_event_id,
+            )
+            .await?
+            {
+                return Err(ApiError::forbidden(format!(
+                    "User {} not allowed to view events in room {} at token {}",
+                    session.user_id, request.room_id, at
+                )));
+            }
+            state_at_event(ctx, request.room_id.as_str(), &last_event_id, None)
+                .await?
+                .into_iter()
+                .filter(|value| value.get("type").and_then(Value::as_str) == Some("m.room.member"))
+                .collect()
+        }
+        None => {
+            let (membership, membership_event_id) =
+                event_auth::check_user_in_room_or_world_readable(
+                    ctx,
+                    request.room_id.as_str(),
+                    session.user_id.as_str(),
+                    true,
+                )
+                .await?;
+            if membership == "leave" {
+                // Synapse `get_state_events(at_token=None)`'s LEAVE branch
+                // (handlers/message.py:256-266): the member set is served as
+                // of the departed user's own membership event, not the live
+                // set — anyone who joined after the departure is not listed.
+                // `check_user_in_room_or_world_readable` only returns `leave`
+                // with a membership event id (event_auth.rs:196-202).
+                let membership_event_id = membership_event_id.ok_or_else(|| {
+                    ApiError::internal_error("leave membership without an event id")
+                })?;
+                state_at_event(ctx, request.room_id.as_str(), &membership_event_id, None)
+                    .await?
+                    .into_iter()
+                    .filter(|value| {
+                        value.get("type").and_then(Value::as_str) == Some("m.room.member")
+                    })
+                    .collect()
+            } else {
+                current_state_events_filtered(ctx, request.room_id.as_str(), Some("m.room.member"))
+                    .await?
+            }
+        }
+    };
+
+    let mut chunk = Vec::new();
+    for event in member_events {
+        let content = event.get("content").cloned().unwrap_or(Value::Null);
+        let membership = content.get("membership").and_then(|v| v.as_str());
+        if let Some(wanted) = &request.membership
+            && membership != Some(wanted.as_str())
+        {
+            continue;
+        }
+        if let Some(excluded) = &request.not_membership
+            && membership == Some(excluded.as_str())
+        {
+            continue;
+        }
+        chunk.push(event);
+    }
+
+    let raws: Result<Vec<ruma::serde::Raw<ruma::events::room::member::RoomMemberEvent>>> = chunk
+        .into_iter()
+        .map(|value| {
+            serde_json::value::to_raw_value(&value)
+                .map(ruma::serde::Raw::from_json)
+                .map_err(|error| ApiError::internal_error(format!("member event raw: {error}")))
+        })
+        .collect();
+    respond(ruma::api::client::membership::get_member_events::v3::Response::new(raws?))
+}
+
+// ---------------------------------------------------------------------------
+// getRoomState / getRoomStateWithKey
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/state` — getRoomState
+///
+/// Synapse: rest/client/room.py:RoomStateRestServlet +
+/// handlers/message.py:get_state_events (FilteredEvent, membership=None).
+pub async fn get_room_state(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::state::get_state_events::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/state",
+    )?;
+
+    let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
+        ctx,
+        request.room_id.as_str(),
+        session.user_id.as_str(),
+        true,
+    )
+    .await?;
+
+    let state = if membership == "join" {
+        current_state_events_filtered(ctx, request.room_id.as_str(), None).await?
+    } else {
+        // A departed user sees the state as of their membership event
+        // (Synapse `get_state_events`'s LEAVE branch).
+        let Some(member_event_id) = member_event_id else {
+            return Err(ApiError::forbidden("User not in room"));
+        };
+        state_at_event(ctx, request.room_id.as_str(), &member_event_id, None).await?
+    };
+
+    let raws: Result<Vec<ruma::serde::Raw<ruma::events::AnyStateEvent>>> = state
+        .into_iter()
+        .map(|value| {
+            serde_json::value::to_raw_value(&value)
+                .map(ruma::serde::Raw::from_json)
+                .map_err(|error| ApiError::internal_error(format!("state event raw: {error}")))
+        })
+        .collect();
+    respond(ruma::api::client::state::get_state_events::v3::Response::new(raws?))
+}
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}` — getRoomStateWithKey
+///
+/// Synapse: rest/client/room.py:RoomStateEventRestServlet.on_GET +
+/// handlers/message.py:get_room_data. `?format=event` returns the whole
+/// event; the default `content` form returns just the content object.
+pub async fn get_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::state::get_state_event_for_key::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}",
+    )?;
+
+    let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
+        ctx,
+        request.room_id.as_str(),
+        session.user_id.as_str(),
+        true,
+    )
+    .await?;
+
+    let key = (request.event_type.to_string(), request.state_key.clone());
+    let event = if membership == "join" {
+        current_state_event(ctx, request.room_id.as_str(), &key).await?
+    } else {
+        let Some(member_event_id) = member_event_id else {
+            return Err(ApiError::forbidden("User not in room"));
+        };
+        state_at_event(ctx, request.room_id.as_str(), &member_event_id, Some(&key))
+            .await?
+            .into_iter()
+            .next()
+    };
+
+    let Some(event) = event else {
+        return Err(ApiError::not_found("Event not found."));
+    };
+
+    match request.format {
+        ruma::api::client::state::get_state_event_for_key::v3::StateEventFormat::Event => {
+            let raw = serde_json::value::to_raw_value(&event)
+                .map_err(|error| ApiError::internal_error(format!("state event raw: {error}")))?;
+            respond(ruma::api::client::state::get_state_event_for_key::v3::Response::new(raw))
+        }
+        _ => {
+            let content = event.get("content").cloned().unwrap_or_else(|| json!({}));
+            let raw = serde_json::value::to_raw_value(&content)
+                .map_err(|error| ApiError::internal_error(format!("state content raw: {error}")))?;
+            respond(ruma::api::client::state::get_state_event_for_key::v3::Response::new(raw))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// setRoomStateWithKey
+// ---------------------------------------------------------------------------
+
+/// `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}` — setRoomStateWithKey
+///
+/// Synapse: rest/client/room.py:RoomStateEventRestServlet.on_PUT +
+/// handlers/message.py (`create_and_send_nonmember_event`).
+pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::state::send_state_event::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}",
+    )?;
+
+    let content: Value = serde_json::from_str(request.body.json().get())?;
+
+    let result = message::create_and_send_nonmember_event(
+        ctx,
+        &ClientEventRequest {
+            room_id: request.room_id.to_string(),
+            sender: session.user_id.to_string(),
+            device_id: session.device_id.as_ref().map(|id| id.to_string()),
+            event_type: request.event_type.to_string(),
+            state_key: Some(request.state_key.clone()),
+            content,
+            txn_id: None,
+            origin_server_ts: request
+                .timestamp
+                .map(event_auth::millis_as_i64)
+                .filter(|_| session.appservice_id.is_some()),
+            redacts: None,
+        },
+    )
+    .await?;
+
+    let event_id = result
+        .event_ids
+        .first()
+        .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?;
+    respond(
+        ruma::api::client::state::send_state_event::v3::Response::new(
+            event_id.parse().map_err(|error| {
+                ApiError::internal_error(format!("persisted event_id: {error}"))
+            })?,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// createRoom
+// ---------------------------------------------------------------------------
+
+/// `POST /_matrix/client/v3/createRoom` — createRoom
+///
+/// Synapse: rest/client/room.py:RoomCreateRestServlet +
+/// handlers/room.py:RoomCreationHandler.create_room. Room versions below 6
+/// are refused (`M_UNSUPPORTED_ROOM_VERSION`): ruma's state res implements the
+/// v6+ rule sets only (docs/design/algo-event-persist.json).
+pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::room::create_room::v3::Request>(
+        request,
+        "/_matrix/client/v3/createRoom",
+    )?;
+
+    let config = RoomCreationConfig::from_request(&request)?;
+    let room_id = generate_room_id(ctx.config.server_name.as_ref());
+
+    // The rooms row must exist before the first event (the persist txn's
+    // per-room lock reads it).
+    shitpost_data::repo::rooms::store_room(
+        &ctx.database,
+        &room_id,
+        session.user_id.as_str(),
+        config.is_public,
+        &config.room_version,
+    )
+    .await
+    .map_err(db)?;
+    if config.is_public {
+        shitpost_data::repo::rooms::set_room_is_public(&ctx.database, &room_id, true)
+            .await
+            .map_err(db)?;
+    }
+
+    let mut alias = None;
+    if let Some(alias_name) = &config.room_alias_name {
+        alias =
+            Some(associate_room_alias(ctx, &room_id, alias_name, session.user_id.as_str()).await?);
+    }
+
+    let result = message::create_and_send_new_client_events(
+        ctx,
+        &room_creation_request(&session, &room_id),
+        &config.initial_events(&session.user_id, alias.as_deref()),
+        true,
+    )
+    .await?;
+
+    for invitee in &config.invite {
+        if invitee.server_name() != ctx.config.server_name.as_str() {
+            // Federation is a seam: remote invites are not attempted.
+            continue;
+        }
+        message::create_and_send_new_client_events(
+            ctx,
+            &room_creation_request(&session, &room_id),
+            &[message::NewRoomEvent {
+                event_type: "m.room.member".to_owned(),
+                state_key: Some(invitee.to_string()),
+                content: json!({ "membership": "invite" }),
+            }],
+            true,
+        )
+        .await?;
+    }
+    let _ = result;
+
+    let mut body = serde_json::Map::new();
+    body.insert("room_id".to_owned(), json!(room_id));
+    if let Some(alias) = &alias {
+        body.insert("room_alias".to_owned(), json!(alias));
+    }
+    respond_json(&Value::Object(body))
+}
+
+/// What a `/createRoom` body asks for, resolved against the Synapse presets
+/// (`handlers/room.py:RoomCreationHandler._presets`).
+struct RoomCreationConfig {
+    room_version: String,
+    is_public: bool,
+    preset: String,
+    name: Option<String>,
+    topic: Option<String>,
+    room_alias_name: Option<String>,
+    initial_state: Vec<Value>,
+    invite: Vec<ruma::OwnedUserId>,
+    power_level_content_override: Option<Value>,
+    creation_content: Value,
+}
+
+impl RoomCreationConfig {
+    fn from_request(request: &ruma::api::client::room::create_room::v3::Request) -> Result<Self> {
+        let room_version = request
+            .room_version
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| crate::discovery::DEFAULT_ROOM_VERSION.to_owned());
+        validate_new_room_version(&room_version)?;
+
+        let preset = match request.preset.as_ref() {
+            Some(ruma::api::client::room::create_room::v3::RoomPreset::PublicChat) => "public_chat",
+            Some(ruma::api::client::room::create_room::v3::RoomPreset::TrustedPrivateChat) => {
+                "trusted_private_chat"
+            }
+            Some(_) => "private_chat",
+            None => match request.visibility {
+                ruma::api::client::room::Visibility::Public => "public_chat",
+                _ => "private_chat",
+            },
+        }
+        .to_owned();
+
+        let is_public = request.visibility == ruma::api::client::room::Visibility::Public;
+
+        let creation_content: Value = request
+            .creation_content
+            .as_ref()
+            .map(|raw| serde_json::from_str(raw.json().get()))
+            .transpose()
+            .map_err(|error| ApiError::bad_json(format!("creation_content: {error}")))?
+            .unwrap_or_else(|| json!({}));
+
+        let mut initial_state = Vec::new();
+        for raw in &request.initial_state {
+            let value: Value = serde_json::from_str(raw.json().get())
+                .map_err(|error| ApiError::bad_json(format!("initial_state: {error}")))?;
+            initial_state.push(value);
+        }
+
+        let power_level_content_override = request
+            .power_level_content_override
+            .as_ref()
+            .map(|raw| serde_json::from_str::<Value>(raw.json().get()))
+            .transpose()
+            .map_err(|error| {
+                ApiError::bad_json(format!("power_level_content_override: {error}"))
+            })?;
+
+        let mut invite = request.invite.clone();
+        // 3PID invites need an identity server lookup — the seam is the
+        // invite list; `invite_3pid` is accepted and not fanned out here.
+        invite.sort();
+        invite.dedup();
+
+        Ok(Self {
+            room_version,
+            is_public,
+            preset,
+            name: request.name.clone(),
+            topic: request.topic.clone(),
+            room_alias_name: request.room_alias_name.clone(),
+            initial_state,
+            invite,
+            power_level_content_override,
+            creation_content,
+        })
+    }
+
+    /// The event list Synapse's `_send_events_for_new_room` produces:
+    /// create → creator join → power levels → preset state → initial_state →
+    /// name/topic → canonical alias.
+    fn initial_events(
+        &self,
+        creator: &ruma::UserId,
+        alias: Option<&str>,
+    ) -> Vec<message::NewRoomEvent> {
+        let mut events = vec![
+            message::NewRoomEvent {
+                event_type: "m.room.create".to_owned(),
+                state_key: Some(String::new()),
+                content: {
+                    let mut content = self.creation_content.clone();
+                    if let Some(object) = content.as_object_mut() {
+                        object
+                            .entry("creator".to_owned())
+                            .or_insert_with(|| json!(creator));
+                        object
+                            .entry("room_version".to_owned())
+                            .or_insert_with(|| json!(self.room_version));
+                    }
+                    content
+                },
+            },
+            message::NewRoomEvent {
+                event_type: "m.room.member".to_owned(),
+                state_key: Some(creator.to_string()),
+                content: json!({ "membership": "join" }),
+            },
+            message::NewRoomEvent {
+                event_type: "m.room.power_levels".to_owned(),
+                state_key: Some(String::new()),
+                content: self.power_levels(creator),
+            },
+            message::NewRoomEvent {
+                event_type: "m.room.join_rules".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "join_rule": self.join_rule() }),
+            },
+            message::NewRoomEvent {
+                event_type: "m.room.history_visibility".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "history_visibility": "shared" }),
+            },
+            message::NewRoomEvent {
+                event_type: "m.room.guest_access".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "guest_access": "forbidden" }),
+            },
+        ];
+
+        // User-supplied initial state overrides the preset events it names.
+        for value in &self.initial_state {
+            if let Some(event) = state_event_from_json(value.clone()) {
+                events.push(event);
+            }
+        }
+
+        // The name and topic convenience keys win over initial_state
+        // (Synapse sends them last).
+        if let Some(name) = &self.name {
+            events.push(message::NewRoomEvent {
+                event_type: "m.room.name".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "name": name }),
+            });
+        }
+        if let Some(topic) = &self.topic {
+            events.push(message::NewRoomEvent {
+                event_type: "m.room.topic".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "topic": topic }),
+            });
+        }
+        if let Some(alias) = alias {
+            events.push(message::NewRoomEvent {
+                event_type: "m.room.canonical_alias".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "alias": alias }),
+            });
+        }
+        events
+    }
+
+    fn join_rule(&self) -> &'static str {
+        match self.preset.as_str() {
+            "public_chat" => "public",
+            _ => "invite",
+        }
+    }
+
+    /// Synapse's default `power_level_content` plus the preset tweaks and the
+    /// request's `power_level_content_override`.
+    fn power_levels(&self, creator: &ruma::UserId) -> Value {
+        let mut content = json!({
+            "users": { creator.to_string(): 100 },
+            "users_default": 0,
+            "events": {
+                "m.room.name": 50,
+                "m.room.power_levels": 100,
+                "m.room.history_visibility": 100,
+                "m.room.canonical_alias": 50,
+                "m.room.avatar": 50,
+                "m.room.tombstone": 100,
+                "m.room.server_acl": 100,
+                "m.room.encryption": 100
+            },
+            "events_default": 0,
+            "state_default": 50,
+            "ban": 50,
+            "kick": 50,
+            "redact": 50,
+            "invite": 50,
+            "historical": 100
+        });
+        if self.preset == "trusted_private_chat" {
+            content["invite"] = json!(100);
+        }
+        if let Some(object) = content.as_object_mut()
+            && let Some(overrides) = self.power_level_content_override.as_ref()
+            && let Some(overrides) = overrides.as_object()
+        {
+            // Synapse's `power_level_content_override`: keys replace the
+            // defaults wholesale (not a deep merge).
+            for (key, value) in overrides {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        content
+    }
+}
+
+fn state_event_from_json(value: Value) -> Option<message::NewRoomEvent> {
+    let event_type = value.get("type")?.as_str()?.to_owned();
+    let state_key = value.get("state_key")?.as_str()?.to_owned();
+    let content = value.get("content")?.clone();
+    Some(message::NewRoomEvent {
+        event_type,
+        state_key: Some(state_key),
+        content,
+    })
+}
+
+/// Room versions below 6 (and unknown ones) are refused: state res v1 is not
+/// implemented (docs/design/algo-event-persist.json). The allowlist is
+/// [`crate::discovery::AVAILABLE_ROOM_VERSIONS`] — the same set
+/// `getCapabilities` advertises, so the two cannot drift apart.
+fn validate_new_room_version(room_version: &str) -> Result<()> {
+    if crate::discovery::AVAILABLE_ROOM_VERSIONS
+        .iter()
+        .any(|(version, _)| *version == room_version)
+    {
+        return Ok(());
+    }
+    Err(event_auth::custom_code_error(
+        http::StatusCode::BAD_REQUEST,
+        "M_UNSUPPORTED_ROOM_VERSION",
+        format!("Room version {room_version} is not supported"),
+    ))
+}
+
+fn generate_room_id(server_name: &str) -> String {
+    let mut bytes = [0u8; 18];
+    getrandom::fill(&mut bytes).unwrap_or_else(|_| {
+        // No entropy source: fall back to the clock, still unique per process
+        // invocation (the UNIQUE constraint on rooms is the backstop).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = (nanos >> (i % 8 * 8)) as u8;
+        }
+    });
+    let mut id = String::from("!");
+    for byte in bytes {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id.push(':');
+    id.push_str(server_name);
+    id
+}
+
+async fn associate_room_alias(
+    ctx: &Ctx,
+    room_id: &str,
+    alias_name: &str,
+    creator: &str,
+) -> Result<String> {
+    let alias = format!("#{}:{}", alias_name, ctx.config.server_name);
+    shitpost_data::repo::rooms::create_room_alias_association(
+        &ctx.database,
+        &alias,
+        room_id,
+        creator,
+    )
+    .await
+    .map_err(|error| match error {
+        shitpost_data::sea_orm::DbErr::Exec(_)
+        | shitpost_data::sea_orm::DbErr::RecordNotInserted => {
+            ApiError::invalid_param(format!("Room alias {alias} already exists"))
+        }
+        other => db(other),
+    })?;
+    Ok(alias)
+}
+
+fn room_creation_request(session: &Session, room_id: &str) -> ClientEventRequest {
+    ClientEventRequest {
+        room_id: room_id.to_owned(),
+        sender: session.user_id.to_string(),
+        device_id: session.device_id.as_ref().map(|id| id.to_string()),
+        event_type: String::new(),
+        state_key: None,
+        content: Value::Null,
+        txn_id: None,
+        origin_server_ts: None,
+        redacts: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// upgradeRoom
+// ---------------------------------------------------------------------------
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/upgrade` — upgradeRoom
+///
+/// Synapse: rest/client/room_upgrade_rest_servlet.py +
+/// handlers/room.py:upgrade_room: tombstone the old room first (its event id
+/// becomes `predecessor.event_id` in the replacement's `m.room.create`), then
+/// create the replacement room with the old room's state and move the local
+/// members over.
+pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = authenticate(ctx, &request).await?;
+    let request = parse_request::<ruma::api::client::room::upgrade_room::v3::Request>(
+        request,
+        "/_matrix/client/v3/rooms/{room_id}/upgrade",
+    )?;
+
+    let new_version = request.new_version.to_string();
+    validate_new_room_version(&new_version)?;
+
+    // The user must be able to send the tombstone (`m.room.tombstone`'s PL,
+    // default 100) in the old room (Synapse checks this before building).
+    event_auth::check_user_in_room(
+        ctx,
+        request.room_id.as_str(),
+        session.user_id.as_str(),
+        false,
+    )
+    .await?;
+    let state_before = current_state_ids(ctx, request.room_id.as_str()).await?;
+    let user_level =
+        event_auth::user_power_level(ctx, session.user_id.as_str(), &state_before).await?;
+    let needed = event_auth::named_power_level(ctx, "m.room.tombstone", 100, &state_before).await?;
+    if user_level < needed {
+        return Err(ApiError::forbidden(
+            "You don't have permission to upgrade this room",
+        ));
+    }
+
+    // Build the replacement room: the old room's state is replicated as
+    // `initial_state` (Synapse `types_to_copy`), with power levels fixed up.
+    let old_state_events =
+        current_state_events_filtered(ctx, request.room_id.as_str(), None).await?;
+    let mut initial_state: Vec<Value> = Vec::new();
+    let types_to_copy = [
+        "m.room.join_rules",
+        "m.room.name",
+        "m.room.topic",
+        "m.room.history_visibility",
+        "m.room.guest_access",
+        "m.room.avatar",
+        "m.room.encryption",
+        "m.room.server_acl",
+        "m.room.power_levels",
+    ];
+    for event in old_state_events {
+        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let state_key = event
+            .get("state_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !types_to_copy.contains(&event_type) && event_type != "m.space.child" {
+            continue;
+        }
+        if event_type == "m.space.child"
+            && event
+                .get("content")
+                .map(|c| c.as_object().map(|o| o.is_empty()).unwrap_or(false))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let _ = state_key;
+        initial_state.push(json!({
+            "type": event_type,
+            "state_key": state_key,
+            "content": event.get("content").cloned().unwrap_or_else(|| json!({})),
+        }));
+    }
+
+    // The replacement room id is generated up front: the tombstone in the old
+    // room points at it.
+    let new_room_id = generate_room_id(ctx.config.server_name.as_ref());
+
+    // Synapse `upgrade_room` *builds* the `m.room.tombstone` first
+    // (`create_event`, handlers/room.py:283-300 — its event id is known before
+    // anything is written) but only *persists* it after `clone_existing_room`
+    // has built and persisted the replacement (handlers/room.py:402-405
+    // `handle_new_client_event`; the `tombstone_unpersisted_context.persist()`
+    // at :300 stores state groups only, `events/snapshot.py:424`). A failure
+    // inside the replacement therefore leaves the old room without a tombstone
+    // and a retry proceeds cleanly, instead of pointing clients at a room that
+    // does not exist.
+    let tombstone_request = ClientEventRequest {
+        room_id: request.room_id.to_string(),
+        sender: session.user_id.to_string(),
+        device_id: session.device_id.as_ref().map(|id| id.to_string()),
+        event_type: "m.room.tombstone".to_owned(),
+        state_key: Some(String::new()),
+        content: json!({
+            "body": "This room has been replaced",
+            "replacement_room": new_room_id,
+        }),
+        txn_id: None,
+        origin_server_ts: None,
+        redacts: None,
+    };
+    let tombstone_plan = message::plan_client_event(ctx, &tombstone_request).await?;
+    let tombstone_event_id = match &tombstone_plan {
+        message::ClientEventPlan::Done(result) => result
+            .event_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| ApiError::internal_error("tombstone plan returned no event id"))?,
+        message::ClientEventPlan::Persist(prepared) => prepared.event_id().to_owned(),
+    };
+
+    shitpost_data::repo::rooms::store_room(
+        &ctx.database,
+        &new_room_id,
+        session.user_id.as_str(),
+        false,
+        &new_version,
+    )
+    .await
+    .map_err(db)?;
+
+    // Synapse `_calculate_upgraded_room_creation_content` (room.py:530-558).
+    let old_create = current_state_event(
+        ctx,
+        request.room_id.as_str(),
+        &("m.room.create".to_owned(), String::new()),
+    )
+    .await?
+    .and_then(|event| event.get("content").cloned())
+    .unwrap_or_else(|| json!({}));
+    let additional_creators: Vec<String> = request
+        .additional_creators
+        .iter()
+        .map(|u| u.to_string())
+        .collect();
+    let creation_content = upgraded_room_creation_content(
+        &old_create,
+        &new_version,
+        &json!({
+            "room_id": request.room_id,
+            "event_id": tombstone_event_id,
+        }),
+        &additional_creators,
+    )?;
+
+    let mut events = vec![
+        message::NewRoomEvent {
+            event_type: "m.room.create".to_owned(),
+            state_key: Some(String::new()),
+            content: {
+                let mut content = creation_content.clone();
+                if let Some(object) = content.as_object_mut() {
+                    object.insert("creator".to_owned(), json!(session.user_id));
+                    object.insert("room_version".to_owned(), json!(new_version));
+                }
+                content
+            },
+        },
+        message::NewRoomEvent {
+            event_type: "m.room.member".to_owned(),
+            state_key: Some(session.user_id.to_string()),
+            content: json!({ "membership": "join" }),
+        },
+    ];
+    for value in initial_state {
+        if let Some(event) = state_event_from_json(value) {
+            events.push(event);
+        }
+    }
+
+    message::create_and_send_new_client_events(
+        ctx,
+        &room_creation_request(&session, &new_room_id),
+        &events,
+        true,
+    )
+    .await?;
+
+    // Now send the tombstone (Synapse handlers/room.py:402-405): the old room
+    // only declares the replacement once the replacement actually exists.
+    let txn = ctx.database.begin().await.map_err(db)?;
+    message::persist_planned_client_event(&txn, tombstone_plan).await?;
+    txn.commit().await.map_err(db)?;
+
+    // Copy bans and re-join local members (Synapse's `auto_member`).
+    copy_memberships(ctx, &session, request.room_id.as_str(), &new_room_id).await?;
+
+    respond_json(&json!({ "replacement_room": new_room_id }))
+}
+
+/// Synapse `_calculate_upgraded_room_creation_content` (handlers/room.py:530-
+/// 558): the predecessor pointer, `additional_creators` only when the new room
+/// version enables MSC4289 creator power (`additional_room_creators` — v12+,
+/// `rust/src/room_versions.rs`), the old create's `m.federate` carried over
+/// when falsy, and `room_type` copied (MSC3818).
+fn upgraded_room_creation_content(
+    old_create: &Value,
+    new_version: &str,
+    predecessor: &Value,
+    additional_creators: &[String],
+) -> Result<Value> {
+    let mut creation_content = json!({ "predecessor": predecessor });
+    let new_rules = event_auth::room_version_rules(new_version)?;
+    if !additional_creators.is_empty() && new_rules.authorization.additional_room_creators {
+        creation_content["additional_creators"] = json!(additional_creators);
+    }
+    // `if not old_room_create_event.content.get(FEDERATE, True)`
+    // (handlers/room.py:551-553): Python TRUTHINESS, not a bool-only test.
+    // Absent defaults to `True` (federatable); any FALSY value carries over as
+    // `false`, so `0`, `""`, `[]`, `{}` and `null` carry over, while truthy
+    // non-bools (`1`, `"false"`, `[1]`) leave the replacement federatable.
+    let federate_falsy = match old_create.get("m.federate") {
+        None => false,
+        Some(Value::Null) => true,
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+    };
+    if federate_falsy {
+        creation_content["m.federate"] = json!(false);
+    }
+    // Copy the room type as per MSC3818 (room.py:556-558).
+    if let Some(room_type) = old_create.get("room_type").filter(|t| !t.is_null()) {
+        creation_content["room_type"] = room_type.clone();
+    }
+    Ok(creation_content)
+}
+
+/// Synapse `upgrade_room`'s membership transfer: bans are copied verbatim and
+/// local joined users join the new room directly.
+async fn copy_memberships(
+    ctx: &Ctx,
+    session: &Session,
+    old_room_id: &str,
+    new_room_id: &str,
+) -> Result<()> {
+    let member_events =
+        current_state_events_filtered(ctx, old_room_id, Some("m.room.member")).await?;
+    for event in member_events {
+        let state_key = event
+            .get("state_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let content = event.get("content").cloned().unwrap_or_else(|| json!({}));
+        let membership = content
+            .get("membership")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if membership != "ban" && membership != "join" {
+            continue;
+        }
+        if membership == "join" && state_key == session.user_id.as_str() {
+            continue; // already joined at create
+        }
+        if state_key
+            .rsplit_once(':')
+            .map(|(_, server)| server != ctx.config.server_name.as_str())
+            .unwrap_or(true)
+            && membership == "join"
+        {
+            // Federation seam: remote members are not moved.
+            continue;
+        }
+        message::create_and_send_new_client_events(
+            ctx,
+            &room_creation_request(session, new_room_id),
+            &[message::NewRoomEvent {
+                event_type: "m.room.member".to_owned(),
+                state_key: Some(state_key),
+                content,
+            }],
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// shared state readers
+// ---------------------------------------------------------------------------
+
+/// `(type, state_key) -> event_id` of the current state, narrowed to one type
+/// when `only_type` names one.
+async fn current_state_ids(ctx: &Ctx, room_id: &str) -> Result<StateMap<String>> {
+    let ids = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?;
+    Ok(ids
+        .into_iter()
+        .map(|((event_type, state_key), event_id)| ((event_type, state_key), event_id.to_string()))
+        .collect())
+}
+
+/// Current state as raw wire-JSON events.
+async fn current_state_events_filtered(
+    ctx: &Ctx,
+    room_id: &str,
+    only_type: Option<&str>,
+) -> Result<Vec<Value>> {
+    let ids = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?;
+    let mut out = Vec::new();
+    for ((event_type, _state_key), event_id) in ids {
+        if let Some(only_type) = only_type
+            && event_type != only_type
+        {
+            continue;
+        }
+        if let Some(json) = wire_json_for(ctx, event_id.as_str()).await? {
+            out.push(json);
+        }
+    }
+    Ok(out)
+}
+
+async fn current_state_event(
+    ctx: &Ctx,
+    room_id: &str,
+    key: &(String, String),
+) -> Result<Option<Value>> {
+    let event_id = shitpost_data::repo::state::get_current_state_event_id(
+        &ctx.database,
+        room_id,
+        &key.0,
+        &key.1,
+    )
+    .await
+    .map_err(db)?;
+    match event_id {
+        Some(event_id) => wire_json_for(ctx, event_id.as_str()).await,
+        None => Ok(None),
+    }
+}
+
+/// State at one event's state group (the LEAVE branch of `get_state_events`).
+async fn state_at_event(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: &str,
+    only_key: Option<&(String, String)>,
+) -> Result<Vec<Value>> {
+    let filter = shitpost_core::types::StateFilter {
+        types: only_key
+            .map(|(ty, key)| vec![(Some(ty.clone()), Some(key.clone()))])
+            .unwrap_or_default(),
+    };
+    let ids = shitpost_data::repo::state::get_state_ids_for_event(&ctx.database, event_id, filter)
+        .await
+        .map_err(db)?;
+    let mut out = Vec::new();
+    for ((_event_type, _state_key), id) in ids {
+        if let Some(json) = wire_json_for(ctx, id.as_str()).await? {
+            out.push(json);
+        }
+    }
+    let _ = room_id;
+    Ok(out)
+}
+
+/// The raw stored PDU as client-format JSON (Synapse serves `event_json.json`
+/// verbatim; unknown content keys survive).
+async fn wire_json_for(ctx: &Ctx, event_id: &str) -> Result<Option<Value>> {
+    let Some(body) = shitpost_data::repo::events::get_event_json(&ctx.database, event_id)
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let mut value: Value = serde_json::from_str(&body)
+        .map_err(|error| ApiError::internal_error(format!("event_json {event_id}: {error}")))?;
+    // The stored PDU already carries `unsigned.redacted_because` after a
+    // redaction; add the `age` annotation clients expect (Synapse
+    // `SerializeEvent`).
+    if let Some(object) = value.as_object_mut() {
+        let ts = object
+            .get("origin_server_ts")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let age = (now_ms() - ts).max(0);
+        object
+            .entry("unsigned".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(unsigned) = object.get_mut("unsigned").and_then(|v| v.as_object_mut()) {
+            unsigned
+                .entry("age".to_owned())
+                .or_insert_with(|| json!(age));
+        }
+    }
+    Ok(Some(value))
+}
+
+// ---------------------------------------------------------------------------
+// `?at=` window helpers (Synapse `handlers/message.py:get_state_events`)
+// ---------------------------------------------------------------------------
+
+/// Decode an `?at=` / pagination token as a Synapse [`StreamToken`]. A bare
+/// room token still decodes: the missing trailing keys read as zero.
+async fn decode_stream_token(ctx: &Ctx, token: &str) -> Result<shitpost_core::StreamToken> {
+    let rows = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
+        .await
+        .map_err(db)?;
+    let mut instances = shitpost_core::StreamInstances::default();
+    for (id, name) in rows {
+        instances.insert(name, id);
+    }
+    shitpost_core::StreamToken::decode(token, &instances)
+        .map_err(|error| ApiError::invalid_param(format!("Invalid stream token: {error}")))
+}
+
+/// Synapse `get_last_event_id_in_room_before_stream_ordering`
+/// (`storage/databases/main/stream.py:1497`): the newest event in the room at
+/// or before the token's room position, via one backwards stream page.
+async fn last_event_id_at_or_before(
+    ctx: &Ctx,
+    room_id: &str,
+    at: &shitpost_core::RoomStreamToken,
+) -> Result<Option<String>> {
+    let (events, _, _) = shitpost_data::repo::events::paginate_room_events_by_stream_ordering(
+        &ctx.database,
+        room_id,
+        at,
+        None,
+        ruma::api::Direction::Backward,
+        1,
+    )
+    .await
+    .map_err(db)?;
+    Ok(events
+        .into_iter()
+        .next()
+        .map(|stored| stored.event.event_id().to_string()))
+}
+
+/// Synapse `handlers/message.py:_user_can_see_state_at_event`: could the user
+/// see the room's state as of `event_id`? Member-at-the-time wins; otherwise
+/// the history visibility in effect then, and for `shared` a subsequent join.
+async fn user_can_see_state_at_event(
+    ctx: &Ctx,
+    user_id: &str,
+    room_id: &str,
+    event_id: &str,
+) -> Result<bool> {
+    let state = state_at_event(ctx, room_id, event_id, None).await?;
+    let mut membership = None;
+    let mut visibility = None;
+    for value in &state {
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let state_key = value.get("state_key").and_then(Value::as_str).unwrap_or("");
+        let content = value.get("content").cloned().unwrap_or(Value::Null);
+        if event_type == "m.room.member" && state_key == user_id {
+            membership = content
+                .get("membership")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if event_type == "m.room.history_visibility" && state_key.is_empty() {
+            visibility = content
+                .get("history_visibility")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+
+    // If the user was a member of the room at the time of the event, they can
+    // see it.
+    if membership.as_deref() == Some("join") {
+        return Ok(true);
+    }
+
+    // Otherwise it depends on the history visibility
+    // (`get_effective_room_visibility_from_state`: invalid or missing is
+    // `shared`).
+    let visibility = match visibility.as_deref() {
+        Some("invited") | Some("joined") | Some("world_readable") | Some("shared") => visibility,
+        _ => Some("shared".to_owned()),
+    };
+    if visibility.as_deref() == Some("joined") {
+        return Ok(false);
+    }
+    // Otherwise *invited* is good enough.
+    if membership.as_deref() == Some("invite") {
+        return Ok(true);
+    }
+    if visibility.as_deref() == Some("invited") {
+        return Ok(false);
+    }
+    if visibility.as_deref() == Some("world_readable") {
+        return Ok(true);
+    }
+    // `shared`, and the user was not a member at the time: visible only if
+    // they have subsequently joined (Synapse's XXX: a later join-then-leave is
+    // treated as never joined).
+    let current = shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
+        &ctx.database,
+        user_id,
+        room_id,
+    )
+    .await
+    .map_err(db)?;
+    Ok(current
+        .map(|(_, membership)| membership == "join")
+        .unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Handler-level tests against SQLite in-memory: the `?at=` membership
+    //! window (Synapse `get_state_events(at_token=…)`), the `createRoom`
+    //! default room version, and `upgradeRoom`'s predecessor pointer.
+
+    use super::*;
+    use shitpost_data::sea_orm::{
+        ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
+    };
+
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(idx) => stripped.push_str(&line[..idx]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The fixture `send_message`/`redact_event` persist through: accounts,
+    /// auth, rooms, events, state, streams and the fan-out tables.
+    async fn test_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect sqlite");
+        for file in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
+            include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
+            include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
+            include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
+            include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
+        }
+        db
+    }
+
+    async fn test_ctx(db: DatabaseConnection) -> Ctx {
+        let config = shitpost_core::Config {
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: shitpost_core::config::MediaConfig::default(),
+            registration: shitpost_core::config::RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: false,
+                enable_3pid_changes: true,
+                registration_shared_secret: None,
+                registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
+            },
+            turn: shitpost_core::config::TurnConfig::default(),
+            ephemeral: shitpost_core::config::EphemeralConfig {
+                typing_timeout: std::time::Duration::from_secs(2 * 60),
+                presence_timeout: std::time::Duration::from_secs(60),
+            },
+        };
+        Ctx::new(config, db).await.unwrap()
+    }
+
+    async fn seed_user(db: &DatabaseConnection, user_id: &str, token: &str) {
+        shitpost_data::repo::accounts::register_user(
+            db, user_id, None, false, false, None, None, false,
+        )
+        .await
+        .expect("register");
+        shitpost_data::repo::auth::add_access_token_to_user(
+            db,
+            user_id,
+            token,
+            Some("DEV"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("token");
+    }
+
+    async fn seed_room(db: &DatabaseConnection, room_id: &str, creator: &str, version: &str) {
+        shitpost_data::repo::rooms::store_room(db, room_id, creator, false, version)
+            .await
+            .expect("room");
+    }
+
+    /// One seeded timeline event: `events` + `event_json` (+ the
+    /// `current_state_events` row when it is state).
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_event(
+        db: &DatabaseConnection,
+        event_id: &str,
+        room_id: &str,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        stream: i64,
+    ) {
+        let state_key_sql = match state_key {
+            Some(key) => format!("'{}'", key.replace('\'', "''")),
+            None => "NULL".to_owned(),
+        };
+        db.execute_unprepared(&format!(
+            "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+             origin_server_ts, sender, stream_ordering, state_key) \
+             VALUES ({stream}, '{event_id}', '{event_type}', '{room_id}', 0, {stream}, \
+             800, '{sender}', {stream}, {state_key_sql})"
+        ))
+        .await
+        .expect("events row");
+        let mut json = serde_json::Map::new();
+        json.insert("event_id".to_owned(), json!(event_id));
+        json.insert("room_id".to_owned(), json!(room_id));
+        json.insert("sender".to_owned(), json!(sender));
+        json.insert("type".to_owned(), json!(event_type));
+        json.insert("origin_server_ts".to_owned(), json!(800));
+        json.insert("content".to_owned(), content.clone());
+        if let Some(state_key) = state_key {
+            json.insert("state_key".to_owned(), json!(state_key));
+        }
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json) \
+             VALUES ('{event_id}', '{room_id}', '{{}}', '{}')",
+            Value::Object(json).to_string().replace('\'', "''")
+        ))
+        .await
+        .expect("event_json row");
+        if state_key.is_some() {
+            let membership = if event_type == "m.room.member" {
+                format!(
+                    "'{}'",
+                    content
+                        .get("membership")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .replace('\'', "''")
+                )
+            } else {
+                "NULL".to_owned()
+            };
+            // A later event at the same key replaces the earlier one.
+            db.execute_unprepared(&format!(
+                "INSERT OR REPLACE INTO current_state_events (event_id, room_id, type, state_key, \
+                 membership, event_stream_ordering) VALUES ('{event_id}', '{room_id}', \
+                 '{event_type}', '{}', {membership}, {stream})",
+                state_key.unwrap_or("")
+            ))
+            .await
+            .expect("current state row");
+        }
+    }
+
+    /// The `local_current_membership` row `check_user_in_room` reads.
+    async fn seed_membership(
+        db: &DatabaseConnection,
+        room_id: &str,
+        user_id: &str,
+        event_id: &str,
+        membership: &str,
+        stream: i64,
+    ) {
+        let txn = db.begin().await.unwrap();
+        shitpost_data::repo::rooms::upsert_local_current_membership(
+            &txn,
+            room_id,
+            user_id,
+            event_id,
+            membership,
+            Some(stream),
+        )
+        .await
+        .expect("membership");
+        txn.commit().await.unwrap();
+    }
+
+    /// A full state snapshot on `event_id`'s own state group (no chain): what
+    /// [`state_at_event`] / `get_state_ids_for_event` walks.
+    async fn seed_state_snapshot(
+        db: &DatabaseConnection,
+        group: i64,
+        room_id: &str,
+        event_id: &str,
+        snapshot: &[(&str, &str, &str)],
+    ) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO state_groups (id, room_id, event_id) VALUES ({group}, '{room_id}', '{event_id}')"
+        ))
+        .await
+        .expect("state group");
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_to_state_groups (event_id, state_group) VALUES ('{event_id}', {group})"
+        ))
+        .await
+        .expect("event state group");
+        for (event_type, state_key, state_event_id) in snapshot {
+            db.execute_unprepared(&format!(
+                "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) \
+                 VALUES ({group}, '{room_id}', '{event_type}', '{state_key}', '{state_event_id}')"
+            ))
+            .await
+            .expect("state row");
+        }
+    }
+
+    async fn seed_extremity(db: &DatabaseConnection, room_id: &str, event_id: &str) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_forward_extremities (event_id, room_id) VALUES ('{event_id}', '{room_id}')"
+        ))
+        .await
+        .expect("extremity row");
+    }
+
+    fn request(
+        method: http::Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> HttpRequest<Bytes> {
+        let mut builder = http::Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(body) = body {
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            builder.body(Bytes::from(body.to_string())).unwrap()
+        } else {
+            builder.body(Bytes::new()).unwrap()
+        }
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn errcode_of(error: &ApiError) -> String {
+        match &error.0.body {
+            ruma::api::error::ErrorBody::Json(value) => value
+                .get("errcode")
+                .and_then(|code| code.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            _ => error.errcode().as_str().to_owned(),
+        }
+    }
+
+    /// A full Synapse `StreamToken` whose room position is `stream`.
+    fn stream_token_at(stream: i64) -> String {
+        let token = shitpost_core::StreamToken {
+            room_key: shitpost_core::RoomStreamToken::live(stream),
+            ..Default::default()
+        };
+        token
+            .encode(&shitpost_core::StreamInstances::default())
+            .unwrap()
+    }
+
+    /// `?at=` names the membership window: the member set as of the token,
+    /// not the live one (Synapse
+    /// `rest/client/room.py:RoomMemberListRestServlet` -> `get_state_events`
+    /// with `at_token`).
+    #[tokio::test]
+    async fn get_members_by_room_honours_at_token() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_user(&ctx.database, "@carol:example.org", "carol-token").await;
+        seed_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            2,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joinb",
+            "!room:example.org",
+            "@bob:example.org",
+            "m.room.member",
+            Some("@bob:example.org"),
+            json!({"membership": "join"}),
+            3,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$leaveb",
+            "!room:example.org",
+            "@bob:example.org",
+            "m.room.member",
+            Some("@bob:example.org"),
+            json!({"membership": "leave"}),
+            4,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            2,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@bob:example.org",
+            "$leaveb",
+            "leave",
+            4,
+        )
+        .await;
+
+        // State as of `$joinb` (the `at` target): Bob is joined there.
+        seed_state_snapshot(
+            &ctx.database,
+            1,
+            "!room:example.org",
+            "$joinb",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.member", "@bob:example.org", "$joinb"),
+            ],
+        )
+        .await;
+        // State as of `$leaveb`: Bob has left.
+        seed_state_snapshot(
+            &ctx.database,
+            2,
+            "!room:example.org",
+            "$leaveb",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.member", "@bob:example.org", "$leaveb"),
+            ],
+        )
+        .await;
+
+        // As of stream 3 (Bob's join): two joined members.
+        let response = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/rooms/!room:example.org/members?at={}",
+                    stream_token_at(3)
+                ),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("members at stream 3");
+        let body = body_json(response).await;
+        let chunk = body["chunk"].as_array().expect("chunk").clone();
+        let mut joined: Vec<String> = Vec::new();
+        for event in &chunk {
+            if event["content"]["membership"] == json!("join") {
+                joined.push(event["state_key"].as_str().unwrap_or("").to_owned());
+            }
+        }
+        joined.sort();
+        assert_eq!(joined, vec!["@alice:example.org", "@bob:example.org"]);
+
+        // As of stream 4 (Bob's leave): only Alice is joined — and Bob's row
+        // is the leave, not the join.
+        let response = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/rooms/!room:example.org/members?at={}&membership=join",
+                    stream_token_at(4)
+                ),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("members at stream 4");
+        let body = body_json(response).await;
+        let chunk = body["chunk"].as_array().expect("chunk");
+        assert_eq!(chunk.len(), 1);
+        assert_eq!(chunk[0]["state_key"], json!("@alice:example.org"));
+
+        // Without `at` the live member set is served (Bob has left).
+        let response = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/members",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("members live");
+        let body = body_json(response).await;
+        let chunk = body["chunk"].as_array().expect("chunk");
+        let bob = chunk
+            .iter()
+            .find(|event| event["state_key"] == json!("@bob:example.org"))
+            .expect("bob row");
+        assert_eq!(bob["content"]["membership"], json!("leave"));
+
+        // A user who cannot see the state at that event gets 403 (Synapse's
+        // `_user_can_see_state_at_event` gate: shared history, never joined).
+        let error = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/rooms/!room:example.org/members?at={}",
+                    stream_token_at(3)
+                ),
+                Some("carol-token"),
+                None,
+            ),
+        )
+        .await
+        .expect_err("carol must not see the window");
+        assert_eq!(errcode_of(&error), "M_FORBIDDEN");
+    }
+
+    /// Without `?at`, a caller who has *left* is served the member set as of
+    /// their departure event (Synapse `get_state_events`'s LEAVE branch,
+    /// handlers/message.py:256-266) — not the live set, which would include
+    /// everyone who joined after they left.
+    #[tokio::test]
+    async fn get_members_by_room_freezes_set_for_departed_user() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_user(&ctx.database, "@carol:example.org", "carol-token").await;
+        seed_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            2,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joinb",
+            "!room:example.org",
+            "@bob:example.org",
+            "m.room.member",
+            Some("@bob:example.org"),
+            json!({"membership": "join"}),
+            3,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$leavea",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "leave"}),
+            4,
+        )
+        .await;
+        // Carol joins after Alice's departure — she must not appear.
+        seed_event(
+            &ctx.database,
+            "$joinc",
+            "!room:example.org",
+            "@carol:example.org",
+            "m.room.member",
+            Some("@carol:example.org"),
+            json!({"membership": "join"}),
+            5,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "$leavea",
+            "leave",
+            4,
+        )
+        .await;
+        // `room_memberships` is what `did_forget` reads: Synapse's persist
+        // writes both tables for every membership event, and a departed user
+        // is only "departed" (not "forgotten") when the row is non-forgotten.
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO room_memberships \
+                 (event_id, user_id, sender, room_id, membership, forgotten, event_stream_ordering) \
+                 VALUES ('$leavea', '@alice:example.org', '@alice:example.org', \
+                 '!room:example.org', 'leave', 0, 4)",
+            )
+            .await
+            .expect("room_memberships row");
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@bob:example.org",
+            "$joinb",
+            "join",
+            3,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@carol:example.org",
+            "$joinc",
+            "join",
+            5,
+        )
+        .await;
+        // State at Alice's departure: Bob is in, Carol does not exist yet.
+        seed_state_snapshot(
+            &ctx.database,
+            1,
+            "!room:example.org",
+            "$leavea",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$leavea"),
+                ("m.room.member", "@bob:example.org", "$joinb"),
+            ],
+        )
+        .await;
+        // `seed_event` keeps `current_state_events` current, so the live set
+        // (the larger one the bug used to serve) already includes Carol.
+
+        let response = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/members",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("members for the departed user");
+        let body = body_json(response).await;
+        let chunk = body["chunk"].as_array().expect("chunk").clone();
+        let mut members: Vec<String> = Vec::new();
+        for event in &chunk {
+            members.push(event["state_key"].as_str().unwrap_or("").to_owned());
+        }
+        members.sort();
+        assert_eq!(
+            members,
+            vec!["@alice:example.org", "@bob:example.org"],
+            "Carol joined after Alice left and must not appear in Alice's member set"
+        );
+    }
+
+    /// A `createRoom` body without `room_version` must land on the version
+    /// `getCapabilities` advertises as default (Synapse
+    /// `config/server.py:DEFAULT_ROOM_VERSION` = 11 for both).
+    #[tokio::test]
+    async fn create_room_defaults_to_capabilities_version() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let body = body_json(response).await;
+        let room_id = body["room_id"].as_str().expect("room_id").to_owned();
+
+        let version = shitpost_data::repo::rooms::get_room_version(&ctx.database, &room_id)
+            .await
+            .unwrap()
+            .expect("room version row");
+        assert_eq!(version, crate::discovery::DEFAULT_ROOM_VERSION);
+        assert_eq!(version, "11");
+    }
+
+    /// `upgradeRoom` sends the tombstone first and points the replacement's
+    /// `predecessor.event_id` at it (Synapse `handlers/room.py:upgrade_room` ->
+    /// `_calculate_upgraded_room_creation_content`).
+    #[tokio::test]
+    async fn upgrade_room_predecessor_carries_tombstone_event_id() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        // Stream orderings and state group ids sit above the persist
+        // allocator (it hands out 1, 2, … from the sequence rows).
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$name",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.name",
+            Some(""),
+            json!({"name": "Old"}),
+            103,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$name",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.name", "", "$name"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$name").await;
+
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "11"})),
+            ),
+        )
+        .await
+        .expect("upgrade");
+        let body = body_json(response).await;
+        let new_room_id = body["replacement_room"]
+            .as_str()
+            .expect("replacement_room")
+            .to_owned();
+        assert_ne!(new_room_id, "!old:example.org");
+
+        // The tombstone in the old room.
+        let tombstone_id: Option<String> = {
+            let row = ctx
+                .database
+                .query_one_raw(shitpost_data::sea_orm::Statement::from_string(
+                    ctx.database.get_database_backend(),
+                    "SELECT event_id FROM events \
+                     WHERE room_id = '!old:example.org' AND type = 'm.room.tombstone'",
+                ))
+                .await
+                .unwrap();
+            row.map(|row| row.try_get("", "event_id").unwrap())
+        };
+        let tombstone_id = tombstone_id.expect("tombstone persisted");
+
+        // The replacement's m.room.create must carry it as predecessor.event_id.
+        let create_body: Value = {
+            let row = ctx
+                .database
+                .query_one_raw(shitpost_data::sea_orm::Statement::from_string(
+                    ctx.database.get_database_backend(),
+                    format!(
+                        "SELECT json FROM event_json WHERE event_id IN (
+                             SELECT event_id FROM events
+                             WHERE room_id = '{new_room_id}' AND type = 'm.room.create')"
+                    ),
+                ))
+                .await
+                .unwrap();
+            let raw: String = row.expect("create event row").try_get("", "json").unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let predecessor = &create_body["content"]["predecessor"];
+        assert_eq!(predecessor["room_id"], json!("!old:example.org"));
+        assert_eq!(
+            predecessor["event_id"],
+            json!(tombstone_id),
+            "predecessor.event_id must be the tombstone, not null"
+        );
+    }
+
+    /// Synapse `_calculate_upgraded_room_creation_content` (room.py:530-558)
+    /// carries `m.federate: false` and `room_type` over from the old create,
+    /// and writes `additional_creators` only when the new room version enables
+    /// MSC4289 creator power (v12+, `rust/src/room_versions.rs`).
+    #[tokio::test]
+    async fn upgrade_room_creation_content_matches_synapse() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({
+                "creator": "@alice:example.org",
+                "room_version": "11",
+                "m.federate": false,
+                "room_type": "m.space",
+            }),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$joina",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$joina").await;
+
+        // v11: copies land, `additional_creators` does not (no MSC4289).
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({
+                    "new_version": "11",
+                    "additional_creators": ["@bob:example.org"],
+                })),
+            ),
+        )
+        .await
+        .expect("upgrade to 11");
+        let body = body_json(response).await;
+        let v11_room = body["replacement_room"].as_str().expect("room").to_owned();
+        let create = replacement_create_content(&ctx, &v11_room).await;
+        assert_eq!(
+            create["m.federate"],
+            json!(false),
+            "m.federate not carried over"
+        );
+        assert_eq!(
+            create["room_type"],
+            json!("m.space"),
+            "room_type not carried over"
+        );
+        assert!(
+            create.get("additional_creators").is_none(),
+            "additional_creators written for v11 (MSC4289 is v12+)"
+        );
+    }
+
+    /// `additional_creators` is written only for room versions with MSC4289
+    /// creator power (v12+). Pure: a real v12 upgrade would need MSC4291
+    /// create events (no `room_id` field, `ruma-state-res`'s
+    /// `room_create_event_id_as_room_id` rule), which this port does not build.
+    #[tokio::test]
+    async fn upgraded_creation_content_gates_additional_creators_on_v12() {
+        let old_create = json!({"creator": "@alice:example.org", "room_version": "11"});
+        let predecessor = json!({"room_id": "!old:example.org", "event_id": "$tombstone"});
+        let creators = vec!["@bob:example.org".to_owned()];
+
+        let v11 = upgraded_room_creation_content(&old_create, "11", &predecessor, &creators)
+            .expect("v11 content");
+        assert!(
+            v11.get("additional_creators").is_none(),
+            "additional_creators written for v11 (MSC4289 is v12+)"
+        );
+
+        let v12 = upgraded_room_creation_content(&old_create, "12", &predecessor, &creators)
+            .expect("v12 content");
+        assert_eq!(
+            v12["additional_creators"],
+            json!(["@bob:example.org"]),
+            "additional_creators missing for v12"
+        );
+    }
+
+    /// Synapse `handlers/room.py:551` tests the old create's `m.federate`
+    /// with Python truthiness: only falsy values (`false`, `0`, `""`, `[]`,
+    /// `{}`, `null`) carry over as `false`; truthy non-bools (`1`, `"false"`,
+    /// `[1]`) leave the replacement federatable.
+    #[tokio::test]
+    async fn upgraded_creation_content_m_federate_uses_python_truthiness() {
+        let predecessor = json!({"room_id": "!old:example.org", "event_id": "$tombstone"});
+        let creators: Vec<String> = vec![];
+
+        for falsy in [
+            json!(false),
+            json!(0),
+            json!(0.0),
+            json!(""),
+            json!([]),
+            json!({}),
+            json!(null),
+        ] {
+            let old_create = json!({ "m.federate": falsy });
+            let content =
+                upgraded_room_creation_content(&old_create, "11", &predecessor, &creators)
+                    .expect("content");
+            assert_eq!(
+                content["m.federate"],
+                json!(false),
+                "falsy {falsy:?} must carry over as false"
+            );
+        }
+
+        for truthy in [
+            json!(true),
+            json!(1),
+            json!("false"),
+            json!([1]),
+            json!({"a": 1}),
+        ] {
+            let old_create = json!({ "m.federate": truthy });
+            let content =
+                upgraded_room_creation_content(&old_create, "11", &predecessor, &creators)
+                    .expect("content");
+            assert!(
+                content.get("m.federate").is_none(),
+                "truthy {truthy:?} must leave the replacement federatable"
+            );
+        }
+    }
+
+    /// The replacement room's `m.room.create` content, by room id.
+    async fn replacement_create_content(ctx: &Ctx, room_id: &str) -> Value {
+        let row = ctx
+            .database
+            .query_one_raw(shitpost_data::sea_orm::Statement::from_string(
+                ctx.database.get_database_backend(),
+                format!(
+                    "SELECT json FROM event_json WHERE event_id IN (
+                         SELECT event_id FROM events
+                         WHERE room_id = '{room_id}' AND type = 'm.room.create')"
+                ),
+            ))
+            .await
+            .unwrap();
+        let raw: String = row.expect("create event row").try_get("", "json").unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        body["content"].clone()
+    }
+}

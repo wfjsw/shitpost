@@ -1,0 +1,4057 @@
+//! `directory` service group. One function per operationId.
+//!
+//! Synapse cuts ported here:
+//! * `rest/client/directory.py` (`ClientDirectoryServer`,
+//!   `ClientDirectoryListServer`) + `handlers/directory.py`
+//!   (`DirectoryHandler`) — alias CRUD and room-directory visibility.
+//! * `rest/client/room.py` (`PublicRoomListRestServlet`, `RoomAliasListServlet`,
+//!   `SearchRestServlet`, `RoomHierarchyRestServlet`) +
+//!   `handlers/room_list.py` (`RoomListHandler`) +
+//!   `handlers/room_summary.py` (`RoomSummaryHandler.get_room_hierarchy`) +
+//!   `handlers/search.py` (`SearchHandler`).
+//! * `rest/client/user_directory.py` (`UserDirectorySearchRestServlet`) +
+//!   `handlers/user_directory.py` (`UserDirectoryHandler.search_users`).
+//!
+//! Federation (remote alias lookup, remote `/publicRooms` lists, remote space
+//! hierarchy expansion) is out of scope: those paths return the explicit
+//! "not supported" seam rather than faking a result. Everything else is a pure
+//! function of `(Ctx, request)` over the repo layer — no process-local cache,
+//! no linearizer, no ambient "current user".
+
+use std::collections::{BTreeMap, HashSet};
+
+use axum::response::Response;
+use bytes::Bytes;
+use http::{Request as HttpRequest, StatusCode};
+use ruma::api::client::alias::{create_alias, delete_alias, get_alias};
+use ruma::api::client::directory::{
+    get_public_rooms, get_public_rooms_filtered, get_room_visibility, set_room_visibility,
+};
+use ruma::api::client::room::aliases as room_aliases_api;
+use ruma::api::client::search::search_events;
+use ruma::api::client::space::{SpaceHierarchyRoomsChunk, get_hierarchy};
+use ruma::api::client::user_directory::search_users;
+use ruma::api::error::{Error as RumaError, ErrorBody, ErrorKind, UnknownTokenErrorData};
+use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
+use ruma::directory::{
+    Filter as PublicRoomsRumaFilter, PublicRoomsChunk, PublicRoomsChunkInit, RoomNetwork,
+    RoomTypeFilter,
+};
+use ruma::events::room::member::MembershipState;
+use ruma::events::space::child::HierarchySpaceChildEvent;
+use ruma::room::{JoinRuleKind, JoinRuleSummary, RestrictedSummary, RoomSummary, RoomType};
+use ruma::serde::Raw;
+use ruma::{
+    OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId,
+};
+use serde_json::{Map, Value as JsonValue, json};
+use shitpost_core::types::StoredEvent;
+use shitpost_core::{ApiError, Result, Session};
+use shitpost_data::repo::{
+    accounts, appservice, auth as auth_repo, directory as directory_repo, events as events_repo,
+    rooms as rooms_repo, state as state_repo,
+};
+use shitpost_data::sea_orm::DbErr;
+
+use crate::Ctx;
+
+// ---------------------------------------------------------------------------
+// Constants (Synapse `api/constants.py`, `handlers/room_list.py`,
+// `handlers/room_summary.py`)
+// ---------------------------------------------------------------------------
+
+/// Synapse `MAX_ALIAS_LENGTH`.
+const MAX_ALIAS_LENGTH: usize = 255;
+
+/// Synapse `RoomListHandler.MAX_PUBLIC_ROOMS_IN_RESPONSE`.
+const MAX_PUBLIC_ROOMS_IN_RESPONSE: u32 = 100;
+
+/// Synapse `RoomSummaryHandler.MAX_ROOMS` — hierarchy rooms per response.
+const MAX_ROOMS_PER_RESPONSE: usize = 50;
+
+/// Synapse `RoomSummaryHandler._PAGINATION_SESSION_TYPE`.
+const HIERARCHY_SESSION_TYPE: &str = "room_hierarchy_pagination";
+
+/// Synapse `_PAGINATION_SESSION_VALIDITY_PERIOD_MS`.
+const HIERARCHY_SESSION_VALIDITY_MS: i64 = 5 * 60 * 1000;
+
+/// A `(type, state_key) -> content` view of a room's current state.
+type StateContents = BTreeMap<(String, String), JsonValue>;
+
+// ---------------------------------------------------------------------------
+// Request plumbing
+// ---------------------------------------------------------------------------
+
+/// Database failures are server faults, not client mistakes.
+fn db(error: DbErr) -> ApiError {
+    ApiError::internal_error(error.to_string())
+}
+
+/// Synapse `util/ratelimit.py`'s leaky bucket, in Redis (stateless contract).
+/// `429 M_LIMIT_EXCEEDED` with `retry_after_ms` when the bucket is full.
+async fn rate_limit(ctx: &Ctx, key: &str, burst_count: u32, rate_hz: f64) -> Result<()> {
+    if !ctx.temp.is_available() {
+        return Ok(());
+    }
+    let outcome = ctx
+        .temp
+        .rate_limit(
+            key,
+            shitpost_ephemeral::RateLimit {
+                burst_count,
+                rate_hz,
+            },
+            1,
+            true,
+        )
+        .await
+        .map_err(|error| ApiError::internal_error(format!("rate limit: {error}")))?;
+    if !outcome.allowed {
+        return Err(ApiError::limit_exceeded(
+            outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+        ));
+    }
+    Ok(())
+}
+
+/// `400` with Synapse's default `SynapseError` errcode (`M_UNKNOWN`).
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, ErrorKind::Unknown, message)
+}
+
+/// A malformed `{roomAlias}` / `{roomId}` path segment. Synapse's
+/// `ClientDirectoryServer.on_GET/on_PUT/on_DELETE` raise
+/// `SynapseError(400, "Room alias invalid", Codes.INVALID_PARAM)` from
+/// `RoomAlias.from_string`; ruma's path-arg deserialiser would otherwise be
+/// turned into `400 M_BAD_JSON` by the shared `From<FromHttpRequestError>`.
+fn invalid_path_arg(_error: impl std::fmt::Display) -> ApiError {
+    ApiError::invalid_param("Room alias invalid")
+}
+
+/// Percent-decode one path segment. Ruma wants `path_args` already decoded
+/// (`IncomingRequest::try_from_http_request` docs), and the generated route
+/// table dropped its `Path` bag before dispatch, so a handler recovers the
+/// segment from the request URI itself.
+///
+/// Operates on the raw bytes only: a `%` whose two hex digits do not parse is
+/// pushed through as-is, and no `&str` slice is taken at a computed offset, so
+/// a multi-byte UTF-8 character can never be split (and the handler can never
+/// panic on a char boundary).
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((high << 4) | low);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into())
+}
+
+/// Split a request path into its segments (still percent-encoded).
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// The decoded final path segment of a request path (`/…/{roomAlias}`,
+/// `/…/{roomId}` routes).
+fn last_path_arg(path: &str) -> String {
+    let segments = path_segments(path);
+    percent_decode(segments.last().copied().unwrap_or_default())
+}
+
+/// The decoded segment before a known trailing literal (`/rooms/{roomId}/aliases`,
+/// `/rooms/{roomId}/hierarchy`).
+fn path_arg_before(path: &str, tail: &str) -> Result<String> {
+    let segments = path_segments(path);
+    if segments.len() >= 2 && segments[segments.len() - 1] == tail {
+        Ok(percent_decode(segments[segments.len() - 2]))
+    } else {
+        Err(ApiError::unrecognized("path does not match the route"))
+    }
+}
+
+/// Synapse `api/auth/internal.py:get_user_by_req` for this service group:
+/// token lookup (user token or application-service `as_token`), reject an
+/// expired `valid_until_ms` with a soft logout, mark the token used, reject a
+/// locked account, reject an expired account, and reject a guest unless the
+/// endpoint allows guests. The resulting [`Session`] carries the real
+/// `users.is_guest` flag and the owning appservice id, so the guest guards in
+/// this module are live.
+///
+/// The token row is the whole authority (see `docs/ARCHITECTURE.md`): no
+/// signature, no process-local session map. Missing token →
+/// `401 M_MISSING_TOKEN`; unknown or expired → `401 M_UNKNOWN_TOKEN`.
+async fn require_session(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    allow_guest: bool,
+) -> Result<Session> {
+    let token = match ruma::api::auth_scheme::extract_bearer_or_query_token(request) {
+        Ok(Some(token)) => token,
+        Ok(None) => return Err(ApiError::missing_token()),
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                ErrorKind::MissingToken,
+                "Unrecognised Authorization header",
+            ));
+        }
+    };
+
+    // User / guest tokens first (Synapse `_query_for_auth`'s access_tokens arm).
+    if let Some(lookup) = auth_repo::get_user_by_access_token(&ctx.database, &token)
+        .await
+        .map_err(db)?
+    {
+        if let Some(valid_until_ms) = lookup.valid_until_ms
+            && valid_until_ms < auth_repo::now_ms()
+        {
+            // There was a token, but its session lifetime has ended: soft logout.
+            let mut data = UnknownTokenErrorData::new();
+            data.soft_logout = true;
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                ErrorKind::UnknownToken(data),
+                "Access token has expired",
+            ));
+        }
+        if let Some(token_id) = lookup.token_id {
+            auth_repo::mark_access_token_as_used(&ctx.database, token_id)
+                .await
+                .map_err(db)?;
+        }
+        if accounts::get_user_locked_status(&ctx.database, &lookup.user_id).await? {
+            // Synapse `UserLockedError`: 401 M_USER_LOCKED + soft_logout.
+            return Err(ApiError(RumaError::new(
+                StatusCode::UNAUTHORIZED,
+                ErrorBody::Json(json!({
+                    "errcode": "M_USER_LOCKED",
+                    "error": "User account has been locked",
+                    "soft_logout": true,
+                })),
+            )));
+        }
+        if accounts::is_account_expired(&ctx.database, &lookup.user_id, auth_repo::now_ms()).await?
+        {
+            return Err(ApiError(RumaError::new(
+                StatusCode::FORBIDDEN,
+                ErrorBody::Json(json!({
+                    "errcode": "ORG_MATRIX_EXPIRED_ACCOUNT",
+                    "error": "User account has expired",
+                })),
+            )));
+        }
+        if lookup.is_guest && !allow_guest {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                ErrorKind::GuestAccessForbidden,
+                "Guest access not allowed",
+            ));
+        }
+        let user_id = OwnedUserId::try_from(lookup.user_id.as_str()).map_err(|error| {
+            ApiError::internal_error(format!("access_tokens.user_id is not a user id: {error}"))
+        })?;
+        return Ok(Session {
+            user_id,
+            device_id: lookup.device_id.map(Into::into),
+            appservice_id: lookup.appservice_id,
+            is_guest: lookup.is_guest,
+        });
+    }
+
+    // Application-service `as_token` (Synapse `get_app_service_by_token`):
+    // the requester is the AS's sender user.
+    if let Some(service) = appservice::get_app_service_by_token(&ctx.database, &token)
+        .await
+        .map_err(db)?
+    {
+        let user_id = OwnedUserId::try_from(service.sender.as_str()).map_err(|error| {
+            ApiError::internal_error(format!(
+                "application_services.sender is not a user: {error}"
+            ))
+        })?;
+        return Ok(Session {
+            user_id,
+            device_id: None,
+            appservice_id: Some(service.id.clone()),
+            is_guest: false,
+        });
+    }
+
+    Err(ApiError::unknown_token(false))
+}
+
+// ---------------------------------------------------------------------------
+// Shared Synapse handler cuts
+// ---------------------------------------------------------------------------
+
+/// Synapse `RoomAlias.is_valid` is enforced by ruma's `RoomAliasId` parse;
+/// `_create_association`'s "must be local" rule lives here.
+fn ensure_local_alias(ctx: &Ctx, room_alias: &RoomAliasId) -> Result<()> {
+    if room_alias.server_name().as_str() != ctx.config.server_name.as_str() {
+        return Err(bad_request("Room alias must be local"));
+    }
+    Ok(())
+}
+
+/// Synapse `DirectoryHandler.can_modify_alias` — a user may modify an alias
+/// unless an application service holds an exclusive lock on it (the AS's own
+/// sender user is exempt).
+async fn can_modify_alias(ctx: &Ctx, room_alias: &RoomAliasId, user_id: &UserId) -> Result<bool> {
+    let services = appservice::list_app_services(&ctx.database)
+        .await
+        .map_err(db)?;
+    for service in &services {
+        if !appservice::is_room_alias_in_namespace(service, room_alias.as_str()) {
+            continue;
+        }
+        if user_id.as_str() == service.sender {
+            // This user IS the application service, so it can do what it likes.
+            return Ok(true);
+        }
+        if appservice::is_exclusive_alias(service, room_alias.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True when some registered application service claims `room_alias` in its
+/// alias namespace — the case in which Synapse would ask the AS over
+/// `query_room_alias_exists` after a store miss.
+async fn alias_claimed_by_appservice(ctx: &Ctx, room_alias: &str) -> Result<bool> {
+    let services = appservice::list_app_services(&ctx.database)
+        .await
+        .map_err(db)?;
+    Ok(services
+        .iter()
+        .any(|service| appservice::is_room_alias_in_namespace(service, room_alias)))
+}
+
+/// Synapse `DirectoryHandler._user_can_delete_alias`: the alias creator, a
+/// server admin, or anyone who could send `m.room.canonical_alias` may delete.
+/// A missing alias answers `false` (the caller turns that into 404).
+async fn user_can_delete_alias(
+    ctx: &Ctx,
+    room_alias: &RoomAliasId,
+    user_id: &UserId,
+) -> Result<bool> {
+    let creator = rooms_repo::get_room_alias_creator(&ctx.database, room_alias.as_str())
+        .await
+        .map_err(db)?;
+    if creator.as_deref() == Some(user_id.as_str()) {
+        return Ok(true);
+    }
+    if accounts::is_server_admin(&ctx.database, user_id.as_str()).await? {
+        return Ok(true);
+    }
+    let mapping = rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+        .await
+        .map_err(db)?;
+    let Some(mapping) = mapping else {
+        return Ok(false);
+    };
+    user_can_send_canonical_alias(ctx, &mapping.room_id, user_id).await
+}
+
+/// Synapse `Auth.check_can_change_room_list` reduced to its power-level test:
+/// may `user_id` send `m.room.canonical_alias` in this room? Server admins
+/// always may. Non-members get `403` (Synapse `check_user_in_room` raises).
+async fn user_can_send_canonical_alias(ctx: &Ctx, room_id: &str, user_id: &UserId) -> Result<bool> {
+    if accounts::is_server_admin(&ctx.database, user_id.as_str()).await? {
+        return Ok(true);
+    }
+    check_user_joined(ctx, room_id, user_id).await?;
+    let state = current_state_contents(ctx, room_id).await?;
+    let user_level = power_level_for_user(&state, user_id.as_str());
+    let send_level = send_level_for_state(&state, "m.room.canonical_alias");
+    Ok(user_level >= send_level)
+}
+
+/// Synapse `Auth.check_user_in_room` for the non-departed case.
+async fn check_user_joined(ctx: &Ctx, room_id: &str, user_id: &UserId) -> Result<()> {
+    let membership = rooms_repo::get_local_current_membership_for_user_in_room(
+        &ctx.database,
+        user_id.as_str(),
+        room_id,
+    )
+    .await
+    .map_err(db)?;
+    match membership {
+        Some((_, membership)) if membership == MembershipState::Join.as_str() => Ok(()),
+        _ => Err(ApiError::forbidden(format!(
+            "User {} not in room {}",
+            user_id, room_id
+        ))),
+    }
+}
+
+/// Synapse `Auth.check_user_in_room_or_world_readable` — the cut behind
+/// `getLocalAliases`: members may read, and so may everyone when the room is
+/// world readable (`403` otherwise).
+async fn check_user_in_room_or_world_readable(
+    ctx: &Ctx,
+    room_id: &str,
+    user_id: &UserId,
+) -> Result<()> {
+    if check_user_joined(ctx, room_id, user_id).await.is_ok() {
+        return Ok(());
+    }
+    let state = current_state_contents(ctx, room_id).await?;
+    if history_visibility(&state) == Some("world_readable") {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "User {} not in room {}, and room previews are disabled",
+        user_id, room_id
+    )))
+}
+
+/// Current state of `room_id` as `(type, state_key) -> content`, read through
+/// the state repo plus the event store (Synapse `get_current_state_ids` +
+/// `get_events`). Missing events are skipped.
+async fn current_state_contents(ctx: &Ctx, room_id: &str) -> Result<StateContents> {
+    let ids = state_repo::get_current_state_ids(&ctx.database, room_id, Default::default())
+        .await
+        .map_err(db)?;
+    let event_ids: Vec<String> = ids.values().map(ToString::to_string).collect();
+    let events = events_repo::get_events_as_list(&ctx.database, &event_ids)
+        .await
+        .map_err(db)?;
+    let mut out = StateContents::new();
+    for (key, event) in ids.into_iter().zip(events) {
+        let ((event_type, state_key), _) = key;
+        let Some(stored) = event else {
+            continue;
+        };
+        // The shared client-event fold (`message::wire_json`); a custom event
+        // type whose content ruma cannot round-trip is skipped, not faked.
+        let Ok(json) = crate::message::wire_json(stored.event.as_ref(), &Default::default()) else {
+            continue;
+        };
+        let content = json.get("content").cloned().unwrap_or(JsonValue::Null);
+        out.insert((event_type, state_key), content);
+    }
+    Ok(out)
+}
+
+/// The `history_visibility` value of the room, if the state event is present.
+fn history_visibility(state: &StateContents) -> Option<&str> {
+    state
+        .get(&("m.room.history_visibility".to_owned(), String::new()))
+        .and_then(|content| content.get("history_visibility"))
+        .and_then(JsonValue::as_str)
+}
+
+/// The `join_rule` value of the room, if the state event is present.
+fn join_rule(state: &StateContents) -> Option<&str> {
+    state
+        .get(&("m.room.join_rules".to_owned(), String::new()))
+        .and_then(|content| content.get("join_rule"))
+        .and_then(JsonValue::as_str)
+}
+
+/// Synapse `event_auth.get_user_power_level`: the user's entry in
+/// `m.room.power_levels`, defaulting to `users_default` (0). With no power
+/// levels event the room creator rules (100) and everyone else gets 0 —
+/// matching Synapse, which only consults `m.room.create` when the power-level
+/// event is absent.
+fn power_level_for_user(state: &StateContents, user_id: &str) -> i64 {
+    let Some(power_levels) = state.get(&("m.room.power_levels".to_owned(), String::new())) else {
+        let creator = state
+            .get(&("m.room.create".to_owned(), String::new()))
+            .and_then(|content| content.get("creator"))
+            .and_then(JsonValue::as_str);
+        return if creator == Some(user_id) { 100 } else { 0 };
+    };
+    if let Some(level) = power_levels
+        .get("users")
+        .and_then(|users| users.get(user_id))
+        .and_then(JsonValue::as_i64)
+    {
+        return level;
+    }
+    power_levels
+        .get("users_default")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0)
+}
+
+/// Synapse `event_auth.get_send_level` for a state event: the type's override
+/// in `events`, else `state_default` (50).
+fn send_level_for_state(state: &StateContents, event_type: &str) -> i64 {
+    let Some(power_levels) = state.get(&("m.room.power_levels".to_owned(), String::new())) else {
+        return 50;
+    };
+    if let Some(level) = power_levels
+        .get("events")
+        .and_then(|events| events.get(event_type))
+        .and_then(JsonValue::as_i64)
+    {
+        return level;
+    }
+    power_levels
+        .get("state_default")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(50)
+}
+
+/// The hosts currently in `room_id`, our own server first when present
+/// (Synapse `DirectoryHandler.get_association`'s server-list merge; this port
+/// has no `room_alias_servers` table, so the list is derived from membership).
+async fn hosts_in_room(ctx: &Ctx, room_id: &str) -> Result<Vec<OwnedServerName>> {
+    let members = rooms_repo::get_users_in_room(&ctx.database, room_id)
+        .await
+        .map_err(db)?;
+    let mut hosts: Vec<OwnedServerName> = Vec::new();
+    for member in members {
+        let Ok(user_id) = member.parse::<OwnedUserId>() else {
+            continue;
+        };
+        let host = user_id.server_name().to_owned();
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    if let Some(position) = hosts
+        .iter()
+        .position(|host| *host == ctx.config.server_name)
+    {
+        let own = hosts.remove(position);
+        hosts.insert(0, own);
+    }
+    Ok(hosts)
+}
+
+// ---------------------------------------------------------------------------
+// `/publicRooms` pagination tokens (Synapse `RoomListNextBatch`)
+// ---------------------------------------------------------------------------
+
+/// Synapse `handlers/room_list.py:RoomListNextBatch` — the wire token is
+/// unpadded base64 over a msgpack map with the short keys `m`/`r`/`d`. Tokens
+/// are opaque to clients; the codec exists so a token is a pure function of
+/// the cursor (never a process-local session id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoomListNextBatch {
+    last_joined_members: i32,
+    direction_is_forward: bool,
+}
+
+impl RoomListNextBatch {
+    /// Encode the cursor over the last room considered.
+    fn encode(&self, last_room_id: &str) -> String {
+        let mut msgpack = Vec::with_capacity(8 + last_room_id.len());
+        msgpack.push(0x83); // fixmap with 3 entries
+        push_msgpack_str(&mut msgpack, "m");
+        push_msgpack_uint(&mut msgpack, self.last_joined_members.max(0) as u64);
+        push_msgpack_str(&mut msgpack, "r");
+        push_msgpack_str(&mut msgpack, last_room_id);
+        push_msgpack_str(&mut msgpack, "d");
+        msgpack.push(if self.direction_is_forward {
+            0xc3
+        } else {
+            0xc2
+        });
+        base64_unpadded(&msgpack)
+    }
+
+    /// Decode a Synapse-shaped token into
+    /// `(last_joined_members, last_room_id, direction_is_forward)`.
+    fn decode(token: &str) -> Option<(i64, String, bool)> {
+        let bytes = base64_unpadded_decode(token)?;
+        parse_msgpack_batch(&bytes)
+    }
+}
+
+fn push_msgpack_str(out: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    if bytes.len() < 32 {
+        out.push(0xa0 | bytes.len() as u8);
+    } else if bytes.len() < 256 {
+        out.push(0xd9);
+        out.push(bytes.len() as u8);
+    } else {
+        out.push(0xda);
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn push_msgpack_uint(out: &mut Vec<u8>, value: u64) {
+    if value < 128 {
+        out.push(value as u8);
+    } else if value < 256 {
+        out.push(0xcc);
+        out.push(value as u8);
+    } else if value < 65536 {
+        out.push(0xcd);
+        out.extend_from_slice(&(value as u16).to_be_bytes());
+    } else if value < 1 << 32 {
+        out.push(0xce);
+        out.extend_from_slice(&(value as u32).to_be_bytes());
+    } else {
+        out.push(0xcf);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn parse_msgpack_batch(bytes: &[u8]) -> Option<(i64, String, bool)> {
+    let mut cursor = 0;
+    let head = *bytes.get(cursor)?;
+    cursor += 1;
+    if head & 0xf0 != 0x80 {
+        return None;
+    }
+    let pairs = (head & 0x0f) as usize;
+    let mut last_joined_members = 0i64;
+    let mut room_id = String::new();
+    let mut direction_is_forward = false;
+    for _ in 0..pairs {
+        let key = parse_msgpack_str(bytes, &mut cursor)?;
+        match key.as_str() {
+            "m" => last_joined_members = parse_msgpack_int(bytes, &mut cursor)?,
+            "r" => room_id = parse_msgpack_str(bytes, &mut cursor)?,
+            "d" => {
+                let value = *bytes.get(cursor)?;
+                cursor += 1;
+                direction_is_forward = value == 0xc3 || (value != 0xc2 && value != 0);
+            }
+            _ => {
+                // Unknown key: skip a scalar so old tokens stay readable.
+                parse_msgpack_str(bytes, &mut cursor)?;
+            }
+        }
+    }
+    Some((last_joined_members, room_id, direction_is_forward))
+}
+
+fn parse_msgpack_str(bytes: &[u8], cursor: &mut usize) -> Option<String> {
+    let head = *bytes.get(*cursor)?;
+    *cursor += 1;
+    let len = if head & 0xe0 == 0xa0 {
+        (head & 0x1f) as usize
+    } else if head == 0xd9 {
+        let len = *bytes.get(*cursor)? as usize;
+        *cursor += 1;
+        len
+    } else if head == 0xda {
+        let len = u16::from_be_bytes([*bytes.get(*cursor)?, *bytes.get(*cursor + 1)?]) as usize;
+        *cursor += 2;
+        len
+    } else {
+        return None;
+    };
+    let end = cursor.checked_add(len)?;
+    let text = std::str::from_utf8(bytes.get(*cursor..end)?).ok()?;
+    *cursor = end;
+    Some(text.to_owned())
+}
+
+fn parse_msgpack_int(bytes: &[u8], cursor: &mut usize) -> Option<i64> {
+    let head = *bytes.get(*cursor)?;
+    *cursor += 1;
+    match head {
+        0x00..=0x7f => Some(head as i64),
+        0xe0..=0xff => Some(head as i8 as i64),
+        0xcc => {
+            let value = *bytes.get(*cursor)? as i64;
+            *cursor += 1;
+            Some(value)
+        }
+        0xcd => {
+            let value = u16::from_be_bytes([*bytes.get(*cursor)?, *bytes.get(*cursor + 1)?]) as i64;
+            *cursor += 2;
+            Some(value)
+        }
+        0xce => {
+            let value = u32::from_be_bytes([
+                *bytes.get(*cursor)?,
+                *bytes.get(*cursor + 1)?,
+                *bytes.get(*cursor + 2)?,
+                *bytes.get(*cursor + 3)?,
+            ]) as i64;
+            *cursor += 4;
+            Some(value)
+        }
+        0xcf => {
+            let value = u64::from_be_bytes([
+                *bytes.get(*cursor)?,
+                *bytes.get(*cursor + 1)?,
+                *bytes.get(*cursor + 2)?,
+                *bytes.get(*cursor + 3)?,
+                *bytes.get(*cursor + 4)?,
+                *bytes.get(*cursor + 5)?,
+                *bytes.get(*cursor + 6)?,
+                *bytes.get(*cursor + 7)?,
+            ]);
+            i64::try_from(value).ok()
+        }
+        0xd0 => {
+            let value = *bytes.get(*cursor)? as i8 as i64;
+            *cursor += 1;
+            Some(value)
+        }
+        0xd1 => {
+            let value = i16::from_be_bytes([*bytes.get(*cursor)?, *bytes.get(*cursor + 1)?]) as i64;
+            *cursor += 2;
+            Some(value)
+        }
+        0xd2 => {
+            let value = i32::from_be_bytes([
+                *bytes.get(*cursor)?,
+                *bytes.get(*cursor + 1)?,
+                *bytes.get(*cursor + 2)?,
+                *bytes.get(*cursor + 3)?,
+            ]) as i64;
+            *cursor += 4;
+            Some(value)
+        }
+        0xd3 => {
+            let value = i64::from_be_bytes([
+                *bytes.get(*cursor)?,
+                *bytes.get(*cursor + 1)?,
+                *bytes.get(*cursor + 2)?,
+                *bytes.get(*cursor + 3)?,
+                *bytes.get(*cursor + 4)?,
+                *bytes.get(*cursor + 5)?,
+                *bytes.get(*cursor + 6)?,
+                *bytes.get(*cursor + 7)?,
+            ]);
+            *cursor += 8;
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_unpadded(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[(triple >> 6) as usize & 0x3f] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[triple as usize & 0x3f] as char);
+        }
+    }
+    out
+}
+
+fn base64_unpadded_decode(text: &str) -> Option<Vec<u8>> {
+    fn sextet(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes().filter(|byte| *byte != b'=') {
+        accumulator = (accumulator << 6) | sextet(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// `/publicRooms` listing (Synapse `RoomListHandler.get_local_public_room_list`)
+// ---------------------------------------------------------------------------
+
+/// Synapse `RoomListHandler.build_room_entry`.
+fn build_public_room_chunk(room: &directory_repo::LargestRoomStats) -> PublicRoomsChunk {
+    let room_id: OwnedRoomId = room
+        .room_id
+        .parse()
+        .unwrap_or_else(|_| "!invalid:invalid".parse().expect("static room id"));
+    let mut chunk = PublicRoomsChunk::from(PublicRoomsChunkInit {
+        num_joined_members: (room.joined_members.max(0) as u32).into(),
+        room_id,
+        world_readable: room.history_visibility.as_deref() == Some("world_readable"),
+        guest_can_join: room.guest_access.as_deref() == Some("can_join"),
+    });
+    chunk.name = room.name.clone();
+    chunk.topic = room.topic.clone();
+    chunk.canonical_alias = room
+        .canonical_alias
+        .as_deref()
+        .and_then(|alias| alias.try_into().ok());
+    chunk.avatar_url = room.avatar.as_deref().map(Into::into);
+    chunk.room_type = room.room_type.as_deref().map(RoomType::from);
+    chunk.join_rule = room
+        .join_rules
+        .as_deref()
+        .map(JoinRuleKind::from)
+        .unwrap_or_default();
+    chunk
+}
+
+/// Map ruma's public-rooms filter onto the repo's `PublicRoomsFilter`.
+/// `""` stands for "untyped rooms" (the shared type cannot carry nulls).
+fn convert_public_rooms_filter(
+    filter: Option<&PublicRoomsRumaFilter>,
+) -> Option<shitpost_core::types::PublicRoomsFilter> {
+    let filter = filter?;
+    if filter.is_empty() {
+        return None;
+    }
+    let mut room_types: Vec<String> = Vec::new();
+    for ty in &filter.room_types {
+        match ty {
+            RoomTypeFilter::Default => room_types.push(String::new()),
+            other => room_types.push(other.as_str().unwrap_or_default().to_owned()),
+        }
+    }
+    Some(shitpost_core::types::PublicRoomsFilter {
+        generic_search_term: filter.generic_search_term.clone(),
+        room_types: (!room_types.is_empty()).then_some(room_types),
+        // Ruma's `Filter` has no exclusion list; it stays empty.
+        not_room_types: None,
+    })
+}
+
+/// Synapse `_get_public_room_list`: paginate `get_largest_public_rooms` with
+/// `limit + 1` probing so `next_batch`/`prev_batch` appear exactly when
+/// Synapse emits them, and always report `total_room_count_estimate`.
+async fn local_public_room_list(
+    ctx: &Ctx,
+    limit: Option<u32>,
+    since: Option<&str>,
+    filter: Option<&PublicRoomsRumaFilter>,
+    include_all_networks: bool,
+    third_party: Option<&str>,
+) -> Result<get_public_rooms::v3::Response> {
+    // Synapse: `include_all_networks` selects the union of every list; the CS
+    // default (`RoomNetwork::Matrix`) is the main list only.
+    let network: Option<shitpost_core::types::ThirdPartyInstanceID> = if include_all_networks {
+        None
+    } else {
+        Some(match third_party {
+            Some(instance) => {
+                let mut parts = instance.splitn(2, '|');
+                let (Some(appservice_id), Some(network_id)) = (parts.next(), parts.next()) else {
+                    return Err(bad_request(format!("Invalid ID {instance:?}")));
+                };
+                (appservice_id.to_owned(), network_id.to_owned())
+            }
+            None => (String::new(), String::new()),
+        })
+    };
+    let search_filter = convert_public_rooms_filter(filter);
+
+    // Cap to Synapse's server-side maximum; `limit: 0` means "no limit".
+    let capped = match limit {
+        Some(0) | None => MAX_PUBLIC_ROOMS_IN_RESPONSE,
+        Some(limit) => limit.min(MAX_PUBLIC_ROOMS_IN_RESPONSE),
+    };
+
+    // Pagination tokens work by storing the room id sent in the last batch
+    // plus the direction; next_batch always goes forwards, prev_batch
+    // backwards (Synapse's doc comment).
+    let (bounds, forwards, has_batch_token) = match since {
+        Some(token) => {
+            let (members, room_id, forwards) = RoomListNextBatch::decode(token)
+                .ok_or_else(|| ApiError::invalid_param("Invalid since token"))?;
+            let members = i32::try_from(members)
+                .map_err(|_| ApiError::invalid_param("Invalid since token"))?;
+            (Some((members, room_id)), forwards, true)
+        }
+        None => (None, true, false),
+    };
+
+    // One more than requested, to see whether another page exists.
+    let probing_limit = capped + 1;
+    let results = directory_repo::get_largest_public_rooms(
+        &ctx.database,
+        network.clone(),
+        search_filter.as_ref(),
+        Some(probing_limit),
+        bounds
+            .as_ref()
+            .map(|(members, room_id)| (*members, room_id.clone())),
+        forwards,
+        false,
+    )
+    .await
+    .map_err(db)?;
+
+    let mut room_entries = Vec::new();
+    let mut first_considered: Option<&directory_repo::LargestRoomStats> = None;
+    let mut last_considered: Option<&directory_repo::LargestRoomStats> = None;
+    let mut cut_off_due_to_limit = false;
+    let ordered: Vec<&directory_repo::LargestRoomStats> = if forwards {
+        results.iter().collect()
+    } else {
+        results.iter().rev().collect()
+    };
+    for room in ordered {
+        if room_entries.len() >= capped as usize {
+            cut_off_due_to_limit = true;
+            break;
+        }
+        if first_considered.is_none() {
+            first_considered = Some(room);
+        }
+        last_considered = Some(room);
+        room_entries.push(build_public_room_chunk(room));
+    }
+    if !forwards {
+        // Backwards pages still report biggest-first order.
+        room_entries.reverse();
+        std::mem::swap(&mut first_considered, &mut last_considered);
+    }
+
+    let mut response = get_public_rooms::v3::Response::new(room_entries);
+    let num_results = results.len();
+    let more_to_come_from_database = num_results as u32 == probing_limit;
+
+    if forwards && has_batch_token {
+        // A forward continuation implies earlier results exist; without a
+        // first room the walk reached the start (Synapse's `(0, "")` token).
+        let (members, room_id) = first_considered
+            .map(|room| (room.joined_members, room.room_id.as_str()))
+            .unwrap_or((0, ""));
+        response.prev_batch = Some(
+            RoomListNextBatch {
+                last_joined_members: members,
+                direction_is_forward: false,
+            }
+            .encode(room_id),
+        );
+    }
+    if num_results > 0 {
+        let first = first_considered.expect("checked above");
+        let last = last_considered.expect("checked above");
+        if forwards {
+            if more_to_come_from_database || cut_off_due_to_limit {
+                response.next_batch = Some(
+                    RoomListNextBatch {
+                        last_joined_members: last.joined_members,
+                        direction_is_forward: true,
+                    }
+                    .encode(&last.room_id),
+                );
+            }
+        } else {
+            if has_batch_token {
+                response.next_batch = Some(
+                    RoomListNextBatch {
+                        last_joined_members: last.joined_members,
+                        direction_is_forward: true,
+                    }
+                    .encode(&last.room_id),
+                );
+            }
+            if more_to_come_from_database || cut_off_due_to_limit {
+                response.prev_batch = Some(
+                    RoomListNextBatch {
+                        last_joined_members: first.joined_members,
+                        direction_is_forward: false,
+                    }
+                    .encode(&first.room_id),
+                );
+            }
+        }
+    }
+
+    // Synapse: the count is an estimate over the whole visible list even when
+    // the listing itself is search-filtered.
+    let total =
+        directory_repo::count_public_rooms(&ctx.database, network, false, search_filter.as_ref())
+            .await
+            .map_err(db)?;
+    response.total_room_count_estimate = Some(u32::try_from(total).unwrap_or(u32::MAX).into());
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+/// `GET /_matrix/client/v1/rooms/{roomId}/hierarchy` — getSpaceHierarchy
+///
+/// Synapse: synapse/rest/client/room.py:RoomHierarchyRestServlet +
+/// synapse/handlers/room_summary.py:get_room_hierarchy
+///
+/// Local-only BFS over `m.space.child` state (federation expansion is a
+/// banned seam; children the server does not host are omitted). The walk is
+/// resumable through the durable `sessions` table, exactly Synapse's
+/// `room_hierarchy_pagination` session — never a process-local queue.
+pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let room_id_arg = path_arg_before(request.uri().path(), "hierarchy")?;
+    let session = require_session(ctx, &request, false).await?;
+    // Synapse `RatelimitSettings("<room summary>")`: 5/s, burst 10.
+    rate_limit(ctx, &format!("hierarchy:{}", session.user_id), 10, 5.0).await?;
+    let (parts, body) = request.into_parts();
+    let request = get_hierarchy::v1::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_id_arg],
+    )
+    .map_err(invalid_path_arg)?;
+
+    let root_room_id = request.room_id.clone();
+    let suggested_only = request.suggested_only;
+    let max_depth = request
+        .max_depth
+        .map(|depth| u64::from(depth).min(u64::from(u32::MAX)) as u32);
+    let limit = request
+        .limit
+        .map(|limit| u64::from(limit) as usize)
+        .unwrap_or(MAX_ROOMS_PER_RESPONSE)
+        .min(MAX_ROOMS_PER_RESPONSE);
+
+    // Synapse: the root must be accessible to the requester.
+    if !local_room_accessible(ctx, &root_room_id, session.user_id.as_str()).await? {
+        return Err(ApiError::forbidden(format!(
+            "User {} not in room {}, and room previews are disabled",
+            session.user_id, root_room_id
+        )));
+    }
+
+    let (mut room_queue, mut processed_rooms): (Vec<QueueEntry>, HashSet<String>) =
+        match request.from.as_deref() {
+            Some(token) => {
+                let stored = auth_repo::get_session(&ctx.database, HIERARCHY_SESSION_TYPE, token)
+                    .await
+                    .map_err(db)?
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            ErrorKind::InvalidParam,
+                            "Unknown pagination token",
+                        )
+                    })?;
+                parse_hierarchy_session(
+                    &stored,
+                    &session.user_id,
+                    &root_room_id,
+                    suggested_only,
+                    max_depth,
+                )?
+            }
+            None => (
+                vec![QueueEntry {
+                    room_id: root_room_id.to_string(),
+                    via: Vec::new(),
+                    depth: 0,
+                }],
+                HashSet::new(),
+            ),
+        };
+
+    let mut rooms_result: Vec<SpaceHierarchyRoomsChunk> = Vec::new();
+    while let Some(entry) = room_queue.pop() {
+        if rooms_result.len() >= limit {
+            room_queue.push(entry);
+            break;
+        }
+        if processed_rooms.contains(&entry.room_id) {
+            continue;
+        }
+        processed_rooms.insert(entry.room_id.clone());
+
+        let Ok(room_id) = entry.room_id.parse::<OwnedRoomId>() else {
+            continue;
+        };
+        let Some((room_entry, children_state)) =
+            summarize_local_room(ctx, &room_id, session.user_id.as_str(), suggested_only).await?
+        else {
+            // Not locally visible (or not hosted here — federation is a
+            // banned seam): the room and its subtree are omitted.
+            continue;
+        };
+
+        let current_depth = entry.depth;
+        rooms_result.push(room_entry);
+
+        if max_depth.is_none_or(|depth| current_depth < depth) {
+            // Children go on the stack in reverse order so the next pop is
+            // the first child in the ordering below.
+            for child in children_state.iter().rev() {
+                let json: JsonValue = serde_json::from_str(child.json().get())
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                let child_room_id = json
+                    .get("state_key")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let via = json
+                    .get("content")
+                    .and_then(|content| content.get("via"))
+                    .and_then(JsonValue::as_array)
+                    .map(|via| {
+                        via.iter()
+                            .filter_map(|server| server.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                room_queue.push(QueueEntry {
+                    room_id: child_room_id,
+                    via,
+                    depth: current_depth + 1,
+                });
+            }
+        }
+    }
+
+    let mut response = get_hierarchy::v1::Response::new();
+    response.rooms = rooms_result;
+    if !room_queue.is_empty() {
+        let value = json!({
+            "requester": session.user_id.as_str(),
+            "room_id": root_room_id.as_str(),
+            "suggested_only": suggested_only,
+            "max_depth": max_depth,
+            "room_queue": room_queue.iter().map(QueueEntry::to_json).collect::<Vec<_>>(),
+            "processed_rooms": processed_rooms.iter().cloned().collect::<Vec<_>>(),
+        });
+        let token = auth_repo::create_session_generated(
+            &ctx.database,
+            HIERARCHY_SESSION_TYPE,
+            &value,
+            HIERARCHY_SESSION_VALIDITY_MS,
+        )
+        .await
+        .map_err(db)?;
+        response.next_batch = Some(token);
+    }
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// One pending room in the hierarchy walk (Synapse `_RoomQueueEntry` minus
+/// the federation-only remote summary and `via` list).
+#[derive(Clone, Debug)]
+struct QueueEntry {
+    room_id: String,
+    /// Recorded for parity with Synapse's stored queue; unused for the walk
+    /// itself because remote expansion is a banned seam.
+    via: Vec<String>,
+    depth: u32,
+}
+
+impl QueueEntry {
+    fn to_json(&self) -> JsonValue {
+        json!([self.room_id, self.via, self.depth])
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let array = value.as_array()?;
+        Some(Self {
+            room_id: array.first()?.as_str()?.to_owned(),
+            via: array
+                .get(1)?
+                .as_array()?
+                .iter()
+                .filter_map(|server| server.as_str().map(str::to_owned))
+                .collect(),
+            depth: u32::try_from(array.get(2)?.as_u64()?).ok()?,
+        })
+    }
+}
+
+/// Synapse `_get_room_hierarchy`'s session validation: the pagination session
+/// is bound to the requester and the request parameters that shape the walk.
+fn parse_hierarchy_session(
+    stored: &JsonValue,
+    requester: &UserId,
+    room_id: &RoomId,
+    suggested_only: bool,
+    max_depth: Option<u32>,
+) -> Result<(Vec<QueueEntry>, HashSet<String>)> {
+    let matches_requester =
+        stored.get("requester").and_then(JsonValue::as_str) == Some(requester.as_str());
+    let matches_room = stored.get("room_id").and_then(JsonValue::as_str) == Some(room_id.as_str());
+    let matches_suggested =
+        stored.get("suggested_only").and_then(JsonValue::as_bool) == Some(suggested_only);
+    let matches_depth = match (
+        stored.get("max_depth").and_then(JsonValue::as_u64),
+        max_depth,
+    ) {
+        (None, None) => true,
+        (Some(stored), Some(requested)) => stored == u64::from(requested),
+        _ => false,
+    };
+    if !(matches_requester && matches_room && matches_suggested && matches_depth) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::InvalidParam,
+            "Unknown pagination token",
+        ));
+    }
+    let room_queue = stored
+        .get("room_queue")
+        .and_then(JsonValue::as_array)
+        .map(|entries| entries.iter().filter_map(QueueEntry::from_json).collect())
+        .unwrap_or_default();
+    let processed_rooms = stored
+        .get("processed_rooms")
+        .and_then(JsonValue::as_array)
+        .map(|rooms| {
+            rooms
+                .iter()
+                .filter_map(|room| room.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((room_queue, processed_rooms))
+}
+
+/// Synapse `_is_local_room_accessible` (the requester half): publicly
+/// joinable, world readable, or the requester is joined/invited. Restricted
+/// join rules grant access when the user is in one of the allowed rooms.
+async fn local_room_accessible(ctx: &Ctx, room_id: &RoomId, requester: &str) -> Result<bool> {
+    let state = current_state_contents(ctx, room_id.as_str()).await?;
+    if state.is_empty() {
+        // Unknown room: a pending invite still counts (Synapse).
+        let invite = rooms_repo::get_invite_for_local_user_in_room(
+            &ctx.database,
+            requester,
+            room_id.as_str(),
+        )
+        .await
+        .map_err(db)?;
+        return Ok(invite.is_some());
+    }
+
+    let rule = join_rule(&state);
+    if matches!(
+        rule,
+        Some("public") | Some("knock") | Some("knock_restricted")
+    ) {
+        return Ok(true);
+    }
+    if history_visibility(&state) == Some("world_readable") {
+        return Ok(true);
+    }
+
+    let member = state
+        .get(&("m.room.member".to_owned(), requester.to_owned()))
+        .and_then(|content| content.get("membership"))
+        .and_then(JsonValue::as_str);
+    if matches!(member, Some("join") | Some("invite")) {
+        return Ok(true);
+    }
+
+    // Restricted join rules: allowed rooms the user actually shares.
+    if matches!(rule, Some("restricted") | Some("knock_restricted")) {
+        let allowed_rooms = restricted_allowed_rooms(
+            state
+                .get(&("m.room.join_rules".to_owned(), String::new()))
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+        );
+        for allowed in allowed_rooms {
+            let membership = rooms_repo::get_local_current_membership_for_user_in_room(
+                &ctx.database,
+                requester,
+                &allowed,
+            )
+            .await
+            .map_err(db)?;
+            if matches!(
+                membership
+                    .as_ref()
+                    .map(|(_, membership)| membership.as_str()),
+                Some("join") | Some("invite")
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `allow[].room_id` entries of a restricted join-rule event (Synapse
+/// `EventAuthHandler.get_rooms_that_allow_join`).
+fn restricted_allowed_rooms(content: JsonValue) -> Vec<String> {
+    content
+        .get("allow")
+        .and_then(JsonValue::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|rule| {
+                    rule.get("type").and_then(JsonValue::as_str) == Some("m.room_membership")
+                })
+                .filter_map(|rule| {
+                    rule.get("room_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Synapse `_summarize_local_room` + `_build_room_entry`: the room summary
+/// plus its stripped `m.space.child` events (empty for non-spaces).
+async fn summarize_local_room(
+    ctx: &Ctx,
+    room_id: &RoomId,
+    requester: &str,
+    suggested_only: bool,
+) -> Result<Option<(SpaceHierarchyRoomsChunk, Vec<Raw<HierarchySpaceChildEvent>>)>> {
+    if !local_room_accessible(ctx, room_id, requester).await? {
+        return Ok(None);
+    }
+    let summary = build_room_summary(ctx, room_id).await?;
+    let is_space = summary.room_type.as_ref().map(|ty| ty.as_str()) == Some("m.space");
+    let mut children_state = Vec::new();
+    if is_space {
+        children_state = child_events(ctx, room_id, suggested_only).await?;
+    }
+    Ok(Some((
+        SpaceHierarchyRoomsChunk::new(summary, children_state.clone()),
+        children_state,
+    )))
+}
+
+/// Synapse `_build_room_entry` — the `RoomSummary` of the hierarchy chunk,
+/// with `allowed_room_ids` folded into `join_rule` for restricted rooms.
+async fn build_room_summary(ctx: &Ctx, room_id: &RoomId) -> Result<RoomSummary> {
+    let state = current_state_contents(ctx, room_id.as_str()).await?;
+    let stats = rooms_repo::get_room_with_stats(&ctx.database, room_id.as_str())
+        .await
+        .map_err(db)?;
+    let joined_members = stats
+        .as_ref()
+        .map(|stats| stats.joined_members)
+        .unwrap_or(0);
+    let guest_can_join = state
+        .get(&("m.room.guest_access".to_owned(), String::new()))
+        .and_then(|content| content.get("guest_access"))
+        .and_then(JsonValue::as_str)
+        == Some("can_join");
+    let world_readable = history_visibility(&state) == Some("world_readable");
+    let rule = join_rule_summary(
+        state
+            .get(&("m.room.join_rules".to_owned(), String::new()))
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+    );
+    let mut summary = RoomSummary::new(
+        room_id.to_owned(),
+        rule,
+        guest_can_join,
+        (joined_members.max(0) as u32).into(),
+        world_readable,
+    );
+    summary.name = stats.as_ref().and_then(|stats| stats.name.clone());
+    summary.topic = stats.as_ref().and_then(|stats| stats.topic.clone());
+    summary.canonical_alias = stats
+        .as_ref()
+        .and_then(|stats| stats.canonical_alias.as_deref())
+        .and_then(|alias| alias.try_into().ok());
+    summary.avatar_url = state
+        .get(&("m.room.avatar".to_owned(), String::new()))
+        .and_then(|content| content.get("url"))
+        .and_then(JsonValue::as_str)
+        .map(Into::into);
+    summary.room_type = state
+        .get(&("m.room.create".to_owned(), String::new()))
+        .and_then(|content| content.get("type"))
+        .and_then(JsonValue::as_str)
+        .map(RoomType::from);
+    summary.room_version = stats
+        .as_ref()
+        .and_then(|stats| stats.room_version.as_deref())
+        .and_then(|version| version.try_into().ok())
+        .or_else(|| {
+            state
+                .get(&("m.room.create".to_owned(), String::new()))
+                .and_then(|content| content.get("room_version"))
+                .and_then(JsonValue::as_str)
+                .and_then(|version| version.try_into().ok())
+        });
+    summary.encryption = state
+        .get(&("m.room.encryption".to_owned(), String::new()))
+        .and_then(|content| content.get("algorithm"))
+        .and_then(JsonValue::as_str)
+        .and_then(|algorithm| serde_json::from_value(json!(algorithm)).ok());
+    Ok(summary)
+}
+
+/// `m.room.join_rules` content → the summary form (with `allowed_room_ids`
+/// extracted from `allow[]`, Synapse `RestrictedSummary`).
+fn join_rule_summary(content: JsonValue) -> JoinRuleSummary {
+    let rule = content
+        .get("join_rule")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("invite")
+        .to_owned();
+    match rule.as_str() {
+        "invite" => JoinRuleSummary::Invite,
+        "knock" => JoinRuleSummary::Knock,
+        "private" => JoinRuleSummary::Private,
+        "public" => JoinRuleSummary::Public,
+        "restricted" | "knock_restricted" => {
+            let allowed = restricted_allowed_rooms(content);
+            let summary = RestrictedSummary::new(
+                allowed
+                    .into_iter()
+                    .filter_map(|room_id| room_id.try_into().ok())
+                    .collect(),
+            );
+            if rule == "restricted" {
+                JoinRuleSummary::Restricted(summary)
+            } else {
+                JoinRuleSummary::KnockRestricted(summary)
+            }
+        }
+        other => JoinRuleSummary::from(JoinRuleKind::from(other)),
+    }
+}
+
+/// Synapse `_get_child_events` + `_is_suggested_child_event` +
+/// `_has_valid_via` + `_child_events_comparison_key`: the sorted, stripped
+/// `m.space.child` state events of a space.
+async fn child_events(
+    ctx: &Ctx,
+    room_id: &RoomId,
+    suggested_only: bool,
+) -> Result<Vec<Raw<HierarchySpaceChildEvent>>> {
+    let ids =
+        state_repo::get_current_state_ids(&ctx.database, room_id.as_str(), Default::default())
+            .await
+            .map_err(db)?;
+    let child_ids: Vec<String> = ids
+        .iter()
+        .filter(|((event_type, _), _)| event_type == "m.space.child")
+        .map(|(_, event_id)| event_id.to_string())
+        .collect();
+    let events = events_repo::get_events_as_list(&ctx.database, &child_ids)
+        .await
+        .map_err(db)?;
+
+    let mut children = Vec::new();
+    for stored in events.into_iter().flatten() {
+        let json = crate::message::wire_json(stored.event.as_ref(), &Default::default())?;
+        if !has_valid_via(&json) {
+            continue;
+        }
+        if suggested_only && !is_suggested_child(&json) {
+            continue;
+        }
+        children.push((child_order_key(&json), json));
+    }
+    children.sort_by(|(left, left_json), (right, right_json)| {
+        left.cmp(right).then_with(|| {
+            let left_room = left_json
+                .get("state_key")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let right_room = right_json
+                .get("state_key")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            left_room.cmp(right_room)
+        })
+    });
+
+    let mut out = Vec::with_capacity(children.len());
+    for (_, json) in children {
+        let mut stripped = Map::new();
+        for field in ["type", "state_key", "content", "sender", "origin_server_ts"] {
+            if let Some(value) = json.get(field) {
+                stripped.insert(field.to_owned(), value.clone());
+            }
+        }
+        let raw = serde_json::value::to_raw_value(&JsonValue::Object(stripped))
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        out.push(Raw::from_json(raw));
+    }
+    Ok(out)
+}
+
+/// Synapse `_has_valid_via`: a redacted `m.space.child` loses its `via` list
+/// and drops out of the hierarchy.
+fn has_valid_via(event: &JsonValue) -> bool {
+    let Some(via) = event
+        .get("content")
+        .and_then(|content| content.get("via"))
+        .and_then(JsonValue::as_array)
+    else {
+        return false;
+    };
+    via.iter().all(|entry| entry.is_string())
+}
+
+/// Synapse `_is_suggested_child_event`.
+fn is_suggested_child(event: &JsonValue) -> bool {
+    event
+        .get("content")
+        .and_then(|content| content.get("suggested"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+}
+
+/// Synapse `_child_events_comparison_key` — order key (invalid or absent
+/// sorts last), then `origin_server_ts`; the room-id tiebreak is applied by
+/// the caller. Returns `(order_is_none, order, origin_server_ts)`.
+fn child_order_key(event: &JsonValue) -> (bool, Option<String>, i64) {
+    let order = event
+        .get("content")
+        .and_then(|content| content.get("order"))
+        .and_then(JsonValue::as_str)
+        .filter(|order| order.len() <= 50 && order.chars().all(|c| ('\x20'..='\x7e').contains(&c)))
+        .map(str::to_owned);
+    let origin_server_ts = event
+        .get("origin_server_ts")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    (order.is_none(), order, origin_server_ts)
+}
+
+/// `DELETE /_matrix/client/v3/directory/room/{roomAlias}` — deleteRoomAlias
+///
+/// Synapse: synapse/rest/client/directory.py:DirectoryRoomServlet +
+/// synapse/handlers/directory.py:DirectoryHandler.delete_association
+pub async fn delete_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let room_alias_arg = last_path_arg(request.uri().path());
+    let session = require_session(ctx, &request, false).await?;
+    let (parts, body) = request.into_parts();
+    let request = delete_alias::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_alias_arg],
+    )
+    .map_err(invalid_path_arg)?;
+    let room_alias = &request.room_alias;
+
+    ensure_local_alias(ctx, room_alias)?;
+
+    // Application-service requesters take Synapse's
+    // `delete_appservice_association` branch: namespace check, then the delete,
+    // with no creator / power-level check and no canonical-alias rewrite.
+    if let Some(appservice_id) = session.appservice_id.as_deref() {
+        let Some(service) = appservice::get_app_service_by_id(&ctx.database, appservice_id)
+            .await
+            .map_err(db)?
+        else {
+            return Err(ApiError::unknown_token(false));
+        };
+        if !appservice::is_room_alias_in_namespace(&service, room_alias.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorKind::Exclusive,
+                "This application service has not reserved this kind of alias",
+            ));
+        }
+        rooms_repo::delete_room_alias(&ctx.database, room_alias.as_str())
+            .await
+            .map_err(db)?
+            .ok_or_else(|| ApiError::not_found("Unknown room alias"))?;
+        let response = delete_alias::v3::Response::new();
+        return Ok(response
+            .try_into_http_response::<Vec<u8>>()?
+            .map(axum::body::Body::from));
+    }
+
+    // A missing alias is 404 (Synapse's StoreError-404 path).
+    if rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+        .await
+        .map_err(db)?
+        .is_none()
+    {
+        return Err(ApiError::not_found("Unknown room alias"));
+    }
+    if !user_can_delete_alias(ctx, room_alias, &session.user_id).await? {
+        return Err(ApiError::forbidden(
+            "You don't have permission to delete the alias.",
+        ));
+    }
+    if !can_modify_alias(ctx, room_alias, &session.user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Exclusive,
+            "This alias is reserved by an application service.",
+        ));
+    }
+
+    let room_id = rooms_repo::delete_room_alias(&ctx.database, room_alias.as_str())
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::not_found("Unknown room alias"))?;
+
+    // Synapse `_update_canonical_alias`: rewrite `m.room.canonical_alias` when
+    // it referenced the removed alias (AuthError / ShadowBan failures are
+    // logged, not fatal — the mapping is already gone).
+    update_canonical_alias_after_delete(ctx, &session, &room_id, room_alias).await;
+
+    let response = delete_alias::v3::Response::new();
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// Synapse `DirectoryHandler._update_canonical_alias` (handlers/directory.py:
+/// 331-390): when the room's current `m.room.canonical_alias` names the
+/// removed alias in `alias` or `alt_aliases`, send a replacement state event
+/// with the entry stripped. Failures of the event-creation path (auth,
+/// shadow-ban, or a persist fault) are logged and swallowed — Synapse catches
+/// `ShadowBanError` and `AuthError` here so a successful delete is not turned
+/// into an error.
+async fn update_canonical_alias_after_delete(
+    ctx: &Ctx,
+    session: &Session,
+    room_id: &str,
+    room_alias: &RoomAliasId,
+) {
+    let result = async {
+        let state = current_state_contents(ctx, room_id).await?;
+        let Some(content) = state
+            .get(&("m.room.canonical_alias".to_owned(), String::new()))
+            .cloned()
+        else {
+            return Ok::<(), ApiError>(());
+        };
+        let alias_str = room_alias.as_str();
+        let mut new_content = content.clone();
+        let mut send_update = false;
+        if content.get("alias").and_then(JsonValue::as_str) == Some(alias_str) {
+            send_update = true;
+            if let Some(object) = new_content.as_object_mut() {
+                object.remove("alias");
+            }
+        }
+        let alt_aliases = content.get("alt_aliases").cloned();
+        if let Some(JsonValue::Array(aliases)) = alt_aliases {
+            let kept: Vec<JsonValue> = aliases
+                .iter()
+                .filter(|alias| alias.as_str() != Some(alias_str))
+                .cloned()
+                .collect();
+            if kept.len() != aliases.len() {
+                send_update = true;
+                if let Some(object) = new_content.as_object_mut() {
+                    if kept.is_empty() {
+                        object.remove("alt_aliases");
+                    } else {
+                        object.insert("alt_aliases".to_owned(), JsonValue::Array(kept));
+                    }
+                }
+            }
+        }
+        if !send_update {
+            return Ok(());
+        }
+        crate::message::create_and_send_nonmember_event(
+            ctx,
+            &crate::message::ClientEventRequest {
+                room_id: room_id.to_owned(),
+                sender: session.user_id.to_string(),
+                device_id: session.device_id.as_ref().map(|id| id.to_string()),
+                event_type: "m.room.canonical_alias".to_owned(),
+                state_key: Some(String::new()),
+                content: new_content,
+                txn_id: None,
+                origin_server_ts: None,
+                redacts: None,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::info!(
+            %room_id,
+            %room_alias,
+            %error,
+            "failed to update m.room.canonical_alias after alias deletion"
+        );
+    }
+}
+
+/// `GET /_matrix/client/v3/directory/list/room/{roomId}` — getRoomVisibilityOnDirectory
+///
+/// Synapse: synapse/rest/client/directory.py:ClientDirectoryListServer.on_GET
+pub async fn get_room_visibility_on_directory(
+    ctx: &Ctx,
+    request: HttpRequest<Bytes>,
+) -> Result<Response> {
+    let room_id_arg = last_path_arg(request.uri().path());
+    let (parts, body) = request.into_parts();
+    let request = get_room_visibility::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_id_arg],
+    )
+    .map_err(invalid_path_arg)?;
+
+    let room = rooms_repo::get_room(&ctx.database, request.room_id.as_str())
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::not_found("Unknown room"))?;
+    let visibility = if room.is_public.unwrap_or(false) {
+        ruma::api::client::room::Visibility::Public
+    } else {
+        ruma::api::client::room::Visibility::Private
+    };
+    let response = get_room_visibility::v3::Response::new(visibility);
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `GET /_matrix/client/v3/directory/room/{roomAlias}` — getRoomIdByAlias
+///
+/// Synapse: synapse/rest/client/directory.py:ClientDirectoryServer.on_GET +
+/// synapse/handlers/directory.py:DirectoryHandler.get_association
+pub async fn get_room_id_by_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let room_alias_arg = last_path_arg(request.uri().path());
+    let (parts, body) = request.into_parts();
+    let request = get_alias::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_alias_arg],
+    )
+    .map_err(invalid_path_arg)?;
+    let room_alias = &request.room_alias;
+
+    if room_alias.server_name().as_str() != ctx.config.server_name.as_str() {
+        // Synapse would ask the alias's server over federation. Federation is
+        // out of scope, so say so rather than inventing a miss.
+        return Err(bad_request(
+            "Resolving room aliases on remote servers is not supported",
+        ));
+    }
+
+    let mapping =
+        match rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+            .await
+            .map_err(db)?
+        {
+            Some(mapping) => mapping,
+            None => {
+                // Synapse `get_association_from_room_alias` falls back to
+                // `ApplicationServiceHandler.query_room_alias_exists` on a store
+                // miss. The outbound AS HTTP query is a network seam this port does
+                // not implement: when some appservice claims the alias, say so
+                // rather than inventing a miss. Unclaimed aliases are a plain 404.
+                if alias_claimed_by_appservice(ctx, room_alias.as_str()).await? {
+                    return Err(ApiError::not_implemented(&["queryRoomAliasExists"]));
+                }
+                return Err(ApiError::not_found(format!(
+                    "Room alias {room_alias} not found"
+                )));
+            }
+        };
+    let room_id: OwnedRoomId = mapping
+        .room_id
+        .parse()
+        .map_err(|_| ApiError::internal_error("room_aliases.room_id does not parse"))?;
+    let servers = hosts_in_room(ctx, room_id.as_str()).await?;
+
+    let response = get_alias::v3::Response::new(room_id, servers);
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `GET /_matrix/client/v3/publicRooms` — getPublicRooms
+///
+/// Synapse: synapse/rest/client/room.py:PublicRoomListRestServlet.on_GET +
+/// synapse/handlers/room_list.py:RoomListHandler.get_local_public_room_list
+pub async fn get_public_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let (parts, body) = request.into_parts();
+    let request = get_public_rooms::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[],
+    )?;
+
+    // `server` names a remote directory (federation). A foreign name is the
+    // banned seam; our own name (or none) is the local list. Ruma's
+    // `OwnedServerName` already rejects malformed names with 400.
+    if let Some(server) = &request.server
+        && *server != ctx.config.server_name
+    {
+        return Err(bad_request(
+            "Fetching public rooms from remote servers is not supported",
+        ));
+    }
+
+    let response = local_public_room_list(
+        ctx,
+        request.limit.map(|limit| u64::from(limit) as u32),
+        request.since.as_deref(),
+        None,
+        false,
+        None,
+    )
+    .await?;
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/aliases` — getLocalAliases
+///
+/// Synapse: synapse/rest/client/room.py:RoomAliasListServlet +
+/// synapse/handlers/directory.py:DirectoryHandler.get_aliases_for_room
+pub async fn get_local_aliases(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let room_id_arg = path_arg_before(request.uri().path(), "aliases")?;
+    let session = require_session(ctx, &request, false).await?;
+    let (parts, body) = request.into_parts();
+    let request = room_aliases_api::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_id_arg],
+    )
+    .map_err(invalid_path_arg)?;
+
+    // Server admins bypass the membership check (Synapse
+    // `DirectoryHandler.get_aliases_for_room`: `is_server_admin` short-circuits
+    // before `check_user_in_room_or_world_readable`).
+    let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
+    if !is_admin {
+        // Members may read; so may everyone when the room is world readable.
+        check_user_in_room_or_world_readable(ctx, request.room_id.as_str(), &session.user_id)
+            .await?;
+    }
+
+    let aliases = rooms_repo::get_aliases_for_room(&ctx.database, request.room_id.as_str())
+        .await
+        .map_err(db)?;
+    let mut out = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        match alias.parse::<OwnedRoomAliasId>() {
+            Ok(alias) => out.push(alias),
+            Err(error) => {
+                // A single unparsable row is data corruption, not a 500 for
+                // the whole room.
+                tracing::warn!(%alias, %error, "room_aliases.room_alias does not parse");
+            }
+        }
+    }
+    let response = room_aliases_api::v3::Response::new(out);
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `POST /_matrix/client/v3/publicRooms` — queryPublicRooms
+///
+/// Synapse: synapse/rest/client/room.py:PublicRoomListRestServlet.on_POST
+pub async fn query_public_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    // Guests are allowed here (Synapse `allow_guest=True`).
+    let _session = require_session(ctx, &request, true).await?;
+    let (parts, body) = request.into_parts();
+    let request = get_public_rooms_filtered::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[],
+    )?;
+
+    if let Some(server) = &request.server
+        && *server != ctx.config.server_name
+    {
+        return Err(bad_request(
+            "Fetching public rooms from remote servers is not supported",
+        ));
+    }
+
+    // `RoomNetwork` is non_exhaustive: list the known shapes and fall back to
+    // the CS default (main list only) for anything added later.
+    let (include_all_networks, third_party) = match &request.room_network {
+        RoomNetwork::Matrix => (false, None),
+        RoomNetwork::All => (true, None),
+        RoomNetwork::ThirdParty(instance) => (false, Some(instance.as_str())),
+        _ => (false, None),
+    };
+    let response = local_public_room_list(
+        ctx,
+        request.limit.map(|limit| u64::from(limit) as u32),
+        request.since.as_deref(),
+        Some(&request.filter),
+        include_all_networks,
+        third_party,
+    )
+    .await?;
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `POST /_matrix/client/v3/search` — search
+///
+/// Synapse: synapse/rest/client/room.py:SearchRestServlet +
+/// synapse/handlers/search.py:SearchHandler.search / _search /
+/// _search_by_rank / _search_by_recent / _calculate_event_contexts, over
+/// `SearchStore.search_msgs` / `search_rooms` (`repo::events`).
+///
+/// Hits are visibility-gated through
+/// `visibility::filter_and_transform_events_for_client` before they are
+/// serialized, exactly as Synapse does; rank and recent orderings split the
+/// same way, and `next_batch` continues a recent-ordering cursor.
+pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = require_session(ctx, &request, false).await?;
+    // Synapse decides "context requested" from the *presence* of the
+    // `event_context` key (`room_cat.get("event_context", None)`); ruma
+    // collapses absent and default into one value, so the raw body decides.
+    let wants_context = serde_json::from_slice::<JsonValue>(request.body())
+        .ok()
+        .and_then(|body| {
+            body.get("search_categories")
+                .and_then(|categories| categories.get("room_events"))
+                .and_then(|room_events| room_events.get("event_context"))
+                .cloned()
+        })
+        .is_some();
+    let (parts, body) = request.into_parts();
+    let request = search_events::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[],
+    )?;
+
+    let Some(criteria) = request.search_categories.room_events else {
+        // Synapse raises `400 Invalid search query` without `room_events`.
+        return Err(bad_request("Invalid search query"));
+    };
+
+    // Synapse `SearchHandler.search` validation. Ruma's enums already reject
+    // unknown `order_by` values with 400; `group_by` keys are checked here
+    // exactly as Synapse does.
+    for grouping in &criteria.groupings.group_by {
+        if let Some(key) = &grouping.key {
+            let key = key.as_str();
+            if key != "room_id" && key != "sender" {
+                return Err(bad_request(format!("Invalid group by keys: {{\"{key}\"}}")));
+            }
+        }
+    }
+
+    // Synapse's `next_batch` is `base64("{group}\n{key}\n{token}")`.
+    let (batch_group, batch_group_key, batch_token) = match request.next_batch.as_deref() {
+        Some(batch) => decode_search_batch(batch)?,
+        None => (String::new(), String::new(), String::new()),
+    };
+
+    let keys: Vec<String> = match &criteria.keys {
+        Some(keys) if !keys.is_empty() => keys.iter().map(|key| key.as_str().to_owned()).collect(),
+        _ => vec![
+            "content.body".to_owned(),
+            "content.name".to_owned(),
+            "content.topic".to_owned(),
+        ],
+    };
+    let order_by = match criteria.order_by.as_ref() {
+        Some(search_events::v3::OrderBy::Recent) => "recent",
+        Some(search_events::v3::OrderBy::Rank) | None => "rank",
+        Some(other) => {
+            return Err(bad_request(format!(
+                "Invalid order by: {:?}",
+                other.as_str()
+            )));
+        }
+    };
+    let limit = criteria
+        .filter
+        .limit
+        .map(|limit| u64::from(limit) as usize)
+        .unwrap_or(10);
+    let include_state = criteria.include_state.unwrap_or(false);
+    let group_keys: Vec<&str> = criteria
+        .groupings
+        .group_by
+        .iter()
+        .filter_map(|grouping| grouping.key.as_ref())
+        .map(|key| key.as_str())
+        .collect();
+    let (before_limit, after_limit, include_profile) = if wants_context {
+        (
+            u64::from(criteria.event_context.before_limit) as usize,
+            u64::from(criteria.event_context.after_limit) as usize,
+            criteria.event_context.include_profile,
+        )
+    } else {
+        (0, 0, false)
+    };
+
+    // Only joined rooms are searched (Synapse's TODO about left rooms is
+    // still a TODO there too).
+    let joined = rooms_repo::get_rooms_for_local_user_where_membership_is(
+        &ctx.database,
+        session.user_id.as_str(),
+        &[MembershipState::Join],
+    )
+    .await
+    .map_err(db)?;
+    let mut room_ids: HashSet<String> = joined.into_iter().map(|(room_id, _, _)| room_id).collect();
+    if let Some(wanted) = &criteria.filter.rooms
+        && !wanted.is_empty()
+    {
+        // Room filters name specific rooms; upgraded-room history is a
+        // Synapse helper this port does not have yet (`get_old_rooms_from_upgraded_room`).
+        let wanted: HashSet<&str> = wanted.iter().map(|room_id| room_id.as_str()).collect();
+        room_ids.retain(|room_id| wanted.contains(room_id.as_str()));
+    }
+    if batch_group == "room_id" {
+        room_ids.retain(|room_id| room_id == &batch_group_key);
+    }
+    if room_ids.is_empty() {
+        let mut room_events = search_events::v3::ResultRoomEvents::new();
+        room_events.count = Some(0u32.into());
+        let mut categories = search_events::v3::ResultCategories::new();
+        categories.room_events = room_events;
+        let response = search_events::v3::Response::new(categories);
+        return Ok(response
+            .try_into_http_response::<Vec<u8>>()?
+            .map(axum::body::Body::from));
+    }
+
+    let room_list: Vec<String> = room_ids.iter().cloned().collect();
+    let mut room_events = if order_by == "rank" {
+        search_by_rank(
+            ctx,
+            &session,
+            &room_list,
+            &criteria.search_term,
+            &keys,
+            &criteria.filter,
+            limit,
+            group_keys,
+        )
+        .await?
+    } else {
+        search_by_recent(
+            ctx,
+            &session,
+            &room_list,
+            &criteria.search_term,
+            &keys,
+            &criteria.filter,
+            limit,
+            &batch_group,
+            &batch_group_key,
+            &batch_token,
+            group_keys,
+        )
+        .await?
+    };
+
+    // Optional per-result context and room state (Synapse
+    // `_calculate_event_contexts` + `include_state`).
+    if wants_context || include_state {
+        let mut contexts = BTreeMap::new();
+        let mut state_results: BTreeMap<
+            OwnedRoomId,
+            Vec<ruma::serde::Raw<ruma::events::AnyStateEvent>>,
+        > = BTreeMap::new();
+        if wants_context {
+            for result in &room_events.results {
+                let Some(raw) = &result.result else {
+                    continue;
+                };
+                let event_id = raw
+                    .get_field::<String>("event_id")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let room_id = raw
+                    .get_field::<String>("room_id")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let Some(context) = search_event_context(
+                    ctx,
+                    &session,
+                    &room_id,
+                    &event_id,
+                    before_limit,
+                    after_limit,
+                    include_profile,
+                )
+                .await?
+                else {
+                    continue;
+                };
+                contexts.insert(event_id, context);
+            }
+        }
+        if include_state {
+            let mut rooms: HashSet<String> = HashSet::new();
+            for result in &room_events.results {
+                if let Some(room_id) = result
+                    .result
+                    .as_ref()
+                    .and_then(|raw| raw.get_field::<String>("room_id").ok().flatten())
+                {
+                    rooms.insert(room_id);
+                }
+            }
+            for room_id in rooms {
+                let contents = current_state_contents(ctx, &room_id).await?;
+                let mut state_events = Vec::new();
+                for ((event_type, state_key), content) in contents {
+                    let raw = ruma::serde::Raw::from_json(
+                        serde_json::value::to_raw_value(&json!({
+                            "type": event_type,
+                            "state_key": state_key,
+                            "content": content,
+                        }))
+                        .map_err(|error| ApiError::internal_error(format!("state raw: {error}")))?,
+                    );
+                    state_events.push(raw);
+                }
+                state_results.insert(
+                    room_id
+                        .parse()
+                        .map_err(|_| ApiError::internal_error("room_id does not parse"))?,
+                    state_events,
+                );
+            }
+        }
+        for result in &mut room_events.results {
+            if let Some(event_id) = result
+                .result
+                .as_ref()
+                .and_then(|raw| raw.get_field::<String>("event_id").ok().flatten())
+                && let Some(context) = contexts.get(&event_id)
+            {
+                result.context = context.clone();
+            }
+        }
+        room_events.state = state_results;
+    }
+
+    let mut categories = search_events::v3::ResultCategories::new();
+    categories.room_events = room_events;
+    let response = search_events::v3::Response::new(categories);
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// Synapse `_search_by_rank`: one `search_msgs` call, filter + visibility gate,
+/// sort by rank, keep `limit`, and group what remains.
+#[allow(clippy::too_many_arguments)] // mirrors the Synapse argument set
+async fn search_by_rank(
+    ctx: &Ctx,
+    session: &Session,
+    room_ids: &[String],
+    search_term: &str,
+    keys: &[String],
+    filter: &ruma::api::client::filter::RoomEventFilter,
+    limit: usize,
+    group_keys: Vec<&str>,
+) -> Result<search_events::v3::ResultRoomEvents> {
+    let index = events_repo::search_msgs(&ctx.database, room_ids, search_term, keys)
+        .await
+        .map_err(db)?;
+    let hits: Vec<(StoredEvent, f64)> = index
+        .results
+        .into_iter()
+        .map(|hit| (hit.event, hit.rank))
+        .collect();
+    let (allowed, rank_map) = gate_and_rank(ctx, session, hits, filter, limit).await?;
+    let mut room_events = search_events::v3::ResultRoomEvents::new();
+    room_events.count = Some(index.count.into());
+    room_events.highlights = index.highlights;
+    room_events.results = build_search_results(allowed)?;
+    room_events.groups = build_search_groups(&room_events.results, &rank_map, group_keys, None)?;
+    Ok(room_events)
+}
+
+/// Synapse `_search_by_recent`: loop `search_rooms` until `limit` allowed
+/// events are collected (or five rounds pass), then mint `next_batch`.
+#[allow(clippy::too_many_arguments)]
+async fn search_by_recent(
+    ctx: &Ctx,
+    session: &Session,
+    room_ids: &[String],
+    search_term: &str,
+    keys: &[String],
+    filter: &ruma::api::client::filter::RoomEventFilter,
+    limit: usize,
+    batch_group: &str,
+    batch_group_key: &str,
+    batch_token: &str,
+    group_keys: Vec<&str>,
+) -> Result<search_events::v3::ResultRoomEvents> {
+    let mut rank_map: BTreeMap<String, f64> = BTreeMap::new();
+    let mut count = 0u32;
+    let mut highlights: Vec<String> = Vec::new();
+    let mut allowed: Vec<(StoredEvent, f64)> = Vec::new();
+    let mut pagination_token = if batch_token.is_empty() {
+        None
+    } else {
+        Some(batch_token.to_owned())
+    };
+    let mut last_pagination: Option<String> = None;
+
+    for _ in 0..5 {
+        if allowed.len() >= limit {
+            break;
+        }
+        let index = events_repo::search_rooms(
+            &ctx.database,
+            room_ids,
+            search_term,
+            keys,
+            (limit * 2) as u32,
+            pagination_token.as_deref(),
+        )
+        .await
+        .map_err(db)?;
+        count = index.count;
+        for highlight in &index.highlights {
+            if !highlights.contains(highlight) {
+                highlights.push(highlight.clone());
+            }
+        }
+        let (mut gated, gated_ranks) = gate_and_rank(
+            ctx,
+            session,
+            index
+                .results
+                .iter()
+                .map(|hit| (hit.event.clone(), hit.rank))
+                .collect(),
+            filter,
+            limit,
+        )
+        .await?;
+        rank_map.extend(gated_ranks);
+        allowed.append(&mut gated);
+        allowed.truncate(limit);
+        last_pagination = index.results.last().map(|hit| hit.pagination_token.clone());
+        if index.results.len() < limit * 2 {
+            break;
+        }
+        pagination_token = last_pagination.clone();
+    }
+
+    let mut room_events = search_events::v3::ResultRoomEvents::new();
+    room_events.count = Some(count.into());
+    room_events.highlights = highlights;
+    room_events.results = build_search_results(allowed)?;
+    room_events.groups = build_search_groups(
+        &room_events.results,
+        &rank_map,
+        group_keys,
+        last_pagination.as_deref(),
+    )?;
+    if room_events.results.len() >= limit
+        && let Some(token) = last_pagination
+    {
+        // Synapse keeps `next_batch` inside the requested group so a blind
+        // continuation does not silently widen the search.
+        let (group, key) = if batch_group.is_empty() {
+            ("all", "")
+        } else {
+            (batch_group, batch_group_key)
+        };
+        room_events.next_batch = Some(encode_search_batch(group, key, &token));
+    }
+    Ok(room_events)
+}
+
+/// Filter + visibility-gate raw index hits (Synapse `search_filter.filter` +
+/// `filter_and_transform_events_for_client`), sort by descending rank, and
+/// truncate to `limit`. Returns the surviving events and their ranks.
+async fn gate_and_rank(
+    ctx: &Ctx,
+    session: &Session,
+    hits: Vec<(StoredEvent, f64)>,
+    filter: &ruma::api::client::filter::RoomEventFilter,
+    limit: usize,
+) -> Result<(Vec<(StoredEvent, f64)>, BTreeMap<String, f64>)> {
+    let mut rank_map = BTreeMap::new();
+    for (event, rank) in &hits {
+        rank_map.insert(event.event.event_id().to_string(), *rank);
+    }
+    let events: Vec<StoredEvent> = hits.iter().map(|(event, _)| event.clone()).collect();
+    let events = apply_room_event_filter(events, filter);
+    let events = crate::visibility::filter_events_for_client(
+        ctx,
+        session.user_id.as_str(),
+        events,
+        false,
+        &HashSet::new(),
+    )
+    .await?;
+    let mut allowed: Vec<(StoredEvent, f64)> = events
+        .into_iter()
+        .map(|event| {
+            let rank = rank_map
+                .get(event.event.event_id().as_str())
+                .copied()
+                .unwrap_or(0.0);
+            (event, rank)
+        })
+        .collect();
+    allowed.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    allowed.truncate(limit);
+    Ok((allowed, rank_map))
+}
+
+/// Synapse `Filter.filter` reduced to the `RoomEventFilter` fields that
+/// exclude events (types, senders, rooms, and the URL filter).
+fn apply_room_event_filter(
+    events: Vec<StoredEvent>,
+    filter: &ruma::api::client::filter::RoomEventFilter,
+) -> Vec<StoredEvent> {
+    events
+        .into_iter()
+        .filter(|event| {
+            let json = match crate::message::wire_json(&event.event, &Default::default()) {
+                Ok(json) => json,
+                Err(_) => return false,
+            };
+            let event_type = json.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            let sender = json.get("sender").and_then(JsonValue::as_str).unwrap_or("");
+            let room_id = json
+                .get("room_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if !filter.not_types.is_empty() && filter.not_types.iter().any(|t| t == event_type) {
+                return false;
+            }
+            if let Some(types) = &filter.types
+                && !types.is_empty()
+                && !types.iter().any(|t| t == event_type)
+            {
+                return false;
+            }
+            if filter.not_senders.iter().any(|s| s.as_str() == sender) {
+                return false;
+            }
+            if let Some(senders) = &filter.senders
+                && !senders.is_empty()
+                && !senders.iter().any(|s| s.as_str() == sender)
+            {
+                return false;
+            }
+            if filter.not_rooms.iter().any(|r| r.as_str() == room_id) {
+                return false;
+            }
+            if let Some(rooms) = &filter.rooms
+                && !rooms.is_empty()
+                && !rooms.iter().any(|r| r.as_str() == room_id)
+            {
+                return false;
+            }
+            if let Some(ruma::api::client::filter::UrlFilter::EventsWithUrl) = filter.url_filter {
+                let has_url = json
+                    .get("content")
+                    .and_then(|content| content.get("url"))
+                    .is_some();
+                if !has_url {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// Serialize allowed events into the response's `results` list.
+fn build_search_results(
+    allowed: Vec<(StoredEvent, f64)>,
+) -> Result<Vec<search_events::v3::SearchResult>> {
+    let mut results = Vec::with_capacity(allowed.len());
+    for (event, rank) in allowed {
+        let json = crate::message::wire_json(&event.event, &Default::default())?;
+        let raw = ruma::serde::Raw::from_json(
+            serde_json::value::to_raw_value(&json)
+                .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?,
+        );
+        let mut result = search_events::v3::SearchResult::new();
+        result.rank = Some(rank);
+        result.result = Some(raw);
+        results.push(result);
+    }
+    Ok(results)
+}
+
+/// Synapse's `groups` block: `room_id` / `sender` buckets of event ids, each
+/// carrying the group's `order` (rank orderings only).
+fn build_search_groups(
+    results: &[search_events::v3::SearchResult],
+    rank_map: &BTreeMap<String, f64>,
+    group_keys: Vec<&str>,
+    pagination_token: Option<&str>,
+) -> Result<search_events::v3::ResultGroupMapsByGroupingKey> {
+    use search_events::v3::{ResultGroup, ResultGroupMap, ResultGroupMapsByGroupingKey};
+
+    let mut out = ResultGroupMapsByGroupingKey::new();
+    if group_keys.is_empty() {
+        return Ok(out);
+    }
+    let mut by_room: BTreeMap<String, ResultGroup> = BTreeMap::new();
+    let mut by_sender: BTreeMap<String, ResultGroup> = BTreeMap::new();
+    for result in results {
+        let Some(raw) = &result.result else {
+            continue;
+        };
+        let event_id = raw
+            .get_field::<String>("event_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let room_id = raw
+            .get_field::<String>("room_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let sender = raw
+            .get_field::<String>("sender")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let rank = rank_map
+            .get(event_id.as_str())
+            .copied()
+            .map(|rank| rank as u32)
+            .unwrap_or(0);
+        if group_keys.contains(&"room_id") {
+            let group = by_room.entry(room_id.clone()).or_insert_with(|| {
+                let mut group = ResultGroup::new();
+                group.order = Some(rank.into());
+                group
+            });
+            group.results.push(
+                event_id
+                    .parse()
+                    .map_err(|_| ApiError::internal_error("event_id does not parse"))?,
+            );
+            if let Some(token) = pagination_token {
+                group.next_batch = Some(encode_search_batch("room_id", &room_id, token));
+            }
+        }
+        if group_keys.contains(&"sender") {
+            let group = by_sender.entry(sender.clone()).or_insert_with(|| {
+                let mut group = ResultGroup::new();
+                group.order = Some(rank.into());
+                group
+            });
+            group.results.push(
+                event_id
+                    .parse()
+                    .map_err(|_| ApiError::internal_error("event_id does not parse"))?,
+            );
+        }
+    }
+    if !by_room.is_empty() {
+        let mut map = BTreeMap::new();
+        for (room_id, group) in by_room {
+            map.insert(
+                room_id
+                    .parse()
+                    .map_err(|_| ApiError::internal_error("room_id does not parse"))?,
+                group,
+            );
+        }
+        out.insert(ResultGroupMap::RoomId(map));
+    }
+    if !by_sender.is_empty() {
+        let mut map = BTreeMap::new();
+        for (sender, group) in by_sender {
+            map.insert(
+                sender
+                    .parse()
+                    .map_err(|_| ApiError::internal_error("sender does not parse"))?,
+                group,
+            );
+        }
+        out.insert(ResultGroupMap::Sender(map));
+    }
+    Ok(out)
+}
+
+/// Synapse `_calculate_event_contexts`: the events around one hit, gated
+/// through the same visibility cut. `start` / `end` are the room stream tokens
+/// of the chunk.
+async fn search_event_context(
+    ctx: &Ctx,
+    session: &Session,
+    room_id: &str,
+    event_id: &str,
+    before_limit: usize,
+    after_limit: usize,
+    include_profile: bool,
+) -> Result<Option<search_events::v3::EventContextResult>> {
+    let Ok(room_id) = room_id.parse::<OwnedRoomId>() else {
+        return Ok(None);
+    };
+    let Some(here) = events_repo::get_event(&ctx.database, event_id)
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let mut context = search_events::v3::EventContextResult::new();
+    if before_limit > 0 {
+        let (before, _token, _) = events_repo::paginate_room_events_by_stream_ordering(
+            &ctx.database,
+            room_id.as_str(),
+            &shitpost_core::RoomStreamToken::live(here.stream_ordering),
+            None,
+            ruma::api::Direction::Backward,
+            before_limit as i64,
+        )
+        .await
+        .map_err(db)?;
+        let before = crate::visibility::filter_events_for_client(
+            ctx,
+            session.user_id.as_str(),
+            before,
+            false,
+            &HashSet::new(),
+        )
+        .await?;
+        context.events_before = serialize_timeline_events(before)?;
+        context.start = Some(format!("s{}", here.stream_ordering));
+    }
+    if after_limit > 0 {
+        let (after, _token, _) = events_repo::paginate_room_events_by_stream_ordering(
+            &ctx.database,
+            room_id.as_str(),
+            &shitpost_core::RoomStreamToken::live(here.stream_ordering.saturating_add(1)),
+            None,
+            ruma::api::Direction::Forward,
+            after_limit as i64,
+        )
+        .await
+        .map_err(db)?;
+        let after = crate::visibility::filter_events_for_client(
+            ctx,
+            session.user_id.as_str(),
+            after,
+            false,
+            &HashSet::new(),
+        )
+        .await?;
+        context.events_after = serialize_timeline_events(after)?;
+        context.end = Some(format!("s{}", here.stream_ordering.saturating_add(1)));
+    }
+    if include_profile {
+        // Historical profile lookups need the per-event state cut; the
+        // current profile is the local-only stand-in.
+        let sender = here.event.sender().to_owned();
+        let profile = accounts::get_profileinfo(&ctx.database, sender.as_str()).await?;
+        let mut user = search_events::v3::UserProfile::new();
+        user.displayname = profile.display_name;
+        user.avatar_url = profile.avatar_url.map(Into::into);
+        context.profile_info.insert(sender, user);
+    }
+    Ok(Some(context))
+}
+
+fn serialize_timeline_events(
+    events: Vec<StoredEvent>,
+) -> Result<Vec<ruma::serde::Raw<ruma::events::AnyTimelineEvent>>> {
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        let json = crate::message::wire_json(&event.event, &Default::default())?;
+        out.push(ruma::serde::Raw::from_json(
+            serde_json::value::to_raw_value(&json)
+                .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?,
+        ));
+    }
+    Ok(out)
+}
+
+/// Synapse's `next_batch` codec: `base64("{group}\n{key}\n{token}")`.
+fn encode_search_batch(group: &str, key: &str, token: &str) -> String {
+    base64_unpadded(format!("{group}\n{key}\n{token}").as_bytes())
+}
+
+fn decode_search_batch(batch: &str) -> Result<(String, String, String)> {
+    let bytes = base64_unpadded_decode(batch).ok_or_else(|| bad_request("Invalid batch"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| bad_request("Invalid batch"))?;
+    let mut parts = text.splitn(3, '\n');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(group), Some(key), Some(token)) => {
+            Ok((group.to_owned(), key.to_owned(), token.to_owned()))
+        }
+        _ => Err(bad_request("Invalid batch")),
+    }
+}
+
+/// `POST /_matrix/client/v3/user_directory/search` — searchUserDirectory
+///
+/// Synapse: synapse/rest/client/user_directory.py:UserDirectorySearchRestServlet +
+/// synapse/handlers/user_directory.py:UserDirectoryHandler.search_users
+pub async fn search_user_directory(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session = require_session(ctx, &request, false).await?;
+    if session.is_guest {
+        // Synapse `allow_guest=False`.
+        return Err(ApiError::forbidden("Guest access is disabled"));
+    }
+    // Synapse `rc_user_directory` (0.016/s, burst 200) — `request_ratelimiter`
+    // keyed on the requester.
+    rate_limit(ctx, &format!("userdir:{}", session.user_id), 200, 0.016).await?;
+    let (parts, body) = request.into_parts();
+    let request = search_users::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[],
+    )?;
+
+    // Synapse clamps to [0, 50] around the default of 10.
+    let limit = u64::from(request.limit).min(50) as u32;
+    let result = directory_repo::search_user_dir(
+        &ctx.database,
+        session.user_id.as_str(),
+        &request.search_term,
+        limit,
+        // Synapse `show_locked_users` defaults to false: locked accounts stay
+        // hidden from search.
+        false,
+    )
+    .await
+    .map_err(db)?;
+
+    let mut users = Vec::with_capacity(result.results.len());
+    for profile in result.results {
+        let Ok(user_id) = profile.user_id.parse::<OwnedUserId>() else {
+            tracing::warn!(user_id = %profile.user_id, "user_directory.user_id does not parse");
+            continue;
+        };
+        let mut user = search_users::v3::User::new(user_id);
+        user.display_name = profile.display_name;
+        user.avatar_url = profile.avatar_url.map(Into::into);
+        users.push(user);
+    }
+    let response = search_users::v3::Response::new(users, result.limited);
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `PUT /_matrix/client/v3/directory/list/room/{roomId}` — setRoomVisibilityOnDirectory
+///
+/// Synapse: synapse/rest/client/directory.py:ClientDirectoryListServer.on_PUT +
+/// synapse/handlers/directory.py:DirectoryHandler.edit_published_room_list
+///
+/// Ends at `store.set_room_is_public` and nothing else: the published-room-list
+/// flag is independent of the user-directory share tables. Synapse's share
+/// rows are state-derived (`join_rule == public` OR
+/// `history_visibility == world_readable`, `is_room_world_readable_or_publicly_joinable`)
+/// and are maintained from `m.room.join_rules` / `m.room.history_visibility` /
+/// membership changes — `set_room_is_public` never touches them, so publishing
+/// an invite-only room does not make its members searchable by strangers.
+pub async fn set_room_visibility_on_directory(
+    ctx: &Ctx,
+    request: HttpRequest<Bytes>,
+) -> Result<Response> {
+    let room_id_arg = last_path_arg(request.uri().path());
+    let session = require_session(ctx, &request, false).await?;
+    let (parts, body) = request.into_parts();
+    let request = set_room_visibility::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_id_arg],
+    )
+    .map_err(invalid_path_arg)?;
+
+    if session.is_guest {
+        return Err(ApiError::forbidden(
+            "Guests cannot edit the published room list",
+        ));
+    }
+    // Synapse: publishing with `enable_room_list_search: false` is 403. The
+    // port's `Config` has no roomdirectory section; Synapse's default is on.
+    let making_public = request.visibility == ruma::api::client::room::Visibility::Public;
+
+    let room_id = request.room_id.as_str();
+    if rooms_repo::get_room(&ctx.database, room_id)
+        .await
+        .map_err(db)?
+        .is_none()
+    {
+        return Err(bad_request("Unknown room"));
+    }
+    if !user_can_send_canonical_alias(ctx, room_id, &session.user_id).await? {
+        return Err(ApiError::forbidden(
+            "This server requires you to be a moderator in the room to edit its room list entry",
+        ));
+    }
+
+    // Synapse's `edit_published_room_list` ends at `store.set_room_is_public`:
+    // the published flag alone. The user-directory share tables are maintained
+    // from state (`repo::directory::resync_room_share_rows` on
+    // `m.room.join_rules` / `m.room.history_visibility`, and
+    // `track_user_joined_room` / `handle_remove_user_from_room` on membership).
+    directory_repo::set_room_is_public(&ctx.database, room_id, making_public)
+        .await
+        .map_err(db)?;
+
+    let response = set_room_visibility::v3::Response::new();
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// `PUT /_matrix/client/v3/directory/room/{roomAlias}` — setRoomAlias
+///
+/// Synapse: synapse/rest/client/directory.py:ClientDirectoryServer.on_PUT +
+/// synapse/handlers/directory.py:DirectoryHandler.create_association
+pub async fn set_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let room_alias_arg = last_path_arg(request.uri().path());
+    let session = require_session(ctx, &request, false).await?;
+    let (parts, body) = request.into_parts();
+    let request = create_alias::v3::Request::try_from_http_request(
+        http::Request::from_parts(parts, body.as_ref()),
+        &[&room_alias_arg],
+    )
+    .map_err(invalid_path_arg)?;
+    let room_alias = &request.room_alias;
+
+    if room_alias.as_str().len() > MAX_ALIAS_LENGTH {
+        return Err(ApiError::invalid_param(format!(
+            "Can't create aliases longer than {MAX_ALIAS_LENGTH} characters"
+        )));
+    }
+    ensure_local_alias(ctx, room_alias)?;
+
+    let room_id = request.room_id.as_str();
+    if rooms_repo::get_room(&ctx.database, room_id)
+        .await
+        .map_err(db)?
+        .is_none()
+    {
+        return Err(bad_request("Room does not exist"));
+    }
+
+    // Synapse `create_association`: an application-service requester may only
+    // touch aliases inside its own namespaces (and skips the membership gate).
+    if let Some(appservice_id) = session.appservice_id.as_deref() {
+        let Some(service) = appservice::get_app_service_by_id(&ctx.database, appservice_id)
+            .await
+            .map_err(db)?
+        else {
+            return Err(ApiError::unknown_token(false));
+        };
+        if !appservice::is_room_alias_in_namespace(&service, room_alias.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorKind::Exclusive,
+                "This application service has not reserved this kind of alias.",
+            ));
+        }
+    } else {
+        // Synapse `require_membership_for_aliases` (default true): non-admins
+        // must be in the room. Server admins are exempt.
+        let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
+        if !is_admin {
+            let rooms = rooms_repo::get_rooms_for_user(&ctx.database, session.user_id.as_str())
+                .await
+                .map_err(db)?;
+            if !rooms.contains(room_id) {
+                return Err(ApiError::forbidden(
+                    "You must be in the room to create an alias for it",
+                ));
+            }
+        }
+
+        // An exclusive lock on the alias blocks non-AS users
+        // (Synapse `can_modify_alias`).
+        if !can_modify_alias(ctx, room_alias, &session.user_id).await? {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorKind::Exclusive,
+                "This alias is reserved by an application service.",
+            ));
+        }
+    }
+
+    match rooms_repo::create_room_alias_association(
+        &ctx.database,
+        room_alias.as_str(),
+        room_id,
+        session.user_id.as_str(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(error) if is_unique_violation(&error) => {
+            // Synapse `create_room_alias_association`'s IntegrityError path.
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                ErrorKind::RoomInUse,
+                format!("Room alias {room_alias} already exists"),
+            ));
+        }
+        Err(error) => return Err(db(error)),
+    }
+
+    let response = create_alias::v3::Response::new();
+    Ok(response
+        .try_into_http_response::<Vec<u8>>()?
+        .map(axum::body::Body::from))
+}
+
+/// Both backends report a duplicate-key insert as a DB error whose message
+/// names the constraint; the repo layer surfaces it unchanged.
+fn is_unique_violation(error: &DbErr) -> bool {
+    let message = match error {
+        DbErr::Exec(runtime) | DbErr::Conn(runtime) => runtime.to_string(),
+        DbErr::Custom(message) => message.clone(),
+        other => other.to_string(),
+    }
+    .to_ascii_lowercase();
+    message.contains("unique") || message.contains("duplicate")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use ruma::user_id;
+    use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
+
+    static STREAM_ORDERING: AtomicU64 = AtomicU64::new(1);
+    static TOKEN_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Strip `--` comments and split on `;`, like the repo-layer tests.
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(idx) => stripped.push_str(&line[..idx]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn test_ctx() -> Ctx {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let database = Database::connect(options).await.expect("connect");
+        for migration in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
+            include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
+            include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+        ] {
+            for statement in split_sql(migration) {
+                database
+                    .execute_unprepared(&statement)
+                    .await
+                    .expect("migration");
+            }
+        }
+
+        let config = shitpost_core::Config {
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: MediaConfig {
+                max_upload_size: 50 * 1024 * 1024,
+                dynamic_thumbnails: false,
+                url_preview_enabled: false,
+                ..Default::default()
+            },
+            registration: RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: false,
+                enable_3pid_changes: true,
+                registration_shared_secret: None,
+                registration_token_validity: Duration::from_secs(24 * 60 * 60),
+            },
+            turn: TurnConfig::default(),
+            ephemeral: EphemeralConfig {
+                typing_timeout: Duration::from_secs(2 * 60),
+                presence_timeout: Duration::from_secs(60),
+            },
+        };
+        Ctx::new(config, database).await.unwrap()
+    }
+
+    /// Seed a `users` row (the auth join needs it — Synapse `_query_for_auth`
+    /// INNER JOINs `users`) plus an `access_tokens` row, and return the opaque
+    /// token. The row is the authority (`docs/ARCHITECTURE.md`), so the test
+    /// inserts it the way `shitpost_access_token::issue` does — with an
+    /// explicit id, because the `id` column has no SQLite auto-increment.
+    async fn login(ctx: &Ctx, user_id: &UserId) -> String {
+        let id = TOKEN_ID.fetch_add(1, Ordering::SeqCst);
+        let token = format!("test-token-{id}");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT OR IGNORE INTO users (name, is_guest, deactivated) \
+                 VALUES ('{user_id}', 0, 0)"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO access_tokens (id, user_id, device_id, token)                  VALUES ({id}, '{user_id}', 'DEVICE', '{token}')"
+            ))
+            .await
+            .unwrap();
+        token
+    }
+
+    fn request(
+        method: http::Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<JsonValue>,
+    ) -> HttpRequest<Bytes> {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = body.map(|body| Bytes::from(serde_json::to_vec(&body).unwrap()));
+        builder.body(body.unwrap_or_default()).unwrap()
+    }
+
+    async fn response_json(response: Response) -> (http::StatusCode, JsonValue) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(JsonValue::Null),
+        )
+    }
+
+    /// Minimal fixtures: one room with current state and one member.
+    async fn seed_room(ctx: &Ctx, room_id: &str, creator: &UserId, join_rule: &str) {
+        let db = &ctx.database;
+        db.execute_unprepared(&format!(
+            "INSERT INTO rooms (room_id, creator, is_public, room_version) \
+             VALUES ('{room_id}', '{creator}', 0, '10')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO room_stats_state (room_id, name, canonical_alias, join_rules, \
+             history_visibility, avatar, guest_access, is_federatable, topic, room_type) \
+             VALUES ('{room_id}', 'Room', NULL, '{join_rule}', 'shared', NULL, 'forbidden', 1, NULL, NULL)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO room_stats_current (room_id, current_state_events, joined_members, \
+             invited_members, left_members, banned_members, local_users_in_room, \
+             completed_delta_stream_id) \
+             VALUES ('{room_id}', 0, 1, 0, 0, 0, 1, 0)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO local_current_membership (room_id, user_id, event_id, membership) \
+             VALUES ('{room_id}', '{creator}', '$join-{room_id}', 'join')"
+        ))
+        .await
+        .unwrap();
+        seed_state_event(
+            ctx,
+            room_id,
+            creator,
+            "m.room.create",
+            "",
+            json!({"creator": creator, "room_version": "10"}),
+        )
+        .await;
+        seed_state_event(
+            ctx,
+            room_id,
+            creator,
+            "m.room.join_rules",
+            "",
+            json!({"join_rule": join_rule}),
+        )
+        .await;
+        seed_state_event(
+            ctx,
+            room_id,
+            creator,
+            "m.room.history_visibility",
+            "",
+            json!({"history_visibility": "shared"}),
+        )
+        .await;
+        seed_state_event(
+            ctx,
+            room_id,
+            creator,
+            "m.room.member",
+            creator.as_str(),
+            json!({"membership": "join"}),
+        )
+        .await;
+    }
+
+    async fn seed_state_event(
+        ctx: &Ctx,
+        room_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        state_key: &str,
+        content: JsonValue,
+    ) -> String {
+        let stream_ordering = STREAM_ORDERING.fetch_add(1, Ordering::SeqCst);
+        let event_id = format!("$e{stream_ordering}:example.org");
+        let json = json!({
+            "event_id": event_id,
+            "type": event_type,
+            "room_id": room_id,
+            "sender": sender,
+            "state_key": state_key,
+            "content": content,
+            "origin_server_ts": 1_600_000_000_000_u64,
+        });
+        let db = &ctx.database;
+        db.execute_unprepared(&format!(
+            "INSERT INTO events (event_id, room_id, topological_ordering, stream_ordering,              type, state_key, origin_server_ts, received_ts, outlier, rejection_reason)              VALUES ('{event_id}', '{room_id}', {stream_ordering}, {stream_ordering},                      '{event_type}', '{state_key}', 1600000000000, 1600000000000, 0, NULL)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version)              VALUES ('{event_id}', '{room_id}', '{{}}', '{}', 4)",
+            serde_json::to_string(&json).unwrap().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+        // Replace semantics: one current-state row per (room, type, state_key).
+        db.execute_unprepared(&format!(
+            "DELETE FROM current_state_events              WHERE room_id = '{room_id}' AND type = '{event_type}' AND state_key = '{state_key}'"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO current_state_events (room_id, type, state_key, event_id)              VALUES ('{room_id}', '{event_type}', '{state_key}', '{event_id}')"
+        ))
+        .await
+        .unwrap();
+        event_id
+    }
+
+    // -- auth -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn missing_token_and_unknown_token_are_401() {
+        let ctx = test_ctx().await;
+
+        let error = get_local_aliases(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!r:example.org/aliases",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_MISSING_TOKEN");
+
+        let error = get_local_aliases(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!r:example.org/aliases",
+                Some("not-a-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN_TOKEN");
+    }
+
+    // -- aliases --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_room_id_by_alias_round_trips_and_misses() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        rooms_repo::create_room_alias_association(
+            &ctx.database,
+            "#room:example.org",
+            "!r:example.org",
+            alice.as_str(),
+        )
+        .await
+        .unwrap();
+
+        let (status, json) = response_json(
+            get_room_id_by_alias(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/directory/room/%23room%3Aexample.org",
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["room_id"], json!("!r:example.org"));
+        assert_eq!(json["servers"], json!(["example.org"]));
+
+        let error = get_room_id_by_alias(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/directory/room/%23missing%3Aexample.org",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+
+        // Remote aliases are the federation seam, not a fake miss.
+        let error = get_room_id_by_alias(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/directory/room/%23room%3Aremote.example",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+    }
+
+    #[tokio::test]
+    async fn set_and_delete_room_alias() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        let token = login(&ctx, alice).await;
+
+        let (status, _) = response_json(
+            set_room_alias(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    "/_matrix/client/v3/directory/room/%23room%3Aexample.org",
+                    Some(&token),
+                    Some(json!({"room_id": "!r:example.org"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(
+            rooms_repo::get_association_from_room_alias(&ctx.database, "#room:example.org")
+                .await
+                .unwrap()
+                .map(|mapping| mapping.room_id),
+            Some("!r:example.org".to_owned())
+        );
+
+        // A second PUT for the same alias is 409 M_ROOM_IN_USE.
+        let error = set_room_alias(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/room/%23room%3Aexample.org",
+                Some(&token),
+                Some(json!({"room_id": "!r:example.org"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_ROOM_IN_USE");
+
+        // Unknown room is 400 "Room does not exist".
+        let error = set_room_alias(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/room/%23other%3Aexample.org",
+                Some(&token),
+                Some(json!({"room_id": "!missing:example.org"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+
+        // A non-member cannot create an alias (require_membership_for_aliases).
+        let bob = user_id!("@bob:example.org");
+        let bob_token = login(&ctx, bob).await;
+        let error = set_room_alias(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/room/%23bob%3Aexample.org",
+                Some(&bob_token),
+                Some(json!({"room_id": "!r:example.org"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+
+        // The creator may delete; then the alias is gone.
+        let (status, _) = response_json(
+            delete_room_alias(
+                &ctx,
+                request(
+                    http::Method::DELETE,
+                    "/_matrix/client/v3/directory/room/%23room%3Aexample.org",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert!(
+            rooms_repo::get_association_from_room_alias(&ctx.database, "#room:example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Deleting again is 404.
+        let error = delete_room_alias(
+            &ctx,
+            request(
+                http::Method::DELETE,
+                "/_matrix/client/v3/directory/room/%23room%3Aexample.org",
+                Some(&token),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+    }
+
+    // -- directory list -------------------------------------------------------
+
+    #[tokio::test]
+    async fn room_visibility_round_trip() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        let token = login(&ctx, alice).await;
+
+        let (status, json) = response_json(
+            get_room_visibility_on_directory(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/directory/list/room/!r:example.org",
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["visibility"], json!("private"));
+
+        let (status, _) = response_json(
+            set_room_visibility_on_directory(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    "/_matrix/client/v3/directory/list/room/!r:example.org",
+                    Some(&token),
+                    Some(json!({"visibility": "public"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let (_, json) = response_json(
+            get_room_visibility_on_directory(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/directory/list/room/!r:example.org",
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(json["visibility"], json!("public"));
+
+        // Unknown rooms: 404 on GET, 400 on PUT (Synapse's shapes).
+        let error = get_room_visibility_on_directory(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/directory/list/room/!missing:example.org",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+        let error = set_room_visibility_on_directory(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/list/room/!missing:example.org",
+                Some(&token),
+                Some(json!({"visibility": "public"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+    }
+
+    #[tokio::test]
+    async fn get_local_aliases_requires_membership_or_world_readable() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        rooms_repo::create_room_alias_association(
+            &ctx.database,
+            "#room:example.org",
+            "!r:example.org",
+            alice.as_str(),
+        )
+        .await
+        .unwrap();
+        let token = login(&ctx, alice).await;
+
+        let (status, json) = response_json(
+            get_local_aliases(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/rooms/!r:example.org/aliases",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["aliases"], json!(["#room:example.org"]));
+
+        // A stranger is forbidden while the room is not world readable.
+        let bob = user_id!("@bob:example.org");
+        let bob_token = login(&ctx, bob).await;
+        let error = get_local_aliases(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!r:example.org/aliases",
+                Some(&bob_token),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+
+        // World readable opens the list to everyone.
+        seed_state_event(
+            &ctx,
+            "!r:example.org",
+            alice,
+            "m.room.history_visibility",
+            "",
+            json!({"history_visibility": "world_readable"}),
+        )
+        .await;
+        let (status, json) = response_json(
+            get_local_aliases(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/rooms/!r:example.org/aliases",
+                    Some(&bob_token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["aliases"], json!(["#room:example.org"]));
+    }
+
+    // -- public rooms ---------------------------------------------------------
+
+    #[tokio::test]
+    async fn public_rooms_list_and_filter() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        directory_repo::set_room_is_public(&ctx.database, "!r:example.org", true)
+            .await
+            .unwrap();
+
+        let (status, json) = response_json(
+            get_public_rooms(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/publicRooms",
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["chunk"][0]["room_id"], json!("!r:example.org"));
+        assert_eq!(json["chunk"][0]["num_joined_members"], json!(1));
+        assert_eq!(json["total_room_count_estimate"], json!(1));
+
+        // Filtered POST: a term that matches nothing returns an empty chunk.
+        let token = login(&ctx, alice).await;
+        let (status, json) = response_json(
+            query_public_rooms(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/publicRooms",
+                    Some(&token),
+                    Some(json!({"filter": {"generic_search_term": "no such room"}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["chunk"], json!([]));
+
+        // Remote directories are the federation seam.
+        let error = get_public_rooms(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/publicRooms?server=remote.example",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+    }
+
+    // -- user directory -------------------------------------------------------
+
+    #[tokio::test]
+    async fn user_directory_search_shape() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+        directory_repo::update_profile_in_user_dir(
+            &ctx.database,
+            alice.as_str(),
+            Some("Alice"),
+            None,
+        )
+        .await
+        .unwrap();
+        directory_repo::add_users_in_public_rooms(
+            &ctx.database,
+            "!r:example.org",
+            [alice.as_str().to_owned()],
+        )
+        .await
+        .unwrap();
+
+        let (status, json) = response_json(
+            search_user_directory(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/user_directory/search",
+                    Some(&token),
+                    Some(json!({"search_term": "alice"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["limited"], json!(false));
+        assert_eq!(json["results"][0]["user_id"], json!("@alice:example.org"));
+        assert_eq!(json["results"][0]["display_name"], json!("Alice"));
+    }
+
+    /// The share tables follow membership and state-derived publicness
+    /// (Synapse `_track_user_joined_room` / `_handle_room_publicity_change` /
+    /// `is_room_world_readable_or_publicly_joinable`) — not `rooms.is_public`.
+    #[tokio::test]
+    async fn user_directory_share_rows_follow_membership_and_publicness() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let token = login(&ctx, alice).await;
+        let bob_token = login(&ctx, bob).await;
+        // Invite-only room with shared history: the "private" case.
+        seed_room(&ctx, "!p:example.org", alice, "invite").await;
+        directory_repo::update_profile_in_user_dir(
+            &ctx.database,
+            alice.as_str(),
+            Some("Alice"),
+            None,
+        )
+        .await
+        .unwrap();
+        directory_repo::update_profile_in_user_dir(&ctx.database, bob.as_str(), Some("Bob"), None)
+            .await
+            .unwrap();
+
+        // Bob joins the private room: the membership row and the share pair
+        // are written together (the write-through `message::
+        // persist_directory_side_effects` performs), so Bob can find Alice
+        // (the core "find a user I share a room with" case).
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO local_current_membership (room_id, user_id, event_id, membership) \
+                 VALUES ('!p:example.org', '@bob:example.org', '$join-bob', 'join')",
+            )
+            .await
+            .unwrap();
+        directory_repo::track_user_joined_room(&ctx.database, "!p:example.org", bob.as_str())
+            .await
+            .unwrap();
+        let (status, json) = response_json(
+            search_user_directory(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/user_directory/search",
+                    Some(&bob_token),
+                    Some(json!({"search_term": "alice"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["results"][0]["user_id"], json!("@alice:example.org"));
+
+        // Publishing the room list on an invite-only room must NOT make its
+        // members searchable by strangers (Synapse's privacy rule).
+        set_room_visibility_on_directory(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/list/room/!p:example.org",
+                Some(&token),
+                Some(json!({"visibility": "public"})),
+            ),
+        )
+        .await
+        .unwrap();
+        let stranger = user_id!("@stranger:example.org");
+        let stranger_token = login(&ctx, stranger).await;
+        directory_repo::update_profile_in_user_dir(&ctx.database, bob.as_str(), Some("Bob"), None)
+            .await
+            .unwrap();
+        let (status, json) = response_json(
+            search_user_directory(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/user_directory/search",
+                    Some(&stranger_token),
+                    Some(json!({"search_term": "bob"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["results"], json!([]));
+
+        // A world-readable room IS publicly discoverable regardless of the
+        // published flag: the publicness rule is state-based.
+        seed_state_event(
+            &ctx,
+            "!p:example.org",
+            alice,
+            "m.room.history_visibility",
+            "",
+            json!({"history_visibility": "world_readable"}),
+        )
+        .await;
+        directory_repo::resync_room_share_rows(&ctx.database, "!p:example.org")
+            .await
+            .unwrap();
+        let (status, json) = response_json(
+            search_user_directory(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/user_directory/search",
+                    Some(&stranger_token),
+                    Some(json!({"search_term": "bob"})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["results"][0]["user_id"], json!("@bob:example.org"));
+    }
+
+    /// Synapse raises `400 M_INVALID_PARAM "Room alias invalid"` for a path
+    /// segment that is not a room alias, not `M_BAD_JSON`.
+    #[tokio::test]
+    async fn malformed_alias_is_invalid_param() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+
+        let error = get_room_id_by_alias(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/directory/room/notanalias",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+
+        let error = set_room_alias(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/directory/room/notanalias",
+                Some(&token),
+                Some(json!({"room_id": "!r:example.org"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+
+        let error = delete_room_alias(
+            &ctx,
+            request(
+                http::Method::DELETE,
+                "/_matrix/client/v3/directory/room/notanalias",
+                Some(&token),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+    }
+
+    /// Percent-decoding must never split a multi-byte UTF-8 character (the
+    /// `%A` + raw `é` path segment used to panic on a char boundary).
+    #[test]
+    fn percent_decode_survives_partial_utf8() {
+        assert_eq!(percent_decode("%Aé"), "%Aé");
+        assert_eq!(percent_decode("%23room%3Aexample.org"), "#room:example.org");
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    /// Server admins read the alias list of rooms they are not in
+    /// (Synapse `get_aliases_for_room`'s `is_server_admin` short-circuit).
+    #[tokio::test]
+    async fn get_local_aliases_admin_bypasses_membership() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let admin = user_id!("@admin:example.org");
+        seed_room(&ctx, "!private:example.org", alice, "invite").await;
+        seed_state_event(
+            &ctx,
+            "!private:example.org",
+            alice,
+            "m.room.history_visibility",
+            "",
+            json!({"history_visibility": "shared"}),
+        )
+        .await;
+        rooms_repo::create_room_alias_association(
+            &ctx.database,
+            "#private:example.org",
+            "!private:example.org",
+            alice.as_str(),
+        )
+        .await
+        .unwrap();
+        let admin_token = login(&ctx, admin).await;
+        ctx.database
+            .execute_unprepared("UPDATE users SET admin = 1 WHERE name = '@admin:example.org'")
+            .await
+            .unwrap();
+
+        let (status, json) = response_json(
+            get_local_aliases(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/rooms/!private:example.org/aliases",
+                    Some(&admin_token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["aliases"], json!(["#private:example.org"]));
+    }
+
+    // -- search ---------------------------------------------------------------
+
+    /// One persisted `m.room.message` plus its `event_search` index row, the
+    /// way `message::persist_directory_side_effects` writes them.
+    async fn seed_message(ctx: &Ctx, room_id: &str, sender: &UserId, body: &str, stream: u64) {
+        let event_id = format!("$msg{stream}:example.org");
+        let json = json!({
+            "event_id": event_id,
+            "type": "m.room.message",
+            "room_id": room_id,
+            "sender": sender,
+            "content": {"msgtype": "m.text", "body": body},
+            "origin_server_ts": 1_600_000_000_000_u64,
+        });
+        let db = &ctx.database;
+        db.execute_unprepared(&format!(
+            "INSERT INTO events (event_id, room_id, topological_ordering, stream_ordering, \
+             type, state_key, origin_server_ts, received_ts, outlier, rejection_reason) \
+             VALUES ('{event_id}', '{room_id}', {stream}, {stream}, 'm.room.message', NULL, \
+             1600000000000, 1600000000000, 0, NULL)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+             VALUES ('{event_id}', '{room_id}', '{{}}', '{}', 4)",
+            serde_json::to_string(&json).unwrap().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+        let value = events_repo::searchable_value_for_index(body);
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_search (event_id, room_id, sender, key, value, \
+             origin_server_ts, stream_ordering) \
+             VALUES ('{event_id}', '{room_id}', '{sender}', 'content.body', '{}', \
+             1600000000000, {stream})",
+            value.replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_finds_indexed_room_events() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+
+        // No joined rooms: an empty category, not an error.
+        let (status, json) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(json!({"search_categories": {"room_events": {"search_term": "hello"}}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["search_categories"]["room_events"]["count"], json!(0));
+
+        // A joined room with one indexed message: the hit comes back, ranked.
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        seed_message(&ctx, "!r:example.org", alice, "hello world", 10).await;
+        let (status, json) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(json!({"search_categories": {"room_events": {"search_term": "hello"}}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let room_events = &json["search_categories"]["room_events"];
+        assert_eq!(room_events["count"], json!(1));
+        assert_eq!(
+            room_events["results"][0]["result"]["event_id"],
+            json!("$msg10:example.org")
+        );
+        assert!(room_events["results"][0]["rank"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(
+            room_events["highlights"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("hello"))
+        );
+
+        // An unmatched term finds nothing.
+        let (status, json) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(json!({"search_categories": {"room_events": {"search_term": "goodbye"}}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["search_categories"]["room_events"]["count"], json!(0));
+
+        // `order_by: recent` returns the same hit and mints a next_batch when
+        // the page is full.
+        let (status, json) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(json!({"search_categories": {"room_events": {
+                        "search_term": "hello",
+                        "order_by": "recent",
+                        "filter": {"limit": 1},
+                    }}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let room_events = &json["search_categories"]["room_events"];
+        assert_eq!(room_events["count"], json!(1));
+        assert_eq!(
+            room_events["results"][0]["result"]["event_id"],
+            json!("$msg10:example.org")
+        );
+    }
+
+    // -- hierarchy ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn space_hierarchy_walks_children_the_requester_can_see() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+
+        seed_room(&ctx, "!space:example.org", alice, "public").await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.room.create",
+            "",
+            json!({"creator": alice, "room_version": "10", "type": "m.space"}),
+        )
+        .await;
+        seed_room(&ctx, "!child:example.org", alice, "public").await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.space.child",
+            "!child:example.org",
+            json!({"via": ["example.org"], "order": "1"}),
+        )
+        .await;
+        // An invisible child is omitted along with its subtree.
+        seed_room(&ctx, "!hidden:example.org", alice, "invite").await;
+        ctx.database
+            .execute_unprepared(
+                "DELETE FROM local_current_membership \
+                 WHERE room_id = '!hidden:example.org' AND user_id = '@alice:example.org'",
+            )
+            .await
+            .unwrap();
+        seed_state_event(
+            &ctx,
+            "!hidden:example.org",
+            alice,
+            "m.room.member",
+            alice.as_str(),
+            json!({"membership": "leave"}),
+        )
+        .await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.space.child",
+            "!hidden:example.org",
+            json!({"via": ["example.org"]}),
+        )
+        .await;
+
+        let (status, json) = response_json(
+            get_space_hierarchy(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v1/rooms/!space:example.org/hierarchy",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let rooms = json["rooms"].as_array().unwrap();
+        let ids: Vec<&str> = rooms
+            .iter()
+            .map(|room| room["room_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["!space:example.org", "!child:example.org"]);
+        assert_eq!(
+            rooms[0]["children_state"][0]["state_key"],
+            json!("!child:example.org")
+        );
+    }
+
+    // -- token codec ----------------------------------------------------------
+
+    #[test]
+    fn room_list_batch_tokens_round_trip() {
+        let token = RoomListNextBatch {
+            last_joined_members: 12,
+            direction_is_forward: true,
+        }
+        .encode("!room:example.org");
+        let (members, room_id, forwards) = RoomListNextBatch::decode(&token).unwrap();
+        assert_eq!(members, 12);
+        assert_eq!(room_id, "!room:example.org");
+        assert!(forwards);
+
+        let token = RoomListNextBatch {
+            last_joined_members: 0,
+            direction_is_forward: false,
+        }
+        .encode("");
+        let (members, room_id, forwards) = RoomListNextBatch::decode(&token).unwrap();
+        assert_eq!(members, 0);
+        assert_eq!(room_id, "");
+        assert!(!forwards);
+        assert!(RoomListNextBatch::decode("not msgpack").is_none());
+    }
+
+    #[test]
+    fn power_levels_match_synapse_defaults() {
+        let mut state = StateContents::new();
+        state.insert(
+            ("m.room.create".to_owned(), String::new()),
+            json!({"creator": "@alice:example.org"}),
+        );
+        assert_eq!(power_level_for_user(&state, "@alice:example.org"), 100);
+        assert_eq!(power_level_for_user(&state, "@bob:example.org"), 0);
+        assert_eq!(send_level_for_state(&state, "m.room.canonical_alias"), 50);
+
+        state.insert(
+            ("m.room.power_levels".to_owned(), String::new()),
+            json!({"users_default": 10, "state_default": 40, "users": {"@bob:example.org": 55}, "events": {"m.room.canonical_alias": 30}}),
+        );
+        assert_eq!(power_level_for_user(&state, "@alice:example.org"), 10);
+        assert_eq!(power_level_for_user(&state, "@bob:example.org"), 55);
+        assert_eq!(send_level_for_state(&state, "m.room.canonical_alias"), 30);
+        assert_eq!(send_level_for_state(&state, "m.room.name"), 40);
+    }
+}

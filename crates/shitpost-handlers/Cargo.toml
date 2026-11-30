@@ -1,0 +1,28 @@
+[package]
+name = "shitpost-handlers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+http.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ruma.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+shitpost-ephemeral.workspace = true
+shitpost-http.workspace = true
+tokio = { workspace = true, features = ["time", "fs"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
