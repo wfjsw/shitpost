@@ -16,7 +16,15 @@ COPY operations ./operations
 
 # Only the service-group binaries the CS flow touches; tools and the shared
 # crates come along as path dependencies.
+#
+# The e2e image does not need the repo's thin-LTO/codegen-units=1 release
+# tuning: sixteen back-to-back LTO links are what pushes the Docker Desktop VM
+# over its memory limit. Overrides apply to this build only, the workspace
+# profile is untouched.
+ENV CARGO_BUILD_JOBS=4
 RUN cargo build --release \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
     -p shitpost-client-server-account \
     -p shitpost-client-server-appservice \
     -p shitpost-client-server-authentication \
