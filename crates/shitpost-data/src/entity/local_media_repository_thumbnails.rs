@@ -32,7 +32,7 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub thumbnail_method: String,
     /// Byte length of the thumbnail file.
-    pub thumbnail_length: Option<i64>,
+    pub thumbnail_length: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, EnumIter, DeriveRelation)]

@@ -23,7 +23,7 @@ pub struct Model {
     /// Content-Type. NULL while a createContent upload is still pending.
     pub media_type: Option<String>,
     /// Byte length. NULL means pending upload.
-    pub media_length: Option<i64>,
+    pub media_length: Option<i32>,
     /// Unix ms at create/store.
     pub created_ts: Option<Ts>,
     /// Client-supplied filename (Content-Disposition override on download).

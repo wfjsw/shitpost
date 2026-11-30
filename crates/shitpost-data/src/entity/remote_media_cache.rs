@@ -32,7 +32,7 @@ pub struct Model {
     /// Filename as reported by the origin.
     pub upload_name: Option<String>,
     /// Byte length of the cached content.
-    pub media_length: Option<i64>,
+    pub media_length: Option<i32>,
     /// On-disk object id (unlike local media this is NOT the media_id).
     pub filesystem_id: String,
     /// Unix ms of last served access (Synapse delta 33).

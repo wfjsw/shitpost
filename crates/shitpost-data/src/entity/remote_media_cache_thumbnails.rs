@@ -38,7 +38,7 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub thumbnail_method: String,
     /// Byte length of the thumbnail file.
-    pub thumbnail_length: Option<i64>,
+    pub thumbnail_length: Option<i32>,
     /// On-disk object id for this thumbnail (NOT NULL; Synapse always
     /// stores one — insertion-only via upsert `insertion_values`).
     pub filesystem_id: String,

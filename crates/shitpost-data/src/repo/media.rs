@@ -105,7 +105,7 @@ fn local_to_media(m: &lmr::Model) -> LocalMedia {
     LocalMedia {
         media_id: m.media_id.clone(),
         media_type: m.media_type.clone(),
-        media_length: m.media_length,
+        media_length: m.media_length.map(i64::from),
         created_ts: m.created_ts,
         upload_name: m.upload_name.clone(),
         user_id: m.user_id.clone(),
@@ -121,7 +121,7 @@ fn local_to_row(m: lmr::Model) -> LocalMediaRow {
     LocalMediaRow {
         media_id: m.media_id,
         media_type: m.media_type,
-        media_length: m.media_length,
+        media_length: m.media_length.map(i64::from),
         created_ts: m.created_ts,
         upload_name: m.upload_name,
         user_id: m.user_id,
@@ -141,7 +141,7 @@ fn remote_to_media(m: &rmr::Model) -> RemoteMedia {
         media_type: m.media_type.clone(),
         created_ts: m.created_ts,
         upload_name: m.upload_name.clone(),
-        media_length: m.media_length,
+        media_length: m.media_length.map(i64::from),
         filesystem_id: m.filesystem_id.clone(),
         last_access_ts: m.last_access_ts,
         quarantined_by: m.quarantined_by.clone(),
@@ -156,7 +156,7 @@ fn remote_to_row(m: rmr::Model) -> RemoteMediaRow {
         media_type: m.media_type,
         created_ts: m.created_ts,
         upload_name: m.upload_name,
-        media_length: m.media_length,
+        media_length: m.media_length.map(i64::from),
         filesystem_id: m.filesystem_id,
         last_access_ts: m.last_access_ts,
         quarantined_by: m.quarantined_by,
@@ -198,7 +198,7 @@ impl ThumbFields for lmt::Model {
         self.thumbnail_method.clone()
     }
     fn length(&self) -> Option<i64> {
-        self.thumbnail_length
+        self.thumbnail_length.map(i64::from)
     }
 }
 
@@ -216,7 +216,7 @@ impl ThumbFields for rmt::Model {
         self.thumbnail_method.clone()
     }
     fn length(&self) -> Option<i64> {
-        self.thumbnail_length
+        self.thumbnail_length.map(i64::from)
     }
 }
 
@@ -386,7 +386,7 @@ pub async fn store_local_media(
         media_type: Set(Some(media_type.to_owned())),
         created_ts: Set(Some(time_now_ms)),
         upload_name: Set(upload_name.map(str::to_owned)),
-        media_length: Set(Some(i64::from(media_length))),
+        media_length: Set(Some(media_length)),
         user_id: Set(Some(user_id.to_owned())),
         url_cache: Set(url_cache.map(str::to_owned)),
         sha256: Set(sha256.map(str::to_owned)),
@@ -421,7 +421,7 @@ pub async fn update_local_media(
         media_id: Set(media_id.to_owned()),
         media_type: Set(Some(media_type.to_owned())),
         upload_name: Set(upload_name.map(str::to_owned)),
-        media_length: Set(Some(i64::from(media_length))),
+        media_length: Set(Some(media_length)),
         url_cache: Set(url_cache.map(str::to_owned)),
         sha256: Set(Some(sha256.to_owned())),
         ..Default::default()
@@ -546,7 +546,7 @@ pub async fn store_local_thumbnail(
         thumbnail_height: Set(thumbnail_height),
         thumbnail_type: Set(thumbnail_type.to_owned()),
         thumbnail_method: Set(thumbnail_method.to_owned()),
-        thumbnail_length: Set(Some(i64::from(thumbnail_length))),
+        thumbnail_length: Set(Some(thumbnail_length)),
     })
     .on_conflict(
         OnConflict::columns([
@@ -757,7 +757,7 @@ pub async fn store_cached_remote_media(
         media_origin: Set(origin.to_owned()),
         media_id: Set(media_id.to_owned()),
         media_type: Set(Some(media_type.to_owned())),
-        media_length: Set(Some(i64::from(media_length))),
+        media_length: Set(Some(media_length)),
         created_ts: Set(Some(time_now_ms)),
         last_access_ts: Set(Some(time_now_ms)),
         upload_name: Set(upload_name.map(str::to_owned)),
@@ -866,7 +866,7 @@ pub async fn store_remote_media_thumbnail(
         thumbnail_height: Set(thumbnail_height),
         thumbnail_type: Set(thumbnail_type.to_owned()),
         thumbnail_method: Set(thumbnail_method.to_owned()),
-        thumbnail_length: Set(Some(i64::from(thumbnail_length))),
+        thumbnail_length: Set(Some(thumbnail_length)),
         filesystem_id: Set(filesystem_id.to_owned()),
     })
     .on_conflict(
