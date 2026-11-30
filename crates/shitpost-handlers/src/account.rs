@@ -808,12 +808,15 @@ async fn claim_threepid(ctx: &Ctx, user_id: &str, client_secret: &str, sid: &str
 
 /// Synapse `handlers/identity.py:IdentityHandler.try_unbind_threepid`.
 ///
-/// Outbound identity-server calls are the network seam: this homeserver
-/// never contacts an identity server, so the unbind is a no-support result
-/// and the `user_threepid_id_server` bookkeeping is left alone. Synapse also
-/// only drops those rows after a successful remote unbind.
-fn try_unbind_threepid(_ctx: &Ctx, _user_id: &str, _medium: &str, _address: &str) -> bool {
-    false
+/// Every server the user is bound on is asked; `user_threepid_id_server` rows
+/// drop only after a successful remote unbind (`crate::threepid`).
+async fn try_unbind_threepid(
+    ctx: &Ctx,
+    user_id: &str,
+    medium: &str,
+    address: &str,
+) -> Result<bool> {
+    crate::threepid::unbind_threepid(ctx, user_id, medium, address, None).await
 }
 
 /// The `id_server_unbind_result` field both 3pid-removal responses carry.
@@ -918,7 +921,7 @@ async fn apply_account_deactivation(
     // Unbind first: if a bound 3pid cannot be unbound the account is left
     // active so the user can try again (Synapse's ordering).
     for (medium, address) in accounts::user_get_bound_threepids(&ctx.database, user_id).await? {
-        unbind_supported &= try_unbind_threepid(ctx, user_id, &medium, &address);
+        unbind_supported &= try_unbind_threepid(ctx, user_id, &medium, &address).await?;
     }
 
     for threepid in accounts::user_get_threepids(&ctx.database, user_id).await? {
@@ -1325,15 +1328,33 @@ pub async fn add_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
 /// The bind is an outbound identity-server call. No identity server is
 /// configured (and this process has no outbound IS client), so this is the
 /// network seam from `docs/design/RESOLVED.md` network-seams, not a fake bind.
-#[allow(unused_variables)]
 pub async fn bind_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let _lookup = require_session(ctx, &request, false).await?;
+    let lookup = require_session(ctx, &request, false).await?;
     let (parts, body) = request.into_parts();
-    let _request = r_account::bind_3pid::v3::Request::try_from_http_request(
+    let request = r_account::bind_3pid::v3::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
-    Err(ApiError::bad_json("No identity server is configured"))
+    // The client names the server it validated with; the configured one is
+    // the fallback (Synapse requires an id_server either way).
+    let configured = ctx.config.threepid.identity_server.as_deref();
+    let id_server = match request.identity_server_info.id_server.as_str() {
+        "" => configured,
+        server => Some(server),
+    };
+    let Some(id_server) = id_server else {
+        return Err(ApiError::bad_json("No identity server is configured"));
+    };
+    crate::threepid::bind_threepid(
+        ctx,
+        &lookup.user_id,
+        id_server,
+        request.sid.as_str(),
+        request.client_secret.as_str(),
+        &request.identity_server_info.id_access_token,
+    )
+    .await?;
+    ruma_response(r_account::bind_3pid::v3::Response::new())
 }
 
 /// `POST /_matrix/client/v3/account/3pid/delete` — delete3pidFromAccount
@@ -1354,7 +1375,7 @@ pub async fn delete_3pid_from_account(ctx: &Ctx, request: HttpRequest<Bytes>) ->
         &[],
     )?;
     let medium = request.medium.as_str().to_owned();
-    let supported = try_unbind_threepid(ctx, &lookup.user_id, &medium, &request.address);
+    let supported = try_unbind_threepid(ctx, &lookup.user_id, &medium, &request.address).await?;
     apply_threepid_delete(ctx, &lookup.user_id, &medium, &request.address).await?;
     ruma_response(r_account::delete_3pid::v3::Response::new(unbind_result(
         supported,
@@ -1367,7 +1388,6 @@ pub async fn delete_3pid_from_account(ctx: &Ctx, request: HttpRequest<Bytes>) ->
 ///
 /// Email-gateway seam: without an email config Synapse answers 400
 /// `M_THREEPID_MEDIUM_NOT_SUPPORTED` and no validation session is created.
-#[allow(unused_variables)]
 pub async fn request_token_to_3pid_email(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
@@ -1380,16 +1400,44 @@ pub async fn request_token_to_3pid_email(
         ));
     }
     let (parts, body) = request.into_parts();
-    let _request =
+    let request =
         r_account::request_3pid_management_token_via_email::v3::Request::try_from_http_request(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        ErrorKind::ThreepidMediumNotSupported,
-        "Adding an email to your account is disabled on this server",
-    ))
+    if ctx.config.threepid.email_gateway_url.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidMediumNotSupported,
+            "Adding an email to your account is disabled on this server",
+        ));
+    }
+    let email = crate::threepid::validate_email(&request.email)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        crate::threepid::assert_valid_next_link(next_link)?;
+    }
+    if accounts::get_user_id_by_threepid(&ctx.database, "email", &email)
+        .await?
+        .is_some()
+    {
+        return Err(crate::threepid::threepid_in_use("Email"));
+    }
+    let sid = crate::threepid::send_validation(
+        ctx,
+        &crate::threepid::ValidationRequest {
+            medium: "email",
+            address: &email,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: crate::threepid::Purpose::AddThreepid,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    ruma_response(r_account::request_3pid_management_token_via_email::v3::Response::new(sid))
 }
 
 /// `POST /_matrix/client/v3/account/3pid/msisdn/requestToken` — requestTokenTo3PIDMSISDN
@@ -1399,22 +1447,56 @@ pub async fn request_token_to_3pid_email(
 /// SMS-gateway seam: no `account_threepid_delegate_msisdn`, so the request
 /// never leaves the server (Synapse raises the same error when the delegate
 /// is unset).
-#[allow(unused_variables)]
 pub async fn request_token_to_3pid_msisdn(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
+    if !ctx.config.registration.enable_3pid_changes {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Forbidden,
+            "3PID changes are disabled on this server",
+        ));
+    }
     let (parts, body) = request.into_parts();
-    let _request =
+    let request =
         r_account::request_3pid_management_token_via_msisdn::v3::Request::try_from_http_request(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        ErrorKind::ThreepidMediumNotSupported,
-        "Adding phone numbers to user account is not supported by this homeserver",
-    ))
+    if ctx.config.threepid.sms_gateway_url.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidMediumNotSupported,
+            "Adding phone numbers to user account is not supported by this homeserver",
+        ));
+    }
+    let msisdn = crate::threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        crate::threepid::assert_valid_next_link(next_link)?;
+    }
+    if accounts::get_user_id_by_threepid(&ctx.database, "msisdn", &msisdn)
+        .await?
+        .is_some()
+    {
+        return Err(crate::threepid::threepid_in_use("MSISDN"));
+    }
+    let sid = crate::threepid::send_validation(
+        ctx,
+        &crate::threepid::ValidationRequest {
+            medium: "msisdn",
+            address: &msisdn,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: crate::threepid::Purpose::AddThreepid,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    ruma_response(r_account::request_3pid_management_token_via_msisdn::v3::Response::new(sid))
 }
 
 /// `POST /_matrix/client/v3/account/3pid/unbind` — unbind3pidFromAccount
@@ -1425,13 +1507,34 @@ pub async fn request_token_to_3pid_msisdn(
 /// local `user_threepids` row (`delete3pidFromAccount` is the one that does).
 pub async fn unbind_3pid_from_account(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let lookup = require_session(ctx, &request, false).await?;
+    if !ctx.config.registration.enable_3pid_changes {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Forbidden,
+            "3PID changes are disabled on this server",
+        ));
+    }
     let (parts, body) = request.into_parts();
     let request = r_account::unbind_3pid::v3::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
     let medium = request.medium.as_str().to_owned();
-    let supported = try_unbind_threepid(ctx, &lookup.user_id, &medium, &request.address);
+    // A named server wins; the configured one is the fallback, otherwise
+    // every server the user is known-bound on is asked (Synapse).
+    let configured = ctx.config.threepid.identity_server.as_deref();
+    let id_server = match request.id_server.as_deref() {
+        Some(server) if !server.is_empty() => Some(server),
+        _ => configured,
+    };
+    let supported = crate::threepid::unbind_threepid(
+        ctx,
+        &lookup.user_id,
+        &medium,
+        &request.address,
+        id_server,
+    )
+    .await?;
     ruma_response(r_account::unbind_3pid::v3::Response::new(unbind_result(
         supported,
     )))
@@ -1598,43 +1701,105 @@ pub async fn change_password(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 /// `POST /_matrix/client/v3/account/password/email/requestToken` — requestTokenToResetPasswordEmail
 ///
 /// Synapse: synapse/rest/client/account.py + synapse/handlers/register.py
-#[allow(unused_variables)]
 pub async fn request_token_to_reset_password_email(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let (parts, body) = request.into_parts();
-    let _request =
+    let request =
         r_account::request_password_change_token_via_email::v3::Request::try_from_http_request(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        ErrorKind::Unknown,
-        "Email-based password resets have been disabled on this server",
-    ))
+    if ctx.config.threepid.email_gateway_url.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Email-based password resets have been disabled on this server",
+        ));
+    }
+    let email = crate::threepid::validate_email(&request.email)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        crate::threepid::assert_valid_next_link(next_link)?;
+    }
+    if accounts::get_user_id_by_threepid(&ctx.database, "email", &email)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidNotFound,
+            "Email not found",
+        ));
+    }
+    let sid = crate::threepid::send_validation(
+        ctx,
+        &crate::threepid::ValidationRequest {
+            medium: "email",
+            address: &email,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: crate::threepid::Purpose::ResetPassword,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    ruma_response(r_account::request_password_change_token_via_email::v3::Response::new(sid))
 }
 
 /// `POST /_matrix/client/v3/account/password/msisdn/requestToken` — requestTokenToResetPasswordMSISDN
 ///
 /// Synapse: synapse/rest/client/account.py + synapse/handlers/register.py
-#[allow(unused_variables)]
 pub async fn request_token_to_reset_password_msisdn(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let (parts, body) = request.into_parts();
-    let _request =
+    let request =
         r_account::request_password_change_token_via_msisdn::v3::Request::try_from_http_request(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        ErrorKind::ThreepidMediumNotSupported,
-        "Adding phone numbers to user account is not supported by this homeserver",
-    ))
+    if ctx.config.threepid.sms_gateway_url.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidMediumNotSupported,
+            "Adding phone numbers to user account is not supported by this homeserver",
+        ));
+    }
+    let msisdn = crate::threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        crate::threepid::assert_valid_next_link(next_link)?;
+    }
+    if accounts::get_user_id_by_threepid(&ctx.database, "msisdn", &msisdn)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidNotFound,
+            "MSISDN not found",
+        ));
+    }
+    let sid = crate::threepid::send_validation(
+        ctx,
+        &crate::threepid::ValidationRequest {
+            medium: "msisdn",
+            address: &msisdn,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: crate::threepid::Purpose::ResetPassword,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    ruma_response(r_account::request_password_change_token_via_msisdn::v3::Response::new(sid))
 }
 
 /// `POST /_matrix/client/v3/delete_devices` — deleteDevices
@@ -1806,7 +1971,9 @@ mod tests {
     //! (`handlers/src/auth/uia.rs`) and is not this group's to implement.
 
     use super::*;
-    use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+    use shitpost_core::config::{
+        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    };
     use shitpost_data::DatabaseConnection;
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
 
@@ -1849,6 +2016,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection, enable_3pid_changes: bool) -> Ctx {
         let config = shitpost_core::Config {
+            threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),
             database_url: "sqlite::memory:".to_owned(),

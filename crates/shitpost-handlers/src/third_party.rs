@@ -1005,8 +1005,11 @@ mod tests {
     }
 
     fn test_config() -> shitpost_core::Config {
-        use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+        use shitpost_core::config::{
+            EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        };
         shitpost_core::Config {
+            threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),
             database_url: "sqlite::memory:".to_owned(),

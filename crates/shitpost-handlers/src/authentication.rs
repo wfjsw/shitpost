@@ -36,6 +36,7 @@ use shitpost_ephemeral::RateLimit;
 
 use crate::Ctx;
 use crate::auth::{login as credentials, uia};
+use crate::threepid::{self, Purpose, ValidationRequest};
 
 /// Synapse `MAX_USERID_LENGTH` (`types/__init__.py`).
 const MAX_USERID_LENGTH: usize = 255;
@@ -1388,13 +1389,40 @@ async fn register_appservice(
 /// The mail gateway is an explicit seam (`docs/design/RESOLVED.md`,
 /// "network-seams"): with no gateway configured the request is refused with
 /// the pinned error and no session row is written.
-#[allow(unused_variables)]
 pub async fn request_token_to_register_email(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let _request = parse::<request_registration_token_via_email::v3::Request>(request, &[])?;
-    Err(bad_request("No email server is configured"))
+    let request = parse::<request_registration_token_via_email::v3::Request>(request, &[])?;
+    if ctx.config.threepid.email_gateway_url.is_none() {
+        return Err(bad_request("No email server is configured"));
+    }
+    let email = threepid::validate_email(&request.email)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        threepid::assert_valid_next_link(next_link)?;
+    }
+    if repo::accounts::get_user_id_by_threepid(&ctx.database, "email", &email)
+        .await?
+        .is_some()
+    {
+        return Err(threepid::threepid_in_use("Email"));
+    }
+    let sid = threepid::send_validation(
+        ctx,
+        &ValidationRequest {
+            medium: "email",
+            address: &email,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: Purpose::Register,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    respond(request_registration_token_via_email::v3::Response::new(sid))
 }
 
 /// `POST /_matrix/client/v3/register/msisdn/requestToken` — requestTokenToRegisterMSISDN
@@ -1402,14 +1430,43 @@ pub async fn request_token_to_register_email(
 /// Synapse: synapse/rest/client/register.py:MsisdnRegisterRequestTokenRestServlet.
 /// SMS seam as above (Synapse's own message when no
 /// `account_threepid_delegate_msisdn` is configured).
-#[allow(unused_variables)]
 pub async fn request_token_to_register_msisdn(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let _request = parse::<request_registration_token_via_msisdn::v3::Request>(request, &[])?;
-    Err(bad_request(
-        "Registration by phone number is not supported on this homeserver",
+    let request = parse::<request_registration_token_via_msisdn::v3::Request>(request, &[])?;
+    if ctx.config.threepid.sms_gateway_url.is_none() {
+        return Err(bad_request(
+            "Registration by phone number is not supported on this homeserver",
+        ));
+    }
+    let msisdn = threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    if let Some(next_link) = request.next_link.as_deref() {
+        threepid::assert_valid_next_link(next_link)?;
+    }
+    if repo::accounts::get_user_id_by_threepid(&ctx.database, "msisdn", &msisdn)
+        .await?
+        .is_some()
+    {
+        return Err(threepid::threepid_in_use("MSISDN"));
+    }
+    let sid = threepid::send_validation(
+        ctx,
+        &ValidationRequest {
+            medium: "msisdn",
+            address: &msisdn,
+            client_secret: request.client_secret.as_str(),
+            send_attempt: request.send_attempt.into(),
+            next_link: request.next_link.as_deref(),
+            session_id: None,
+            purpose: Purpose::Register,
+        },
+    )
+    .await?;
+    let sid = ruma::OwnedSessionId::try_from(sid)
+        .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+    respond(request_registration_token_via_msisdn::v3::Response::new(
+        sid,
     ))
 }
 
@@ -1693,7 +1750,9 @@ mod tests {
     use std::path::PathBuf;
 
     use serde_json::json;
-    use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+    use shitpost_core::config::{
+        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
     use super::*;
@@ -1749,6 +1808,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),
             database_url: "sqlite::memory:".to_owned(),

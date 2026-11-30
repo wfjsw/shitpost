@@ -1186,7 +1186,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use shitpost_core::config::{EphemeralConfig, MediaConfig, RegistrationConfig, TurnConfig};
+    use shitpost_core::config::{
+        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
     /// In-memory SQLite through the real migration DDL. One connection: each
@@ -1243,6 +1245,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),
             database_url: "sqlite::memory:".to_owned(),
