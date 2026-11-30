@@ -1666,6 +1666,49 @@ async fn compute_state_delta(
             .collect()
     };
 
+    // Sync.py:1477-1516 / MSC2261 lazy-loading: with `lazy_load_members` the
+    // state block only carries membership events for users appearing in the
+    // timeline plus the syncing user's own membership (SPEC: "servers MUST
+    // include the syncing user's own membership event when they join a room,
+    // or when the full state of rooms is requested"); without
+    // `include_redundant_members` a member already present in the timeline is
+    // dropped from the state block.
+    let mut events = events;
+    if filter.lazy_load_members() {
+        let mut members_to_fetch: HashSet<String> = HashSet::new();
+        let mut redundant: HashSet<String> = HashSet::new();
+        for raw in timeline_events {
+            let Ok(value) = serde_json::from_str::<Value>(raw.json().get()) else {
+                continue;
+            };
+            if let Some(sender) = value.get("sender").and_then(Value::as_str) {
+                members_to_fetch.insert(sender.to_owned());
+            }
+            if value.get("type").and_then(Value::as_str) == Some("m.room.member")
+                && let Some(state_key) = value.get("state_key").and_then(Value::as_str)
+            {
+                members_to_fetch.insert(state_key.to_owned());
+                redundant.insert(state_key.to_owned());
+            }
+        }
+        let include_redundant = filter.include_redundant_members();
+        events.retain(|event| {
+            let Some(state_key) = (match &*event.event {
+                ruma::events::AnyTimelineEvent::State(ruma::events::AnyStateEvent::RoomMember(
+                    member,
+                )) => Some(member.state_key()),
+                _ => None,
+            }) else {
+                return true;
+            };
+            let state_key = state_key.as_str();
+            if state_key != user_id && !members_to_fetch.contains(state_key) {
+                return false;
+            }
+            include_redundant || !redundant.contains(state_key)
+        });
+    }
+
     // Synapse `FilterCollection.filter_room_state` (handlers/sync.py:1230-1236)
     // is the ONLY gate on the `state` block: `_room_state_filter.filter(
     // _room_filter.filter(events))` (api/filtering.py:254-257) — the same
@@ -8606,7 +8649,15 @@ mod tests {
             1,
         )
         .await;
-        seed_membership(&db, "!room:example.org", "@bob:example.org", "$bob", "join", 2).await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@bob:example.org",
+            "$bob",
+            "join",
+            2,
+        )
+        .await;
         // Bob leaves at s60 and his device list moved at s70.
         seed_membership(
             &db,
@@ -8659,5 +8710,93 @@ mod tests {
         let json = serde_json::to_value(&lists).unwrap();
         assert!(json.get("left").is_none_or(|v| v == &json!([])));
         assert!(json.get("changed").is_none_or(|v| v == &json!([])));
+    }
+
+    /// `_compute_state_delta` lazy-loading (sync.py:1477-1516): the state block
+    /// keeps only members in the timeline plus the syncing user, and drops the
+    /// timeline's own (redundant) member event.
+    #[tokio::test]
+    async fn lazy_load_members_prunes_state_to_timeline_and_self() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        for (user, token, device) in [
+            ("@alice:example.org", "alice-token", "ALICEDEV"),
+            ("@bob:example.org", "bob-token", "BOBDEV"),
+            ("@carol:example.org", "carol-token", "CAROLDEV"),
+        ] {
+            seed_user(&db, user, token, device).await;
+        }
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        for (id, user, stream) in [
+            ("$alice", "@alice:example.org", 1),
+            ("$bob", "@bob:example.org", 2),
+            ("$carol", "@carol:example.org", 3),
+        ] {
+            seed_event_row(
+                &db,
+                id,
+                "m.room.member",
+                Some(user),
+                stream,
+                json!({"membership": "join"}),
+            )
+            .await;
+            db.execute_unprepared(&format!(
+                "INSERT INTO current_state_events (event_id, room_id, type, state_key, \
+                 membership, event_stream_ordering) VALUES ('{id}', '!room:example.org', \
+                 'm.room.member', '{user}', 'join', {stream})"
+            ))
+            .await
+            .unwrap();
+        }
+        // Bob speaks in the timeline.
+        let message = raw_of(&json!({
+            "event_id": "$msg",
+            "room_id": "!room:example.org",
+            "sender": "@bob:example.org",
+            "type": "m.room.message",
+            "origin_server_ts": 1000,
+            "content": {"msgtype": "m.text", "body": "hi"},
+        }))
+        .unwrap();
+
+        let raw_filter = json!({"room": {"state": {"lazy_load_members": true}}});
+        let definition: FilterDefinition = serde_json::from_value(raw_filter.clone()).unwrap();
+        let filter = FilterCollection::from_raw(definition, &raw_filter);
+        let position = RoomStreamToken::live(10);
+        let state = compute_state_delta(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            None,
+            std::slice::from_ref(&message),
+            false,
+            &position,
+            &position,
+            true,
+            true,
+        )
+        .await
+        .expect("state delta");
+        let keys: Vec<String> = match &state {
+            State::Before(events) | State::After(events) => events
+                .events
+                .iter()
+                .map(|raw| {
+                    let value: Value = serde_json::from_str(raw.json().get()).unwrap();
+                    value["state_key"].as_str().unwrap().to_owned()
+                })
+                .collect(),
+            _ => panic!("expected a state block"),
+        };
+        assert_eq!(
+            keys,
+            vec![
+                "@alice:example.org".to_owned(),
+                "@bob:example.org".to_owned()
+            ],
+            "only the syncing user and the timeline sender survive lazy-loading"
+        );
     }
 }
