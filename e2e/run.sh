@@ -119,10 +119,17 @@ fi
 
 if [ "$code" = "200" ]; then
     echo "--- CS flow ---"
-    if "${COMPOSE[@]}" --profile client run --rm -T client; then
+    flow_log=$(mktemp)
+    "${COMPOSE[@]}" --profile client run --rm -T client 2>&1 | tee "$flow_log"
+    flow_rc=${PIPESTATUS[0]}
+    if [ "$flow_rc" -eq 0 ]; then
         ok "CS flow"
     else
-        no "CS flow"
+        no "CS flow (exit $flow_rc)"
+        echo "--- project state after flow ---"
+        "${COMPOSE[@]}" ps -a || true
+        echo "--- last client output ---"
+        tail -60 "$flow_log"
     fi
 fi
 
