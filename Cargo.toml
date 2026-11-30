@@ -18,6 +18,7 @@ ruma = { version = "0.17.0", features = ["client-api-s", "federation-api-s", "st
 sea-orm = { version = "2.0.2", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-postgres", "sqlx-mysql", "sqlx-sqlite"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde_yaml = "0.9"
 toml = "0.9"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "net", "signal"] }

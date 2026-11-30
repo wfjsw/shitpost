@@ -37,6 +37,7 @@ pub struct Config {
     pub registration: RegistrationConfig,
     pub turn: TurnConfig,
     pub ephemeral: EphemeralConfig,
+    pub threepid: ThreepidConfig,
 }
 
 impl Config {
@@ -59,6 +60,7 @@ impl Config {
             registration: RegistrationConfig::from_env()?,
             turn: TurnConfig::from_env()?,
             ephemeral: EphemeralConfig::from_env()?,
+            threepid: ThreepidConfig::from_env()?,
         })
     }
 }
@@ -401,6 +403,73 @@ impl EphemeralConfig {
             presence_timeout: Duration::from_secs(
                 optional_t("SHITPOST_PRESENCE_TIMEOUT_SECS")?.unwrap_or(60),
             ),
+        })
+    }
+}
+
+/// Email / SMS validation gateways and identity-server binding.
+///
+/// Synapse `config/registration.py`: `threepid_validation_token_lifetime`,
+/// `threepid_validation_session_lifetime` and `threepid_validation_max_attempts`.
+/// Synapse names the delivery hop `account_threepid_delegate_{email,msisdn}`;
+/// here it is one JSON gateway per medium, and a medium is disabled while its
+/// gateway URL is unset (the same "no delegate" state Synapse refuses on).
+#[derive(Clone, Debug)]
+pub struct ThreepidConfig {
+    /// Gateway that accepts the validation body as JSON and delivers the mail.
+    pub email_gateway_url: Option<String>,
+    /// `From:` header on validation mail.
+    pub email_from: String,
+    /// Gateway that accepts the validation body as JSON and delivers the SMS.
+    pub sms_gateway_url: Option<String>,
+    /// Sender field on validation SMS.
+    pub sms_from: String,
+    /// Identity server base URL for `_matrix/identity/v2/3pid/{bind,unbind}`.
+    pub identity_server: Option<String>,
+    /// How long an issued token stays valid.
+    pub validation_token_lifetime: Duration,
+    /// How long an unvalidated session is kept before a fresh one starts.
+    pub validation_session_lifetime: Duration,
+    /// Tokens one session may issue before it is abandoned for a new one.
+    pub validation_max_attempts: u32,
+}
+
+impl Default for ThreepidConfig {
+    /// Synapse's stock `RegistrationConfig`: 1h tokens, 24h sessions, 5
+    /// attempts (`config/registration.py`), and no delegate configured.
+    fn default() -> Self {
+        Self {
+            email_gateway_url: None,
+            email_from: "Matrix <matrix@localhost>".to_owned(),
+            sms_gateway_url: None,
+            sms_from: "Matrix".to_owned(),
+            identity_server: None,
+            validation_token_lifetime: Duration::from_secs(60 * 60),
+            validation_session_lifetime: Duration::from_secs(24 * 60 * 60),
+            validation_max_attempts: 5,
+        }
+    }
+}
+
+impl ThreepidConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        Ok(Self {
+            email_gateway_url: optional("SHITPOST_EMAIL_GATEWAY_URL")?,
+            email_from: optional("SHITPOST_EMAIL_FROM")?.unwrap_or(default.email_from),
+            sms_gateway_url: optional("SHITPOST_SMS_GATEWAY_URL")?,
+            sms_from: optional("SHITPOST_SMS_FROM")?.unwrap_or(default.sms_from),
+            identity_server: optional("SHITPOST_IDENTITY_SERVER")?,
+            validation_token_lifetime: Duration::from_secs(
+                optional_t("SHITPOST_THREEPID_VALIDATION_TOKEN_LIFETIME_SECS")?
+                    .unwrap_or(default.validation_token_lifetime.as_secs()),
+            ),
+            validation_session_lifetime: Duration::from_secs(
+                optional_t("SHITPOST_THREEPID_VALIDATION_SESSION_LIFETIME_SECS")?
+                    .unwrap_or(default.validation_session_lifetime.as_secs()),
+            ),
+            validation_max_attempts: optional_t("SHITPOST_THREEPID_VALIDATION_MAX_ATTEMPTS")?
+                .unwrap_or(default.validation_max_attempts),
         })
     }
 }

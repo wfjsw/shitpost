@@ -39,6 +39,7 @@ pub mod room_membership;
 pub mod rooms;
 pub mod sync;
 pub mod third_party;
+pub mod threepid;
 pub mod visibility;
 pub mod voip;
 
@@ -54,6 +55,9 @@ pub struct Ctx {
     pub database: DatabaseConnection,
     pub temp: Temp,
     pub cache: Cache,
+    /// Outbound HTTP (validation gateways, identity server). Holds the pool
+    /// only; no response is cached here.
+    pub http: reqwest::Client,
 }
 
 impl Ctx {
@@ -70,6 +74,7 @@ impl Ctx {
             database,
             temp,
             cache,
+            http: reqwest::Client::new(),
         })
     }
 }

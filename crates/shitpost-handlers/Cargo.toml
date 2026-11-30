@@ -11,6 +11,7 @@ bytes.workspace = true
 getrandom.workspace = true
 http.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+reqwest.workspace = true
 ruma.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
