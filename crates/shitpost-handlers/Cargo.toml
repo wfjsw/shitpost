@@ -23,7 +23,7 @@ tokio = { workspace = true, features = ["time", "fs"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

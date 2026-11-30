@@ -18,17 +18,14 @@
 //!   delivering the same notification twice.
 //!
 //! Transport: the notification is `POST`ed as JSON to the push gateway
-//! (`data.url`, `/_matrix/push/v1/notify`) over plain HTTP/1.1 — the same
-//! stance `appservice::outbound` takes (`https://` push gateways need a TLS
-//! client, which the workspace has no dependency for; an `https://` gateway is
-//! treated as an unreachable endpoint: delivery fails, `failing_since` is
-//! recorded, and the cursor does not move — no notification is lost).
+//! (`data.url`, `/_matrix/push/v1/notify`) through the shared TLS client in
+//! `Ctx` (`reqwest`, rustls), so `https://` gateways work. A failed delivery
+//! leaves the cursor untouched: `failing_since` is recorded and the
+//! notification is retried — nothing is lost.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use shitpost_core::types::StateFilter;
 use shitpost_core::types::{HttpPushAction, PusherConfig};
@@ -406,7 +403,7 @@ pub async fn dispatch_push_event(
     };
     content["counts"]["unread"] = json!(badge);
 
-    dispatch_push(pusher, &content, tweaks).await
+    dispatch_push(&ctx.http, pusher, &content, tweaks).await
 }
 
 /// Synapse `push_tools.get_context_for_event` (the non-outlier arm): the
@@ -469,6 +466,7 @@ async fn state_event_content(ctx: &Ctx, room_id: &str, event_type: &str) -> Opti
 /// `devices[0]` block, `POST`ed to the gateway. Returns the `rejected`
 /// pushkeys the gateway reported (empty on success).
 async fn dispatch_push(
+    client: &reqwest::Client,
     pusher: &PusherConfig,
     content: &Value,
     tweaks: &Value,
@@ -492,7 +490,7 @@ async fn dispatch_push(
         .and_then(|data| data.get("url"))
         .and_then(Value::as_str)
         .ok_or("pusher has no url")?;
-    let response = post_json(url, &body).await?;
+    let response = post_json(client, url, &body).await?;
     let rejected = response
         .get("rejected")
         .and_then(Value::as_array)
@@ -517,74 +515,33 @@ fn data_minus_url(pusher: &PusherConfig) -> Value {
     Value::Object(data)
 }
 
-/// `POST {url}` with a JSON body over plain HTTP/1.1.
+/// `POST {url}` with a JSON body through the shared TLS client.
 ///
-/// `https://` is treated as unreachable (the workspace has no TLS client —
-/// the same documented stance as `appservice::outbound`): the call fails and
-/// the caller records `failing_since`, so nothing is silently dropped.
-pub async fn post_json(url: &str, body: &Value) -> Result<Value, String> {
-    let (host, port, path) = split_url(url)?;
-    let payload = serde_json::to_string(body).map_err(|error| error.to_string())?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
+/// A failure leaves the cursor untouched: the caller records `failing_since`
+/// and retries, so nothing is silently dropped.
+pub async fn post_json(client: &reqwest::Client, url: &str, body: &Value) -> Result<Value, String> {
+    let response = client
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .json(body)
+        .send()
         .await
-        .map_err(|error| format!("cannot connect to {host}:{port}: {error}"))?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = String::from_utf8_lossy(&response);
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .ok_or("gateway response has no header/body split")?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&status) {
+        .map_err(|error| {
+            if error.is_timeout() {
+                "gateway request timed out".to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
         return Err(format!("gateway returned HTTP {status}"));
     }
+    let body = response.text().await.map_err(|error| error.to_string())?;
     if body.trim().is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(body).map_err(|error| format!("gateway body is not JSON: {error}"))
-}
-
-/// `(host, port, path)` of a push-gateway URL. `https://` is rejected here —
-/// no TLS transport exists in this build (see the module docs).
-fn split_url(url: &str) -> Result<(String, u16, String), String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| format!("pusher url has no scheme: {url}"))?;
-    if scheme != "http" {
-        return Err(format!(
-            "unsupported pusher url scheme {scheme} (https push gateways need a TLS client)"
-        ));
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(slash) => (&rest[..slash], rest[slash..].to_owned()),
-        None => (rest, "/".to_owned()),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (
-            host.to_owned(),
-            port.parse::<u16>()
-                .map_err(|error| format!("bad port in {url}: {error}"))?,
-        ),
-        None => (authority.to_owned(), 80),
-    };
-    Ok((host, port, path))
+    serde_json::from_str(&body).map_err(|error| format!("gateway body is not JSON: {error}"))
 }
 
 #[cfg(test)]
@@ -605,26 +562,26 @@ mod tests {
         assert_eq!(tweaks_for_actions(&[json!("notify")]), json!({}));
     }
 
-    #[test]
-    fn split_url_parses_like_urlparse() {
-        assert_eq!(
-            split_url("http://push.example.org/_matrix/push/v1/notify").unwrap(),
-            (
-                "push.example.org".to_owned(),
-                80,
-                "/_matrix/push/v1/notify".to_owned()
-            )
+    /// An `https://` gateway now reaches the TLS client: with nothing
+    /// listening the call fails on connect (not on the old "unsupported
+    /// scheme"), and it fails fast.
+    #[tokio::test]
+    async fn post_json_accepts_https_and_fails_fast_without_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let error = post_json(
+            &reqwest::Client::new(),
+            &format!("https://{addr}/_matrix/push/v1/notify"),
+            &json!({"notification": {}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error.contains("unsupported"),
+            "stale scheme error: {error}"
         );
-        assert_eq!(
-            split_url("http://127.0.0.1:8080/_matrix/push/v1/notify").unwrap(),
-            (
-                "127.0.0.1".to_owned(),
-                8080,
-                "/_matrix/push/v1/notify".to_owned()
-            )
-        );
-        assert!(split_url("https://push.example.org/_matrix/push/v1/notify").is_err());
-        assert!(split_url("push.example.org/x").is_err());
     }
 
     #[test]
@@ -655,16 +612,16 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_push_sends_the_gateway_notification_shape() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut stream, _) = listener.accept().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {
-                let n = stream.read(&mut chunk).unwrap();
+                let n = stream.read(&mut chunk).await.unwrap();
                 buf.extend_from_slice(&chunk[..n]);
                 if n == 0 {
                     break;
@@ -687,7 +644,7 @@ mod tests {
             let request = String::from_utf8_lossy(&buf).into_owned();
             tx.send(request).unwrap();
             let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}";
-            stream.write_all(response).unwrap();
+            stream.write_all(response).await.unwrap();
         });
 
         let pusher = pusher_with(&format!("http://{addr}/_matrix/push/v1/notify"));
@@ -697,9 +654,14 @@ mod tests {
             "prio": "low",
             "counts": { "unread": 3 },
         });
-        let rejected = dispatch_push(&pusher, &content, &json!({"highlight": true}))
-            .await
-            .unwrap();
+        let rejected = dispatch_push(
+            &reqwest::Client::new(),
+            &pusher,
+            &content,
+            &json!({"highlight": true}),
+        )
+        .await
+        .unwrap();
         assert!(rejected.is_empty());
 
         let request = rx.recv().unwrap();
@@ -721,16 +683,16 @@ mod tests {
 
     #[tokio::test]
     async fn post_json_delivers_and_reads_rejected() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut stream, _) = listener.accept().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             // Read the request until the body is complete.
             loop {
-                let n = stream.read(&mut chunk).unwrap();
+                let n = stream.read(&mut chunk).await.unwrap();
                 buf.extend_from_slice(&chunk[..n]);
                 if n == 0 {
                     break;
@@ -751,10 +713,11 @@ mod tests {
                 }
             }
             let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"rejected\": [\"rejected-key\"]}";
-            stream.write_all(response).unwrap();
+            stream.write_all(response).await.unwrap();
         });
 
         let response = post_json(
+            &reqwest::Client::new(),
             &format!("http://{addr}/_matrix/push/v1/notify"),
             &json!({"notification": {}}),
         )
