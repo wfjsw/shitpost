@@ -968,16 +968,17 @@ fn binary_source(category: &Category, port: u16) -> String {
 
 use {}::{{routes, SERVICE}};
 use shitpost_core::Config;
-use shitpost_server::{{OperationServer, ServiceState}};
+use shitpost_server::{{Ctx, OperationServer, ServiceState}};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {{
     shitpost_http::init_tracing()?;
     let config = Config::from_env("{}", "{}")?;
     let database = shitpost_data::connect_from_env().await?;
-    let state = ServiceState::new(SERVICE, database);
+    let ctx = Ctx::new(config, database).await?;
+    let state = ServiceState::new(SERVICE, ctx);
     OperationServer::new(SERVICE)
-        .serve(config, state, routes())
+        .serve(state, routes())
         .await
 }}
 "#,
