@@ -17,26 +17,40 @@ COPY operations ./operations
 # Only the service-group binaries the CS flow touches; tools and the shared
 # crates come along as path dependencies.
 #
-# The e2e image does not need the repo's thin-LTO/codegen-units=1 release
-# tuning: sixteen back-to-back LTO links are what pushes the Docker Desktop VM
-# over its memory limit. Overrides apply to this build only, the workspace
-# profile is untouched.
-ENV CARGO_BUILD_JOBS=4
-RUN cargo build --release \
+# Sixteen concurrent release links are what pushes the Docker Desktop VM over
+# its memory limit, so the build runs in four sequential batches of four.
+# Each batch reuses the shared target dir, so 2-4 are mostly incremental; peak
+# concurrent links stays at four. Overrides apply to this build only.
+ENV CARGO_BUILD_JOBS=2
+ENV CARGO_INCREMENTAL=0
+RUN cargo build --release --jobs 2 \
     --config profile.release.lto=false \
     --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-account \
     -p shitpost-client-server-appservice \
     -p shitpost-client-server-authentication \
-    -p shitpost-client-server-directory \
+    -p shitpost-client-server-directory
+RUN cargo build --release --jobs 2 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-discovery \
     -p shitpost-client-server-keys \
     -p shitpost-client-server-media \
-    -p shitpost-client-server-moderation \
+    -p shitpost-client-server-moderation
+RUN cargo build --release --jobs 2 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-profile \
     -p shitpost-client-server-push \
     -p shitpost-client-server-room-events \
-    -p shitpost-client-server-room-membership \
+    -p shitpost-client-server-room-membership
+RUN cargo build --release --jobs 2 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-rooms \
     -p shitpost-client-server-sync \
     -p shitpost-client-server-third-party \
