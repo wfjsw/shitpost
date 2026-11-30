@@ -1,0 +1,345 @@
+{
+ "domain": "account_data",
+ "tables": [
+  {
+   "name": "account_data",
+   "purpose": "Global (non-room) client account data. One row per (user_id, account_data_type). Participates in the account_data stream via stream_id.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:26-38 (CREATE TABLE account_data; UNIQUE account_data_uniqueness; INDEX account_data_stream_id). Writes: synapse/storage/databases/main/account_data.py add_account_data_for_user / remove_account_data_for_user (637-1021).",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID. Part of uniqueness key."
+    },
+    {
+     "name": "account_data_type",
+     "ty": "text",
+     "nullable": false,
+     "notes": "e.g. m.direct, m.push_rules, m.ignored_user_list. Part of uniqueness key."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Account-data stream id (MultiWriterIdGenerator). Updated on every write so /sync can range-scan. Synapse starts multi-writer streams at 2."
+    },
+    {
+     "name": "content",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON object content. Synapse stores JSON-encoded text."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "MultiWriterIdGenerator writer label (tables tuple). Nullable like Synapse."
+    }
+   ],
+   "uniques": [
+    "user_id, account_data_type"
+   ],
+   "indexes": [
+    "user_id, stream_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_account_data",
+   "purpose": "Per-room client account data. One row per (user_id, room_id, account_data_type). Participates in the account_data stream via stream_id.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:707-714; CONSTRAINT room_account_data_uniqueness UNIQUE (user_id, room_id, account_data_type); INDEX room_account_data_stream_id (user_id, stream_id). Background room_account_data_room_id (purge) not carried. Writes: account_data.py add_account_data_to_room / remove_account_data_for_room.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Room this data is scoped to."
+    },
+    {
+     "name": "account_data_type",
+     "ty": "text",
+     "nullable": false,
+     "notes": "e.g. m.fully_read, m.tag is NOT stored here (tags live in room_tags)."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Account-data stream id."
+    },
+    {
+     "name": "content",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON object content."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "MultiWriterIdGenerator writer label."
+    }
+   ],
+   "uniques": [
+    "user_id, room_id, account_data_type"
+   ],
+   "indexes": [
+    "user_id, stream_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_tags",
+   "purpose": "Per-room tag names and content for a user (CS: m.tag account data). One row per (user_id, room_id, tag).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:772-777; CONSTRAINT room_tag_uniqueness UNIQUE (user_id, room_id, tag). Writes: synapse/storage/databases/main/tags.py add_tag_to_room / remove_tag_from_room.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Room tagged."
+    },
+    {
+     "name": "tag",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Tag name (e.g. m.favourite)."
+    },
+    {
+     "name": "content",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON object, typically {\"order\": <float>}."
+    }
+   ],
+   "uniques": [
+    "user_id, room_id, tag"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_tags_revisions",
+   "purpose": "Revision marker (stream_id) for a user's tags in a room. Tag mutations bump this row so the account_data stream can report m.tag changes without a stream_id on room_tags.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:778-783; CONSTRAINT room_tag_revisions_uniqueness UNIQUE (user_id, room_id). Account-data stream tables include (room_tags_revisions, instance_name, stream_id) — account_data.py:83-88. Written by tags.py _update_revision_txn.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Room the tags belong to."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Account-data stream id of the last tag mutation for (user, room)."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "MultiWriterIdGenerator writer label."
+    }
+   ],
+   "uniques": [
+    "user_id, room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_filters",
+   "purpose": "Stored sync filters. One row per (user_id, filter_id). filter_id is allocated per user as MAX(filter_id)+1 inside a transaction (retry on unique violation). Identical filter JSON is reused (Synapse compares filter_json bytes).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:900-904 + user_filters_unique. Post-delta 76/02/78 rebuilds added full_user_id then dual unique indexes — historical localpart columns dropped. Writes: synapse/storage/databases/main/filtering.py add_user_filter / get_user_filter.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID (CS form). Synapse's post-76/02 full_user_id is the same value; localpart user_id column not carried."
+    },
+    {
+     "name": "filter_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Per-user filter id starting at 0. Allocated as MAX(filter_id)+1 in a txn."
+    },
+    {
+     "name": "filter_json",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Canonical-JSON-encoded filter body (Synapse stores encode_canonical_json as bytea). Dedup compares stored bytes/text for equality."
+    }
+   ],
+   "uniques": [
+    "user_id, filter_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_global_account_data_for_user",
+   "signature": "pub async fn get_global_account_data_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<BTreeMap<String, JsonValue>, DbErr>",
+   "purpose": "All global account data for a user (account_data). Used by sync / export."
+  },
+  {
+   "name": "get_global_account_data_by_type_for_user",
+   "signature": "pub async fn get_global_account_data_by_type_for_user(db: &impl ConnectionTrait, user_id: &str, data_type: &str) -> Result<Option<JsonValue>, DbErr>",
+   "purpose": "Single global account-data blob by type (GET account_data)."
+  },
+  {
+   "name": "get_latest_stream_id_for_global_account_data_by_type_for_user",
+   "signature": "pub async fn get_latest_stream_id_for_global_account_data_by_type_for_user(db: &impl ConnectionTrait, user_id: &str, data_type: &str) -> Result<Option<i64>, DbErr>",
+   "purpose": "Stream id of the stored global blob (stream-id bookkeeping)."
+  },
+  {
+   "name": "add_account_data_for_user",
+   "signature": "pub async fn add_account_data_for_user(db: &impl ConnectionTrait, user_id: &str, account_data_type: &str, content: &JsonValue) -> Result<i64, DbErr>",
+   "purpose": "Upsert global account data (PUT). Allocates a stream_id and returns the max account-data stream token. Synapse also denormalizes m.ignored_user_list here (ignored_users) — not carried."
+  },
+  {
+   "name": "remove_account_data_for_user",
+   "signature": "pub async fn remove_account_data_for_user(db: &impl ConnectionTrait, user_id: &str, account_data_type: &str) -> Result<i64, DbErr>",
+   "purpose": "Tombstone global account data by setting content to '{}'. Not CS-called in the 166 (no DELETE); kept because Synapse implements removal as content tombstone rather than row delete."
+  },
+  {
+   "name": "get_room_account_data_for_user",
+   "signature": "pub async fn get_room_account_data_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<BTreeMap<String, BTreeMap<String, JsonValue>>, DbErr>",
+   "purpose": "All per-room account data for a user, keyed room_id then type (sync full dump)."
+  },
+  {
+   "name": "get_account_data_for_room",
+   "signature": "pub async fn get_account_data_for_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<BTreeMap<String, JsonValue>, DbErr>",
+   "purpose": "All types of room account data for one (user, room)."
+  },
+  {
+   "name": "get_account_data_for_room_and_type",
+   "signature": "pub async fn get_account_data_for_room_and_type(db: &impl ConnectionTrait, user_id: &str, room_id: &str, account_data_type: &str) -> Result<Option<JsonValue>, DbErr>",
+   "purpose": "Single room account-data blob (GET room account_data)."
+  },
+  {
+   "name": "add_account_data_to_room",
+   "signature": "pub async fn add_account_data_to_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, account_data_type: &str, content: &JsonValue) -> Result<i64, DbErr>",
+   "purpose": "Upsert room account data (PUT). Allocates stream_id; returns max account-data stream token."
+  },
+  {
+   "name": "remove_account_data_for_room",
+   "signature": "pub async fn remove_account_data_for_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, account_data_type: &str) -> Result<i64, DbErr>",
+   "purpose": "Tombstone room account data (content '{}')."
+  },
+  {
+   "name": "get_tags_for_user",
+   "signature": "pub async fn get_tags_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<BTreeMap<String, BTreeMap<String, JsonValue>>, DbErr>",
+   "purpose": "All tags for a user, keyed room_id then tag (sync tags)."
+  },
+  {
+   "name": "get_tags_for_room",
+   "signature": "pub async fn get_tags_for_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<BTreeMap<String, JsonValue>, DbErr>",
+   "purpose": "Tags for one (user, room) (GET tags)."
+  },
+  {
+   "name": "add_tag_to_room",
+   "signature": "pub async fn add_tag_to_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, tag: &str, content: &JsonValue) -> Result<i64, DbErr>",
+   "purpose": "Upsert room_tags row and bump room_tags_revisions.stream_id. Returns max account-data stream token."
+  },
+  {
+   "name": "remove_tag_from_room",
+   "signature": "pub async fn remove_tag_from_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, tag: &str) -> Result<i64, DbErr>",
+   "purpose": "Delete room_tags row and bump room_tags_revisions.stream_id."
+  },
+  {
+   "name": "get_updated_global_account_data",
+   "signature": "pub async fn get_updated_global_account_data(db: &impl ConnectionTrait, last_id: i64, current_id: i64, limit: i64) -> Result<Vec<(i64, String, String)>, DbErr>",
+   "purpose": "Batch global account-data stream rows in (last_id, current_id] (replication / account_data stream consumers)."
+  },
+  {
+   "name": "get_updated_global_account_data_for_user",
+   "signature": "pub async fn get_updated_global_account_data_for_user(db: &impl ConnectionTrait, user_id: &str, stream_id: i64) -> Result<BTreeMap<String, JsonValue>, DbErr>",
+   "purpose": "Global account data for one user with stream_id > given (sync). StreamChangeCache shortcut is process-local and forbidden; query SQL."
+  },
+  {
+   "name": "get_updated_room_account_data",
+   "signature": "pub async fn get_updated_room_account_data(db: &impl ConnectionTrait, last_id: i64, current_id: i64, limit: i64) -> Result<Vec<(i64, String, String, String)>, DbErr>",
+   "purpose": "Batch room account-data stream rows in range."
+  },
+  {
+   "name": "get_updated_room_account_data_for_user",
+   "signature": "pub async fn get_updated_room_account_data_for_user(db: &impl ConnectionTrait, user_id: &str, stream_id: i64) -> Result<BTreeMap<String, BTreeMap<String, JsonValue>>, DbErr>",
+   "purpose": "Room account data for one user since stream_id (sync)."
+  },
+  {
+   "name": "get_updated_room_account_data_for_user_for_room",
+   "signature": "pub async fn get_updated_room_account_data_for_user_for_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, from_stream_id: i64, to_stream_id: i64) -> Result<BTreeMap<String, JsonValue>, DbErr>",
+   "purpose": "Room account data for one user and room in a stream range (initial sync / sliding-sync room detail)."
+  },
+  {
+   "name": "get_updated_tags",
+   "signature": "pub async fn get_updated_tags(db: &impl ConnectionTrait, user_id: &str, stream_id: i64) -> Result<BTreeMap<String, BTreeMap<String, JsonValue>>, DbErr>",
+   "purpose": "Tags for rooms whose revision changed since stream_id for one user (sync m.tag)."
+  },
+  {
+   "name": "get_all_updated_tags",
+   "signature": "pub async fn get_all_updated_tags(db: &impl ConnectionTrait, last_id: i64, current_id: i64, limit: i64) -> Result<(Vec<(i64, String, String)>, i64, bool), DbErr>",
+   "purpose": "Batch room_tags_revisions rows in range (replication / stream consumers)."
+  },
+  {
+   "name": "has_tags_changed_for_room",
+   "signature": "pub async fn has_tags_changed_for_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str, from_stream_id: i64, to_stream_id: i64) -> Result<bool, DbErr>",
+   "purpose": "Whether room_tags_revisions advanced for (user, room) in a stream range."
+  },
+  {
+   "name": "get_user_filter",
+   "signature": "pub async fn get_user_filter(db: &impl ConnectionTrait, user_id: &str, filter_id: i64) -> Result<Option<JsonValue>, DbErr>",
+   "purpose": "Fetch a stored filter by id (GET filter)."
+  },
+  {
+   "name": "add_user_filter",
+   "signature": "pub async fn add_user_filter(db: &impl ConnectionTrait, user_id: &str, user_filter: &JsonValue) -> Result<i64, DbErr>",
+   "purpose": "Create filter: SELECT existing filter with equal filter_json; else MAX(filter_id)+1 INSERT. Retry IntegrityError. Does not use a stream."
+  },
+  {
+   "name": "purge_account_data_for_user",
+   "signature": "pub async fn purge_account_data_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<(), DbErr>",
+   "purpose": "Hard-delete all account_data and room_account_data rows for a deactivated user (plus ignorer denormalization if ever added)."
+  }
+ ],
+ "dropped": [
+  "private_user_data_max_stream_id (legacy single-writer max stream id lock table; MultiWriterIdGenerator uses account_data_sequence + stream_positions)",
+  "ignored_users (Synapse denormalizes m.ignored_user_list into ignored_users for push; not in this domain's table list and not CS-reachable from the 166)",
+  "user_filters localpart user_id + full_user_id dual columns (Synapse 76/02–78 rebuild history); new schema keys on full MXID only",
+  "MSC3391 empty-content-as-delete experimental semantics (remove_* store methods still write content '{}'; no special-case filter)",
+  "room_account_data_room_id background index (purge-room helper, not CS-required)",
+  "Synapse account_data MultiWriterIdGenerator process-local _unfinished_ids/_finished_ids/_current_positions and StreamChangeCache (forbidden process-local state; durable bookkeeping is sequence + stream_positions)",
+  "Synapse worker replication path that forbade non-writer account_data writes (every process is multi-writer here; no service-to-service RPC)",
+  "push_rules / push_rules_stream (push domain; m.push_rules is global account_data content but push-rule tables are not this domain)",
+  "thread_subscriptions, delayed_events, dehydrated_devices, sliding_sync_*, device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_* (out of scope / federation-only; not designed)"
+ ],
+ "open_questions": [
+  "account_data_sequence and stream_positions are shared multi-writer stream machinery (MultiWriterIdGenerator). This domain stores stream_id / instance_name columns and relies on them, but they are not defined here — a shared/infra migration should own stream_positions and per-stream sequences (Postgres). Backend-neutral max-id allocation for MySQL/SQLite is still undecided (Synapse: Postgres sequence; SQLite single-writer fallback).",
+  "Synapse writes instance_name never in account_data/tags inserts (column exists for MultiWriterIdGenerator tables tuple and position recovery). Design includes the column as nullable text matching Synapse; whether every write must SET instance_name should be pinned when the stream id allocator is designed.",
+  "filter_id allocation is MAX(filter_id)+1 with IntegrityError retry (Synapse). No sequence. Concurrent creates of different filters can collide and retry — acceptable if unique(user_id, filter_id) is present.",
+  "remove_account_data_for_user / remove_account_data_for_room write content '{}'. The 166 has no DELETE for account data (only tags). Keep as store API; do not invent a CS DELETE."
+ ]
+}

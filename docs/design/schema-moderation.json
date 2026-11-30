@@ -1,0 +1,231 @@
+{
+ "domain": "moderation",
+ "tables": [
+  {
+   "name": "event_reports",
+   "purpose": "CS abuse reports of a room event (POST /rooms/{roomId}/report/{eventId}, reportEvent). Append-only bookkeeping; no CS read in the 166. Stored as Synapse does: reason plus the full request body as JSON.",
+   "synapse_source": "synapse/storage/schema/main/delta/32/reports.sql:36-44; full_schemas/72/full.sql.postgres:379-387 (PK at 1033); storage/databases/main/room.py:3086-3121 add_event_report (IdGenerator event_reports.id — replaced by DB sequence)",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "PK. Report id, sequence-allocated (durable max-id; Synapse's in-memory IdGenerator is forbidden)."
+    },
+    {
+     "name": "received_ts",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Server receive time in msec when the report was filed."
+    },
+    {
+     "name": "room_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Room that contains the reported event."
+    },
+    {
+     "name": "event_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Reported event. No FK (Synapse has none; event may later be purged)."
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Reporter (the authenticated user filing the report)."
+    },
+    {
+     "name": "reason",
+     "ty": "TEXT",
+     "nullable": true,
+     "notes": "Optional free-text reason from the body."
+    },
+    {
+     "name": "content",
+     "ty": "TEXT",
+     "nullable": true,
+     "notes": "JSON-encoded full request body (includes score and reason). Synapse stores this; admin detail reads score/reason from it."
+    }
+   ],
+   "uniques": [],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_reports",
+   "purpose": "CS abuse reports of a user (POST /users/{userId}/report, reportUser). Append-only bookkeeping; no CS read in the 166.",
+   "synapse_source": "synapse/storage/schema/main/delta/92/07_add_user_reports.sql:14-22; storage/databases/main/room.py:3154-3183 add_user_report",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "PK. Sequence-allocated report id."
+    },
+    {
+     "name": "received_ts",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Server receive time in msec."
+    },
+    {
+     "name": "target_user_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "User being reported."
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Reporter."
+    },
+    {
+     "name": "reason",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Required reason (CS body requires reason; handler rejects length > 1000)."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "user_reports_target_user_id",
+    "user_reports_user_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_reports",
+   "purpose": "CS abuse reports of a room (POST /rooms/{roomId}/report, reportRoom / MSC4151). Append-only bookkeeping; no CS read in the 166.",
+   "synapse_source": "synapse/storage/schema/main/delta/85/06_add_room_reports.sql:14-20; storage/databases/main/room.py:3123-3152 add_room_report",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "PK. Sequence-allocated report id."
+    },
+    {
+     "name": "received_ts",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Server receive time in msec."
+    },
+    {
+     "name": "room_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Reported room."
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Reporter."
+    },
+    {
+     "name": "reason",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Required reason (CS body requires reason)."
+    }
+   ],
+   "uniques": [],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "users",
+   "purpose": "Moderation flags on the account-owned users row: shadow_banned, suspended, locked. This domain only ADDs these three columns (CREATE TABLE is the account domain). CS reads shadow_banned on every request via Requester (getWhoIs, send, invite, profile, typing); CS reads/writes suspended and locked via admin.yaml get/setAdmin{Suspend,Lock}User.",
+   "synapse_source": "synapse/storage/schema/main/delta/58/09shadow_ban.sql:37; delta/80/01_users_alter_locked.sql:35; delta/85/01_add_suspended.sql:14; full_schemas/72/full.sql.postgres:954 (shadow_banned); storage/databases/main/registration.py:716-744 set_shadow_banned, 2327-2380 set_user_{suspended,locked}_status",
+   "columns": [
+    {
+     "name": "shadow_banned",
+     "ty": "BOOLEAN",
+     "nullable": true,
+     "default": "FALSE",
+     "notes": "User is shadow-banned: CS may be told requests succeeded when they were ignored. Written at registration (spam checker / register handler) and by Synapse admin user PUT. Not a separate table."
+    },
+    {
+     "name": "suspended",
+     "ty": "BOOLEAN",
+     "nullable": false,
+     "default": "FALSE",
+     "notes": "Admin suspend. Read/written by getAdminSuspendUser/setAdminSuspendUser (admin.yaml)."
+    },
+    {
+     "name": "locked",
+     "ty": "BOOLEAN",
+     "nullable": false,
+     "default": "FALSE",
+     "notes": "Admin lock. Read/written by getAdminLockUser/setAdminLockUser (admin.yaml)."
+    }
+   ],
+   "uniques": [],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "add_event_report",
+   "signature": "pub async fn add_event_report(conn: &impl ConnectionTrait, room_id: &str, event_id: &str, user_id: &str, reason: Option<&str>, content: serde_json::Value, received_ts: i64) -> Result<i64, DbErr>",
+   "purpose": "Insert a row into event_reports (reportEvent). Allocates the report id from the durable sequence. Returns the new id."
+  },
+  {
+   "name": "add_room_report",
+   "signature": "pub async fn add_room_report(conn: &impl ConnectionTrait, room_id: &str, user_id: &str, reason: &str, received_ts: i64) -> Result<i64, DbErr>",
+   "purpose": "Insert a row into room_reports (reportRoom). Allocates the report id from the durable sequence. Returns the new id."
+  },
+  {
+   "name": "add_user_report",
+   "signature": "pub async fn add_user_report(conn: &impl ConnectionTrait, target_user_id: &str, user_id: &str, reason: &str, received_ts: i64) -> Result<i64, DbErr>",
+   "purpose": "Insert a row into user_reports (reportUser). Allocates the report id from the durable sequence. Returns the new id."
+  },
+  {
+   "name": "set_shadow_banned",
+   "signature": "pub async fn set_shadow_banned(conn: &impl ConnectionTrait, user_id: &str, shadow_banned: bool) -> Result<(), DbErr>",
+   "purpose": "Update users.shadow_banned. Registration's INSERT of the column is the account domain's write path; this is the post-create toggle (spam-checker / module)."
+  },
+  {
+   "name": "set_user_suspended_status",
+   "signature": "pub async fn set_user_suspended_status(conn: &impl ConnectionTrait, user_id: &str, suspended: bool) -> Result<(), DbErr>",
+   "purpose": "Update users.suspended (setAdminSuspendUser)."
+  },
+  {
+   "name": "set_user_locked_status",
+   "signature": "pub async fn set_user_locked_status(conn: &impl ConnectionTrait, user_id: &str, locked: bool) -> Result<(), DbErr>",
+   "purpose": "Update users.locked (setAdminLockUser)."
+  },
+  {
+   "name": "get_user_suspended_status",
+   "signature": "pub async fn get_user_suspended_status(conn: &impl ConnectionTrait, user_id: &str) -> Result<Option<bool>, DbErr>",
+   "purpose": "Read users.suspended (getAdminSuspendUser). Option covers missing user."
+  },
+  {
+   "name": "get_user_locked_status",
+   "signature": "pub async fn get_user_locked_status(conn: &impl ConnectionTrait, user_id: &str) -> Result<Option<bool>, DbErr>",
+   "purpose": "Read users.locked (getAdminLockUser). Option covers missing user."
+  }
+ ],
+ "dropped": [
+  "sliding_sync_* / delayed_events / thread_subscriptions / dehydrated_devices — out of scope, not designed",
+  "device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_* — federation-only machinery, not designed",
+  "sticky_events — not a CS report surface; Synapse excludes policy_server_spammy/rejected/outliers from it (93/01) which is a persist-path concern of another domain",
+  "blocked_rooms — room-level admin block (is_room_blocked) is a rooms/membership read; not named in this domain and not a CS report table",
+  "event_json.internal_metadata.policy_server_spammy — not a table or column of this domain. It is a boolean inside the events-domain internal_metadata JSON (rust/src/events/internal_metadata.rs:188,440; visibility.py:132-140; set in handlers/message.py:1183). CS reads it only as part of soft-fail/policy-server visibility filtering. Out of scope here; the events domain owns internal_metadata.",
+  "soft_failed (event internal_metadata) — same as policy_server_spammy: visibility filter of events domain, not a moderation table",
+  "AdminClientConfig { return_soft_failed_events, return_policy_server_spammy_events } — account_data of the admin user (storage/admin_client_config.py), not a durable moderation table",
+  "Synapse IdGenerator(db, \"event_reports\"|\"room_reports\"|\"user_reports\", \"id\") — in-memory MAX+1 counters forbidden by the stateless contract; report ids are sequence-allocated inside the insert",
+  "UNIQUE(user_id, event_id) on event_reports / UNIQUE on other report pairs — Synapse allows duplicate filings from the same user; no unique is created",
+  "No CS-visible read of the report tables in the 166: reportEvent/reportRoom/reportUser are write-only. Synapse admin GET/DELETE /_synapse/admin/v1/{event,user}_reports is outside the 166 and is not designed here as a repository surface.",
+  "tsvector / GIN (event_search, user_directory_search) — not this domain; no full-text moderation search"
+ ],
+ "open_questions": [
+  "users table ownership: CREATE TABLE users is the account domain (Synapse full schema 72). This domain only adds the three moderation columns via ALTER TABLE (58/09, 80/01, 85/01). Confirm the account domain emits those columns so entity generation is one users module.",
+  "policy_server_spammy is CS-visible only through visibility.py's soft-fail/policy-server filter (return_policy_server_spammy_events account_data). It lives in event_json.internal_metadata owned by the events domain. If a later pass wants a dedicated moderation column for it, that would be a cross-domain write.",
+  "Report tables are write-only from CS handlers. If a future admin listing is brought in-scope, paginate indexes on received_ts and filters on user_id/room_id would be needed (Synapse admin lists those queries)."
+ ]
+}

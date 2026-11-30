@@ -1,0 +1,972 @@
+{
+ "domain": "rooms",
+ "tables": [
+  {
+   "name": "rooms",
+   "purpose": "Canonical room row: identity, visibility flag, creator, room version. Written at create/join; read by almost every rooms-domain CS op.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:784-790",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Matrix room ID; PK."
+    },
+    {
+     "name": "is_public",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "Public-room directory flag (m.room.history_visibility / create). Nullable in Synapse."
+    },
+    {
+     "name": "creator",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Creator MXID. Synapse left nullable and backfilled."
+    },
+    {
+     "name": "room_version",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Room version identifier (e.g. \"10\"). Required for event auth / state res."
+    },
+    {
+     "name": "has_auth_chain_index",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "Whether the auth-chain cover index is complete for this room. Written True on store_room."
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [
+    "rooms_is_public_idx (is_public)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_aliases",
+   "purpose": "Local room alias -> room_id mapping (directory). Supports create/list/delete alias CS ops.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:719-723",
+   "columns": [
+    {
+     "name": "room_alias",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full alias (e.g. #foo:example.org); PK/UNIQUE."
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Target room."
+    },
+    {
+     "name": "creator",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Creator MXID for alias deletion rights."
+    }
+   ],
+   "uniques": [
+    "room_alias"
+   ],
+   "indexes": [
+    "room_aliases_id (room_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_depth",
+   "purpose": "Minimum depth seen in a room (federation depth floor; CS-reachable when persisting).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:724-727",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE."
+    },
+    {
+     "name": "min_depth",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Postgres 72: bigint nullable. SQLite 72: INTEGER NOT NULL. Carried nullable to match the published postgres schema."
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "blocked_rooms",
+   "purpose": "Admin room-block (moderation). One row per blocked room.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:80-83",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE — one blocker recorded."
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Admin who blocked."
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_stats_current",
+   "purpose": "Derived per-room member/state counters + completed delta stream id. Feeds getRoomSummary / hierarchy / public rooms.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:744-754",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "PK."
+    },
+    {
+     "name": "current_state_events",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "joined_members",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "invited_members",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "left_members",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "banned_members",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "local_users_in_room",
+     "ty": "i32",
+     "nullable": false
+    },
+    {
+     "name": "completed_delta_stream_id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Max current_state_delta_stream position folded into this row."
+    },
+    {
+     "name": "knocked_members",
+     "ty": "i32",
+     "nullable": true,
+     "notes": "Added later for knock membership; nullable in 72."
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_stats_state",
+   "purpose": "Derived current-state summary fields for room stats (name, join_rules, topic, …).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:759-771",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE."
+    },
+    {
+     "name": "name",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "canonical_alias",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "join_rules",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "history_visibility",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "encryption",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "avatar",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "guest_access",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "is_federatable",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "From create event m.federate."
+    },
+    {
+     "name": "topic",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "room_type",
+     "ty": "String",
+     "nullable": true
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_stats_earliest_token",
+   "purpose": "Earliest stream token taken into room stats; used to bound incremental stats updates.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:755-758",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE."
+    },
+    {
+     "name": "token",
+     "ty": "i64",
+     "nullable": false
+    }
+   ],
+   "uniques": [
+    "room_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "local_current_membership",
+   "purpose": "Current membership of local users only (the join/invite/knock filter). Denormalized from current_state member events.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:489-494",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Current m.room.member event."
+    },
+    {
+     "name": "membership",
+     "ty": "String",
+     "nullable": false,
+     "notes": "join|invite|leave|ban|knock"
+    }
+   ],
+   "uniques": [
+    "user_id, room_id"
+   ],
+   "indexes": [
+    "local_current_membership_room_idx (room_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_memberships",
+   "purpose": "Historical membership rows keyed by membership event. forgotten is the forget-room flag; display_name/avatar_url support member lists.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:728-737",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Membership event; UNIQUE."
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "sender",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "membership",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "forgotten",
+     "ty": "i32",
+     "nullable": true,
+     "default": "0",
+     "notes": "0/1. INTEGER not bool, matching Synapse."
+    },
+    {
+     "name": "display_name",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "avatar_url",
+     "ty": "String",
+     "nullable": true
+    }
+   ],
+   "uniques": [
+    "event_id"
+   ],
+   "indexes": [
+    "room_memberships_room_id (room_id)",
+    "room_memberships_user_id (user_id)",
+    "room_memberships_user_room_forgotten (user_id, room_id) WHERE forgotten = 1"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "room_retention",
+   "purpose": "Per-room retention policy rows (m.room.retention state). Joined to current_state_events to pick the live policy.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:738-743",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Policy state event."
+    },
+    {
+     "name": "min_lifetime",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Milliseconds."
+    },
+    {
+     "name": "max_lifetime",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Milliseconds."
+    }
+   ],
+   "uniques": [
+    "room_id, event_id"
+   ],
+   "indexes": [
+    "room_retention_max_lifetime_idx (max_lifetime)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "event_edges",
+   "purpose": "Room DAG prev-event edges (is_state marks state-graph edges). Written on persist; walked by state res and pagination.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:305-310",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Child event."
+    },
+    {
+     "name": "prev_event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Parent event."
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Nullable in Synapse."
+    },
+    {
+     "name": "is_state",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false"
+    }
+   ],
+   "uniques": [
+    "event_id, prev_event_id"
+   ],
+   "indexes": [
+    "ev_edges_prev_id (prev_event_id)"
+   ],
+   "foreign_keys": [
+    "event_id -> events(event_id)"
+   ]
+  },
+  {
+   "name": "event_forward_extremities",
+   "purpose": "Forward extremities (tips) of each room's DAG. Replaced wholesale on persist.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:315-318",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    }
+   ],
+   "uniques": [
+    "event_id, room_id"
+   ],
+   "indexes": [
+    "ev_extrem_id (event_id)",
+    "ev_extrem_room (room_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "stream_ordering_to_exterm",
+   "purpose": "Maps (room_id, stream_ordering) -> extremity event_id for /messages pagination around tips. Written with forward-extremity updates.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:825-829",
+   "columns": [
+    {
+     "name": "stream_ordering",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "stream_ordering_to_exterm_idx (stream_ordering)",
+    "stream_ordering_to_exterm_rm_idx (room_id, stream_ordering)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "event_auth",
+   "purpose": "Raw auth-event edges. Source of truth for auth-chain walks (state res v2 get_auth_chain_difference). event_auth_chains is the cover index over this.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:273-277",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Event being authenticated."
+    },
+    {
+     "name": "auth_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Auth event it depends on."
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "evauth_edges_id (event_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "event_auth_chains",
+   "purpose": "Auth-chain cover index: (event_id -> chain_id, sequence_number). Enables cheap auth-chain difference.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:296-300",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "PK."
+    },
+    {
+     "name": "chain_id",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "sequence_number",
+     "ty": "i64",
+     "nullable": false
+    }
+   ],
+   "uniques": [
+    "event_id",
+    "chain_id, sequence_number"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "event_auth_chain_links",
+   "purpose": "Chain-to-chain link edges of the auth-chain cover index (origin -> target).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:284-289",
+   "columns": [
+    {
+     "name": "origin_chain_id",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "origin_sequence_number",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "target_chain_id",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "target_sequence_number",
+     "ty": "i64",
+     "nullable": false
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "event_auth_chain_links_idx (origin_chain_id, target_chain_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "event_to_state_groups",
+   "purpose": "Event -> state group at that event. UNIQUE(event_id); the state group DAG lives in the state domain.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:397-400",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE."
+    },
+    {
+     "name": "state_group",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "FK-shaped to state_groups.id but not declared in Synapse."
+    }
+   ],
+   "uniques": [
+    "event_id"
+   ],
+   "indexes": [
+    "event_to_state_groups_sg_index (state_group)"
+   ],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "store_room",
+   "signature": "pub async fn store_room(db: &impl ConnectionTrait, room_id: &str, creator: &str, is_public: bool, room_version: &str) -> Result<(), DbErr>",
+   "purpose": "Insert rooms row at createRoom / first-seen membership. Mirrors Synapse RoomWorkerStore.store_room."
+  },
+  {
+   "name": "get_room",
+   "signature": "pub async fn get_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<RoomRow>, DbErr>",
+   "purpose": "Fetch rooms row (is_public, creator, room_version, has_auth_chain_index)."
+  },
+  {
+   "name": "get_room_with_stats",
+   "signature": "pub async fn get_room_with_stats(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<RoomWithStats>, DbErr>",
+   "purpose": "rooms + room_stats_current + room_stats_state for summary / public rooms."
+  },
+  {
+   "name": "get_public_room_ids",
+   "signature": "pub async fn get_public_room_ids(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr>",
+   "purpose": "rooms.is_public for directory listing."
+  },
+  {
+   "name": "count_public_rooms",
+   "signature": "pub async fn count_public_rooms(db: &impl ConnectionTrait, filter: &PublicRoomsFilter) -> Result<u64, DbErr>",
+   "purpose": "GET/POST /publicRooms count query."
+  },
+  {
+   "name": "get_largest_public_rooms",
+   "signature": "pub async fn get_largest_public_rooms(db: &impl ConnectionTrait, limit: u64) -> Result<Vec<PublicRoomRow>, DbErr>",
+   "purpose": "Public-room sort helper (join counts from room_stats_current)."
+  },
+  {
+   "name": "get_rooms_paginate",
+   "signature": "pub async fn get_rooms_paginate(db: &impl ConnectionTrait, order_by: RoomOrdering, start: u64, limit: u64) -> Result<Vec<RoomWithStats>, DbErr>",
+   "purpose": "Admin / room-list pagination."
+  },
+  {
+   "name": "is_room_blocked",
+   "signature": "pub async fn is_room_blocked(db: &impl ConnectionTrait, room_id: &str) -> Result<bool, DbErr>",
+   "purpose": "blocked_rooms lookup before join / send."
+  },
+  {
+   "name": "room_is_blocked_by",
+   "signature": "pub async fn room_is_blocked_by(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<String>, DbErr>",
+   "purpose": "Return the admin MXID recorded on the block."
+  },
+  {
+   "name": "block_room",
+   "signature": "pub async fn block_room(db: &impl ConnectionTrait, room_id: &str, user_id: &str) -> Result<(), DbErr>",
+   "purpose": "Upsert blocked_rooms row (admin)."
+  },
+  {
+   "name": "unblock_room",
+   "signature": "pub async fn unblock_room(db: &impl ConnectionTrait, room_id: &str) -> Result<(), DbErr>",
+   "purpose": "Delete blocked_rooms row (admin)."
+  },
+  {
+   "name": "set_room_is_public",
+   "signature": "pub async fn set_room_is_public(db: &impl ConnectionTrait, room_id: &str, is_public: bool) -> Result<(), DbErr>",
+   "purpose": "Directory visibility PUT/DELETE."
+  },
+  {
+   "name": "has_auth_chain_index",
+   "signature": "pub async fn has_auth_chain_index(db: &impl ConnectionTrait, room_id: &str) -> Result<bool, DbErr>",
+   "purpose": "rooms.has_auth_chain_index; defaults True when the room row is absent and the room has no events."
+  },
+  {
+   "name": "get_association_from_room_alias",
+   "signature": "pub async fn get_association_from_room_alias(db: &impl ConnectionTrait, room_alias: &str) -> Result<Option<RoomAliasMapping>, DbErr>",
+   "purpose": "room_aliases lookup for directory."
+  },
+  {
+   "name": "get_room_alias_creator",
+   "signature": "pub async fn get_room_alias_creator(db: &impl ConnectionTrait, room_alias: &str) -> Result<Option<String>, DbErr>",
+   "purpose": "Alias creator for deletion rights."
+  },
+  {
+   "name": "get_aliases_for_room",
+   "signature": "pub async fn get_aliases_for_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "getLocalAliases CS op."
+  },
+  {
+   "name": "create_room_alias_association",
+   "signature": "pub async fn create_room_alias_association(db: &impl ConnectionTrait, room_alias: &str, room_id: &str, creator: &str) -> Result<(), DbErr>",
+   "purpose": "PUT /directory/room/{alias}."
+  },
+  {
+   "name": "delete_room_alias",
+   "signature": "pub async fn delete_room_alias(db: &impl ConnectionTrait, room_alias: &str) -> Result<Option<String>, DbErr>",
+   "purpose": "DELETE /directory/room/{alias}; returns the removed room_id."
+  },
+  {
+   "name": "update_aliases_for_room",
+   "signature": "pub async fn update_aliases_for_room(db: &impl ConnectionTrait, old_room_id: &str, new_room_id: &str) -> Result<(), DbErr>",
+   "purpose": "Room upgrade re-points aliases."
+  },
+  {
+   "name": "get_min_depth",
+   "signature": "pub async fn get_min_depth(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<i64>, DbErr>",
+   "purpose": "room_depth.min_depth."
+  },
+  {
+   "name": "upsert_min_depth",
+   "signature": "pub async fn upsert_min_depth(db: &impl ConnectionTrait, room_id: &str, min_depth: i64) -> Result<(), DbErr>",
+   "purpose": "Raise the room depth floor while persisting events."
+  },
+  {
+   "name": "get_retention_policy_for_room",
+   "signature": "pub async fn get_retention_policy_for_room(db: &impl ConnectionTrait, room_id: &str) -> Result<RetentionPolicy, DbErr>",
+   "purpose": "Live retention policy via room_retention JOIN current_state_events."
+  },
+  {
+   "name": "get_rooms_for_retention_period_in_range",
+   "signature": "pub async fn get_rooms_for_retention_period_in_range(db: &impl ConnectionTrait, min_ms: Option<i64>, max_ms: Option<i64>, include_null: bool) -> Result<HashMap<String, RetentionPolicy>, DbErr>",
+   "purpose": "Retention purge scheduler input."
+  },
+  {
+   "name": "update_room_state",
+   "signature": "pub async fn update_room_state(db: &impl ConnectionTrait, room_id: &str, fields: &HashMap<String, serde_json::Value>) -> Result<(), DbErr>",
+   "purpose": "Upsert room_stats_state from current-state deltas."
+  },
+  {
+   "name": "get_earliest_token_for_stats",
+   "signature": "pub async fn get_earliest_token_for_stats(db: &impl ConnectionTrait, room_id: &str) -> Result<Option<i64>, DbErr>",
+   "purpose": "room_stats_earliest_token."
+  },
+  {
+   "name": "bulk_update_stats_delta",
+   "signature": "pub async fn bulk_update_stats_delta(db: &impl ConnectionTrait, updates: &[StatsDelta]) -> Result<(), DbErr>",
+   "purpose": "Batch room_stats_current counter updates."
+  },
+  {
+   "name": "update_stats_delta",
+   "signature": "pub async fn update_stats_delta(db: &impl ConnectionTrait, room_id: &str, delta: &StatsDelta) -> Result<(), DbErr>",
+   "purpose": "Single-room stats delta."
+  },
+  {
+   "name": "get_users_in_room",
+   "signature": "pub async fn get_users_in_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Joined members from local_current_membership / room_memberships."
+  },
+  {
+   "name": "get_invited_users_in_room",
+   "signature": "pub async fn get_invited_users_in_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Invited members for visibility / kick checks."
+  },
+  {
+   "name": "get_user_in_room_with_profile",
+   "signature": "pub async fn get_user_in_room_with_profile(db: &impl ConnectionTrait, room_id: &str, user_id: &str) -> Result<Option<ProfileInfo>, DbErr>",
+   "purpose": "Membership + display_name / avatar_url for member lists."
+  },
+  {
+   "name": "get_users_in_room_with_profiles",
+   "signature": "pub async fn get_users_in_room_with_profiles(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<ProfileInfo>, DbErr>",
+   "purpose": "GET /joined_members and /members."
+  },
+  {
+   "name": "get_subset_users_in_room_with_profiles",
+   "signature": "pub async fn get_subset_users_in_room_with_profiles(db: &impl ConnectionTrait, room_id: &str, user_ids: &[String]) -> Result<Vec<ProfileInfo>, DbErr>",
+   "purpose": "Filtered member list."
+  },
+  {
+   "name": "get_room_summary",
+   "signature": "pub async fn get_room_summary(db: &impl ConnectionTrait, room_id: &str) -> Result<HashMap<String, MemberSummary>, DbErr>",
+   "purpose": "getRoomSummary CS op."
+  },
+  {
+   "name": "get_member_counts",
+   "signature": "pub async fn get_member_counts(db: &impl ConnectionTrait, room_id: &str) -> Result<HashMap<String, i64>, DbErr>",
+   "purpose": "Joined/invited/left/banned/knocked counts from room_stats_current or live scan."
+  },
+  {
+   "name": "get_number_joined_users_in_room",
+   "signature": "pub async fn get_number_joined_users_in_room(db: &impl ConnectionTrait, room_id: &str) -> Result<i64, DbErr>",
+   "purpose": "Join-count for public rooms sorting."
+  },
+  {
+   "name": "get_invited_rooms_for_local_user",
+   "signature": "pub async fn get_invited_rooms_for_local_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Sync / joined_rooms style membership queries."
+  },
+  {
+   "name": "get_knocked_at_rooms_for_local_user",
+   "signature": "pub async fn get_knocked_at_rooms_for_local_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Knock membership queries."
+  },
+  {
+   "name": "get_invite_for_local_user_in_room",
+   "signature": "pub async fn get_invite_for_local_user_in_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<Option<InviteForUser>, DbErr>",
+   "purpose": "Invite payload for /sync and /rooms/{id}/invite."
+  },
+  {
+   "name": "get_rooms_for_local_user_where_membership_is",
+   "signature": "pub async fn get_rooms_for_local_user_where_membership_is(db: &impl ConnectionTrait, user_id: &str, memberships: &[MembershipState]) -> Result<Vec<(String, i64, i64)>, DbErr>",
+   "purpose": "Join/invite/leave/ban/knock room sets."
+  },
+  {
+   "name": "get_local_users_in_room",
+   "signature": "pub async fn get_local_users_in_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "local_users_in_room for push / notify."
+  },
+  {
+   "name": "get_local_current_membership_for_user_in_room",
+   "signature": "pub async fn get_local_current_membership_for_user_in_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<Option<(String, String)>, DbErr>",
+   "purpose": "(event_id, membership) from local_current_membership."
+  },
+  {
+   "name": "get_users_server_still_shares_room_with",
+   "signature": "pub async fn get_users_server_still_shares_room_with(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Leave/kick residual membership (device lists / presence)."
+  },
+  {
+   "name": "get_rooms_user_currently_banned_from",
+   "signature": "pub async fn get_rooms_user_currently_banned_from(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Ban checks on join."
+  },
+  {
+   "name": "get_memberships_for_user",
+   "signature": "pub async fn get_memberships_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<HashMap<String, String>, DbErr>",
+   "purpose": "room_id -> membership for a user."
+  },
+  {
+   "name": "get_rooms_for_user",
+   "signature": "pub async fn get_rooms_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<HashSet<String>, DbErr>",
+   "purpose": "Joined rooms (the common membership query)."
+  },
+  {
+   "name": "get_rooms_for_users",
+   "signature": "pub async fn get_rooms_for_users(db: &impl ConnectionTrait, user_ids: &[String]) -> Result<HashMap<String, HashSet<String>>, DbErr>",
+   "purpose": "Batch membership lookup."
+  },
+  {
+   "name": "does_pair_of_users_share_a_room",
+   "signature": "pub async fn does_pair_of_users_share_a_room(db: &impl ConnectionTrait, user_id: &str, other_user_id: &str) -> Result<bool, DbErr>",
+   "purpose": "Mutual-rooms / visibility predicate."
+  },
+  {
+   "name": "do_users_share_a_room",
+   "signature": "pub async fn do_users_share_a_room(db: &impl ConnectionTrait, user_id: &str, other_user_id: &str) -> Result<bool, DbErr>",
+   "purpose": "Share-a-room predicate (joined)."
+  },
+  {
+   "name": "does_pair_of_users_share_a_room_joined_or_invited",
+   "signature": "pub async fn does_pair_of_users_share_a_room_joined_or_invited(db: &impl ConnectionTrait, user_id: &str, other_user_id: &str) -> Result<bool, DbErr>",
+   "purpose": "Share-a-room predicate (joined or invited)."
+  },
+  {
+   "name": "get_users_who_share_room_with_user",
+   "signature": "pub async fn get_users_who_share_room_with_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "User-directory / profile visibility."
+  },
+  {
+   "name": "get_local_users_who_share_room_with_user",
+   "signature": "pub async fn get_local_users_who_share_room_with_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Local subset of share-a-room users."
+  },
+  {
+   "name": "get_mutual_rooms_between_users",
+   "signature": "pub async fn get_mutual_rooms_between_users(db: &impl ConnectionTrait, user_id: &str, other_user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "GET /mutual_rooms."
+  },
+  {
+   "name": "did_forget",
+   "signature": "pub async fn did_forget(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<bool, DbErr>",
+   "purpose": "room_memberships.forgotten = 1."
+  },
+  {
+   "name": "get_forgotten_rooms_for_user",
+   "signature": "pub async fn get_forgotten_rooms_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<HashSet<String>, DbErr>",
+   "purpose": "Forget-room filter on sync / membership."
+  },
+  {
+   "name": "forget_room_for_user",
+   "signature": "pub async fn forget_room_for_user(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<(), DbErr>",
+   "purpose": "POST /rooms/{id}/forget."
+  },
+  {
+   "name": "get_forward_extremities_for_room",
+   "signature": "pub async fn get_forward_extremities_for_room(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "event_forward_extremities by room."
+  },
+  {
+   "name": "update_forward_extremities",
+   "signature": "pub async fn update_forward_extremities(txn: &DatabaseTransaction, room_id: &str, new_extremities: &HashSet<String>) -> Result<(), DbErr>",
+   "purpose": "Replace tips and write stream_ordering_to_exterm; called from persist_events txn."
+  },
+  {
+   "name": "delete_forward_extremities_for_room",
+   "signature": "pub async fn delete_forward_extremities_for_room(txn: &DatabaseTransaction, room_id: &str) -> Result<u64, DbErr>",
+   "purpose": "Room purge."
+  },
+  {
+   "name": "get_auth_chain",
+   "signature": "pub async fn get_auth_chain(db: &impl ConnectionTrait, event_ids: &[String], include_given: bool) -> Result<HashSet<String>, DbErr>",
+   "purpose": "Walk event_auth (cover index when present). Needed by state res v2."
+  },
+  {
+   "name": "get_auth_chain_difference",
+   "signature": "pub async fn get_auth_chain_difference(db: &impl ConnectionTrait, state_sets: &[HashMap<(EventType, String), String>]) -> Result<HashSet<String>, DbErr>",
+   "purpose": "Auth-chain difference for room-version 6+ state resolution."
+  },
+  {
+   "name": "insert_event_auth_edges",
+   "signature": "pub async fn insert_event_auth_edges(txn: &DatabaseTransaction, edges: &[(String, String, String)]) -> Result<(), DbErr>",
+   "purpose": "Persist event_auth rows during event persist."
+  },
+  {
+   "name": "insert_auth_chain_cover",
+   "signature": "pub async fn insert_auth_chain_cover(txn: &DatabaseTransaction, room_id: &str, event_id: &str, auth_event_ids: &[String]) -> Result<(), DbErr>",
+   "purpose": "Maintain event_auth_chains + event_auth_chain_links on persist."
+  },
+  {
+   "name": "get_state_group_for_event",
+   "signature": "pub async fn get_state_group_for_event(db: &impl ConnectionTrait, event_id: &str) -> Result<Option<i64>, DbErr>",
+   "purpose": "event_to_state_groups lookup used by state res and context."
+  },
+  {
+   "name": "upsert_event_to_state_group",
+   "signature": "pub async fn upsert_event_to_state_group(txn: &DatabaseTransaction, event_id: &str, state_group: i64) -> Result<(), DbErr>",
+   "purpose": "Persist event -> state group mapping."
+  }
+ ],
+ "dropped": [
+  "sliding_sync_* (out of scope)",
+  "delayed_events (out of scope)",
+  "thread_subscriptions (out of scope)",
+  "dehydrated_devices (out of scope)",
+  "partial_state_* / un_partial_stated_* / timeline_gaps / msc4242_state_dag_* (federation-only machinery)",
+  "device_federation_* / ex_outlier_stream (federation-only)",
+  "event_backward_extremities (federation backfill tips; CS /messages walks from a token and does not need them)",
+  "event_auth_chain_to_calculate (federation staging for incomplete auth chains)",
+  "room_alias_servers (federation alias lookup; local aliases live in room_aliases)",
+  "event_expiry (retention purge helper; not CS-readable and not in domain list)",
+  "users_in_public_rooms (directory domain, not rooms)",
+  "appservice_room_list (appservice domain)",
+  "insertion_* / batch_events (MSC2716 import path, dropped)",
+  "event_labels (labels/relations; not in domain list)",
+  "current_state_events / state_events / state_groups* (state domain — referenced only)",
+  "events / event_json (events domain — referenced only)",
+  "Synapse columns kept as-is: rooms.has_auth_chain_index, rooms.is_public, rooms.creator, room_memberships.forgotten, event_edges.is_state, room_stats_current.knocked_members, room_depth.min_depth (postgres nullable / sqlite NOT NULL — chose nullable)"
+ ],
+ "open_questions": [
+  "event_auth is not in the domain table list but is the raw auth-edge source that event_auth_chains cover-indexes; kept because state-res v2 needs get_auth_chain_difference. Confirm the domain boundary intends event_auth + event_auth_chain_links alongside event_auth_chains.",
+  "stream_ordering_to_exterm is not in the domain table list but is written with event_forward_extremities for /messages pagination around tips; kept. Confirm it belongs to rooms rather than the events domain.",
+  "event_auth has no UNIQUE(event_id, auth_id) in Synapse; we matched that. Confirm whether a uniqueness constraint is safe.",
+  "room_depth.min_depth: postgres 72 declares it nullable, sqlite 72 NOT NULL. Chose nullable to match the published postgres DDL; confirm.",
+  "event_auth_chain_to_calculate dropped as federation staging. If CS-only servers never build the cover index incrementally this is fine; if we want the cover index to be maintained lazily we need a staging story.",
+  "event_backward_extremities dropped. CS /messages and /context walk forward from a token; confirm no CS path needs backward tips without federation backfill.",
+  "rooms.has_auth_chain_index is written True on store_room and read as a boolean; if we always maintain the cover index we could drop the column, but Synapse's default-True-when-absent logic depends on it."
+ ]
+}

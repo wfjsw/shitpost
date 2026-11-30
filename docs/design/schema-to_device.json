@@ -1,0 +1,111 @@
+{
+ "domain": "to_device",
+ "tables": [
+  {
+   "name": "device_inbox",
+   "purpose": "Durable to-device message inbox. One row per (recipient user, recipient device, send-batch stream_id). CS /sync to_device reads and deletes rows here; PUT /sendToDevice writes here. Same stream_id is shared across devices of one send batch. message_json is the to-device event object {type, sender, content} as serialized by Synapse _serialize_to_device_message.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:155-167 and full.sql.sqlite:74-75; sequence device_inbox_sequence (postgres:162-167); indexes device_inbox_user_stream_id (155-167 / sqlite:75) and device_inbox_stream_id_user_id (postgres:1161); storage/databases/main/deviceinbox.py; created in delta/34/device_inbox.sql, instance_name added 59/02, sequence 59/03",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Recipient MXID. No FK to users (Synapse has none)."
+    },
+    {
+     "name": "device_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Recipient device id. Wildcard \"*\" is expanded to concrete devices before insert (Synapse _add_messages_to_local_device_inbox_txn)."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Position on the to_device stream. Allocated from device_max_stream_id inside the insert transaction."
+    },
+    {
+     "name": "message_json",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON object {type, sender, content}. message_id is federation-only and not written for local sends."
+    }
+   ],
+   "uniques": [
+    "user_id, device_id, stream_id"
+   ],
+   "indexes": [
+    "device_inbox_user_stream_id (user_id, device_id, stream_id)",
+    "device_inbox_stream_id_user_id (stream_id, user_id)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "device_max_stream_id",
+   "purpose": "Durable max allocated to_device stream_id (singleton row). Max-id allocation happens inside the same transaction that inserts device_inbox rows, so the current token is just this value. Carried despite Synapse dropping it in 58/21, because Synapse's replacement (MultiWriterIdGenerator) keeps unfinished/finished id sets in process memory, which the architecture forbids.",
+   "synapse_source": "delta/35/device_stream_id.sql (CREATE + seed from MAX(device_inbox.stream_id)); delta/56/device_stream_id_insert.sql (empty-seed); dropped by delta/58/21drop_device_max_stream_id.sql — we carry it as the durable in-transaction max-id allocator",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "High-water mark of allocated to_device stream ids. Seeded to 0. No PK (singleton)."
+    }
+   ],
+   "uniques": [],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "add_local_messages_from_client_to_device_inbox",
+   "signature": "pub async fn add_local_messages_from_client_to_device_inbox(txn: &DatabaseTransaction, messages_by_user_then_device: &BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, JsonDict>>, writer_instance: &str) -> Result<i64, DbErr>",
+   "purpose": "Insert to-device messages for local recipients. Caller opens the transaction. Expands device_id \"*\" to non-hidden devices, drops unknown devices, allocates one stream_id for the whole batch via device_max_stream_id, inserts one row per (user, device). Returns the new stream_id. Mirrors Synapse add_local_messages_from_client_to_device_inbox."
+  },
+  {
+   "name": "get_messages_for_device",
+   "signature": "pub async fn get_messages_for_device(conn: &impl ConnectionTrait, user_id: &UserId, device_id: &DeviceId, from_stream_id: i64, to_stream_id: i64, limit: u64) -> Result<(Vec<JsonDict>, i64), DbErr>",
+   "purpose": "Fetch to-device messages for one (user, device) in (from_stream_id, to_stream_id] ordered by stream_id. Used by /sync to_device. Returns (messages, last_processed_stream_pos); when the limit is not hit last_processed is to_stream_id. Does not query hidden devices (caller filters via devices table). Mirrors Synapse get_messages_for_device."
+  },
+  {
+   "name": "delete_messages_for_device",
+   "signature": "pub async fn delete_messages_for_device(txn: &DatabaseTransaction, user_id: &UserId, device_id: &DeviceId, up_to_stream_id: i64) -> Result<u64, DbErr>",
+   "purpose": "Delete acked to-device rows for (user, device) with stream_id <= up_to_stream_id (Synapse: ? < stream_id AND stream_id <= ? over from_stream_id=0). Called when /sync advances past a batch. Returns rowcount. No cache (Synapse _last_device_delete_cache is process-local and forbidden)."
+  },
+  {
+   "name": "delete_messages_for_device_between",
+   "signature": "pub async fn delete_messages_for_device_between(txn: &DatabaseTransaction, user_id: &UserId, device_id: &DeviceId, from_stream_id: i64, to_stream_id: i64, limit: u64) -> Result<(Option<i64>, u64), DbErr>",
+   "purpose": "Batch-delete to-device rows in (from_stream_id, to_stream_id]. Used when a device is deleted (deleteDevice/deleteDevices). Returns (highest stream_id deleted, count) or (None, 0) when the range is exhausted. Mirrors Synapse delete_messages_for_device_between."
+  },
+  {
+   "name": "get_devices_with_messages",
+   "signature": "pub async fn get_devices_with_messages(conn: &impl ConnectionTrait, user_id: &UserId, device_ids: &[DeviceId]) -> Result<Vec<DeviceId>, DbErr>",
+   "purpose": "Return the subset of device_ids for user_id that have rows in device_inbox. Used by device deletion to skip scheduling empty deletes. Mirrors Synapse get_devices_with_messages."
+  },
+  {
+   "name": "get_to_device_stream_token",
+   "signature": "pub async fn get_to_device_stream_token(conn: &impl ConnectionTrait) -> Result<i64, DbErr>",
+   "purpose": "Current to_device stream token = device_max_stream_id.stream_id. Feeds StreamToken.to_device_key for /sync next_batch. Mirrors Synapse get_to_device_stream_token."
+  }
+ ],
+ "dropped": [
+  "device_federation_outbox (destination, stream_id, queued_ts, messages_json, instance_name) — federation outbox; OUT OF SCOPE (no federation).",
+  "device_federation_inbox (origin, message_id, received_ts, instance_name) — federation inbox dedup; OUT OF SCOPE (no federation).",
+  "device_inbox.instance_name — Synapse worker/writer label for MultiWriterIdGenerator unfinished-set recovery. Worker artifact. Our max-id allocation is inside the insert transaction; nothing CS-visible reads it.",
+  "device_max_stream_id as Synapse kept it after 58/21 — Synapse DROPped the table in favor of MultiWriterIdGenerator (sequence + stream_positions + in-memory unfinished sets). We carry a singleton device_max_stream_id as the durable max-id allocator (architecture: 'max-id allocation inside a transaction'); we do NOT carry MultiWriterIdGenerator's in-memory state.",
+  "dehydrated-device to-device fetch (get_events_for_dehydrated_device, DeviceInbox get_messages_for_device used with dehydrated path) — dehydrated_devices OUT OF SCOPE.",
+  "sliding-sync to-device extension (handlers/sliding_sync/extensions.py get_to_device_extension_response) — sliding sync OUT OF SCOPE. Same device_inbox tables are still required for /sync.",
+  "Synapse's _last_device_delete_cache and DeviceInboxStreamChangeCache — process-local caches, forbidden; queries go straight to SQL.",
+  "HttpTransactionCache used by sendToDevice for txnId idempotency — process-local dict with 30–60 min TTL, forbidden by STATELESS CONTRACT. No durable to_device transaction table is invented here; see open_questions (shared cf. event_txn_id vs local).",
+  "appservice to-device path (handlers/appservice get_messages_for_user_devices) — not a CS operation in the 166; function not carried.",
+  "device_federation_* shared MultiWriterIdGenerator tables list entry (device_federation_outbox in tables=) — federation stream sharing of the same sequence; out of scope."
+ ],
+ "open_questions": [
+  "sendToDevice txnId idempotency: PUT /sendToDevice/{eventType}/{txnId} must be idempotent per (user, device, txn_id). Synapse's HttpTransactionCache is process-local (forbidden). A durable store is required; decide whether that is a to_device-local table or a shared http-transaction table (cf. event_txn_id). Not invented here so it is not half-present.",
+  "stream_positions (Synapse MultiWriterIdGenerator durable per-writer positions): shared across all streams (to_device, device_lists, events, …). to_device uses device_max_stream_id max-id allocation inside the insert transaction and does not need stream_positions. If a future common migration owns stream_positions, to_device does not depend on it.",
+  "Migration block number for the to_device domain (one migration file per domain, fixed per-domain blocks) has no registry in the repo yet; assign a block when migrations land in crates/shitpost-data/src/migrations/.",
+  "PRIMARY KEY (user_id, device_id, stream_id) on device_inbox is a strengthening relative to Synapse (which has no PK/unique). Insert shape (one message per (user, device) per stream_id batch) makes it safe; call out if a future path needs two messages to the same device at the same stream_id.",
+  "Backend-neutral max-id allocation: device_max_stream_id + UPDATE ... SET stream_id = stream_id + n works on Postgres/MySQL/SQLite behind SeaORM. Postgres sequence device_inbox_sequence is not carried (backend-specific). No backend-specific hacks in this domain (no tsvector/GIN)."
+ ]
+}

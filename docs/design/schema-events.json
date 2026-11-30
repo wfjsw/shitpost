@@ -1,0 +1,353 @@
+{
+ "domain": "events",
+ "tables": [
+  {
+   "name": "events",
+   "purpose": "Canonical room-timeline stream: one row per persisted PDU (in-room or outlier). Carries stream_ordering (positive forward / negative backfill), topological_ordering (= depth at persist), type/sender/state_key denormalized for CS queries, and rejection_reason. CS-visible via sendMessage/redactEvent idempotency, getRoomEvents, getEventContext, getOneEvent, getEvents, getEventByTimestamp, sync room timelines.",
+   "columns": [
+    {
+     "name": "topological_ordering",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Set to depth at persist (Synapse events.py _store_event_txn). Used by events_order_room and pagination."
+    },
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE. Primary identity of the PDU."
+    },
+    {
+     "name": "type",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "outlier",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false",
+     "notes": "Kept (domain-specified). CS timeline queries filter outlier = false via have_events_in_timeline / get_event_id_for_timestamp. No ex_outlier_stream (federation-only, dropped)."
+    },
+    {
+     "name": "depth",
+     "ty": "i64",
+     "nullable": false,
+     "default": "0"
+    },
+    {
+     "name": "origin_server_ts",
+     "ty": "i64",
+     "nullable": true
+    },
+    {
+     "name": "received_ts",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Written at persist; read by admin membership filter (events_received_ts_index WHERE type = 'm.room.member')."
+    },
+    {
+     "name": "sender",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "contains_url",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "Denormalized at persist: content['url'] is a str. Backed by partial index event_contains_url_index."
+    },
+    {
+     "name": "instance_name",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Multi-writer stream ID owner. Queries default NULL to 'master' (Synapse). Written from the persisting process identity."
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "UNIQUE. Forward IDs from events_stream_seq; backfill IDs from events_backfill_stream_seq (negative). Postgres: unique bigint index; SQLite: INTEGER PRIMARY KEY. NOT NULL (SQLite PK implies it; postgres insert always sets it)."
+    },
+    {
+     "name": "state_key",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Denormalized state key (delta 68/01: intended to eventually replace state_events). Null for non-state events."
+    },
+    {
+     "name": "rejection_reason",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Denormalized rejections.reason (delta 68/01). Non-null => event rejected. Synapse still dual-writes the rejections table (federation last_check); we keep only this column."
+    }
+   ],
+   "uniques": [
+    "event_id",
+    "stream_ordering"
+   ],
+   "indexes": [
+    "events_order_room (room_id, topological_ordering, stream_ordering)",
+    "events_room_stream (room_id, stream_ordering)",
+    "events_ts (origin_server_ts, stream_ordering)",
+    "event_contains_url_index (room_id, topological_ordering, stream_ordering) WHERE contains_url = true AND outlier = false"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:409-438 (CREATE TABLE events; sequences events_stream_seq, events_backfill_stream_seq at 428,434); full.sql.sqlite:9 (stream_ordering INTEGER PRIMARY KEY, UNIQUE event_id); delta/68/01event_columns.sql (state_key, rejection_reason); delta/58/14events_instance_name.sql; databases/main/events.py _store_event_txn keys (~2930-2950); databases/main/events_worker.py:247-284 (MultiWriterIdGenerator tables)"
+  },
+  {
+   "name": "event_json",
+   "purpose": "Canonical event JSON plus internal_metadata and format_version. Split from events so content can be re-parsed without rewalking the timeline (Synapse's stated reason). CS clients always see the serialized form of event_json.json, with redaction applied at read time.",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE / PK. Joins events USING (event_id)."
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "internal_metadata",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON blob: stream_ordering, outlier, txn_id, device_id, redacted flags, etc. (Synapse internal_metadata)."
+    },
+    {
+     "name": "json",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full event dict for persistence (get_dict_for_persistence). This is the content that can be re-parsed."
+    },
+    {
+     "name": "format_version",
+     "ty": "i32",
+     "nullable": true,
+     "notes": "EventFormatVersions (1/2/3). NULL => ROOM_V1_V2 on read (Synapse events_worker._get_events_from_db)."
+    }
+   ],
+   "uniques": [
+    "event_id"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:319-325; full.sql.sqlite:11; databases/main/events.py:2911-2928 (insert keys event_id, room_id, internal_metadata, json, format_version)"
+  },
+  {
+   "name": "event_txn_id_device_id",
+   "purpose": "Send-idempotency map: (room_id, user_id, device_id, txn_id) -> event_id. Scopes client txnIds to room+user+device (MSC3970). Used by sendMessage/redactEvent to return the original event_id on retry. Cleaned up after 24h by background task.",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE (one txn mapping per event)."
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Event sender (local client user)."
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Device that made the request. MSC3970 scopes txn_id by device."
+    },
+    {
+     "name": "txn_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "inserted_ts",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "msec. Cleanup target: DELETE WHERE inserted_ts < now-24h."
+    }
+   ],
+   "uniques": [
+    "event_id",
+    "room_id, user_id, device_id, txn_id"
+   ],
+   "indexes": [
+    "event_txn_id_device_id_ts (inserted_ts)"
+   ],
+   "foreign_keys": [
+    "event_id -> events(event_id) ON DELETE CASCADE",
+    "(user_id, device_id) -> devices(user_id, device_id) ON DELETE CASCADE"
+   ],
+   "synapse_source": "synapse/storage/schema/main/delta/74/05_events_txn_id_device_id.sql:48-72; delta/83/01_drop_old_tables.sql drops event_txn_id; databases/main/events.py _persist_transaction_ids_txn:1738-1780; databases/main/events_worker.py get_event_id_from_transaction_id_and_device_id:2321-2337"
+  },
+  {
+   "name": "stream_positions",
+   "purpose": "Durable multi-writer stream bookkeeping: per (stream_name, instance_name) the highest allocated/persisted stream id. This is the durable form of Synapse's MultiWriterIdGenerator (architecture: stream ids allocated from sequences inside a transaction, never a process-local counter). Shared by the 'events' and 'backfill' stream names; owned by this domain because stream_ordering lives here.",
+   "columns": [
+    {
+     "name": "stream_name",
+     "ty": "String",
+     "nullable": false,
+     "notes": "'events' | 'backfill' | other streams' names."
+    },
+    {
+     "name": "instance_name",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "stream_id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Stored positive even for the negative backfill stream (Synapse MultiWriterIdGenerator _return_factor)."
+    }
+   ],
+   "uniques": [
+    "stream_name, instance_name"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:830-833; databases/main/events_worker.py:247-284 (MultiWriterIdGenerator tables events + ex_outlier_stream; only events is in this domain); storage/util/id_generators.py MultiWriterIdGenerator"
+  },
+  {
+   "name": "instance_map",
+   "purpose": "Compact instance_id <-> instance_name mapping for multi-writer stream tokens. RoomStreamToken / MultiWriterStreamToken encode per-writer positions by instance id (ruma StreamToken wire format). Stream.py get_id_for_instance / get_name_from_instance_id are the CS token encode/decode path.",
+   "columns": [
+    {
+     "name": "instance_id",
+     "ty": "i32",
+     "nullable": false,
+     "notes": "UNIQUE. Sequence instance_map_instance_id_seq on PG."
+    },
+    {
+     "name": "instance_name",
+     "ty": "String",
+     "nullable": false,
+     "notes": "UNIQUE."
+    }
+   ],
+   "uniques": [
+    "instance_id",
+    "instance_name"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:477-489 (CREATE TABLE instance_map; sequence instance_map_instance_id_seq); databases/main/stream.py:2491-2538 (get_id_for_instance, get_name_from_instance_id)"
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_event",
+   "signature": "pub async fn get_event(db: &impl ConnectionTrait, event_id: &str) -> Result<Option<StoredEvent>, DbErr>",
+   "purpose": "Fetch one event (events JOIN event_json). May return rejected events; callers filter on rejection_reason. Maps Synapse EventsWorkerStore.get_event."
+  },
+  {
+   "name": "get_events_as_list",
+   "signature": "pub async fn get_events_as_list(db: &impl ConnectionTrait, event_ids: &[String]) -> Result<Vec<Option<StoredEvent>>, DbErr>",
+   "purpose": "Batch fetch preserving requested order; missing events are None. Maps Synapse get_events_as_list / _fetch_event_rows."
+  },
+  {
+   "name": "get_events",
+   "signature": "pub async fn get_events(db: &impl ConnectionTrait, event_ids: &[String]) -> Result<HashMap<String, StoredEvent>, DbErr>",
+   "purpose": "Batch fetch as map (unknown ids omitted). Maps Synapse get_events."
+  },
+  {
+   "name": "get_event_ordering",
+   "signature": "pub async fn get_event_ordering(db: &impl ConnectionTrait, event_id: &str, room_id: &str) -> Result<(i64, i64), DbErr>",
+   "purpose": "Return (topological_ordering, stream_ordering) for an event in a room; 404 if absent. Maps Synapse get_event_ordering."
+  },
+  {
+   "name": "get_event_id_for_timestamp",
+   "signature": "pub async fn get_event_id_for_timestamp(db: &impl ConnectionTrait, room_id: &str, timestamp: i64, direction: Direction) -> Result<Option<String>, DbErr>",
+   "purpose": "Closest non-outlier, non-rejected event to timestamp in direction (CS getEventByTimestamp). Filters rejection_reason IS NULL (not a rejections join)."
+  },
+  {
+   "name": "get_event_id_from_transaction_id_and_device_id",
+   "signature": "pub async fn get_event_id_from_transaction_id_and_device_id(db: &impl ConnectionTrait, room_id: &str, user_id: &str, device_id: &str, txn_id: &str) -> Result<Option<String>, DbErr>",
+   "purpose": "Send-idempotency lookup on event_txn_id_device_id. Maps Synapse get_event_id_from_transaction_id_and_device_id."
+  },
+  {
+   "name": "get_already_persisted_events",
+   "signature": "pub async fn get_already_persisted_events(db: &impl ConnectionTrait, events: &[(String, String, String, String)]) -> Result<HashMap<String, String>, DbErr>",
+   "purpose": "Map candidate event_ids to already-persisted event_ids via (room_id, sender, device_id, txn_id). Maps Synapse get_already_persisted_events."
+  },
+  {
+   "name": "persist_events_txn",
+   "signature": "pub async fn persist_events_txn(txn: &DatabaseTransaction, events_and_contexts: &[(Event, EventContext)]) -> Result<(), DbErr>",
+   "purpose": "Atomic write of event_json + events rows and event_txn_id_device_id mappings. Caller opens the transaction (architecture: no hidden linearizer). Inserts rejection_reason at persist; does not write a rejections table.",
+   "notes": ""
+  },
+  {
+   "name": "mark_event_rejected_txn",
+   "signature": "pub async fn mark_event_rejected_txn(txn: &DatabaseTransaction, event_id: &str, rejection_reason: Option<&str>) -> Result<(), DbErr>",
+   "purpose": "Flip events.rejection_reason. Maps Synapse mark_event_rejected_txn (which also mutates rejections.last_check — that path is faster-join / out of scope)."
+  },
+  {
+   "name": "have_events_in_timeline",
+   "signature": "pub async fn have_events_in_timeline(db: &impl ConnectionTrait, event_ids: &[String]) -> Result<HashSet<String>, DbErr>",
+   "purpose": "Return the subset of event_ids present with outlier = false. Maps Synapse have_events_in_timeline."
+  },
+  {
+   "name": "have_seen_event",
+   "signature": "pub async fn have_seen_event(db: &impl ConnectionTrait, room_id: &str, event_id: &str) -> Result<bool, DbErr>",
+   "purpose": "Presence of an event id (index-only on events.event_id). Maps Synapse have_seen_event / _have_seen_events_dict."
+  },
+  {
+   "name": "get_senders_for_event_ids",
+   "signature": "pub async fn get_senders_for_event_ids(db: &impl ConnectionTrait, event_ids: &[String]) -> Result<HashMap<String, String>, DbErr>",
+   "purpose": "event_id -> sender for relation/bundled-aggregation paths. Maps Synapse get_senders_for_event_ids."
+  },
+  {
+   "name": "get_room_events_stream_for_rooms",
+   "signature": "pub async fn get_room_events_stream_for_rooms(db: &impl ConnectionTrait, room_ids: &[String], from_key: RoomStreamToken, to_key: Option<RoomStreamToken>, direction: Direction, limit: i64) -> Result<HashMap<String, (Vec<StoredEvent>, RoomStreamToken, bool)>, DbErr>",
+   "purpose": "CS timeline pagination by stream_ordering across rooms (getRoomEvents / getEventContext / sync). Maps Synapse StreamWorkerStore.get_room_events_stream_for_rooms + paginate_room_events_by_stream_ordering.",
+   "notes": ""
+  },
+  {
+   "name": "get_current_room_stream_token_for_room_id",
+   "signature": "pub async fn get_current_room_stream_token_for_room_id(db: &impl ConnectionTrait, room_id: &str) -> Result<RoomStreamToken, DbErr>",
+   "purpose": "Highest (topological, stream) position in a room — the room component of RoomStreamToken. Maps Synapse get_current_room_stream_token_for_room_id."
+  },
+  {
+   "name": "allocate_stream_ids_txn",
+   "signature": "pub async fn allocate_stream_ids_txn(txn: &DatabaseTransaction, stream_name: &str, n: i64) -> Result<Vec<i64>, DbErr>",
+   "purpose": "Allocate n stream ids from the named sequence (events_stream_seq / events_backfill_stream_seq) inside the caller's transaction. Durable MultiWriterIdGenerator allocation; used by persist_events_txn."
+  }
+ ],
+ "dropped": [
+  "events.content (text) — never written by modern persist; content lives in event_json.json and is only parsed from there",
+  "events.unrecognized_keys (text) — never written or read",
+  "events.processed (bool) — always inserted True and never selected; no CS path reads it",
+  "rejections (event_id, reason, last_check) — superseded by events.rejection_reason (delta 68/01 intent); last_check is federation re-check machinery",
+  "event_txn_id (event_id, room_id, user_id, token_id, txn_id, inserted_ts) — dropped by Synapse delta 83/01 in favour of event_txn_id_device_id",
+  "ex_outlier_stream — federation-only outlier stream (hard rule: must not appear)",
+  "event_auth, event_auth_chains, event_auth_chain_links, event_auth_chain_to_calculate — federation auth-chain gap machinery",
+  "event_edges, event_forward_extremities, event_backward_extremities, stream_ordering_to_exterm, event_to_state_groups — room-DAG / state-group tables (other domains)",
+  "current_state_events, current_state_delta_stream, state_events, local_current_membership, room_memberships — state/membership domain",
+  "event_push_actions, event_push_actions_staging, event_push_summary*, event_relations, event_labels, event_search, event_reports, event_expiry, redactions — not this domain (push / relations / search / reports / expiry / redaction bookkeeping)",
+  "partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*, sticky_events, delayed_events, sliding_sync_*, thread_subscriptions, dehydrated_devices, device_federation_* — hard-rule out of scope / federation-only",
+  "federation_inbound_events_staging, received_transactions, destinations, destination_rooms — federation inbox",
+  "insertion_events, insertion_event_edges, insertion_event_extremities, batch_events — MSC2716 (Synapse drops)",
+  "worker_locks, background_updates — operational, not CS event domain"
+ ],
+ "open_questions": [
+  "Synapse dual-writes rejection_reason and a rejections table; get_event / get_event_id_for_timestamp still JOIN rejections. Design keeps only events.rejection_reason. Confirm nothing CS-visible needs rejections.last_check (it is a federation re-check cursor and was only written for mark_event_rejected of faster-join paths that are out of scope).",
+  "stream_positions + instance_map are shared MultiWriter bookkeeping. They are included here as owner of stream_ordering. Confirm no other domain allocates stream ids independently of events.allocate_stream_ids_txn.",
+  "Partial index event_contains_url_index has a WHERE clause (PG + SQLite). MySQL/MariaDB has no partial indexes: either drop the predicate (wider index) or skip. Not a CS-visible difference — call out at migration time.",
+  "Postgres events.stream_ordering is a UNIQUE bigint (historically nullable); SQLite uses INTEGER PRIMARY KEY. Design forces NOT NULL + UNIQUE. No CS path needs a NULL stream_ordering.",
+  "Sequences: events_stream_seq (forward) and events_backfill_stream_seq (negative). Synapse notes multi-writer streams start at 2 because it seeds _max_seen_allocated_stream_id at 1. Allocation stays inside the persist transaction (MultiWriterIdGenerator durable form)."
+ ]
+}

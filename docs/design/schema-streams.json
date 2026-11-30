@@ -1,0 +1,366 @@
+{
+ "domain": "streams",
+ "tables": [
+  {
+   "name": "stream_positions",
+   "purpose": "Durable multi-writer stream bookkeeping: one row per (stream_name, instance_name) recording the highest stream id that writer has persisted. This is the durable half of Synapse's MultiWriterIdGenerator (storage/util/id_generators.py). Allocation and upsert happen in the same write transaction so the position never advances past a hole this writer still owns. CS-visible via every StreamToken / MultiWriterStreamToken (sync, messages, events, receipts, account-data, to-device, device-lists, push-rules).",
+   "columns": [
+    {
+     "name": "stream_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Logical stream name as used by MultiWriterIdGenerator (events, backfill, account_data, to_device, device_lists, receipts, presence, push_rules, pushers, e2e_cross_signing_keys, caches, ...). Not the replication stream name."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Writer instance name. Instance names are not unique across time; stale rows for non-writers are deleted on startup by MultiWriterIdGenerator._load_current_ids."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Monotonic in the positive or negative direction of the stream. Updated only upward for positive streams (ON CONFLICT ... WHERE stream_positions.stream_id < EXCLUDED.stream_id)."
+    }
+   ],
+   "uniques": [
+    "stream_name, instance_name"
+   ],
+   "indexes": [
+    "stream_positions_idx UNIQUE (stream_name, instance_name)"
+   ],
+   "synapse_source": "storage/schema/main/delta/58/18stream_positions.sql; storage/schema/main/full_schemas/72/full.sql.postgres:830-834; storage/util/id_generators.py _update_stream_positions_table_txn:886-906",
+   "foreign_keys": []
+  },
+  {
+   "name": "instance_map",
+   "purpose": "Immutable name<->id mapping for stream-writer instances. MultiWriterStreamToken encodes per-writer positions as `{instance_id}.{pos}` and must resolve ids back to names. Synapse stores this as instance_map(SERIAL instance_id, instance_name UNIQUE). StreamInstances in shitpost-core is the decoded form of these rows. Required so that a token minted by one process is readable by another.",
+   "columns": [
+    {
+     "name": "instance_id",
+     "ty": "integer",
+     "nullable": false,
+     "notes": "Auto-increment (Postgres SERIAL / MySQL AUTO_INCREMENT / SQLite INTEGER PRIMARY KEY). Assigned on first upsert of a name; never reused."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Writer instance name. Unique."
+    }
+   ],
+   "uniques": [
+    "instance_name"
+   ],
+   "indexes": [
+    "instance_map_idx UNIQUE (instance_name)"
+   ],
+   "synapse_source": "storage/schema/main/delta/58/19instance_map.sql.postgres; storage/databases/main/stream.py get_id_for_instance:2491-2526; types/__init__.py MultiWriterStreamToken.instance_map",
+   "foreign_keys": []
+  },
+  {
+   "name": "cache_invalidation_stream_by_instance",
+   "purpose": "Durable cache-invalidation stream for cross-process memcached invalidation. Writers append rows (cache_func + keys) inside the same transaction as the durable write; readers drain by stream_id and evict memcached. This is the DB form of Synapse's CachesStream — required because architecture forbids per-process @cached/invalidation. Retention ~7d, cleaned up by background tasks. Recomputable: rows are only ever cache hints, never truth.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Allocated from cache_invalidation_stream_seq (Postgres) / max-id allocation (MySQL, SQLite). MultiWriterIdGenerator stream_name 'caches'."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Writer that produced the invalidation. Drains are per-writer."
+    },
+    {
+     "name": "cache_func",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Cache function name, plus Synapse's synthetic batch names (cs_cache_fake, ph_cache_fake, dr_cache_fake)."
+    },
+    {
+     "name": "keys",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL = invalidate everything for cache_func. Otherwise a JSON array of strings (each string may itself be a JSON-encoded tuple key, matching Synapse's keys TEXT[]). Backend divergence: Synapse uses Postgres TEXT[] only; we store JSON text for MySQL/SQLite portability. See dropped."
+    },
+    {
+     "name": "invalidation_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Wall-clock ms at invalidation time. Used only for retention cleanup, never for ordering."
+    }
+   ],
+   "uniques": [
+    "stream_id"
+   ],
+   "indexes": [
+    "cache_invalidation_stream_by_instance_id UNIQUE (stream_id)",
+    "cache_invalidation_stream_by_instance_instance_index (instance_name, stream_id)"
+   ],
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.postgres:84-96, 1149-1150; storage/schema/main/delta/58/05cache_instance.sql.postgres; storage/databases/main/cache.py:151-203",
+   "foreign_keys": []
+  },
+  {
+   "name": "worker_locks",
+   "purpose": "Best-effort distributed mutex across the 16 binaries. Identifies a lock by (lock_name, lock_key); holder is (instance_name, token) with last_renewed_ts lease. Replaced by row timeout (2 min) + reaper. Used to serialize multi-writer stream-id allocation and any other cross-process singleton work. Never CS-visible; reachable only via write paths that would otherwise race.",
+   "columns": [
+    {
+     "name": "lock_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Logical lock family (e.g. stream_writers, state_res, etc.)."
+    },
+    {
+     "name": "lock_key",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Key within the family (e.g. room_id, stream_name). Empty string for whole-family locks."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Debug only; Synapse never reads it. Not guaranteed unique across restarts."
+    },
+    {
+     "name": "token",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Random 6-char string minted per acquire. Holder compares tokens to detect theft after timeout."
+    },
+    {
+     "name": "last_renewed_ts",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Wall-clock ms of last renewal. Lock is stale when now - last_renewed_ts > 2 min (Synapse _LOCK_TIMEOUT)."
+    }
+   ],
+   "uniques": [
+    "lock_name, lock_key"
+   ],
+   "indexes": [
+    "worker_locks_key UNIQUE (lock_name, lock_key)"
+   ],
+   "synapse_source": "storage/schema/main/delta/59/15locks.sql; storage/schema/main/full_schemas/72/full.sql.postgres:973-979, 1297; storage/databases/main/lock.py try_acquire_lock:143-216",
+   "foreign_keys": []
+  },
+  {
+   "name": "worker_read_write_locks",
+   "purpose": "Holders of a read/write distributed lock: many readers xor one writer per (lock_name, lock_key). Enforced by mutual FKs with worker_read_write_locks_mode so a lock cannot be held in both modes at once. Acquire is a single INSERT (IntegrityError = failed); release is DELETE. Used for cross-process write serialization where a simple mutex is not enough (e.g. persist_events vs. state resolution).",
+   "columns": [
+    {
+     "name": "lock_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "See worker_locks.lock_name."
+    },
+    {
+     "name": "lock_key",
+     "ty": "text",
+     "nullable": false,
+     "notes": "See worker_locks.lock_key."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Debug only."
+    },
+    {
+     "name": "write_lock",
+     "ty": "boolean",
+     "nullable": false,
+     "notes": "true = write lock, false = read lock."
+    },
+    {
+     "name": "token",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Random 6-char string minted per acquire."
+    },
+    {
+     "name": "last_renewed_ts",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Wall-clock ms of last renewal. Stale after 2 min."
+    }
+   ],
+   "uniques": [
+    "lock_name, lock_key, token"
+   ],
+   "indexes": [
+    "worker_read_write_locks_key UNIQUE (lock_name, lock_key, token)",
+    "worker_read_write_locks_write UNIQUE (lock_name, lock_key) WHERE write_lock"
+   ],
+   "synapse_source": "storage/schema/main/delta/79/03_read_write_locks_triggers.sql.postgres; 80/03_read_write_locks_triggers.sql.postgres; 80/04_read_write_locks_deadlock.sql.postgres",
+   "foreign_keys": [
+    "lock_name, lock_key, write_lock -> worker_read_write_locks_mode (lock_name, lock_key, write_lock)"
+   ]
+  },
+  {
+   "name": "worker_read_write_locks_mode",
+   "purpose": "Mode row for each held read/write lock: either read or write, never both. Two unique indexes (one redundant) so the reverse FK from worker_read_write_locks_mode -> worker_read_write_locks can be composite. Maintained by triggers on PostgreSQL (insert + delete with SKIP LOCKED / token-match deadlock fix). Exists so that INSERT/DELETE into worker_read_write_locks is sufficient to acquire/release without a second round trip.",
+   "columns": [
+    {
+     "name": "lock_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "See worker_locks.lock_name."
+    },
+    {
+     "name": "lock_key",
+     "ty": "text",
+     "nullable": false,
+     "notes": "See worker_locks.lock_key."
+    },
+    {
+     "name": "write_lock",
+     "ty": "boolean",
+     "nullable": false,
+     "notes": "true = write mode, false = read mode."
+    },
+    {
+     "name": "token",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Token of a currently holding instance. Updated on release of the token that matches this row (deadlock fix 80/04)."
+    }
+   ],
+   "uniques": [
+    "lock_name, lock_key",
+    "lock_name, lock_key, write_lock"
+   ],
+   "indexes": [
+    "worker_read_write_locks_mode_key UNIQUE (lock_name, lock_key)",
+    "worker_read_write_locks_mode_type UNIQUE (lock_name, lock_key, write_lock)"
+   ],
+   "synapse_source": "storage/schema/main/delta/79/03_read_write_locks_triggers.sql.postgres:47-102",
+   "foreign_keys": [
+    "lock_name, lock_key, token -> worker_read_write_locks (lock_name, lock_key, token) DEFERRABLE INITIALLY DEFERRED"
+   ]
+  }
+ ],
+ "repos": [
+  {
+   "name": "stream_positions::get_id_for_instance",
+   "signature": "pub async fn get_id_for_instance(db: &impl ConnectionTrait, instance_name: &str) -> Result<i64, DbErr>",
+   "purpose": "Resolve (or insert) the immutable numeric id for a stream-writer instance name. Backs MultiWriterStreamToken encode. Upsert only on miss to avoid burning the serial."
+  },
+  {
+   "name": "stream_positions::get_name_from_instance_id",
+   "signature": "pub async fn get_name_from_instance_id(db: &impl ConnectionTrait, instance_id: i64) -> Result<String, DbErr>",
+   "purpose": "Reverse of get_id_for_instance; used by MultiWriterStreamToken decode. Backs StreamInstances."
+  },
+  {
+   "name": "stream_positions::get_all_instances",
+   "signature": "pub async fn get_all_instances(db: &impl ConnectionTrait) -> Result<Vec<(i64, String)>, DbErr>",
+   "purpose": "Load the full instance_map as StreamInstances. Token encode/decode is a pure function of (token, StreamInstances); the map is never cached in process memory."
+  },
+  {
+   "name": "stream_positions::advance_stream_position",
+   "signature": "pub async fn advance_stream_position(txn: &DatabaseTransaction, stream_name: &str, instance_name: &str, stream_id: i64, positive: bool) -> Result<u64, DbErr>",
+   "purpose": "Upsert this writer's stream_positions row (monotonic in the stream direction). MUST run in the same transaction as the stream write so the position never advances past an unpersisted id. This is MultiWriterIdGenerator._update_stream_positions_table_txn, moved into the write txn (Synapse does it in call_after; that is racy and we do not copy it)."
+  },
+  {
+   "name": "stream_positions::get_positions_for_stream",
+   "signature": "pub async fn get_positions_for_stream(db: &impl ConnectionTrait, stream_name: &str) -> Result<HashMap<String, i64>, DbErr>",
+   "purpose": "Per-writer positions for one stream. Current token = min across writers (with gapless skip of finished ids); max seen = max across writers. MultiWriterIdGenerator._load_current_ids."
+  },
+  {
+   "name": "stream_positions::delete_stale_stream_positions",
+   "signature": "pub async fn delete_stale_stream_positions(txn: &DatabaseTransaction, stream_name: &str, keep: &[String]) -> Result<u64, DbErr>",
+   "purpose": "Delete stream_positions rows whose instance_name is not in the configured writer set. Synapse does this on startup so a re-added writer is treated as new rather than using a stale position."
+  },
+  {
+   "name": "stream_id_alloc::allocate_stream_ids",
+   "signature": "pub async fn allocate_stream_ids(txn: &DatabaseTransaction, sequence_name: &str, n: u32) -> Result<Vec<i64>, DbErr>",
+   "purpose": "Allocate n ids from the named stream sequence inside the caller's transaction. PostgreSQL: nextval per id. MySQL: nextval-equivalent sequence table. SQLite: AUTOINCREMENT helper table. Backend-neutral wrapper around Synapse's PostgresSequenceGenerator. The sequences themselves are created by the owning stream domains (events_stream_seq, cache_invalidation_stream_seq, ...), not by this domain."
+  },
+  {
+   "name": "cache_invalidation::insert_invalidation",
+   "signature": "pub async fn insert_invalidation(txn: &DatabaseTransaction, stream_id: i64, instance_name: &str, cache_func: &str, keys: Option<&[String]>, invalidation_ts: i64) -> Result<(), DbErr>",
+   "purpose": "Append one cache-invalidation row. Called from inside the same transaction as the durable write that made the cache stale. Idempotent by stream_id uniqueness."
+  },
+  {
+   "name": "cache_invalidation::get_all_updated_caches",
+   "signature": "pub async fn get_all_updated_caches(txn: &DatabaseTransaction, instance_name: &str, last_id: i64, limit: u32) -> Result<Vec<(i64, String, Option<Vec<String>>, Option<i64>)>, DbErr>",
+   "purpose": "Drain invalidations produced by one writer since last_id (exclusive), ordered by stream_id. Synapse's get_all_updated_caches. Bounds are intentionally not current-token-capped: invalidations are idempotent."
+  },
+  {
+   "name": "cache_invalidation::clean_up_cache_invalidations",
+   "signature": "pub async fn clean_up_cache_invalidations(txn: &DatabaseTransaction, before_ts: i64, batch: u32) -> Result<u64, DbErr>",
+   "purpose": "Delete invalidation rows older than before_ts (7d retention in Synapse). Batched (CLEAN_UP_MAX_BATCH_SIZE). Background-task driven."
+  },
+  {
+   "name": "worker_locks::try_acquire_lock",
+   "signature": "pub async fn try_acquire_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, instance_name: &str, token: &str, now: i64) -> Result<bool, DbErr>",
+   "purpose": "INSERT ... ON CONFLICT (lock_name, lock_key) DO UPDATE ... WHERE last_renewed_ts < timeout OR instance_name = EXCLUDED.instance_name. rowcount > 0 iff acquired. Single-statement, autocommit-friendly."
+  },
+  {
+   "name": "worker_locks::renew_lock",
+   "signature": "pub async fn renew_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, token: &str, now: i64) -> Result<bool, DbErr>",
+   "purpose": "Bump last_renewed_ts iff the row still holds token. Holder periodically renews; false means the lock was stolen."
+  },
+  {
+   "name": "worker_locks::release_lock",
+   "signature": "pub async fn release_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, token: &str) -> Result<u64, DbErr>",
+   "purpose": "DELETE iff token matches. Idempotent."
+  },
+  {
+   "name": "worker_locks::reap_stale_locks",
+   "signature": "pub async fn reap_stale_locks(txn: &DatabaseTransaction, before_ts: i64) -> Result<u64, DbErr>",
+   "purpose": "DELETE rows whose last_renewed_ts is older than the lock timeout. Background reaper; there is no in-process timer that is load-bearing."
+  },
+  {
+   "name": "worker_read_write_locks::try_acquire_read_write_lock",
+   "signature": "pub async fn try_acquire_read_write_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, write: bool, instance_name: &str, token: &str, now: i64) -> Result<(), DbErr>",
+   "purpose": "INSERT into worker_read_write_locks (IntegrityError = failed acquire). On PostgreSQL the mode parent is kept in sync by triggers; on MySQL/SQLite the repository maintains worker_read_write_locks_mode in the same transaction (including the delete-time token rematch). A single INSERT is therefore the public acquire."
+  },
+  {
+   "name": "worker_read_write_locks::try_acquire_multi_read_write_lock",
+   "signature": "pub async fn try_acquire_multi_read_write_lock(txn: &DatabaseTransaction, locks: &[(String, String, bool)], instance_name: &str, token: &str, now: i64) -> Result<(), DbErr>",
+   "purpose": "Acquire several read/write locks atomically in one transaction (Synapse's try_acquire_multi_read_write_lock). All-or-nothing."
+  },
+  {
+   "name": "worker_read_write_locks::renew_lock",
+   "signature": "pub async fn renew_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, token: &str, now: i64) -> Result<bool, DbErr>",
+   "purpose": "Bump last_renewed_ts iff token matches."
+  },
+  {
+   "name": "worker_read_write_locks::release_lock",
+   "signature": "pub async fn release_lock(txn: &DatabaseTransaction, lock_name: &str, lock_key: &str, token: &str) -> Result<u64, DbErr>",
+   "purpose": "DELETE iff token matches. The mode-row update runs in the same transaction (or via the Postgres trigger)."
+  },
+  {
+   "name": "worker_read_write_locks::reap_stale_locks",
+   "signature": "pub async fn reap_stale_locks(txn: &DatabaseTransaction, before_ts: i64) -> Result<u64, DbErr>",
+   "purpose": "DELETE rows whose last_renewed_ts is older than the lock timeout. Background reaper."
+  }
+ ],
+ "dropped": [
+  "cache_invalidation_stream (the non-_by_instance table). Synapse dropped it in delta/59/05cache_invalidation.sql (\"no longer used and was only kept until we bumped the schema version\"). Only cache_invalidation_stream_by_instance is live; the brace in the domain brief covered both historical names.",
+  "MultiWriterIdGenerator's process-local bookkeeping: _unfinished_ids, _finished_ids, _in_flight_fetches, _current_positions, _known_persisted_positions, _max_seen_allocated_stream_id. Architecture forbids them (\"Durable in-memory state is forbidden\"). Our durable form: allocate ids and upsert stream_positions in the same transaction (see advance_stream_position notes).",
+  "IdGenerator's in-memory MAX+1 counter (access_tokens.id, refresh_tokens.id, push_rules.id). Architecture forbids it; those domains use DB-side allocation.",
+  "cache_invalidation_stream_by_instance.keys as Postgres TEXT[] (and the \"table is only on postgres\" restriction on the table and its instance index). We store a JSON array in a portable TEXT column and create the index on all backends.",
+  "worker_read_write_locks_mode's reverse DEFERRABLE composite FK and the plpgsql upsert/delete triggers (79/03, 80/03, 80/04). Those are Postgres-only. On MySQL/SQLite the free functions maintain the mode row in the same transaction; the write-exclusivity partial UNIQUE on worker_read_write_locks is kept everywhere (Postgres + SQLite partial index; MySQL uses a nullable write_lock_marker column that is 1 only when write_lock — see notes).",
+  "Synapse's worker_locks comment that instance names need not be unique, plus any temptation to treat instance_name as a primary key: we key stream_positions on (stream_name, instance_name) and instance_map on instance_name, matching Synapse.",
+  "Sliding sync (sliding_sync_*), delayed_events, thread_subscriptions, dehydrated_devices, device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_state_dag_*: out of scope per architecture; not designed around.",
+  "cache_invalidation_stream's stale drop path and the 59/05 \"keep the old table for rollback\" compromise: we start at the _by_instance shape and never create the predecessor.",
+  "MultiWriterIdGenerator's Postgres-only sequence path and the SQLite single-writer fallback: we require multi-writer on all three backends (architecture: \"Every stream is multi-writer\"), so allocate_stream_ids uses a portable max-id / sequence abstraction rather than a Postgres-only one.",
+  "cache_invalidation_stream_by_instance's invalidation_ts as a nullable column used only for retention: carried as nullable bigint to match Synapse, but nothing reads it for ordering (see notes)."
+ ],
+ "open_questions": [
+  "Sequences that back MultiWriterIdGenerator (events_stream_seq, cache_invalidation_stream_seq, device_inbox_sequence, receipts_sequence, account_data_sequence, presence_stream_sequence, events_backfill_stream_seq) are created by the owning stream domains, not this one. allocate_stream_ids takes a sequence name as a parameter so this domain does not own those DDL files — confirm that split when the events / account-data domains land.",
+  "PostgreSQL plpgsql triggers that keep worker_read_write_locks_mode in sync are load-bearing for Synapse's one-INSERT acquire. If we want the same on MySQL we either keep the repository-side mode maintenance (chosen) or ship MySQL triggers. Repository-side is simpler and identical for all non-PG backends; the PG triggers can be added later as a pure optimization if needed.",
+  "worker_read_write_locks write-exclusivity is a partial UNIQUE (WHERE write_lock) on Postgres and SQLite. MySQL has no partial indexes. Chosen: add a nullable write_lock_marker column (1 for write, NULL for read) with UNIQUE (lock_name, lock_key, write_lock_marker) and have the repository maintain it. If a future MySQL target can drop this, prefer the pure partial index.",
+  "worker_read_write_locks_mode's reverse FK is DEFERRABLE INITIALLY DEFERRED on Postgres only (Synapse cannot add it on SQLite). On SQLite/MySQL the application enforces the no-orphan invariant. Not a correctness issue: both sides are written in the same transaction.",
+  "cache_invalidation_stream_by_instance.keys is TEXT[] on Postgres and JSON text here. The values are a flat list of strings (often JSON-encoded tuples). Confirm the entity type is Vec<String> and that the serde encoding is JSON array, not a Postgres array literal.",
+  "MultiWriterIdGenerator's gapless-skip of finished ids (_known_persisted_positions) is process-local. Without it a permanently allocated-but-rolled-back id can leave a hole below the writer's persisted position forever, stalling the current token at min across writers. In practice allocation happens in the same txn as persist, so a rollback never updates stream_positions and the next id is higher. Worth a unit test; not a schema change.",
+  "instance_map is in this domain because MultiWriterStreamToken encode/decode is streams machinery and StreamInstances is the decoded form. If another domain later wants (instance_id) as a shared vocabulary, it is already a tiny table with a unique name.",
+  "Whether we want the `write_lock` column on worker_read_write_locks_mode to be the FK partner as-is (matching Synapse) rather than a generated/companion column. Chosen: keep write_lock as the FK partner to match Synapse's shape; the MySQL marker is an extra column only on that backend."
+ ]
+}

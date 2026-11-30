@@ -1,0 +1,327 @@
+{
+ "domain": "state",
+ "tables": [
+  {
+   "name": "current_state_events",
+   "purpose": "Current room state map as the homeserver believes it: one row per (room_id, type, state_key) currently set. This is the CS-visible state for getRoomState / getRoomStateWithKey / getMembersByRoom / membership filters / sync. membership is a denormalized copy of content.membership so invite/knock filters do not join room_memberships.",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Event currently occupying this state key. UNIQUE(event_id) — an event is current for at most one state key."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "type",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "state_key",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "membership",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL for non-member state; content.membership for m.room.member. Written on every member upsert."
+    },
+    {
+     "name": "event_stream_ordering",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Denormalized copy of events.stream_ordering for this event_id (Synapse delta 74/03). Used to order current-state without rejoining events. Synapse left the column nullable after ADD COLUMN; greenfield inserts always set it. FK to events(stream_ordering) — see open_questions about stream_ordering2 race mitigation."
+    }
+   ],
+   "uniques": [
+    "event_id",
+    "room_id, type, state_key"
+   ],
+   "indexes": [
+    "state_key WHERE type='m.room.member'",
+    "room_id, membership WHERE type='m.room.member'"
+   ],
+   "foreign_keys": [
+    "event_stream_ordering -> events.stream_ordering"
+   ],
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.postgres:106-112; membership delta 56/current_state_events_membership.sql; event_stream_ordering delta 74/03_membership_tables_event_stream_ordering.sql.postgres; indexes current_state_events_member_index, current_state_events_members_room_index (bg update 87/03)"
+  },
+  {
+   "name": "current_state_delta_stream",
+   "purpose": "What the server thinks current room state did as time went on: one row per (type, state_key) added, removed, or replaced. Shares the events stream id sequence (MultiWriterIdGenerator tables events + current_state_delta_stream). Feeds sync state deltas, membership change feeds, and stream-token advancement. A persist batch writes all its rows with the batch's first stream_id.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Position on the events multi-writer stream. Synapse: minimum stream_ordering of the persist batch, so workers never see the event before the delta row."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "type",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "state_key",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL if the state key was removed (to_delete)."
+    },
+    {
+     "name": "prev_event_id",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL if the state key is new (to_insert with no predecessor)."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Stream-writer instance that wrote this row. Required for multi-writer token encode/decode (instance_map). Synapse default is the process instance name."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "stream_id",
+    "room_id, stream_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.postgres:97-105; CREATE TABLE delta 42/current_state_delta.sql; instance_name delta 58/20instance_name_event_tables.sql; room index bg 88/04; writes in databases/main/events.py _update_current_state_txn (1869-1934)"
+  },
+  {
+   "name": "state_groups",
+   "purpose": "State group DAG node: one immutable snapshot of room state after a given state event. Used for state-at-event (sync /messages state, bundled state), state resolution results, and delta chains via state_group_edges. Sequence state_group_id_seq allocates ids (no process-local IdGenerator).",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "PK. Allocated from state_group_id_seq (Postgres) / max-id in txn (MySQL/SQLite) — the durable form of Synapse's sequence generator."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Event whose persist produced this state group. Not FK'd — event_to_state_groups is the reverse map."
+    }
+   ],
+   "uniques": [
+    "id"
+   ],
+   "indexes": [
+    "room_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "storage/schema/state/full_schemas/72/full.sql.postgres:5-14; sequence state_group_id_seq; n_distinct planner hint on state_groups_state is Postgres-only and not modeled"
+  },
+  {
+   "name": "state_groups_state",
+   "purpose": "State group content. Synapse writes only the *delta* of each new group against its predecessor edge (plus a hop cap MAX_STATE_DELTA_HOPS=100 that falls back to a full insert); full state is reconstructed by walking state_group_edges. event_id is the state value at (type, state_key).",
+   "columns": [
+    {
+     "name": "state_group",
+     "ty": "bigint",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Denormalized; matches Synapse insert keys. Not independently constrained."
+    },
+    {
+     "name": "type",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "state_key",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "State event id at this key."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "state_group, type, state_key"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "storage/schema/state/full_schemas/72/full.sql.postgres:16-23; n_distinct=-0.02 Postgres planner hint dropped"
+  },
+  {
+   "name": "state_group_edges",
+   "purpose": "State group DAG edges: a group is a delta against its prev_state_group. Unique (state_group, prev_state_group) — a group is chained to at most one predecessor, but the reverse index supports GC walks.",
+   "columns": [
+    {
+     "name": "state_group",
+     "ty": "bigint",
+     "nullable": false
+    },
+    {
+     "name": "prev_state_group",
+     "ty": "bigint",
+     "nullable": false
+    }
+   ],
+   "uniques": [
+    "state_group, prev_state_group"
+   ],
+   "indexes": [
+    "prev_state_group"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "storage/schema/state/full_schemas/72/full.sql.postgres:1-4; UNIQUE INDEX state_group_edges_unique_idx + state_group_edges_prev_idx"
+  },
+  {
+   "name": "event_to_state_groups",
+   "purpose": "event_id -> state_group lookup: the only way to answer 'what state applied at event X' (sync state delta, /messages context, /context). Synapse puts this in main (event_id UNIQUE) but it is load-bearing for the state-group family and for every CS op that resolves historical state. Without it, CS state reads cannot express state-at-event.",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "state_group",
+     "ty": "bigint",
+     "nullable": false
+    }
+   ],
+   "uniques": [
+    "event_id"
+   ],
+   "indexes": [
+    "state_group"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.postgres:397-400; event_to_state_groups_sg_index bg delta 52; _get_state_group_for_events in databases/main/state.py:700"
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_current_state_ids",
+   "signature": "pub async fn get_current_state_ids(db: &impl ConnectionTrait, room_id: &str, filter: StateFilter) -> Result<MutableStateMap<OwnedEventId>, DbErr>",
+   "purpose": "Full (type, state_key) -> event_id map of current state, optionally filtered. CS getRoomState, create/membership helpers, push."
+  },
+  {
+   "name": "get_current_state_event_id",
+   "signature": "pub async fn get_current_state_event_id(db: &impl ConnectionTrait, room_id: &str, event_type: &str, state_key: &str) -> Result<Option<OwnedEventId>, DbErr>",
+   "purpose": "Single current state entry. CS getRoomStateWithKey."
+  },
+  {
+   "name": "get_current_state_deltas",
+   "signature": "pub async fn get_current_state_deltas(db: &impl ConnectionTrait, room_id: &str, from_token: Option<RoomStreamToken>, to_token: RoomStreamToken, limit: usize) -> Result<(Vec<StateDelta>, bool /*has_more*/), DbErr>",
+   "purpose": "current_state_delta_stream rows in a stream window (persist-batch aware). Sync compute_state_delta and membership feeds. Groups rows by stream_id so a partial batch is not half-delivered."
+  },
+  {
+   "name": "get_current_state_deltas_for_room",
+   "signature": "pub async fn get_current_state_deltas_for_room(db: &impl ConnectionTrait, room_id: &str, from_token: Option<RoomStreamToken>, to_token: RoomStreamToken, limit: usize) -> Result<Vec<StateDelta>, DbErr>",
+   "purpose": "Per-room variant of get_current_state_deltas for /sync room-scoped state."
+  },
+  {
+   "name": "store_state_group",
+   "signature": "pub async fn store_state_group(db: &DatabaseTransaction, event_id: &str, room_id: &str, prev_group: Option<i64>, delta_ids: Option<StateMap<OwnedEventId>>, current_state_ids: Option<StateMap<OwnedEventId>>) -> Result<i64, DbErr>",
+   "purpose": "Persist a new state group (delta from prev_group or full current_state_ids) and map event_id -> group. Used on event persist. Caller supplies the transaction — persist is one atomic unit with events."
+  },
+  {
+   "name": "store_state_deltas_for_batched",
+   "signature": "pub async fn store_state_deltas_for_batched(db: &DatabaseTransaction, events_and_context: &mut [(EventBase, UnpersistedEventContext)], room_id: &str, prev_group: i64) -> Result<Vec<(EventBase, UnpersistedEventContext)>, DbErr>",
+   "purpose": "Linear-chain batch persist of state groups. Same as Synapse insert_deltas_group_txn."
+  },
+  {
+   "name": "update_current_state",
+   "signature": "pub async fn update_current_state(db: &DatabaseTransaction, room_id: &str, to_insert: StateMap<OwnedEventId>, to_delete: StateMap<OwnedEventId>) -> Result<(), DbErr>",
+   "purpose": "Apply a state delta to current_state_events and append current_state_delta_stream rows (event_id/prev_event_id resolution included). The only writer of current_state_events. Called from persist; when no_longer_in_room it also emits the delete-all deltas."
+  },
+  {
+   "name": "get_state_ids_for_event",
+   "signature": "pub async fn get_state_ids_for_event(db: &impl ConnectionTrait, event_id: &str, filter: StateFilter) -> Result<MutableStateMap<OwnedEventId>, DbErr>",
+   "purpose": "State map at a historical event via event_to_state_groups + state-group chain walk. Sync state-at-event, /messages, /context."
+  },
+  {
+   "name": "get_state_ids_for_events",
+   "signature": "pub async fn get_state_ids_for_events(db: &impl ConnectionTrait, event_ids: &[OwnedEventId], filter: StateFilter) -> Result<HashMap<OwnedEventId, MutableStateMap<OwnedEventId>>, DbErr>",
+   "purpose": "Batch variant of get_state_ids_for_event for timeline pagination."
+  },
+  {
+   "name": "get_state_group_delta",
+   "signature": "pub async fn get_state_group_delta(db: &impl ConnectionTrait, state_group: i64) -> Result<Option<(Option<i64>, StateMap<OwnedEventId>)>, DbErr>",
+   "purpose": "Delta from prev group plus prev_group id — the state_groups_state + state_group_edges pair. Hop-limited chain walk (MAX_STATE_DELTA_HOPS)."
+  },
+  {
+   "name": "get_state_group_for_events",
+   "signature": "pub async fn get_state_group_for_events(db: &impl ConnectionTrait, event_ids: &[OwnedEventId]) -> Result<HashMap<OwnedEventId, i64>, DbErr>",
+   "purpose": "event_id -> state_group. Raises if any event is unknown / outlier."
+  },
+  {
+   "name": "check_if_events_in_current_state",
+   "signature": "pub async fn check_if_events_in_current_state(db: &impl ConnectionTrait, event_ids: &[OwnedEventId]) -> Result<HashMap<OwnedEventId, bool>, DbErr>",
+   "purpose": "Whether each event_id is still in current_state_events. Redaction / relation / visibility decisions."
+  },
+  {
+   "name": "get_referenced_state_groups",
+   "signature": "pub async fn get_referenced_state_groups(db: &impl ConnectionTrait, state_groups: &[i64]) -> Result<HashSet<i64>, DbErr>",
+   "purpose": "Subset of state groups still referenced by event_to_state_groups. Used by state-group GC; kept because deletion is reachable from room-purge paths that CS can trigger via admin, and it is a pure query."
+  },
+  {
+   "name": "get_current_state_deltas_for_rooms",
+   "signature": "pub async fn get_current_state_deltas_for_rooms(db: &impl ConnectionTrait, room_ids: &[OwnedRoomId], from_token: Option<RoomStreamToken>, to_token: RoomStreamToken, limit: usize) -> Result<Vec<StateDelta>, DbErr>",
+   "purpose": "Cross-room state-delta feed used by sync to notice membership changes that should wake a user."
+  }
+ ],
+ "dropped": [
+  "sliding_sync_* (sliding_sync_joined_rooms, sliding_sync_membership_snapshots, sliding_sync_connections, sliding_sync_connection_positions, sliding_sync_connection_required_state, sliding_sync_connection_room_configs, sliding_sync_connection_lazy_members, sliding_sync_joined_rooms_to_recalculate) — out of scope; not in the 166",
+  "delayed_events, delayed_events_stream_pos — out of scope; not in the 166",
+  "thread_subscriptions — out of scope; not in the 166",
+  "dehydrated_devices — out of scope; not in the 166",
+  "device_federation_* , ex_outlier_stream — federation / outlier machinery; the entire ex_outlier_stream is not designed (its state_group column is outlier-side)",
+  "partial_state_rooms, partial_state_rooms_servers, partial_state_events, un_partial_stated_room_stream, un_partial_stated_event_stream — faster-joins / partial-state; out of scope. Consequently update_state_for_partial_state_event and is_partial_state_event have no repo surface.",
+  "timeline_gaps — post-purge discontinuity tracking; federation / history-visibility GC artifact",
+  "msc4242_state_dag_{edges,forward_extremities} — MSC, not CS-visible",
+  "state_groups_pending_deletion, state_groups_persisting (delta 89/01 + 90/02) — state-group GC bookkeeping for unreferenced-group deletion. Not reachable from any of the 166 ops; without a purge job they are write-only. Dropped together with StateDeletionDataStore / purge_unreferenced_state_groups / purge_room_state.",
+  "event_auth_chains, event_auth_chain_links, event_auth_chain_to_calculate — federation auth-chain gap machinery; not CS state",
+  "current_state_events.membership as anything other than the denormalized content.membership string (Synapse semantics; we keep the column)",
+  "current_state_events.event_stream_ordering FK NOT VALID form + triggers (74/04, 79/04 stream_ordering2 race mitigation) — see open_questions; we carry the column, not the trigger/NOT VALID pair",
+  "state_groups_state ALTER COLUMN state_group SET (n_distinct=-0.02) — Postgres planner hint, not a constraint; not modeled",
+  "Synapse DictionaryCache / @cached state_group caches, StreamChangeCache('_curr_state_delta_stream_cache'), MultiWriterIdGenerator in-memory _unfinished_ids — process-local, forbidden; caches may be added later via memcached only",
+  "event_forward_extremities, event_backward_extremities, event_edges, rooms, room_memberships, local_current_membership, room_depth, blocked_rooms — rooms / DAG domain, not state. (local_current_membership + room_memberships are membership-side mirrors of current_state_events; other domains own them.)",
+  "worker_locks, cache_invalidation_stream*, stream_positions / instance_map — stream machinery and cross-process locks owned by the events stream domain; current_state_delta_stream only *shares* events stream ids",
+  "sticky_events, quarantined_media*, profile_updates — stream keys that exist on StreamToken but are not this domain's tables"
+ ],
+ "open_questions": [
+  "event_to_state_groups is required for CS state-at-event (sync, /messages, /context) but is named only as a companion of state_groups in the domain brief. It is included here. If the events domain also claims it, one of the two must own the write path in persist.",
+  "Synapse's event_stream_ordering FK on current_state_events was later rewritten to reference events(stream_ordering2) (delta 79/04) to mitigate a stream_ordering update race. Decide whether to carry stream_ordering2 (events domain) or a soft FK. Not modeled as a hard constraint here beyond the column presence.",
+  "current_state_delta_stream.stream_id is the events multi-writer stream id (batched to min(stream_ordering) of the persist batch). Any design of stream_positions / MultiWriterIdGenerator that does not include this table as a stream table will mis-order state deltas; that coupling is noted but the stream tables themselves are not in this domain.",
+  "State-group GC (delete unreferenced groups / purge room state) is CS-adjacent only via admin purge. We dropped the deletion tables; if a later admin surface needs them, re-add as a dedicated domain.",
+  "Partial indexes (WHERE type='m.room.member') are native on PostgreSQL and SQLite. MySQL 8.0.13+ only has functional/ignored indexes. Abstract via a backend-specific migration branch; callers query (room_id, membership) and (state_key) on the member subset either way.",
+  "Membership denormalization (current_state_events.membership) is a CS-visible filter. Synapse also maintains room_memberships and local_current_membership; those are not in this domain but must stay consistent on write. Single-writer of current_state_events is update_current_state (declared here).",
+  "Whether get_referenced_state_groups is load-bearing once state-group deletion is dropped. Included as a pure query (event_to_state_groups DISTINCT state_group) because it is part of the state-group store API and is cheap to keep; if nothing calls it after GC is dropped, drop the function.",
+  "ruma::state_res room versions 6+ only (critic gap re: v1). State group storage is version-agnostic; no schema impact, but state-resolution results are stored in these tables and must match whatever the persist path resolves."
+ ]
+}

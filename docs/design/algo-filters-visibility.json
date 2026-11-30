@@ -1,0 +1,96 @@
+{
+ "key": "filters-visibility",
+ "summary": "CS-visible \"what a client may see\": a pure visibility decision pipeline (visibility.py) plus client filter matching (api/filtering.py Filter/FilterCollection), producing FilteredEvent (MSC4115 unsigned.membership). Per (user, event): hard send-to-client denials (dummy, m.room.aliases, ignored-sender non-state, retention- expired non-state), then history-visibility at the event (effective vis = least-restrictive of prev vs new on m.room.history_visibility boundaries), then membership at the event (own-membership \"most-joined\" special case; joined always sees; joined/invited/peeking matrix), with erased-sender prune (ruma redact) and always_include_ids / always_include_ids. Soft-fail, policy-server-spammy and admin return_soft_failed_events only exist because of federation PDU persist — we drop them (federation out of scope) and must not half-present the filters. After ruma provides event_auth/state_res/canonical JSON/redaction/push conditions, leftover Synapse machinery is exactly this client-visibility + filter-match decision procedure (FilteredEvent, history vis, membership matrix, ignore/erase/retention) — ruma has none of it. Statelessness: no Linearizer/@cached; caches optional memcached; filter_id from SQL sequence not IdGenerator.",
+ "what_we_do": [
+  "Implement filter_and_transform_events_for_client and _check_client_allowed_to_see_event as a pure function of (user, events, is_peeking, always_include_ids, storage reads) — ignore list, erased-senders prune, retention max_lifetime, history visibility, membership matrix, own-leave/most-joined, FilteredEvent+MSC4115 membership annotation (visibility.py:77-242, 371-481).",
+  "Implement _check_history_visibility + get_effective_room_visibility_from_state: default SHARED when m.room.history_visibility missing/invalid; VISIBILITY_PRIORITY least-restrictive of prev vs new on the event itself (visibility.py:622-666).",
+  "Implement _check_membership with MEMBERSHIP_PRIORITY and the own-leave allow (visibility.py:497-569).",
+  "Implement Filter matching (Filter._check / _check_fields / filters_all_* / filter_rooms / with_room_ids): rooms/not_rooms, senders/not_senders, types/not_types with trailing-* wildcard, labels+not_labels (org.matrix.labels MSC2326), related_by_senders+related_by_rel_types (MSC3440), contains_url (content.url is str), lazy_load_members, include_redundant_members, unread_thread_notifications (stable 1.4), event_fields allowlist, event_format, include_leave (filtering.py:333-546).",
+  "Implement FilteredEvent and serializer handoff: membership -> unsigned.membership (MSC4115); membership=None on state endpoints / when not computed (events/utils.py:110-151; serialize.rs:539-544).",
+  "Implement filter event pipeline order used by CS callers: visibility first, then FilterCollection; always_include_ids = current-state IDs among recents (sync always_includes); filter_room_state drops m.room.aliases (MSC2261 mitigation, Synapse behaviour).",
+  "Implement defineFilter/getFilter over user_filters with SQL-sequence filter_id allocation (no IdGenerator); invalid filter body 400; missing filter 404.",
+  "Implement prune for erased senders via ruma redaction (prune_event -> redact_event, visibility.py:472-480).",
+  "Implement _check_filter_send_to_client denials for dummy events, m.room.aliases, ignored-sender non-state, and retention max_lifetime on non-state (visibility.py:577-614)."
+ ],
+ "what_we_drop": [
+  "Soft-fail entirely (federation _check_for_soft_fail producer): no soft_failed bit, no hide-soft-failed CS filter, no io.element.synapse.soft_failed unsigned. MUST NOT be half-present. CS impact: Synapse would hide soft-failed PDUs from /sync /messages etc.; we never produce them, so that CS hole is absent.",
+  "policy_server_spammy and AdminClientConfig (return_soft_failed_events / return_policy_server_spammy_events) — federation policy-server + admin override over soft-fail (admin_client_config.py:8-25; visibility.py:126-142).",
+  "Outliers / out-of-band membership exception and filter_events_for_server + event_visible_to_server (federation; visibility.py:669-754).",
+  "MSC3874 rel_types / not_rel_types filter keys (gated experimental MSC3874 in Synapse).",
+  "MSC4354 sticky events / sticky TTL (soft-fail un-soft-fail interaction).",
+  "Partial-state / faster-joins membership digging (_find_missing_partial_state_memberships).",
+  "Sliding sync, delayed events, dehydrated devices, thread_subscriptions (out of scope).",
+  "Ruma-filter vs Synapse divergence at the schema level is not closed: we still implement the three Synapse-only fields (contains_url, include_redundant_members, unread_thread_notifications) as specified by the CS filter schema."
+ ],
+ "tables_touched": [
+  "user_filters",
+  "ignored_users",
+  "erased_users",
+  "room_retention",
+  "current_state_events",
+  "events",
+  "account_data"
+ ],
+ "modules": [
+  {
+   "path": "D:/shitpost/crates/shitpost-core/src/filtering.rs",
+   "purpose": "Filter / FilterCollection types and matching (api/filtering.py port). Pure, no IO."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-core/src/types.rs",
+   "purpose": "FilteredEvent (event + optional per-user membership for MSC4115 unsigned.membership); extends existing shared types."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-handlers/src/visibility.rs",
+   "purpose": "Client visibility pipeline (visibility.py): filter_and_transform_events_for_client, history-visibility, membership, send-to-client denials. Reads storage; pure in, filtered list out."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/entity/user_filters.rs",
+   "purpose": "user_filters entity + free-fn repo (defineFilter/getFilter)."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/entity/ignored_users.rs",
+   "purpose": "ignored_users entity + free-fn repo (ignore-list check)."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/entity/erased_users.rs",
+   "purpose": "erased_users entity + free-fn repo (GDPR erase prune)."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/entity/room_retention.rs",
+   "purpose": "room_retention entity + free-fn repo (MSC1763 max_lifetime)."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/api/filtering.py:46-105 (FILTER/ROOM/ROOM_EVENT_FILTER_SCHEMA: contains_url, lazy_load_members, include_redundant_members, unread_thread_notifications)",
+  "D:/shitpost/target/_research/synapse/synapse/api/filtering.py:158-197 (Filtering, DEFAULT_FILTER_COLLECTION, check_valid_filter -> SynapseError 400)",
+  "D:/shitpost/target/_research/synapse/synapse/api/filtering.py:204-331 (FilterCollection: include_leave, event_fields, event_format, filter_room_state/timeline/ephemeral/account_data, blocks_all_*)",
+  "D:/shitpost/target/_research/synapse/synapse/api/filtering.py:333-546 (Filter: defaults limit=10, _check/_check_fields, contains_url, related_by_*, with_room_ids)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:57-73 (VISIBILITY_PRIORITY, MEMBERSHIP_PRIORITY, _HISTORY_VIS_KEY)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:77-242 (filter_and_transform_events_for_client: soft-fail drop, admin override, call invites, MSC4115 FilteredEvent)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:245-343 (filter_event_for_clients_with_state)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:371-481 (_check_client_allowed_to_see_event: outlier, erased, always_include)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:497-569 (_check_membership)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:577-614 (_check_filter_send_to_client: dummy, aliases, ignore, retention)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:622-666 (_check_history_visibility, get_effective_room_visibility_from_state)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:669-754 (filter_events_for_server — federation, dropped)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:88-96 (prune_event -> redact_event)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:110-151 (FilteredEvent, membership annotation contract)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:125-127,509-544 (admin soft_failed/policy_server_spammy unsigned; MSC4115 membership unsigned)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/admin_client_config.py:8-25 (return_soft_failed_events, return_policy_server_spammy_events)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/federation_event.py:1830-2112 (soft-fail producer — federation, dropped)",
+  "D:/shitpost/target/_research/synapse/synapse/api/constants.py:366-370 (HistoryVisibility)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/internal_metadata.rs:55-68 (SoftFailed, PolicyServerSpammy, OutOfBandMembership)",
+  "D:/shitpost/specs/matrix-client-server/v1.19/definitions/room_event_filter.yaml (CS filter fields: contains_url, lazy_load_members, include_redundant_members, unread_thread_notifications)",
+  "D:/shitpost/specs/matrix-client-server/v1.19/filter.yaml (defineFilter, getFilter)",
+  "D:/shitpost/target/_research/synapse/tests/test_visibility.py (client/server visibility decision tables, soft-fail admin override)"
+ ],
+ "open_questions": [
+  "CS impact of dropping soft-fail must stay explicit in callers (sync/messages/context/search): Synapse hides soft-failed PDUs from clients; we cannot produce them. Confirm no leftover read of a soft_failed column.",
+  "unread_thread_notifications is a stable CS filter flag (Matrix 1.4) whose counts are computed by push (bulk_push_rule_evaluator) — implement the flag here; counts land in the push algorithm.",
+  "related_by_senders / related_by_rel_types (MSC3440) and org.matrix.labels (MSC2326) are in Synapse's Filter schema and CS filter JSON; implement, but confirm no additional unstable key is required by the 1.19 catalog.",
+  "is_peeking: Synapse's stronger rule (never been a member since the events) vs world_readable guest peek — CS-visible via SHARED rooms. Follow Synapse's is_peeking flag as passed.",
+  "Retention: implement MSC1763 max_lifetime hide for non-state events even though get_retention_configuration and purge_history are not in the 166.",
+  "ruma 0.17 Filter types already have lazy_load / url helpers (d5); we still port Synapse's Filter match (related_by, labels, contains_url, not_*) rather than inventing a second shape."
+ ]
+}

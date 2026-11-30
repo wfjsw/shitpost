@@ -1,0 +1,701 @@
+{
+ "domain": "push",
+ "tables": [
+  {
+   "name": "pushers",
+   "purpose": "Per-(user, app_id, pushkey) HTTP/email pusher registrations created by POST /pushers/set. The primary key IS the multi-writer pushers-stream id (same generator as deleted_pushers.stream_id). CS getPushers reads the row shape; postPusher upserts on (app_id, pushkey, user_name).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:604-620 (as pushers2 via 40/pushers.sql); 73/02add_pusher_enabled.sql; 73/03pusher_device_id.sql; 85/02_add_instance_names.sql",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "PK and pushers-stream id. Allocated from pushers_sequence (MultiWriterIdGenerator tables=[(pushers,instance_name,id),(deleted_pushers,instance_name,stream_id)]). Not an in-memory IdGenerator."
+    },
+    {
+     "name": "user_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Matrix user_id of the pusher owner (Synapse column name kept)."
+    },
+    {
+     "name": "profile_tag",
+     "ty": "text",
+     "nullable": false,
+     "default": "''",
+     "notes": "CS postPusher profile_tag. Part of the uniqueness key (Synapse allows NULL; we store '' so the unique is total)."
+    },
+    {
+     "name": "kind",
+     "ty": "text",
+     "nullable": false,
+     "notes": "CS kind: 'http' | 'email'."
+    },
+    {
+     "name": "app_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "app_display_name",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "device_display_name",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "pushkey",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "ts",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "pushkey_ts (ms)."
+    },
+    {
+     "name": "lang",
+     "ty": "text",
+     "nullable": true
+    },
+    {
+     "name": "data",
+     "ty": "text",
+     "nullable": true,
+     "notes": "JSON object (http: url+format, email: brand etc.)."
+    },
+    {
+     "name": "enabled",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "TRUE"
+    },
+    {
+     "name": "device_id",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Device the pusher is bound to (73/03). Replaces Synapse's legacy access_token FK."
+    },
+    {
+     "name": "last_stream_ordering",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Last events.stream_ordering successfully pushed; written by the pusher worker."
+    },
+    {
+     "name": "last_success",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "failing_since",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Multi-writer stream writer name (MultiWriterIdGenerator)."
+    }
+   ],
+   "uniques": [
+    "app_id, pushkey, user_name"
+   ],
+   "indexes": []
+  },
+  {
+   "name": "deleted_pushers",
+   "purpose": "Tombstones for deleted pushers on the same pushers stream as pushers.id. Written by delete_pusher_by_app_id_pushkey_user_id / delete_all_pushers_for_user so the pusher worker can stop the pusher. Duplicates of (app_id,pushkey,user_id) are allowed (Synapse 46 dropped the unique).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:118-123; 30/deleted_pushers.sql; 46/drop_unique_deleted_pushers.sql; 85/02_add_instance_names.sql",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Same allocator as pushers.id (pushers_sequence)."
+    },
+    {
+     "name": "app_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "pushkey",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "stream_id"
+   ]
+  },
+  {
+   "name": "push_rules",
+   "purpose": "Per-user push rules (default + user-defined). CRUD via GET/PUT/DELETE /pushrules/global/... ; conditions/actions are JSON. priority_class is the Matrix kind (override=0, content=1, room=2, sender=3, underride=4). Default rules with priority_class=-1 live only in the baked-in ruleset, not here.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:572-580; sqlite:20",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "PK. Synapse used in-memory IdGenerator; we use a DB sequence (push_rules_id_seq / autoincrement)."
+    },
+    {
+     "name": "user_name",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "rule_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "priority_class",
+     "ty": "smallint",
+     "nullable": false
+    },
+    {
+     "name": "priority",
+     "ty": "integer",
+     "nullable": false,
+     "default": "0"
+    },
+    {
+     "name": "conditions",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON array of condition objects."
+    },
+    {
+     "name": "actions",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON array of action objects/strings."
+    }
+   ],
+   "uniques": [
+    "user_name, rule_id"
+   ],
+   "indexes": [
+    "user_name"
+   ]
+  },
+  {
+   "name": "push_rules_enable",
+   "purpose": "Per-rule enabled/disabled override (setPushRuleEnabled / isPushRuleEnabled). Absent row means the rule's baked-in default (enabled).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:581-586",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "PK. DB sequence (not in-memory IdGenerator)."
+    },
+    {
+     "name": "user_name",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "rule_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "enabled",
+     "ty": "smallint",
+     "nullable": true,
+     "notes": "0 = disabled, 1 = enabled. NULL treated as enabled by Synapse readers."
+    }
+   ],
+   "uniques": [
+    "user_name, rule_id"
+   ],
+   "indexes": [
+    "user_name"
+   ]
+  },
+  {
+   "name": "push_rules_stream",
+   "purpose": "Multi-writer stream of push-rule mutations. Source of StreamToken.push_rules_key (CS /sync token field `push`) and of have_push_rules_changed_for_user. Each row is one op (add/update/delete) against a rule; instance_name + stream_id sequence match MultiWriterIdGenerator.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:587-597; 85/02_add_instance_names.sql",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "From push_rules_stream_sequence."
+    },
+    {
+     "name": "event_stream_ordering",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Events-stream token at the time of the rule change (Synapse: event_stream_ordering = self._stream_id_gen.get_current_token())."
+    },
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "rule_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "op",
+     "ty": "text",
+     "nullable": false,
+     "notes": "'add' | 'update' | 'delete' (Synapse _insert_push_rules_update_txn)."
+    },
+    {
+     "name": "priority_class",
+     "ty": "smallint",
+     "nullable": true
+    },
+    {
+     "name": "priority",
+     "ty": "integer",
+     "nullable": true
+    },
+    {
+     "name": "conditions",
+     "ty": "text",
+     "nullable": true
+    },
+    {
+     "name": "actions",
+     "ty": "text",
+     "nullable": true
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": true
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "stream_id",
+    "user_id, stream_id"
+   ]
+  },
+  {
+   "name": "event_push_actions",
+   "purpose": "Per-(event, user) evaluated push actions (notif/highlight/unread + serialized actions). Written on event persist from event_push_actions_staging. Serves getNotifications and the HTTP/email pusher fetch. Rows are rotated away into event_push_summary after a retention window (non-highlight) or kept (highlight).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:332-343,1023-1024; 28/event_push_actions.sql; 58/15unread_count.sql; 72/06thread_notifications.sql; 77/06thread_notifications_not_null*",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "profile_tag",
+     "ty": "varchar(32)",
+     "nullable": true
+    },
+    {
+     "name": "actions",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Serialized action list (Synapse _serialize_action)."
+    },
+    {
+     "name": "topological_ordering",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "notif",
+     "ty": "smallint",
+     "nullable": true
+    },
+    {
+     "name": "highlight",
+     "ty": "smallint",
+     "nullable": true
+    },
+    {
+     "name": "unread",
+     "ty": "smallint",
+     "nullable": true
+    },
+    {
+     "name": "thread_id",
+     "ty": "text",
+     "nullable": false,
+     "default": "'main'",
+     "notes": "Thread root event_id, or the literal 'main' for the room timeline. Synapse converged to NOT NULL (77/06)."
+    }
+   ],
+   "uniques": [
+    "room_id, event_id, user_id, profile_tag"
+   ],
+   "indexes": [
+    "room_id, user_id",
+    "user_id, room_id, topological_ordering, stream_ordering",
+    "stream_ordering, user_id",
+    "user_id, stream_ordering"
+   ]
+  },
+  {
+   "name": "event_push_actions_staging",
+   "purpose": "Uncommitted push actions for in-flight event persistence. Inserted during persist_events, copied into event_push_actions on commit, deleted if persist fails. Only the live event_id set is interesting; inserted_ts drives cleanup of abandoned rows.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:345-353; 47/push_actions_staging.sql; 73/05old_push_actions.sql (inserted_ts)",
+   "columns": [
+    {
+     "name": "event_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "actions",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "notif",
+     "ty": "smallint",
+     "nullable": false
+    },
+    {
+     "name": "highlight",
+     "ty": "smallint",
+     "nullable": false
+    },
+    {
+     "name": "unread",
+     "ty": "smallint",
+     "nullable": true
+    },
+    {
+     "name": "thread_id",
+     "ty": "text",
+     "nullable": false,
+     "default": "'main'"
+    },
+    {
+     "name": "inserted_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms; used by clear_old_push_actions_staging."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "event_id"
+   ]
+  },
+  {
+   "name": "event_push_summary",
+   "purpose": "Rotated per-(user, room, thread) notification/unread summary used by /sync unread_notifications and unread_thread_notifications. Updated by the notif rotator and by receipt processing (last_receipt_stream_ordering).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:354-362; 40/event_push_summary.sql; 58/15unread_count.sql; 72/01event_push_summary_receipt.sql; 73/23_fix_thread_index.sql; 83/06_event_push_summary_room.sql",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false
+    },
+    {
+     "name": "notif_count",
+     "ty": "bigint",
+     "nullable": false
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Highest events.stream_ordering folded into notif_count/unread_count."
+    },
+    {
+     "name": "unread_count",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "last_receipt_stream_ordering",
+     "ty": "bigint",
+     "nullable": true
+    },
+    {
+     "name": "thread_id",
+     "ty": "text",
+     "nullable": false,
+     "default": "'main'"
+    }
+   ],
+   "uniques": [
+    "user_id, room_id, thread_id"
+   ],
+   "indexes": [
+    "room_id"
+   ]
+  },
+  {
+   "name": "event_push_summary_last_receipt_stream_id",
+   "purpose": "Singleton row lock table (lock='X') that serializes receipt-driven updates to event_push_summary.last_receipt_stream_ordering. Required by _handle_new_receipts_for_notifs_txn so multi-writer receipt processing cannot interleave summary updates.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:363-367,1029-1030; 72/01event_push_summary_receipt.sql",
+   "columns": [
+    {
+     "name": "lock",
+     "ty": "char(1)",
+     "nullable": false,
+     "default": "'X'",
+     "notes": "CHECK (lock = 'X'). UNIQUE so the table has exactly one row."
+    },
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Initialized to 0. Monotonic max receipts stream_id already folded into summaries."
+    }
+   ],
+   "uniques": [
+    "lock"
+   ],
+   "indexes": []
+  },
+  {
+   "name": "event_push_summary_stream_ordering",
+   "purpose": "Singleton row lock table (lock='X') that serializes push-action rotation into event_push_summary. Companion to event_push_summary_last_receipt_stream_id; both are single-row mutexes, not caches.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:368-372,1031-1032; 40/event_push_summary.sql",
+   "columns": [
+    {
+     "name": "lock",
+     "ty": "char(1)",
+     "nullable": false,
+     "default": "'X'",
+     "notes": "CHECK (lock = 'X'). UNIQUE."
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Initialized to 0. Highest events.stream_ordering already rotated into event_push_summary."
+    }
+   ],
+   "uniques": [
+    "lock"
+   ],
+   "indexes": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "add_pusher",
+   "signature": "pub async fn add_pusher<C: ConnectionTrait>(db: &C, user_id: &str, kind: &str, app_id: &str, app_display_name: &str, device_display_name: &str, pushkey: &str, pushkey_ts: i64, lang: Option<&str>, data: Option<&serde_json::Value>, last_stream_ordering: i64, profile_tag: &str, enabled: bool, device_id: Option<&str>) -> Result<(), DbErr>",
+   "purpose": "POST /pushers/set upsert on (app_id, pushkey, user_name); sets pushers.id from the pushers stream allocator and writes instance_name. Counterpart of Synapse PusherStore.add_pusher."
+  },
+  {
+   "name": "delete_pusher_by_app_id_pushkey_user_id",
+   "signature": "pub async fn delete_pusher_by_app_id_pushkey_user_id<C: ConnectionTrait>(db: &C, app_id: &str, pushkey: &str, user_id: &str, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "POST /pushers/set with kind=null (or delete semantics): remove the pusher and insert a deleted_pushers tombstone with the allocated stream_id."
+  },
+  {
+   "name": "delete_all_pushers_for_user",
+   "signature": "pub async fn delete_all_pushers_for_user<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<(), DbErr>",
+   "purpose": "Account deactivation / device deletion cascades: delete every pusher for the user and insert one deleted_pushers tombstone each (N stream ids from the pushers allocator)."
+  },
+  {
+   "name": "get_pushers_by_user_id",
+   "signature": "pub async fn get_pushers_by_user_id<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<Vec<PusherConfig>, DbErr>",
+   "purpose": "GET /pushers and the HTTP/email pusher pool: list pushers for a user."
+  },
+  {
+   "name": "get_pushers_by_app_id_and_pushkey",
+   "signature": "pub async fn get_pushers_by_app_id_and_pushkey<C: ConnectionTrait>(db: &C, app_id: &str, pushkey: &str) -> Result<Vec<PusherConfig>, DbErr>",
+   "purpose": "postPusher / federation push gateway style lookup: all users sharing an (app_id, pushkey)."
+  },
+  {
+   "name": "get_enabled_pushers",
+   "signature": "pub async fn get_enabled_pushers<C: ConnectionTrait>(db: &C) -> Result<Vec<PusherConfig>, DbErr>",
+   "purpose": "Pusher-worker boot: only pushers with enabled = true are started."
+  },
+  {
+   "name": "get_all_updated_pushers_rows",
+   "signature": "pub async fn get_all_updated_pushers_rows<C: ConnectionTrait>(db: &C, last_id: i64, current_id: i64, limit: i64) -> Result<(Vec<(i64, PusherDelta)>, i64, bool), DbErr>",
+   "purpose": "Replication stream of pusher add/delete for the push worker. Reads pushers.id and deleted_pushers.stream_id as one stream (pushers stream)."
+  },
+  {
+   "name": "get_if_user_has_pusher",
+   "signature": "pub async fn get_if_user_has_pusher<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<bool, DbErr>",
+   "purpose": "Existence check used before expensive push evaluation. Synapse @cached this; the cache becomes memcached and is not load-bearing."
+  },
+  {
+   "name": "update_pusher_last_stream_ordering",
+   "signature": "pub async fn update_pusher_last_stream_ordering<C: ConnectionTrait>(db: &C, app_id: &str, pushkey: &str, user_id: &str, last_stream_ordering: i64) -> Result<(), DbErr>",
+   "purpose": "HTTP/email pusher success watermark (also update_pusher_last_stream_ordering_and_success). Called by the pusher worker after a delivery."
+  },
+  {
+   "name": "update_pusher_failing_since",
+   "signature": "pub async fn update_pusher_failing_since<C: ConnectionTrait>(db: &C, app_id: &str, pushkey: &str, user_id: &str, failing_since: Option<i64>) -> Result<(), DbErr>",
+   "purpose": "HTTP/email pusher failure watermark. CS-visible via getPushers failing_since."
+  },
+  {
+   "name": "get_push_rules_for_user",
+   "signature": "pub async fn get_push_rules_for_user<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<FilteredPushRules, DbErr>",
+   "purpose": "GET /pushrules and /pushrules/global: load push_rules + push_rules_enable merged into the evaluation ruleset (incl. baked-in defaults)."
+  },
+  {
+   "name": "get_push_rules_enabled_for_user",
+   "signature": "pub async fn get_push_rules_enabled_for_user<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<HashMap<String, bool>, DbErr>",
+   "purpose": "GET /pushrules/global/{kind}/{ruleId}/enabled: per-rule enable overrides."
+  },
+  {
+   "name": "have_push_rules_changed_for_user",
+   "signature": "pub async fn have_push_rules_changed_for_user<C: ConnectionTrait>(db: &C, user_id: &str, stream_id: i64) -> Result<bool, DbErr>",
+   "purpose": "Incremental /sync: whether the user's push_rules_stream advanced past stream_id (drives m.push_rules account-data notify)."
+  },
+  {
+   "name": "bulk_get_push_rules",
+   "signature": "pub async fn bulk_get_push_rules<C: ConnectionTrait>(db: &C, user_ids: &[String]) -> Result<HashMap<String, FilteredPushRules>, DbErr>",
+   "purpose": "Bulk push rule evaluation on event persist (BulkPushRuleEvaluator)."
+  },
+  {
+   "name": "bulk_get_push_rules_enabled",
+   "signature": "pub async fn bulk_get_push_rules_enabled<C: ConnectionTrait>(db: &C, user_ids: &[String]) -> Result<HashMap<String, HashMap<String, bool>>, DbErr>",
+   "purpose": "Companion to bulk_get_push_rules: enable map for evaluation."
+  },
+  {
+   "name": "get_all_push_rule_updates",
+   "signature": "pub async fn get_all_push_rule_updates<C: ConnectionTrait>(db: &C, last_id: i64, current_id: i64, limit: i64) -> Result<(Vec<(i64, PushRuleStreamRow)>, i64, bool), DbErr>",
+   "purpose": "Replication stream for push_rules_stream (multi-writer). Feeds the notifier for /sync waiters."
+  },
+  {
+   "name": "add_push_rule",
+   "signature": "pub async fn add_push_rule<C: ConnectionTrait>(db: &C, user_id: &str, rule_id: &str, priority_class: i16, conditions: &[serde_json::Value], actions: &[serde_json::Value], before: Option<&str>, after: Option<&str>, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "PUT /pushrules/global/{kind}/{ruleId}: insert/upsert a rule and renumber priority within the priority_class (before/after anchors). Writes push_rules_stream (op=add/update)."
+  },
+  {
+   "name": "delete_push_rule",
+   "signature": "pub async fn delete_push_rule<C: ConnectionTrait>(db: &C, user_id: &str, rule_id: &str, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "DELETE /pushrules/global/{kind}/{ruleId}. Writes push_rules_stream (op=delete) and drops any push_rules_enable row."
+  },
+  {
+   "name": "set_push_rule_enabled",
+   "signature": "pub async fn set_push_rule_enabled<C: ConnectionTrait>(db: &C, user_id: &str, rule_id: &str, enabled: bool, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "PUT .../enabled. Writes push_rules_stream (op=update) so /sync observes the change."
+  },
+  {
+   "name": "set_push_rule_actions",
+   "signature": "pub async fn set_push_rule_actions<C: ConnectionTrait>(db: &C, user_id: &str, rule_id: &str, actions: &[serde_json::Value], stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "PUT .../actions. Special-cases default-rule priority_class=-1 rows in Synapse's _upsert_push_rule_txn; writes push_rules_stream."
+  },
+  {
+   "name": "copy_push_rule_from_room_to_room",
+   "signature": "pub async fn copy_push_rule_from_room_to_room<C: ConnectionTrait>(db: &C, user_id: &str, old_room_id: &str, new_room_id: &str, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "Room upgrade (POST /rooms/{roomId}/upgrade) copies the user's .m.rule.room.<room_id> / room-scoped rules to the new room_id. CS-reachable."
+  },
+  {
+   "name": "add_push_actions_to_staging",
+   "signature": "pub async fn add_push_actions_to_staging<C: ConnectionTrait>(db: &C, event_id: &str, user_id_actions: &[(String, Vec<serde_json::Value>)], count_as_unread: bool, thread_id: &str, inserted_ts: i64) -> Result<(), DbErr>",
+   "purpose": "During persist_events (BulkPushRuleEvaluator): stage per-user push actions for an uncommitted event."
+  },
+  {
+   "name": "remove_push_actions_from_staging",
+   "signature": "pub async fn remove_push_actions_from_staging<C: ConnectionTrait>(db: &C, event_id: &str) -> Result<(), DbErr>",
+   "purpose": "Called from the persist failure path so stale staging rows do not accumulate."
+  },
+  {
+   "name": "get_push_actions_for_user",
+   "signature": "pub async fn get_push_actions_for_user<C: ConnectionTrait>(db: &C, user_id: &str, before: Option<i64>, limit: i64, only_highlight: bool) -> Result<Vec<UserPushAction>, DbErr>",
+   "purpose": "GET /notifications. Joins events for received_ts. Filters notif=1 and optionally highlight=1, orders by stream_ordering DESC."
+  },
+  {
+   "name": "get_unread_event_push_actions_by_room_for_user",
+   "signature": "pub async fn get_unread_event_push_actions_by_room_for_user<C: ConnectionTrait>(db: &C, user_id: &str, room_id: &str) -> Result<RoomNotifCounts>, DbErr>",
+   "purpose": "GET /sync per-room unread_notifications and unread_thread_notifications (merged from event_push_summary + receipt positions)."
+  },
+  {
+   "name": "get_unread_counts_by_room_for_user",
+   "signature": "pub async fn get_unread_counts_by_room_for_user<C: ConnectionTrait>(db: &C, user_id: &str) -> Result<HashMap<String, i64>, DbErr>",
+   "purpose": "Aggregate unread_count per room for the user (summary table). Used by sync when only aggregate counts are needed."
+  },
+  {
+   "name": "get_unread_push_actions_for_user_in_range_for_http",
+   "signature": "pub async fn get_unread_push_actions_for_user_in_range_for_http<C: ConnectionTrait>(db: &C, user_id: &str, last_stream_ordering: i64, current_stream_ordering: i64, limit: i64) -> Result<Vec<HttpPushAction>, DbErr>",
+   "purpose": "HTTP pusher: unread push actions in the event stream range (last_stream_ordering, current]. Also the email variant get_unread_push_actions_for_user_in_range_for_email."
+  },
+  {
+   "name": "get_if_maybe_push_in_range_for_user",
+   "signature": "pub async fn get_if_maybe_push_in_range_for_user<C: ConnectionTrait>(db: &C, user_id: &str, last_stream_ordering: i64, current_stream_ordering: i64) -> Result<bool, DbErr>",
+   "purpose": "Cheap prefilter used by the pusher worker before the expensive unread-actions query."
+  },
+  {
+   "name": "get_push_action_users_in_range",
+   "signature": "pub async fn get_push_action_users_in_range<C: ConnectionTrait>(db: &C, last_stream_ordering: i64, current_stream_ordering: i64) -> Result<Vec<String>, DbErr>",
+   "purpose": "Which local users have any push action in the stream range (pusher worker wakeup)."
+  },
+  {
+   "name": "rotate_notifs",
+   "signature": "pub async fn rotate_notifs<C: ConnectionTrait>(db: &C) -> Result<(), DbErr>",
+   "purpose": "Periodic retention: fold rotated event_push_actions into event_push_summary and delete old non-highlight rows. Takes the event_push_summary_stream_ordering singleton lock. Companion: remove_old_push_actions_that_have_rotated, clear_old_push_actions_staging."
+  },
+  {
+   "name": "handle_new_receipts_for_notifs",
+   "signature": "pub async fn handle_new_receipts_for_notifs<C: ConnectionTrait>(db: &C, receipt_stream_ordering: i64, room_receipts: &[(String, String, i64)]) -> Result<(), DbErr>",
+   "purpose": "On new receipts: bump event_push_summary.last_receipt_stream_ordering and recompute unread_count. Takes the event_push_summary_last_receipt_stream_id singleton lock."
+  }
+ ],
+ "dropped": [
+  "OUT-OF-SCOPE (must not appear): sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices — none designed here.",
+  "FEDERATION-ONLY (must not appear): device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_* — none designed here.",
+  "pushers.access_token (bigint FK to access_tokens.id): Synapse still writes it on upsert but 74/02 set_device_id_for_pushers background-migrates to device_id and clears access_token. We carry only device_id. Synapse's delete/deactivated paths that join access_tokens are not CS-observable.",
+  "pusher_throttle (pusher BIGINT, room_id, last_sent_ts, throttle_ms; PK(pusher, room_id)): HTTP/email delivery throttle. Only the pusher worker reads/writes it (set_throttle_params / get_throttle_params_by_room). Not reachable from any of the 166 CS ops — postPusher/getPushers never touch it. Dropped as a worker artifact; reintroduce with HttpPusher if throttling is implemented.",
+  "event_push_actions_staging_old and any *_new sqlite-rebuild ghosts (Synapse 73/05, 83/01 drop_old_tables): historical migration artifacts, not carried.",
+  "push_rules.id / push_rules_enable.id as Synapse IdGenerator (in-memory MAX+1) counters: forbidden by the stateless contract. IDs come from DB sequences (Postgres sequence / SQLite INTEGER PRIMARY KEY autoincrement / MySQL auto_increment). Same for pushers.id via pushers_sequence (MultiWriterIdGenerator durable form).",
+  "instance_name columns on pushers / deleted_pushers / push_rules_stream: KEPT. Architecture requires every stream to be multi-writer; MultiWriterIdGenerator keys on (table, instance_name, id_col) and the per-writer stream_positions rows (shared stream machinery, not this domain) are the durable unfinished-id set. The global stream_positions table and the per-stream sequences (pushers_sequence, push_rules_stream_sequence) are shared stream machinery and belong with the stream-token / multi-writer domain, not here.",
+  "Backend-specific: Synapse's partial indexes event_push_actions_highlights_index and event_push_actions_stream_highlight_index (WHERE highlight = 1 / 0) are expressed as ordinary btree indexes in the design (SeaORM portable). No tsvector/GIN/search is required for the push domain. Singleton lock tables use CHAR(1) + CHECK + UNIQUE, portable across Postgres/MySQL/SQLite."
+ ],
+ "open_questions": [
+  "pushers.access_token dropped in favour of device_id. Confirm nothing CS-visible still keys off access_token (postPusher CS body has device_id via the data object / optional field; Synapse's access_token path is the pre-migration form).",
+  "pushers.profile_tag: Synapse allows NULL but puts it in the UNIQUE (room_id, event_id, user_id, profile_tag) on event_push_actions and UNIQUE(app_id, pushkey, user_name) on pushers. We default profile_tag to '' on pushers; event_push_actions.profile_tag stays nullable to match Synapse's NULL-distinct unique behaviour.",
+  "Where do pushers_sequence and push_rules_stream_sequence live? They are per-stream multi-writer allocators (MultiWriterIdGenerator). Shared stream_positions + sequences belong to the global stream machinery domain; this domain only consumes the allocator results as stream_id columns.",
+  "event_push_actions.topological_ordering / stream_ordering / notif / highlight / unread remain nullable as in Synapse (committed rows always populate them). Tightening to NOT NULL is safe but is a divergence we did not take.",
+  "event_push_actions_staging has no UNIQUE(event_id, user_id) in Synapse (rely on the persist path). We match Synapse and do not invent one.",
+  "Do we need a UNIQUE on deleted_pushers (stream_id)? Synapse only has a btree index; stream_id is not unique across a multi-writer race (same id from the shared pushers_sequence is possible for add vs delete). Match Synapse: non-unique index."
+ ]
+}

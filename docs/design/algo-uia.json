@@ -1,0 +1,101 @@
+{
+ "key": "uia",
+ "summary": "User-interactive auth (UIAA) as the CS API sees it: a request is a pure (Ctx, request) function that either performs the privileged operation or returns HTTP 401 carrying UiaaInfo (session, flows, params, completed). Stages complete against a SQL UIA session (create/read, stage credentials, UA/IP audit); no process-local session map. Synapse's check_ui_auth + Dummy/Terms/Password/RegistrationToken checkers and the txnId servlet wrapper (rest/client/transactions.py + event_txn_id_device_id) are the algorithm; ruma supplies AuthData/UiaaInfo and ErrorKind::Unauthorized(UiaaInfo). Multi-stage Dummy+Password; failed LoginError merges into the 401 body (same shape Synapse returns). Recaptcha/MSISDN/Email/SSO/OAuth stages, SSO web fallback, in-memory HttpTransactionCache, and Linearizer/coalescing are dropped.",
+ "what_we_do": [
+  "CS-visible UIAA contract: incomplete or failed stage -> HTTP 401 body is UiaaInfo {session, flows[], params, completed}; success continues the wrapped operation. Synapse InteractiveAuthIncompleteError is an internal signal only (mapped to ApiError::Unauthorized carrying UiaaInfo).",
+  "UIA session store in durable SQL (Synapse ui_auth_sessions + ui_auth_sessions_credentials + ui_auth_sessions_ips): session_id 24-char random UNIQUE, clientdict JSON, uri, method, description, serverdict; stage credentials UNIQUE(session_id, stage_type) upserted; UA/IP audit rows. Sessions expire by creation_time (SESSION_EXPIRE_MS = 48h) on a clock-driven cleanup — never process-local.",
+  "check_ui_auth as pure (Ctx, request): resolve session from auth.session (or create), pin uri+method (403 on change), record UA/IP, dispatch auth.type to a stage checker, mark stage complete, then succeed iff any configured flows' stages are all present in the creds set. Completed list is the only 'what has been done' state.",
+  "validate_user_via_ui_auth for the privileged re-auth path: optional skip if access_token.last_validated within ui_auth_session_timeout; after a stage succeeds, result must equal the Session.user_id or 403. Password reauth via validate_login(is_reauth=True) storing canonical_id as stage result.",
+  "Stage checkers (the only enabled login types): Dummy (always, check_auth=True), Terms (always, True), Password (local password + reauth path), RegistrationToken (config-gated, pending counter + session-stored token for idempotence). Flows are single-stage: [[type], ...] per Synapse.",
+  "UiaaInfo params only for stages we offer: m.login.recaptcha.public_key and m.login.terms.policies.privacy_policy (name/url/version from config) — we never offer recaptcha/terms params for types we do not implement. Flows with completed = ordered list of finished stage types (Synapse set-difference semantics).",
+  "Failed stage merges LoginError fields (errcode/error + extras) into the 401 body in addition to completed; stage result is left in creds when it succeeds. Incomplete (no auth.type) does not invent an errcode — match Synapse's bare UiaaInfo body.",
+  "UIA failed-attempt rate limiting uses Redis leaky buckets (rc_login.failed_attempts), keyed as Synapse's Ratelimiter does — not process-local dicts. Unknown session -> 400 Unknown session ID.",
+  "txnId servlet wrapper (rest/client/transactions.py:50): CS idempotency of event send/redact/create and to-device PUT. Per Synapse, transaction key = (path, guest|appservice|user|user_admin, ...); replay returns the stored (status, body) tuple. Process-local ObservableDeferred map is forbidden — durable SQL rows for the txn key, unique-constrained, TTL-cleared like Synapse's 30-60 min cleanup. Event send remains anchored in event_txn_id_device_id (event_id, room_id, user_id, device_id, txn_id, inserted_ts) written at persist; get_event_id_from_transaction scopes by device_id.",
+  "add_oob_auth (fallback POST) marks a stage complete when the session exists and the type is known — CS surface of get_uiaa_fallback_page. LoginType string set matches Synapse LoginType (m.login.password|email.identity|msisdn|recaptcha|terms|sso|dummy|registration_token|application_service).",
+  "Wrapping: every UIA-required CS op is the same handler contract; InteractiveAuthIncompleteError (or equivalent) is converted to ApiError with ErrorKind::Unauthorized(UiaaInfo). Handlers remain pure (Ctx, request)."
+ ],
+ "what_we_drop": [
+  "Stage checkers that require out-of-scope external providers: RecaptchaAuthChecker (Google siteverify HTTP), MsisdnAuthChecker (account_threepid_delegate_msisdn IS), EmailIdentityAuthChecker (email verify config + IS), SSO/CAS/SAML/OAuth/MAS fallback UIA. We never advertise those stages in flows.",
+  "Synapse's process-local HttpTransactionCache (ObservableDeferred dict) and any Linearizer around event persist — idempotency becomes SQL + unique constraints.",
+  "In-memory Ratelimiter dicts for failed UIA attempts — Redis.",
+  "Federation-flavoured UIA: identity-server 3pid bind, threepid validators, and any remote verification.",
+  "sliding sync, delayed events, dehydrated devices, thread_subscriptions — not UIA, out of scope, not half-present.",
+  "No second error type: ApiError is ruma::api::error::Error (newtype); UIAA is ErrorKind::Unauthorized carrying UiaaInfo, not InteractiveAuthIncompleteError on the wire."
+ ],
+ "tables_touched": [
+  "ui_auth_sessions",
+  "ui_auth_sessions_credentials",
+  "ui_auth_sessions_ips",
+  "event_txn_id_device_id",
+  "http_txn_id",
+  "access_tokens"
+ ],
+ "modules": [
+  {
+   "path": "D:/shitpost/crates/shitpost-handlers/src/uiaa.rs",
+   "purpose": "UIAA session + stage checkers + check_ui_auth / validate_user_via_ui_auth / add_oob_auth; pure (Ctx, request) helpers"
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-handlers/src/txn.rs",
+   "purpose": "txnId servlet wrapper: durable HttpTransactionCache replacement (path+requester-scoped idempotency)"
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/migrations/",
+   "purpose": "One migration per domain (uiaa, transactions) numbered in per-domain blocks"
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/entity/",
+   "purpose": "ui_auth_sessions, ui_auth_sessions_credentials, ui_auth_sessions_ips, event_txn_id_device_id, http_txn_id"
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-core/src/error.rs",
+   "purpose": "ApiError only; UIAA is ErrorKind::Unauthorized(UiaaInfo)"
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/__init__.py:31-48 UIAuthSessionDataConstants (PASSWORD_HASH, REGISTERED_USER_ID, REQUEST_USER_ID, REGISTRATION_TOKEN)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:38-73 UserInteractiveAuthChecker ABC (is_enabled, check_auth -> LoginError)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:76-83 DummyAuthChecker AUTH_TYPE=LoginType.DUMMY always enabled returns True",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:86-93 TermsAuthChecker always enabled returns True",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:96-157 RecaptchaAuthChecker (siteverify HTTP, 400 CAPTCHA_NEEDED, 401 UNAUTHORIZED)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:160-255 _BaseThreepidAuthChecker + EmailIdentityAuthChecker + MsisdnAuthChecker",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:258-321 RegistrationTokenAuthChecker (pending counter, session token, 401 invalid)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/ui_auth/checkers.py:324-332 INTERACTIVE_AUTH_CHECKERS = Dummy,Terms,Recaptcha,EmailIdentity,Msisdn,RegistrationToken",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:194-231 AuthHandler SESSION_EXPIRE_MS=48h, checkers map, _failed_uia_attempts_ratelimiter, _ui_auth_session_timeout",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:282-396 validate_user_via_ui_auth (can_skip_ui_auth last_validated; validated_user_id must equal requester)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:398-425 _get_available_ui_auth_types (password localdb / providers / SSO mapping)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:435-611 check_ui_auth (create session, uri+method pin, stage mark, flow completion, errordict merge)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:613-636 add_oob_auth (fallback/OOB stage complete)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:656-688 set/get_session_data via serverdict JSON",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:690-723 _expire_old_sessions + _check_auth_dict (checkers then validate_login is_reauth)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:725-770 _auth_dict_for_flows (recaptcha public_key, terms policies) + _auth_dict_for_flows",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/auth.py:1135-1140 validate_login is_reauth for m.login.password UIA",
+  "D:/shitpost/target/_research/synapse/synapse/api/errors.py:370-384 InteractiveAuthIncompleteError(session_id, result) -> 401 body",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/_base.py:92-113 interactive_auth_handler maps InteractiveAuthIncompleteError to (401, e.result)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:35-48 UIAuthSessionData (session_id, clientdict, uri, method, description)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:54-114 create_ui_auth_session random_string(24) + IntegrityError retry",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:141-196 mark_ui_auth_stage_complete upsert + get_completed_ui_auth_stages",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:219-286 set/get_ui_auth_session_data (serverdict)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:288-319 add_user_agent_ip_to_ui_auth_session (UPSERT session_id,ip,user_agent)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/ui_auth.py:321-416 delete_old_ui_auth_sessions (creation_time <= expiration; credentials; registration token pending)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/58/03persist_ui_auth.sql:35-55 ui_auth_sessions + ui_auth_sessions_credentials UNIQUE(session_id, stage_type)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/58/07persist_ui_auth_ips.sql:37-44 ui_auth_sessions_ips",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/58/19txn_id.sql:44-58 event_txn_id (later event_txn_id_device_id) UNIQUE(room_id,user_id,token_id,txn_id)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events.py:1738-1778 _persist_transaction_ids_txn insert event_txn_id_device_id",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:919-951 get_event_id_from_transaction scopes by device_id",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/transactions.py:50-150 HttpTransactionCache._get_transaction_key (path, guest|appservice|user|user_admin) + ObservableDeferred; 30-60 min TTL; does not cache exceptions",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/sendtodevice.py:41-79 SendToDeviceRestServlet wraps PUT in HttpTransactionCache (txn_id path)",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/auth.py:43-223 AuthRestServlet GET/POST /auth/{stagetype}/fallback/web (recaptcha|terms|sso|registration_token HTML + add_oob_auth)",
+  "D:/shitpost/target/_research/synapse/synapse/api/constants.py:132-145 LoginType + APP_SERVICE_REGISTRATION_TYPE",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/register.py:611-769 registration UIA session (mark_ui_auth_stage_complete, REGISTRATION_TOKEN)"
+ ],
+ "open_questions": [
+  "ruma 0.17 ErrorKind::Unauthorized(UiaaInfo) serialization: ARCHITECTURE says it carries UiaaInfo, but Synapse's incomplete-401 body is bare UiaaInfo with no errcode/error (only a failed stage merges LoginError). Confirm ruma ErrorBody flatten vs StandardErrorBody errcode so CS matches; if ruma always adds errcode, that is a client-visible extra field.",
+  "Exact ruma UiaaInfo field names/optionality (auth, completed, params type, session) not present in the local ruma dump — we treat Synapse's JSON as the CS shape and fill ruma types at the boundary.",
+  "MSISDN/EmailIdentity/Recaptcha: dropped as external-provider stages. If later required for parity with Synapse's full checker list, they re-enter as config-gated checkers without changing UiaaInfo shape.",
+  "Durable http_txn_id vs Synapse's purely in-memory HttpTransactionCache: CS-relevant for to-device and short-term retries; event idempotency is already event_txn_id_device_id. Confirm retention (Synapse 30-60 min) and whether non-2xx (code, body) tuples are stored (Synapse does not cache exceptions; InteractiveAuthIncompleteError is not cached).",
+  "LoginError merges into the 401 body at top level (errordict.update on the UiaaInfo dict) — pin ruma's exact field set when wiring ErrorKind::Unauthorized; CAPTCHA_NEEDED/MISSING_PARAM/INVALID_PARAM/UNAUTHORIZED are the Synapse codes.",
+  "Registration UIA (ui_auth_sessions serverdict password_hash / registered_user_id) shares this session machine; this design covers the session + stage semantics, not the register handler's post-completion side-effects.",
+  "Dummy/Terms stage results are boolean True (creds values), not user_ids — only validate_user_via_ui_auth's result[login_type] path expects a user_id; Password reauth stores canonical_id. Keep that distinction when implementing stage result storage."
+ ]
+}

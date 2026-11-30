@@ -1,0 +1,256 @@
+{
+ "serious": [
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/media/preview.rs",
+   "severity": "major",
+   "summary": "fetch() maps every HttpGetError to 404 M_NOT_FOUND (or 400 invalid_param), but Synapse returns 502/500 M_UNKNOWN for preview fetch failures; RESOLVED.md network-seams demands Synapse-shaped errors for outbound network.",
+   "failure_scenario": "Client calls GET /preview_url?url=https://no-such-host.example/x. Here: HttpGetError::Transport (DNS) -> ApiError::not_found(\"URL preview fetch failed\") -> 404 M_NOT_FOUND. Synapse (media/url_previewer.py:_download_url except DNSLookupError): 502 \"DNS resolution failure during URL preview generation\" errcode M_UNKNOWN; timeouts are 502 \"Requested file took too long to download\" M_TOO_LARGE (http/client.py:get_file) or 500 \"Failed to download content\"; other transport errors 502 \"Failed to download remote body: ...\". A client that treats 404/M_NOT_FOUND as \"preview does not exist / disabled\" misclassifies a transient gateway failure, and the same input yields a different status/errcode than a Synapse homeserver. Malformed URLs (HttpGetError::InvalidUrl) become 400 \"Invalid URL\" where Synapse 500s \"Failed to download content\".",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/media/preview.rs",
+   "severity": "major",
+   "summary": "Non-2xx (and non-previewable) origin responses are turned into 200 {} plus a url-cache row, and shitpost_http::http_get's new doc comment justifies this with a false claim about Synapse; Synapse's get_file raises 502 \"Got error %d\" / content-type 502 before any cache write, so nothing is stored.",
+   "failure_scenario": "Preview of https://site.example/gone where the origin answers 404. Here: preview() stores store_preview(..., \"{}\") with response_code=404 and a url_cache/<media_id> body file, then returns HTTP 200 {}. Synapse (http/client.py:get_file `if response.code > 299: raise SynapseError(HTTPStatus.BAD_GATEWAY, \"Got error %d\" ...)`) returns 502 \"Got error 404\" M_UNKNOWN and _do_preview exits before store_url_cache \u2014 zero rows. Same for Content-Type: text/plain: Synapse 502 \"Requested file's content type not allowed for this operation\" (get_file is_allowed_content_type=_is_previewable), here 200 {}. Two further lies in the new code: http/lib.rs http_get's comment \"the URL preview cache wants the response code instead\" is wrong (Synapse's DownloadResult.response_code is always 2xx because get_file raises first), and preview.rs's comment \"the next caller gets the same failure from the cache\" is wrong against its own code \u2014 the cache read requires (200..300).contains(&response_code), so cached non-2xx rows are never served and every request refetches and writes another row + body file.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms/background.rs",
+   "severity": "major",
+   "summary": "The claim that 'several rooms processes may run it without duplicating folds; losing the lease is a scheduling hiccup, never a correctness failure' is false: the fold is additive and non-idempotent, but the worker_locks lease is not held for the duration of the fold, the default instance_name provides no exclusion at all, and the completed_delta_stream_id skip guard is read outside the write transaction.",
+   "failure_scenario": "Two `rooms` replicas both call process_pass on the same window. Under default config this happens immediately: instance_name() (background.rs:434) falls back to the constant \"rooms\", and streams::worker_locks::try_acquire_lock (streams.rs:844-846) steals whenever worker_locks.instance_name = EXCLUDED.instance_name, so two same-named processes never exclude each other. Or, with distinct SHITPOST_INSTANCE_NAME values, a catch-up pass that runs longer than LOCK_TIMEOUT_MS (2 min) is stolen mid-fold: unlike appservice/background.rs:422-437 (renew_lock per item) and account/background.rs:109 (is_lock_still_valid per user), fold_until_caught_up never renews or re-checks the lease. Both processes then read room_stats_current.completed_delta_stream_id before either writes (background.rs:168-175, outside the txn opened at :235), both compute +N deltas, and both apply them through rooms::bulk_update_stats_delta's additive upsert \u2014 joined_members / invited_members / local_users_in_room / current_state_events are double-counted permanently, because nothing recomputes room_stats_current. This also breaks repo/streams.rs:29-38's documented invariant that a stolen lease can never commit a second critical section ('every critical section is itself serialised by its own row lock or unique constraint inside a transaction'): the stats fold has no serialization point around compute+apply.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\message.rs",
+   "severity": "blocker",
+   "summary": "reject_suspended_client_event (message.rs:128-160) returns Ok for EVERY m.room.redaction and defers own-ness to the redactEvent route alone (room_events.rs:1903-1921). Synapse enforces own-ness inside create_event itself (synapse/handlers/message.py:681-691: get_event(event_dict[\"content\"][\"redacts\"]), 403 if sender != requester) precisely because create_event is the choke point for ALL client sends \u2014 RoomSendEventRestServlet._do (rest/client/room.py:411-488) accepts any event_type and funnels it through create_and_send_nonmember_event \u2192 create_event. In shitpost, send_message (room_events.rs:2007-2121) and set_room_state_with_key (rooms.rs:518-557) pass redacts: None and arbitrary event_type/content, so the gate lets the event through, check_redaction_permissions early-returns on redacts=None (message.rs:1151-1153), and repo/persist.rs:453-459 falls back to content[\"redacts\"] and apply_redaction censors the target. The claimed fix therefore does not close the gap \u2014 a suspended account can still send room events, and worse, events that destroy other users' content. The new test message.rs:1957-1992 even asserts the permissive behaviour (a redaction with no own-ness check passes the gate) and no test exercises /send/m.room.redaction.",
+   "failure_scenario": "Alice is account-suspended (she is a room admin, PL 100 >= redact 50 \u2014 power is irrelevant to Synapse's gate). She sends PUT /_matrix/client/v3/rooms/!room:example.org/send/m.room.redaction/txn-42 with body {\"redacts\":\"$bob-event\",\"reason\":\"x\"}. shitpost: reject_suspended_client_event matches \"m.room.redaction\" -> Ok (message.rs:142); build_pdu_json keeps content.redacts because request.redacts is None (message.rs:622-640); check_redaction_permissions(ctx, event, None, _) returns Ok without looking at the target (message.rs:1151-1153); persist.rs:457-459 reads content[\"redacts\"] and apply_redaction censors Bob's event and writes the redactions row. Response 200 {\"event_id\": ...}. Synapse: create_event looks up content[\"redacts\"], sees event.sender != requester.user, raises 403 \"You can only redact your own events while account is suspended.\" (Codes.USER_ACCOUNT_SUSPENDED = \"M_USER_SUSPENDED\", api/errors.py:106). The same request also works via PUT /_matrix/client/v3/rooms/!room:example.org/state/m.room.redaction/x (rooms.rs:527-542). Only the /redact/ route is guarded, which is a route swap, not a fix.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "room-events",
+   "agent": "verify:room-events"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\message.rs",
+   "severity": "major",
+   "summary": "The rejection is unsound: it claims redaction own-ness is \"already enforced downstream at room_events.rs:1860-1879 (Synapse rest/client/room.py:1343-1360)\" and therefore not re-implemented in the gate. That downstream check exists only inside the redactEvent handler (the prepare closure at room_events.rs:1903-1921, mirroring Synapse's duplicated check in RoomRedactEventRestServlet._do) \u2014 it does not run for /send/ or /state/. Nor does the generic check on those routes: they pass redacts: None (room_events.rs:2100, rooms.rs:541), so check_redaction_permissions is never given the target and returns Ok (message.rs:1151-1153), while AuthPdu::from_base (event_auth.rs:479-487) and persist.rs:457 both fall back to content[\"redacts\"]. Synapse runs handler-level check_redaction (message.py:2111-2170: \"You don't have permission to redact events\") on every redaction, /send/ included. Leaving own-ness out of the gate on the grounds of downstream enforcement is therefore wrong on both halves: the gate check (message.py:681-691) is what covers /send/, and the downstream check the rejection cites is absent there.",
+   "failure_scenario": "Bob is a normal (non-suspended) member with PL 0, below the room's redact level 50. He sends PUT /_matrix/client/v3/rooms/!room:example.org/send/m.room.redaction/txn-9 with body {\"redacts\":\"$alice-event\"}. plan_client_event builds the PDU with content.redacts = $alice-event; prepare_client_event calls check_redaction_permissions(ctx, event, None, rules) which returns Ok at message.rs:1151-1153 without checking power levels or ownership; persist.rs:457-459 applies the redaction and censors Alice's event. Response 200. Synapse: handle_new_client_event's redaction block (message.py:2145-2168) runs event_auth.check_redaction, sees sender != original_event.sender, raises AuthError 403 \"You don't have permission to redact events\". This pre-existing bypass is exactly the \"downstream enforcement\" the fixer's rejection relies on to justify an allow-all redaction carve-out in the suspension gate.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "room-events",
+   "agent": "verify:room-events"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\old_sync.rs",
+   "severity": "blocker",
+   "summary": "initialSync response shape does not match Synapse _snapshot_all_rooms or the v1 spec: rooms is a JSON map keyed by room_id instead of an array of RoomInfo; each entry uses the v2 /sync timeline shape ({events, limited, prev_batch}) instead of messages ({chunk, start, end}); per-room ephemeral and unread_notifications are emitted although Synapse's snapshot has neither; the top-level receipts block Synapse emits is missing; prev_batch is the global end token instead of a per-room pagination token (Synapse: now_token.copy_and_replace(ROOM, token) from get_recent_events_for_room).",
+   "failure_scenario": "A v1 initialSync client (or one written against specs/matrix-client-server/v1.19/old_sync.yaml, where rooms is type: array and RoomInfo.messages is a PaginationChunk with required end+chunk) receives rooms as an object keyed by room IDs, reads body.rooms[i] and gets undefined, and finds no messages.chunk/start/end to seed /messages pagination \u2014 the room list and history are unreadable. Synapse handlers/initial_sync.py:148-298 builds rooms_ret as a list and d[\"messages\"]={chunk,start,end}; the fixer's test initial_sync_snapshot_covers_invites_and_room_details asserts body[\"rooms\"].as_object() and joined[\"timeline\"][\"events\"], locking in the non-Synapse shape while citing _snapshot_all_rooms as its model.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\mod.rs",
+   "severity": "major",
+   "summary": "The /sync labels fix is dead in production: labels are dropped by ruma before labels_from_value ever sees them. sync() re-serializes the already-decoded ruma FilterDefinition (serde_json::to_string(definition)) and feeds that to FilterCollection::resolve, so the raw JSON that labels_from_value reads is the ruma re-serialization without org.matrix.labels; define_filter likewise stores serde_json::to_value(&parsed.filter) (a FilterDefinition), so saved filters lose labels at write time too.",
+   "failure_scenario": "Client sends GET /sync?filter={\"room\":{\"timeline\":{\"org.matrix.labels\":[\"pin\"]}}} (or PUT filter then /sync?filter=<id>). ruma's FilterDefinition/RoomEventFilter have no labels fields, so serde drops them at parse; the handler's serde_json::to_string(definition) emits JSON with no labels; FilterCollection::resolve -> from_raw -> labels_from_value returns (None, []) and apply_labels_filter is a no-op. The labelled events are all returned, or a not_labels filter is ignored. Synapse (api/filtering.py:349-350 Filter.labels) honours the filter. The tests labels_come_out_of_the_raw_filter_json and a_labels_filter_survives_filtercollection_resolve call labels_from_value/from_raw with hand-built raw JSON the handler never constructs, so they pass while the feature is inert.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\filter.rs",
+   "severity": "major",
+   "summary": "labels_from_value reads org.matrix.labels / org.matrix.not_labels from the top level of the filter definition JSON, but Synapse's Filter class reads them from each section's filter_json (room.timeline / room.state / room.ephemeral / room.account_data \u2014 FilterCollection.__init__ builds Filter(hs, room_filter_json.get(\"timeline\", {}))). The correct location for a /sync filter is room.timeline.org.matrix.labels, not the FilterDefinition top level.",
+   "failure_scenario": "Client sends the Synapse-correct filter {\"room\":{\"timeline\":{\"org.matrix.labels\":[\"pin\"],\"types\":[\"m.room.message\"]}}}. Even after the ruma-drop bug is fixed, labels_from_value on the top-level object finds no labels key (it is nested under room.timeline) and the labels restriction is silently ignored. Conversely the test a_labels_filter_survives_filtercollection_resolve places labels at the top level of the FilterDefinition \u2014 a location Synapse never reads \u2014 so it pins the wrong nesting. (Note /messages and /context are fine: there the filter= param IS a RoomEventFilter JSON, so top-level labels match Synapse's Filter(filter_json).)",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\mod.rs",
+   "severity": "major",
+   "summary": "generate_joined_room always reports unread_notifications from main_timeline only. Synapse handlers/sync.py:_generate_room_entry (2953-2979) sums every thread's counts into notify_count/highlight_count in the ELSE branch \u2014 i.e. when the unread_thread_notifications filter flag is OFF (the default), unread_notifications = main + all threads; only when the flag is ON does it split out the per-thread map and keep the main block main-only.",
+   "failure_scenario": "Alice has 0 main-timeline notifications and 2 notifications in a thread (thread_id=$root). Element's room badge is driven by unread_notifications.notification_count. Synapse reports notification_count=2 (0 main + 2 thread). The fixer reports notification_count=0 (main_timeline only) because filter.unread_thread_notifications() is false by default and there is no else-branch summation \u2014 thread notifications are invisible to every client that does not set the MSC3773 filter flag. The test joined_room_carries_highlight_and_thread_counts seeds exactly this case (1 main highlight + 1 thread notif) and asserts notification_count == 1, locking in the non-summed value that contradicts Synapse's else branch.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\mod.rs",
+   "severity": "major",
+   "summary": "compute_state_delta pushes every current_state_delta_stream row's event_id into the state list (ids.sort(); ids.dedup() by event_id string) instead of folding to one event per (event_type, state_key) as Synapse does (delta_state_ids[(type, state_key)] = delta.event_id over the stream-ordered rows). It also sorts by event_id lexicographically, not by stream ordering, and silently clips the window at 1000 rows (Synapse has no such limit here).",
+   "failure_scenario": "In one sync window m.room.topic changes A -> B -> C (three rows in current_state_delta_stream for the same (type, state_key)). Synapse's state/state_after contains only C. The fixer emits all three m.room.topic events in event-id-hash order; a client that folds the state array by (type, state_key) in array order can land on A or B as the final topic. Synapse handlers/sync.py:1455-1468 (use_state_after) and _calculate_state (3120-3127) both keep exactly one event per key.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\old_sync.rs",
+   "severity": "major",
+   "summary": "event_stream without room_id merges only joined-room streams (get_rooms_for_user + get_room_events_stream_for_rooms) and omits the user's own membership-change events. Synapse RoomEventSource.get_new_events (handlers/room.py:2255-2299) does room_events = await self.store.get_membership_changes_for_user(...) and prepends those events to the merged room pages, so invites/bans/leaves for rooms the user is not joined to appear in the /events chunk.",
+   "failure_scenario": "Alice polls GET /_matrix/client/v3/events (no room_id) and is invited to !new:hs, where she has no membership row with membership='join'. get_rooms_for_user (joined-only) does not list !new:hs, so the invite event is never merged. Synapse's chunk includes the m.room.member invite via get_membership_changes_for_user; the fixer's chunk is empty and a v1 /events-only client never learns about the invite.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  }
+ ],
+ "minor": [
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/media/preview.rs",
+   "severity": "minor",
+   "summary": "Preview expiry is derived from Cache-Control max-age; Synapse pins expires = ONE_HOUR with an explicit FIXME and only clamps with ONE_DAY, so cache freshness diverges for any origin that sends max-age.",
+   "failure_scenario": "Origin responds with Cache-Control: max-age=0. Here: parse_max_age returns 0 -> expires_ts = download_ts -> cached.expires_ts > ts is false -> every /preview_url call refetches the origin (Synapse serves the cached OG for one hour from media/url_previewer.py:_download_url `expires = ONE_HOUR` + the FIXME \"we should calculate a proper expiration based on the Cache-Control and Expire headers. But for now, assume 1 hour.\"). Conversely Cache-Control: max-age=604800 keeps a stale preview for up to ONE_DAY where Synapse refetches after one hour.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/media/preview.rs",
+   "severity": "minor",
+   "summary": "fetch() overrides the per-hop timeout to 10s for the whole connect+TLS+headers+body hop; Synapse allows 60s to response headers (http/client.py request()) plus 30s for the body (get_file), and HttpGetOptions::new itself documents 30s as the Synapse-shaped value.",
+   "failure_scenario": "An origin with 15s time-to-first-byte (large backend render) is previewed successfully by Synapse but here times out: tokio::time::timeout(10s) -> HttpGetError::Timeout -> 404 \"URL preview fetch timed out\". The 10s figure matches nothing in Synapse and silently overrides the documented Synapse-shaped default.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-http/src/lib.rs",
+   "severity": "minor",
+   "summary": "resolve_location/normalize_path are not RFC 3986 section 5.2 as claimed: dot-segment removal runs over path+query as one string and collapses empty segments, so redirect Locations with queries containing '/' or '..' resolve to the wrong request target.",
+   "failure_scenario": "Origin 302s with Location: /a/..?x=/../y. RFC 3986 merge+remove_dot_segments requests https://host/?x=/../y; normalize_path splits on '/' and sees segments a, \"..?x=\", .., y -> pops \"..?x=\" and yields https://host/a/y \u2014 the query is destroyed and the path is wrong. With Location: /search/..?q=a/b the \"..\" survives into the request target (/search/..?q=a/b) instead of /?q=a/b; with Location: /a//b the empty segment is collapsed to /a/b; a fragment (/x#f) is sent in the request-target. The reported bug (Location '/final' -> 'http://h:pfinal') is fixed for plain absolute-path Locations, but the claimed RFC conformance is false. (Synapse: treq resolves Locations per RFC 3986.)",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-http/src/lib.rs",
+   "severity": "minor",
+   "summary": "read_response ignores Content-Length and reads until EOF or max_body, so keep-alive origins hang to the per-hop timeout; and chunked bodies that exceed max_body fail the whole fetch (decode_chunked returns None) instead of being truncated as documented.",
+   "failure_scenario": "1) Origin returns HTTP/1.1 200 with Content-Length: 13, the full body, and does not close the socket (honours keep-alive despite Connection: close). read_response's body loop keeps calling read() up to max_body (4 MiB) until the 10s/30s timeout fires -> HttpGetError::Timeout -> 404 \"URL preview fetch timed out\" instead of the page; Synapse's twisted client stops at the framing. 2) Origin returns a 5 MiB HTML page with Transfer-Encoding: chunked (common for nginx/gzip backends). The body is cut mid-chunk-stream at max_body, decode_chunked hits a partial chunk and returns None -> \"bad HTTP response\" -> 404 \"URL preview fetch failed\", even though http_get's doc says \"the rest of the response is dropped\" (that only holds for Content-Length bodies). Synapse: BodyExceededMaxSize -> 502 \"Requested file is too large > 10000000 bytes\" M_TOO_LARGE.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/media/preview.rs",
+   "severity": "minor",
+   "summary": "Content-Type dispatch is case-sensitive (starts_with(\"image/\") / starts_with(\"text/html\")); Synapse lowercases the media type in _is_media/_is_html/_is_json before branching.",
+   "failure_scenario": "Origin responds Content-Type: Text/HTML; charset=utf-8 (legal, media types are case-insensitive). Here the value misses starts_with(\"text/html\") and preview() falls through to og={} -> client gets 200 {} with no og:title even though the page has OG tags; Synapse (_is_html lowercases) parses them. Same for Content-Type: Image/JPEG, which Synapse stores as preview image media but here is stored as an unpreviewable \"{}\".",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "media",
+   "agent": "verify:media"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms.rs",
+   "severity": "minor",
+   "summary": "get_members_by_room without ?at always serves the live member set, discarding the (membership, member_event_id) returned by check_user_in_room_or_world_readable; Synapse's get_state_events serves state as of the departed user's membership event (handlers/message.py:256-266 LEAVE branch). get_room_state in the same file implements that branch; get_members_by_room does not, and its docstring asserts 'Without at, the current member set' as if it matched Synapse.",
+   "failure_scenario": "Alice creates a room, Bob joins, Alice leaves, then Carol joins. Alice calls GET /_matrix/client/v3/rooms/{roomId}/members with no ?at. shitpost returns the current member set including Carol and everyone who joined after Alice left; Synapse (RoomMemberListRestServlet -> get_state_events(at_token=None) -> LEAVE branch -> get_state_for_events([membership_event_id])) returns the member set frozen at Alice's departure, with Carol absent.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms.rs",
+   "severity": "minor",
+   "summary": "upgrade_room builds the replacement's creation_content with only predecessor + additional_creators; the cited handlers/room.py:_calculate_upgraded_room_creation_content (530-558) also copies m.federate=false from the old m.room.create and room_type (MSC3818), and writes additional_creators only when new_room_version.msc4289_creator_power_enabled (v12+, rust/src/room_versions.rs). Both copies are dropped and additional_creators is emitted for every room version.",
+   "failure_scenario": "Upgrade a room whose m.room.create has {\"m.federate\": false, \"room_type\": \"m.space\"} to v11. Synapse's replacement create carries m.federate=false and room_type=m.space; shitpost's replacement is federatable and loses room_type (so it stops being a space). Separately, POST /rooms/{id}/upgrade {\"new_version\":\"11\",\"additional_creators\":[\"@bob:example.org\"]} writes additional_creators into the v11 create content; Synapse omits it there (msc4289_creator_power_enabled is false before v12).",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms.rs",
+   "severity": "minor",
+   "summary": "The claim that upgrade_room was 'reordered to Synapse's cut (upgrade_room:283-305 persists the tombstone FIRST)' misreads Synapse: tombstone_unpersisted_context.persist() at handlers/room.py:300 stores state groups only (events/snapshot.py:424 'persisting any referenced state'); the tombstone event is persisted by handle_new_client_event at room.py:402-405 AFTER clone_existing_room has already built and persisted the replacement. The fixer persists the tombstone first and creates the replacement second \u2014 the opposite order.",
+   "failure_scenario": "upgrade_room sends m.room.tombstone (old room now declares replacement_room = new id), then create_and_send_new_client_events for the replacement fails (DB error, or the copied power levels make m.room.create unpersistable). The old room is left permanently tombstoned at a room that does not exist: clients following m.room.tombstone.replacement_room get 404 and the room has no forward path. In Synapse a failure inside clone_existing_room leaves the old room without a tombstone, so a retry proceeds cleanly.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms/background.rs",
+   "severity": "minor",
+   "summary": "plain_text_topic does not reproduce Synapse util/events.py:get_plain_text_topic_from_event_content's TopicContent validation. TopicContent.topic is a required StrictStr (util/events.py:85), so content without a string `topic` key fails model_validate and the function returns None (NULL column); the fixer returns the m.topic.m_text body anyway. MTextRepresentation also requires mimetype to be a string or absent (a non-string mimetype drops the whole representation via ignore_invalid_representations); the fixer treats a non-string mimetype as absent and accepts the body.",
+   "failure_scenario": "An m.room.topic event with content {\"m.topic\": {\"m.text\": [{\"body\": \"plain body\", \"mimetype\": \"text/plain\"}]}} and no `topic` key. Synapse writes room_stats_state.topic = NULL (TopicContent validation fails on the missing required topic); shitpost writes \"plain body\". Room summary / public-room listings then show a topic the reference server does not. Same divergence for {\"topic\": \"t\", \"m.topic\": {\"m.text\": [{\"body\": \"x\", \"mimetype\": 5}]}}: Synapse falls back to \"t\", shitpost stores \"x\".",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "/d/shitpost/crates/shitpost-handlers/src/rooms/background.rs",
+   "severity": "minor",
+   "summary": "In fold_deltas's membership branch, a delta whose prev_event_id is present but whose event row is missing yields prev_membership = \"leave\" (event_content returns {} for a missing event and membership_of defaults to leave), so the fold decrements left_members. Synapse's _handle_deltas uses get_event(prev_event_id, allow_none=True) and leaves prev_membership as None when the event is gone, decrementing nothing (stats.py:224-232).",
+   "failure_scenario": "A current_state_delta_stream row with event_id=$join, prev_event_id pointing at an event absent from event_json (history purge or never persisted), membership join. Synapse: joined_members += 1 only. shitpost: left_members -= 1 and joined_members += 1, so left_members drifts negative and room summaries / public-room listings report wrong membership counts.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "area": "rooms",
+   "agent": "verify:rooms"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\old_sync.rs",
+   "severity": "minor",
+   "summary": "event_stream hardcodes a page size of 20 in both the room_id and merged branches and never reads the limit= query parameter. Synapse EventStreamRestServlet builds PaginationConfig.from_request(self.store, request, default_limit=10), and RoomEventSource.get_new_events uses limit or 10 and cuts events[:limit].",
+   "failure_scenario": "GET /_matrix/client/v3/events?limit=5 returns up to 20 events instead of 5; GET /_matrix/client/v3/events with no limit returns 20 instead of Synapse's default 10. A client paging with an explicit limit over-reads and its end token advances past events it did not ask for.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\mod.rs",
+   "severity": "minor",
+   "summary": "generate_presence drops the requester's own presence updates (explicit `if other == user_id { continue }`) and ignores the newly-joined-rooms fanout (parameter `_rooms: &Rooms` is unused). Synapse _generate_sync_entry_for_presence calls PresenceEventSource.get_new_events which always adds the requester ('We always care about our own presence'), and then extends the result with get_states(users_in_newly_joined_rooms) minus self.",
+   "failure_scenario": "Alice sets her presence to online with status_msg. Her own /sync presence block contains no m.presence EDU for @alice (Synapse sends one, sender=@alice). Separately, when Alice joins a room, Synapse sends presence for every member of that room in the same sync so the client can render the member list immediately; the fixer sends none of them because _rooms is discarded.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\room_events.rs",
+   "severity": "minor",
+   "summary": "filter_to_sql pushes not_labels into SQL as NOT EXISTS (RoomEventFilterSql), while Synapse's stream.py:filter_to_clause applies only the positive labels clause and deliberately leaves not_labels to Filter.check_fields after the query ('applying the not_labels filter via a SQL query is non-trivial'), with the pagination query over-fetching limit*2 rows because of that post-filter.",
+   "failure_scenario": "GET /rooms/{id}/messages?dir=b&limit=10&filter={\"org.matrix.not_labels\":[\"muted\"]} over a room with 20 alternating muted/normal events. Synapse fetches 20 rows (2x), drops the muted ones in Python, and returns 5 events with end pointing at the 10th fetched row and limited reflecting the 2x fetch. The fixer's SQL LIMIT counts only non-muted rows, so the page composition, end token and limited flag differ from Synapse for the same request. The result set converges but pagination does not.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  },
+  {
+   "file": "D:\\shitpost\\crates\\shitpost-handlers\\src\\sync\\mod.rs",
+   "severity": "minor",
+   "summary": "unread_notifications_count returns an empty UnreadNotificationsCount (which ruma skip_serializing_if = is_empty drops from the JSON) when both counts are zero. Synapse always writes unread_notifications[\"notification_count\"] and [\"highlight_count\"] into the joined-room entry when the room is emitted (handlers/sync.py:2978-2979), and RESOLVED.md unread-thread-notifications says the stable unread_notifications / notification_count / highlight_count are emitted ALWAYS.",
+   "failure_scenario": "A joined room has timeline activity (so the room entry is present) but zero unreads. Synapse sends \"unread_notifications\": {\"notification_count\": 0, \"highlight_count\": 0}. The fixer omits the unread_notifications key entirely, so a client that distinguishes 'field absent' from 'field zero' (e.g. clearing a badge only on an explicit 0) never clears it.",
+   "diverges_from_synapse": true,
+   "stateless_violation": false,
+   "area": "sync",
+   "agent": "verify:sync"
+  }
+ ]
+}

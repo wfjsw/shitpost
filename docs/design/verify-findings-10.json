@@ -1,0 +1,106 @@
+{
+ "serious": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "generate_global_account_data (mod.rs:1815-1845) doc-cites Synapse _generate_sync_entry_for_account_data (handlers/sync.py:2077-2131) as its counterpart but omits both of that function's fetch-side halves: the m.push_rules injection (sync.py:2104-2112 on incremental push_rules_key change, 2118-2121 unconditionally on initial/full_state) and the full_state fallback to get_global_account_data_for_user (sync.py:2094-2097 else-branch 2116-2121). mod.rs:1825 unconditionally does `since.map(|s| s.account_data_key).unwrap_or(0)` and never synthesises a push-rules blob (push::global_ruleset is only wired to GET /pushrules, account.rs:1168-1184; nothing writes m.push_rules into the account_data table - account.rs:1004-1008 400s it). Design docs/design/algo-sync.json also requires 'account_data (global, plus push_rules if changed)'. This gap predates the filter work but the fix's comment claims the whole 2078-2131 mirror.",
+   "failure_scenario": "GET /_matrix/client/v3/sync (initial, no since). Synapse always appends {\"type\":\"m.push_rules\",\"content\":{\"global\":{...}}} to account_data.events (sync.py:2118-2121); Rust never emits it, so a client that learns push rules via sync sees none and a push-rule change made on another device never propagates (Synapse incremental injects at sync.py:2104-2112 when push_rules_key moved - the token already carries push_rules_key, mod.rs:232-262). Separately, GET /sync?since=S&full_state=true: Synapse takes the else branch (sync.py:2094) and ships EVERY global blob; Rust ships only rows with stream_id > S, so pre-existing account data disappears from the resync.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "Test bent to fit code: blocks_all_rooms_skips_every_room_section_when_presence_is_suppressed (mod.rs:7666) seeds an m.room.create event for !i (mod.rs:7690-7693 comment: 'The invite entry is only emitted when its stripped state is non-empty ... so give !i a create event') purely to get past generate_invited_room's empty-stripped bail (mod.rs:878-880) and generate_rooms' `if !entry.is_empty()` gate (mod.rs:577) - then the test comment at 7757-7758 and the code comment at 570 both claim 'Invites are always reported (InvitedSyncResult.__bool__ is unconditionally True)'. Synapse appends every invite (handlers/sync.py:193-196 + 2506-2508) and encode_invited always emits the invite membership event in invite_state.events (rest/client/sync.py:452-462; design algo-sync.json: 'encode_invited emits stripped invite event with unsigned.invite_room_state plus MSC4319 strip_event(invite) appended'). The Rust never appends the membership event (stripped_state, mod.rs:963-1003, only reads create/join_rules/alias/name/avatar) and drops the invite outright when none of those five exist. The fixture papers over this instead of catching it.",
+   "failure_scenario": "Alice is invited to !r:example.org. Synapse: rooms.invite['!r'].invite_state.events = [unsigned.invite_room_state..., stripped m.room.member/@alice invite], so the client sees the inviter and origin_server_ts. Rust: invite_state.events contains only the five stripped types and never the membership event, so the client cannot see who invited it; if the room's current state carries none of those five types the invite is omitted from rooms.invite entirely (mod.rs:577) while Synapse still reports it. Knock has the same shape (mod.rs:593 + generate_knocked_room), and the test's second half never exercises a knock.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  }
+ ],
+ "minor": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Rule 1 of the two-rule test is untested, and the negative direction of rule 2 is untested. window_newly_joined's rule-1 disjunct (currently_joined && has_non_join, mod.rs:2264) implements sync.py:2435-2447 (`room_id in joined_room_ids and non_joins`), but the only new test for the fix (presence_fans_out_newly_joined_members_after_join_then_profile_change, mod.rs:4388) has `non_joins == []` -- its own doc says 'rule 1 does not fire' -- so it pins rule 2 alone. Deleting the rule-1 disjunct (leaving only `((currently_joined || has_join) && !since_is_join)`) fails zero tests, yet diverges from Synapse for member-at-since + leave@55 + rejoin@60 in one window: sync.py:2435-2447 appends the room (non_joins non-empty) and forces full state + presence fanout (sync.py:2759-2762, 2180-2183), while rule-2-only returns false because old_mem_ev.membership == JOIN at since. Symmetrically, no test asserts a room is NOT newly_joined when the user was already a member at since and the window holds only a profile change (join@60, join@70), so a current-join half that returns true unconditionally also passes the whole suite -- every one-sided positive assertion in the cluster is `senders.contains(...)` / set-membership.",
+   "failure_scenario": "Patch window_newly_joined's return to `((currently_joined || has_join) && !since_is_join)` (drop rule 1) and run the suite: green. Seed Alice joined at s10 (member at since=s50), leave@55, join@60 in one window. Synapse: membership_change_events=[leave@55, join@60], non_joins=[leave@55] -> rule 1 appends !room to newly_joined_rooms (sync.py:2435-2447), generate_joined_room ships the full pre-join state (sync.py:2759-2762) and presence fans out get_users_in_room(!room) (sync.py:2180-2183). Rust after the revert: since_is_join=true (join@10 at since) and has_non_join is ignored -> false -> incremental state delta and no fanout.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence-membership-rule"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Still open in this cluster: verify-findings-9.json minor-2 (missing default offline presence for fanout users with no presence_stream row) is NOT fixed. The fanout fetch at mod.rs:2033 (get_presence_for_users) returns only users who already have a row; Synapse's PresenceHandler.get_states (synapse/handlers/presence.py:300-311) appends UserPresenceState.default(user_id) -- state=offline (synapse/api/presence.py:92-103) -- for every missing user, and sync.py:2184-2186 extends the result WITHOUT passing it through _filter_offline_presence_state. The fix only rewrote newly_joined_rooms/newly_joined_before_leave; the fanout data source it feeds is unchanged, so the very set the fix now correctly widens still silently drops members who never synced.",
+   "failure_scenario": "Alice's since=s50; she joins !room at s100 (so !room is newly_joined under the fixed rule 2). Bob is a current member of !room who registered but never synced: he has a local_current_membership row but no presence_stream row. GET /sync?since=s50: Synapse's get_states returns bob's default offline state (presence.py:308-309) and presence.events carries {type:m.presence, sender:@bob, content:{presence:'offline'}}. Rust's get_presence_for_users returns nothing for bob (ephemeral.rs:556+), so presence.events omits Bob entirely and the client renders unknown presence instead of offline.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence-membership-rule"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "window_newly_joined's 64-step walk cap (mod.rs:2231) diverges from Synapse, which evaluates the whole membership_change_events list with no cap (sync.py:2408-2410, 2426-2461). The code documents this as deliberate paranoia, but it is still a behavioural difference: the walk breaks before ever reading the membership in force at since, leaving since_is_join=false so rule 2 fires. Bites only when 64+ membership changes for the user land in one room inside one sync window (bot join/leave loops), and only when the user was already joined at since -- then Rust forces full state and a presence fanout that Synapse does not send.",
+   "failure_scenario": "Alice is joined at since=s50 (membership join@10). An automated script produces 70 join/leave cycles for her in !room between s51 and s200, ending on a join (current membership join). Synapse: membership_change_events has 70 entries, rule 1 fires only if non_joins non-empty (it is, the leaves) -> newly_joined, actually the same answer here... the divergent case is when the 70 events are all profile-change joins (membership=join each) after she was already joined at since: Synapse non_joins empty, old_mem_ev.membership == JOIN -> NOT newly_joined (sync.py:2449-2461); Rust's walk stops at 64 predecessors before reaching join@10, since_is_join stays false, rule 2 returns true -> room gets full state and its members are force-fanned-out.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence-membership-rule"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/filter.rs",
+   "severity": "minor",
+   "summary": "global_account_data_matches (filter.rs:579-628) implements only the senders/types half of Synapse's Filter._check dict path (api/filtering.py:390-436 + _check_fields 438-461), omitting the rooms (419), labels (422), rel_types (423) and contains_url (430-435) matchers Synapse runs on every global account-data blob. The doc comment's 'not expressible' claim is wrong - labels are already lifted out of raw JSON for the four room sections (from_raw, filter.rs:253-270) and the same lift works for account_data/presence - and its analogy to presence is wrong: presence's _check branch has only senders/types (filtering.py:385-389) while the dict branch has five field matchers plus contains_url. ruma's Filter silently drops the unmodelled keys (no deny_unknown_fields), so they are accepted and ignored.",
+   "failure_scenario": "PUT /_matrix/client/v3/user/{u}/account_data/m.custom then GET /sync?filter={\"account_data\":{\"rooms\":[]}} (likewise {\"rooms\":[\"!x:y\"]}, {\"org.matrix.labels\":[\"pin\"]}, {\"contains_url\":true}). Synapse: the blob has no room_id and no content.url, so _check_fields' rooms/labels allowlist or the contains_url gate rejects every blob and account_data is absent. Rust: the key is dropped at decode and global_account_data_matches never consults it, so the m.custom blob ships. Same class of leak the serious-2 fix was closing; the fix closed 3 reachable spellings and left these 4 open.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Test-quality audit (the deliverable): none of the four tests this cluster added/extended is vacuous as a whole - each fails if its fix is reverted. REAL: global_account_data_filter_blocks_all_and_narrows_the_allowlist (7535) fails on removal of the blocks_all gate via the not_types:[\"*\"] assertion (7597) and on removal of global_account_data_matches via the narrowing assertion (7639); blocks_all_rooms_skips_every_room_section_when_presence_is_suppressed (7666) fails if the guard at 517-519 is removed AND if it over-trips (the second half at 7727-7777 is a genuine negative control); blocks_all_room_timeline_short_circuits_load_filtered_recents (7462) fails if the gate at 1067 reverts to `if !limited` (the 150-event window keeps limited=true after five retry pages); presence_filter_not_senders_and_blocks_all (4710) now fails on removal of the presence short-circuit thanks to the added not_types:[\"*\"] case (4824-4848). Residual weakness: inside the account-data test, the types:[] (7583) and senders:[] (7617) assertions are individually vacuous for the blocks_all gate - global_account_data_matches' empty-allowlist rule (filter.rs:610-617) drops those blobs anyway, the exact shape earlier minor-5 flagged for presence - and unlike the presence test this one does not flag it in its comment. Workspace: 708 passed / 0 failed (baseline 704, +4).",
+   "failure_scenario": "Delete `if filter.blocks_all_global_account_data() { return Ok(out); }` at mod.rs:1822 and rerun: the types:[] and senders:[] assertions still pass (global_account_data_matches rejects an empty allowlist on its own) and only the not_types:[\"*\"] assertion fails - so a partial revert that weakens only filters_all_types/filters_all_senders is caught by exactly one assertion. Reverting only the short-circuit at 1822 is still caught. No test exercises blocks_all_room_ephemeral / blocks_all_room_account_data (still unimplemented; per verify-findings-9 minor-4 that residual is performance/now_token only, not wire).",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Test-coverage gap in the serious-0 repair: the new presence_fans_out_newly_joined_members_after_join_then_profile_change (mod.rs:4388) pins only the POSITIVE direction of window_newly_joined's two-rule test (mod.rs:2219). No test pins the NEGATIVE half \u2014 'member at since + join-only window is NOT newly joined' (Synapse sync.py:2449-2461, `old_mem_ev.membership == JOIN` \u21d2 skip). Mutation `Ok(...)` -> `Ok(true)` on the helper's return passes all 9 presence tests and the whole 708-test suite.",
+   "failure_scenario": "Replace window_newly_joined's `Ok((currently_joined && has_non_join) || ((currently_joined || has_join) && !since_is_join))` with `Ok(true)` (or any shortcut that drops the `since_is_join` guard, e.g. 'any in-window membership change on a currently-joined room \u21d2 newly joined') and run CARGO_INCREMENTAL=0 cargo test --workspace: 708 passed / 0 failed. Synapse meanwhile returns NOT newly_joined for a user already joined at since whose only in-window membership event is a profile-change join (sync.py:2453-2457 reads the membership AT since via get_state_ids_at and skips when it is JOIN). The reverted Rust then force-sends full pre-join state (generate_joined_room's `full_state || newly_joined`, mod.rs:743) and unions get_users_in_room over the room into the presence fanout (sync.py:2180-2183) on every such sync \u2014 a real wire divergence no test detects. This is exactly the half of serious-0 the finding said was untested, still untested after the fix.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "vacuous-tests"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "global_account_data_filter_blocks_all_and_narrows_the_allowlist (mod.rs:7535) is REAL for the per-blob filter (M6: reverting global_account_data_matches at mod.rs:1836 fails it via the 'narrowed' allowlist case) but VACUOUS for the blocks_all_global_account_data short-circuit at mod.rs:1822: its three blocked spellings ({\"types\":[]}, {\"not_types\":[\"*\"]}, {\"senders\":[]}) are all also emptied by the per-blob matcher (empty allowlist rejects all; type_matches(\"*\", x) is prefix-\"\" \u21d2 true per Synapse _matches_wildcard, api/filtering.py:532-537). Deleting only the gate leaves the test green (empirically verified).",
+   "failure_scenario": "Delete `if filter.blocks_all_global_account_data() { return Ok(out); }` at mod.rs:1822 and rerun global_account_data_filter_blocks_all_and_narrows_the_allowlist: still green \u2014 every assertion is satisfied by global_account_data_matches alone. The gate itself is wire-invisible (ruma skips empty GlobalAccountData exactly like Synapse's `if sync_result.account_data:` at rest/client/sync.py:344-345), so this is a fetch-cost-only gap of the same class findings-9 minor-4 accepted for the room sections; a future revert of the gate reintroduces no client-visible divergence but silently loses the short-circuit the comments claim is pinned.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "vacuous-tests"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Findings-9 minor-0 is still UNFIXED and now confirmed unpinned: the left emission gate `if left_room_has_updates(&entry)` (mod.rs:702) lacks the `|| full_state` that Synapse's archived gate has (`if archived_room_sync or always_include`, handlers/sync.py:2988, always_include=sync_result_builder.full_state at sync.py:2341) and that the joined gate already implements (`|| full_state`, mod.rs:560, mirroring sync.py:2951). Not a test bend \u2014 adding the clause keeps all 46 sync tests green \u2014 but also not covered.",
+   "failure_scenario": "Alice is banned from !b inside the sync window (leave stream > since.room_key). GET /sync?since=S&full_state=true with filter {\"room\":{\"state\":{\"types\":[]},\"timeline\":{\"types\":[]}}} and no room account-data. Synapse: the forced full state is emptied by the state allowlist, the timeline allowlist empties the recents, account_data empty \u21d2 ArchivedSyncResult.__bool__ is False (sync.py:170-180), but `or always_include` (always_include=True) still appends !b to rooms.leave as an empty entry (sync.py:2988). Rust: room_full_state forces the full state at the departure, apply_section_filter(State) drops it, timeline empty, account_data empty \u21d2 left_room_has_updates false and !b is omitted entirely \u2014 the client never learns it was banned. Verified by mutation: `|| full_state` at mod.rs:702 changes no test outcome, so nothing in the suite can catch either the bug or its fix.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "vacuous-tests"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Findings-9 minor-2 is still UNFIXED: the presence fanout (mod.rs:2036-2045 and the windowed branch) resolves extra users via shitpost_data::repo::ephemeral::get_presence_for_users (ephemeral.rs:556), which returns only users with a presence_stream row. Synapse's PresenceHandler.get_states (handlers/presence.py:300-311) appends UserPresenceState.default(user_id) \u2014 offline \u2014 for every missing user, and sync.py:2184-2186 extends the result WITHOUT _filter_offline_presence_state. The fix comment at mod.rs:2032 ('a fresher read of the same rows, so it wins') assumes every fanout user has a row; Synapse does not.",
+   "failure_scenario": "Alice's since=s50; she joins !room at s100. Bob is a current member who registered but never synced, so he has no presence_stream row. GET /sync?since=s50: Synapse's get_states returns bob's default offline state (presence.py:308-309) and presence.events carries {type:m.presence, sender:@bob, content:{presence:'offline'}}. Rust's get_presence_for_users returns nothing for bob, so presence.events=[] and the client renders Bob with unknown presence instead of offline. The new profile-change test avoids this by seeding bob's row, so the gap stays invisible.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "vacuous-tests"
+  }
+ ],
+ "note": "residual after apply-verify-findings-9. Bar green at 708 tests. This is the closing round target; any further minors are known-remaining."
+}

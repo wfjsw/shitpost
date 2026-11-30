@@ -1,0 +1,255 @@
+# Architecture
+
+`shitpost` implements the Matrix Client-Server API v1.19. The surface is the 166 OpenAPI operations in
+`specs/matrix-client-server/v1.19`; the structure follows Synapse, the reference homeserver.
+
+This document is the contract between layers. Anything not derivable from the code is recorded here.
+
+## Scope
+
+In scope: the 166 client-server operations in the v1.19 catalog. One homeserver, many processes.
+
+Out of scope (and therefore must not be half-present in the code):
+
+- **Federation.** The workspace ships only `specs/matrix-client-server`. Operations whose spec text says
+  "via" work against local state; remote servers are not contacted. The seam is left open rather than
+  faked.
+- **Anything not in the 166.** No sliding sync, no delayed events, no dehydrated devices, no
+  `thread_subscriptions`. They are not in the catalog.
+
+## The service decomposition
+
+**This homeserver is a microservice system. Each service group is its own executable.** The grouping is
+not an accident of the generator's output layout; it is the deployment topology, and the code has to be
+written as though every other process on the box is a stranger.
+
+`specs/matrix-client-server/v1.19/service-groups.toml` defines the 16 groups. Each group becomes one
+binary in `operations/client-server/<group>/`, binding its own `SHITPOST_*_BIND` address and serving
+only its own routes. The groups are the Synapse worker split at roughly the right joints: `sync` is its
+own process, `room-events` (send/persist) is its own, `media`, `keys`, `push`, and so on.
+
+```
+   ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+   │ account     │ │ sync        │ │ room-events │   … 16 binaries
+   │ :18000     │ │ :180xx     │ │ :180xx     │
+   └──────┬──────┘ └──────┬──────┘ └──────┬──────┘
+          │               │               │
+          └───────────────┼───────────────┘
+                          │  the only edges out of a process
+          ┌───────────────┼───────────────┐
+          │               │               │
+      ┌───▼───┐      ┌────▼────┐     ┌────▼────┐
+      │ SQL   │      │ Redis   │     │memcached│
+      └───────┘      └─────────┘     └─────────┘
+```
+
+What that means concretely:
+
+- **A binary may not call another binary.** There is no service-to-service RPC, no in-process "call the
+  sync handler from the send handler". If an operation needs something another group knows, it reads
+  the shared database. Anything else is a hidden shared-memory dependency wearing a socket.
+- **The three stores are the whole interconnect.** SQL is durable, Redis is temporary, memcached is a
+  cache. All three are shared across every process, which is exactly why nothing in process memory is
+  allowed to be load-bearing — see [The stateless contract](#the-stateless-contract).
+- **Every stream is multi-writer.** Because `/sync`, `/messages`, and the senders all live in different
+  processes, the id generators cannot be the in-memory counters Synapse uses for single-writer streams.
+  See [Stream tokens](#stream-tokens).
+- **A process can be restarted, scaled out, or killed mid-request** without the others noticing. There is
+  no shared warm-up, no migration lock held in memory, and no "current user" ambient state.
+
+Each binary gets its own `ServiceState`, its own `Ctx`, and its own dispatch table. Nothing is shared
+except configuration shape and the store connections.
+
+## Layering
+
+```
+operations/client-server/<group>/          generated: routing, triage, operation metadata
+        |  ServiceState::handle
+        v
+crates/shitpost-server/                    Ctx, ServiceState, dispatch entry point
+        |
+crates/shitpost-handlers/                  domain business logic (one module per service group)
+        |
+        +-- crates/shitpost-data/          durable storage: schema, entities, repositories
+        +-- crates/shitpost-ephemeral/     temporary storage: Redis
+        +-- crates/shitpost-core/          config, errors, tokens, shared types
+        +-- crates/shitpost-http/          HTTP lifecycle
+        +-- crates/shitpost-access-token/  access-token issue/verify
+```
+
+`operations/` is **replaced wholesale** by `tools/shitpost-spec-codegen`. Implementations never live
+there. Generated files keep to routing, triage, and operation metadata.
+
+`crates/` follows Synapse's own cut:
+
+| crate | Synapse |
+| --- | --- |
+| `shitpost-core` | `synapse/types`, `synapse/api/errors`, `synapse/api/filtering`, config |
+| `shitpost-data` | `synapse/storage` |
+| `shitpost-ephemeral` | `synapse/replication`, `synapse/util/redis.py`, typing/presence state |
+| `shitpost-handlers` | `synapse/handlers`, `synapse/push`, `synapse/rest/client` bodies |
+| `shitpost-server` | `synapse/app`, `synapse/rest/client/_base` |
+| `shitpost-http` | `synapse/http` |
+
+### The stateless contract
+
+**Operations are stateless. They run in different processes.**
+
+This is not a style preference; it is the direct consequence of [the service decomposition](#the-service-decomposition).
+Two requests from the same client may land in two different binaries, and a handler that remembers
+anything is a handler that is wrong half the time.
+
+An operation handler is a pure function of `(Ctx, request)`. Between requests it may not retain state in
+process memory. There is no shared `HashMap`, no process-local cache, no in-process linearizer, and no
+"current user" ambient state.
+
+Concretely, this is what that forbids — and what Synapse does that we therefore must not copy:
+
+| Synapse keeps in memory | what we do |
+| --- | --- |
+| `@cached` / `@cachedList` (LRU caches) | memcached — see [Storage tiers](#storage-tiers) |
+| `util.Linearizer` (per-key in-process locks) | database transactions and unique constraints |
+| `handlers/typing.py` `user_rooms` | Redis, with TTL |
+| `handlers/presence.py` timers and live state | Redis, with TTL |
+| `storage/util/id_generators.py` `IdGenerator` counters | database sequences / max-id allocation inside a transaction |
+| `util/ratelimit.py` in-memory buckets | Redis, with TTL |
+
+Durable state goes to the shared SQL database. Temporary state goes to Redis. Nothing is durable *and*
+process-local, and nothing is temporary *and* in SQL.
+
+Note the `IdGenerator` row above: Synapse's `IdGenerator` is a counter in process memory and is only
+correct because a single worker owns the stream. `MultiWriterIdGenerator` is the durable version —
+`stream_positions` in the database. We need the durable one.
+
+This is why the code has no `pub struct ServiceState { caches: HashMap<...> }`. `Ctx` holds the things
+that are external to the process: configuration, a database connection, a Redis pool.
+
+`Ctx` is per-process and is built once at startup. It is the only thing a handler is handed besides the
+request. Anything a handler needs and does not find in `Ctx` is something it has to go and read.
+
+## Storage tiers
+
+Three tiers, three rules. The rules matter more than the table.
+
+| tier | store | holds | rule |
+| --- | --- | --- | --- |
+| durable | shared SQL database | everything Matrix treats as real | the only source of truth |
+| temporary | Redis | typing, presence liveness, rate-limit buckets | TTL'd and recomputable |
+| cache | memcached | `@cached`-equivalent lookups | recomputable and invalidated on write |
+
+1. **SQL is the only source of truth.** Nothing outside the database is authoritative.
+2. **Caches and temporary state must be recomputable.** Evicting a memcached entry or a Redis key
+   costs a recomputation from SQL, never a loss of information.
+3. **Invalidation is cross-process.** A write in one process must not leave another process holding a
+   stale cache entry. There is no in-process invalidation path.
+
+The default is to have no cache and to query the database. A cache is an optimization that is added
+deliberately, with invalidation, where it is shown to matter. An uncached implementation that is
+correct beats a cached one that is wrong.
+
+Synapse's `@cached` is the same idea and the same invariant — its cache is never a source of truth and
+is invalidated on write. What we cannot copy is the mechanism: an LRU dict and a `@cached` decorator
+are per-process, so they leak. memcached is the cross-process equivalent.
+
+## Durable storage
+
+SeaORM over PostgreSQL, MySQL/MariaDB, or SQLite, selected by `SHITPOST_DATABASE_URL`. All processes
+share one database.
+
+- Schema lives in `crates/shitpost-data/src/migrations/`. One migration file per domain, numbered in
+  fixed per-domain blocks so parallel work does not collide.
+- Entities live in `crates/shitpost-data/src/entity/`, one module per table.
+- Repositories are free functions taking `&impl ConnectionTrait` (or `&DatabaseTransaction`), not
+  structs. There is no repository object holding state.
+- Writes that need atomicity open a transaction explicitly. There is no hidden linearizer.
+
+Repositories and entities live in the shared data crate, never in generated service crates.
+
+## Temporary storage and caches
+
+**Redis** (`SHITPOST_REDIS_URL`) holds state that is by nature temporary and recomputable:
+
+- typing notifications (and their expiry),
+- presence liveness (`last_active_ago` bookkeeping),
+- rate-limit buckets.
+
+`shitpost-ephemeral` wraps the pool with typed helpers and TTLs. It is the only module allowed to talk
+to Redis.
+
+**memcached** (`SHITPOST_MEMCACHED_URL`) holds `@cached`-equivalent lookups. Same rules as Redis:
+recomputable, invalidated on write, never authoritative. `shitpost-ephemeral` is the only module
+allowed to talk to memcached as well.
+
+## Dispatch
+
+Generated `operations/` route tables end in `ServiceState::handle`, which calls
+`shitpost_handlers::dispatch`. Dispatch is a single `match` over the OpenAPI `operationId` and calls
+one function per operation.
+
+Dispatch is per-binary. Each of the 16 executables has its own route table and its own `match`, covering
+exactly the operations in its service group. There is no fallthrough to "some other process knows this
+operation" — an unknown `operationId` in a binary is a 501 from that binary.
+
+Merged endpoints (`inviteUser`/`inviteBy3PID`, `getEvents`/`peekEvents`) are already triaged by the
+generated code before dispatch; each `operationIds` slice dispatch sees is exactly one id.
+
+Handler shape:
+
+```rust
+pub async fn handle(ctx: &Ctx, request: http::Request<Bytes>) -> Result<Response, ApiError>
+```
+
+Request bodies and query strings are parsed with ruma's `IncomingRequest` types
+(`ruma::api::client::…::Request::try_from_http_request`), so request and response types come from
+ruma rather than being hand-rolled. Media and redirect endpoints return `http::Response<Bytes>`
+directly.
+
+## Errors
+
+`ApiError` is `ruma::api::client::error::Error`, whose `ErrorKind` is the full Matrix errcode set
+(`M_FORBIDDEN`, `M_UNKNOWN_TOKEN`, `M_LIMIT_EXCEEDED`, `M_NOT_FOUND`, UIAA, …) together with the
+spec's extra fields (`soft_logout`, `retry_after_ms`, admin docs). There is no second error type.
+
+Ruma's `ErrorKind::Unauthorized` carries `UiaaInfo` for user-interactive authentication.
+
+## Authentication
+
+Access tokens are opaque random strings. Verification is a lookup in the `access_tokens` table, which
+is the authority — a token is valid iff its row exists and is not past its cutoff. `logout`,
+`logout/all`, device deletion, and password change all revoke through that table.
+
+`shitpost-access-token` owns issuance and verification. It must not invent a second token format.
+
+## Stream tokens
+
+Synapse's stream token encoding is the wire format: `s{topo}_{stream}_{presence}_{account_data}_{receipt}_{push}_{to_device}_{device_list}`. Clients treat these as opaque; we match Synapse so
+the fields compose the same way. Pagination tokens in `/messages` use the same encoding.
+
+A stream token is a position in shared durable state, and it can be handed to any process. It is
+therefore never a process-local counter: the multi-writer form records per-writer positions that are
+allocated from the database, not from a `Cell<i64>` in somebody's address space.
+
+## Configuration
+
+Everything comes from `SHITPOST_*` environment variables via `Config::from_env`. `Config` is
+constructed once per process and lives in `Ctx`. Sub-configs (`media`, `registration`, `turn`,
+`ephemeral`) are plain structs.
+
+Each of the 16 binaries binds its own `SHITPOST_<GROUP>_BIND` address and shares `SHITPOST_DATABASE_URL`
+(and optionally `SHITPOST_REDIS_URL` / `SHITPOST_MEMCACHED_URL`) with the others. There is no
+per-service configuration that changes what an operation is allowed to do — that would make two
+processes disagree about the truth.
+
+## Testing
+
+- Unit tests for the hard algorithms (event auth, state resolution, redaction rules, push rules,
+  stream tokens) with decision tables, including the cases Synapse's own tests cover.
+- Integration tests against SQLite in-memory, exercising handlers through `dispatch` so that
+  authentication, errors, and JSON shape are covered together.
+- `cargo fmt --check`, `cargo check`, `cargo clippy -- -D warnings`, `cargo test` must pass.
+
+## Naming and style
+
+Repository layer free functions read like Synapse's storage methods (`get_room`, `persist_events`).
+Domain modules use the service-group names, which is also where the operation IDs already cluster.
+Match the surrounding comment density: explain decisions and contracts, not what the line does.

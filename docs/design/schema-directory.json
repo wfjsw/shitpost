@@ -1,0 +1,249 @@
+{
+ "domain": "directory",
+ "tables": [
+  {
+   "name": "user_directory",
+   "purpose": "CS-visible user directory profile rows: local and remote users that share a room with someone on this server (or otherwise belong in the directory). Written on local profile change and directory maintenance; read by POST /user_directory/search and by media avatar-url quarantine lookups.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Matrix user ID. UNIQUE. Synapse user_directory.user_id."
+    },
+    {
+     "name": "display_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Profile displayname as of last directory update. Synapse user_directory.display_name."
+    },
+    {
+     "name": "avatar_url",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Profile avatar mxc URL as of last directory update. Synapse user_directory.avatar_url."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [
+    "user_directory_user_idx UNIQUE (user_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:880-884 (user_directory); sqlite twin at full.sql.sqlite:117-119"
+  },
+  {
+   "name": "user_directory_search",
+   "purpose": "Full-text index backing POST /user_directory/search. One row per user_directory user; searchable string is localpart + domain + (filtered) display_name. BACKEND-SPLIT (see notes): Postgres tsvector+GIN, SQLite FTS4, MySQL needs a third dialect.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Matrix user ID, UNIQUE, matches user_directory.user_id. Synapse user_directory_search.user_id."
+    },
+    {
+     "name": "value",
+     "ty": "text",
+     "nullable": true,
+     "notes": "BACKEND-SPLIT. SQLite FTS4 column is `value` (documented as text). Postgres column is `vector tsvector` (setweight A/B/D on localpart/domain/display_name). SeaORM entity stores this as String; FTS MATCH/@@ /to_tsquery are raw-SQL dialect paths. Synapse user_directory_search.vector / .value."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [
+    "user_directory_search_user_idx UNIQUE (user_id)",
+    "user_directory_search_fts_idx ON user_directory_search USING gin (vector)  -- Postgres only"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:886-889 + delta/42/user_dir.py POSTGRES_TABLE/SQLITE_TABLE (fts4)"
+  },
+  {
+   "name": "users_in_public_rooms",
+   "purpose": "Membership index of users present in rooms whose rooms.is_public is true. Read by POST /user_directory/search as the 'user is in a public room' visibility filter (Synapse search_user_dir where_clause). Written by directory maintenance from membership + visibility changes.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Matrix user ID of a member of a public room."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Room ID of the public room."
+    }
+   ],
+   "uniques": [
+    "user_id, room_id"
+   ],
+   "indexes": [
+    "users_in_public_rooms_u_idx UNIQUE (user_id, room_id)",
+    "users_in_public_rooms_r_idx (room_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:957-960; sqlite full.sql.sqlite:140-141,288"
+  },
+  {
+   "name": "users_who_share_private_rooms",
+   "purpose": "Map of local user -> other local/remote users with whom they share a private room (per room). Read by POST /user_directory/search as the private-room visibility filter. remote users only appear in other_user_id. Written by directory maintenance from membership changes.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Local user (the searcher side of the share relation)."
+    },
+    {
+     "name": "other_user_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "The other user in the private room; may be remote."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "The private room in which they share membership."
+    }
+   ],
+   "uniques": [
+    "user_id, other_user_id, room_id"
+   ],
+   "indexes": [
+    "users_who_share_private_rooms_u_idx UNIQUE (user_id, other_user_id, room_id)",
+    "users_who_share_private_rooms_r_idx (room_id)",
+    "users_who_share_private_rooms_o_idx (other_user_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:968-972; sqlite full.sql.sqlite (users_who_share_private_rooms)"
+  },
+  {
+   "name": "appservice_room_list",
+   "purpose": "Appservice/network-scoped published room list. Written by PUT/DELETE /directory/list/appservice/{network_id}/{room_id}; read as the published-room union used by GET/POST /publicRooms (Synapse count_public_rooms / get_largest_public_rooms).",
+   "columns": [
+    {
+     "name": "appservice_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Owning application service id."
+    },
+    {
+     "name": "network_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Appservice-defined third-party network id (the 'single instance of a bridge')."
+    },
+    {
+     "name": "room_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Published room."
+    }
+   ],
+   "uniques": [
+    "appservice_id, network_id, room_id"
+   ],
+   "indexes": [
+    "appservice_room_list_idx UNIQUE (appservice_id, network_id, room_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:65-69 + delta/39/appservice_room_list.sql"
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_user_in_directory",
+   "signature": "pub async fn get_user_in_directory(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<(Option<String>, Option<String>)>, DbErr>",
+   "purpose": "Fetch (display_name, avatar_url) for a user_directory row. Synapse UserDirectoryStore._get_user_in_directory."
+  },
+  {
+   "name": "update_profile_in_user_dir",
+   "signature": "pub async fn update_profile_in_user_dir(db: &impl ConnectionTrait, user_id: &str, display_name: Option<&str>, avatar_url: Option<&str>) -> Result<(), DbErr>",
+   "purpose": "Upsert user_directory profile and rebuild the user_directory_search index row (Postgres tsvector / SQLite fts value). Synapse update_profile_in_user_dir."
+  },
+  {
+   "name": "remove_from_user_dir",
+   "signature": "pub async fn remove_from_user_dir(db: &impl ConnectionTrait, user_id: &str) -> Result<(), DbErr>",
+   "purpose": "Delete a user from user_directory, user_directory_search, users_in_public_rooms, and both sides of users_who_share_private_rooms. Synapse remove_from_user_dir."
+  },
+  {
+   "name": "add_users_who_share_private_room",
+   "signature": "pub async fn add_users_who_share_private_room(db: &impl ConnectionTrait, room_id: &str, user_id_tuples: impl IntoIterator<Item = (String, String)>) -> Result<(), DbErr>",
+   "purpose": "Upsert users_who_share_private_rooms rows for a room (first element of each pair is a local user). Synapse add_users_who_share_private_room."
+  },
+  {
+   "name": "remove_user_who_share_room",
+   "signature": "pub async fn remove_user_who_share_room(db: &impl ConnectionTrait, user_id: &str, room_id: &str) -> Result<(), DbErr>",
+   "purpose": "Delete users_who_share_private_rooms rows (either side) and users_in_public_rooms rows for (user, room). Synapse remove_user_who_share_room."
+  },
+  {
+   "name": "add_users_in_public_rooms",
+   "signature": "pub async fn add_users_in_public_rooms(db: &impl ConnectionTrait, room_id: &str, user_ids: impl IntoIterator<Item = String>) -> Result<(), DbErr>",
+   "purpose": "Upsert users_in_public_rooms rows for a room. Synapse add_users_in_public_rooms."
+  },
+  {
+   "name": "get_users_in_dir_due_to_room",
+   "signature": "pub async fn get_users_in_dir_due_to_room(db: &impl ConnectionTrait, room_id: &str) -> Result<HashSet<String>, DbErr>",
+   "purpose": "User IDs that appear in the directory because of this room (public members + private-share others). Synapse get_users_in_dir_due_to_room."
+  },
+  {
+   "name": "get_user_dir_rooms_user_is_in",
+   "signature": "pub async fn get_user_dir_rooms_user_is_in(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Rooms the user is in according to the directory share tables. Synapse get_user_dir_rooms_user_is_in."
+  },
+  {
+   "name": "search_user_dir",
+   "signature": "pub async fn search_user_dir(db: &impl ConnectionTrait, user_id: &str, search_term: &str, limit: u32, show_locked_users: bool) -> Result<SearchResult, DbErr>",
+   "purpose": "FTS-backed user directory search for POST /user_directory/search. Joins user_directory_search -> user_directory, applies the public/private share visibility filter (unless user_directory_search_all_users), and ranks. Backend-split SQL for Postgres tsvector / SQLite fts4 / MySQL TBD. Synapse search_user_dir."
+  },
+  {
+   "name": "set_room_is_public",
+   "signature": "pub async fn set_room_is_public(db: &impl ConnectionTrait, room_id: &str, is_public: bool) -> Result<(), DbErr>",
+   "purpose": "Publish/unpublish a room on the main published-room list by flipping rooms.is_public. CS PUT/DELETE path of /directory/list/room/{room_id}. Cross-domain write to the rooms table (Synapse RoomWorkerStore.set_room_is_public)."
+  },
+  {
+   "name": "set_room_is_public_appservice",
+   "signature": "pub async fn set_room_is_public_appservice(db: &impl ConnectionTrait, room_id: &str, appservice_id: &str, network_id: &str, is_public: bool) -> Result<(), DbErr>",
+   "purpose": "Insert/delete an appservice_room_list row for PUT/DELETE /directory/list/appservice/{network_id}/{room_id}. Synapse set_room_is_public_appservice."
+  },
+  {
+   "name": "get_public_room_ids",
+   "signature": "pub async fn get_public_room_ids(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr>",
+   "purpose": "All room_id values where rooms.is_public is true. Synapse get_public_room_ids."
+  },
+  {
+   "name": "count_public_rooms",
+   "signature": "pub async fn count_public_rooms(db: &impl ConnectionTrait, network_tuple: Option<ThirdPartyInstanceID>, ignore_non_federatable: bool, search_filter: Option<&PublicRoomsFilter>) -> Result<u64, DbErr>",
+   "purpose": "Count of published rooms for GET/POST /publicRooms total_room_count_estimate. Published-set union (rooms.is_public | appservice_room_list) INNER JOIN room_stats_state + room_stats_current with join_rule / history_visibility visibility and joined_members > 0. Synapse count_public_rooms."
+  },
+  {
+   "name": "get_largest_public_rooms",
+   "signature": "pub async fn get_largest_public_rooms(db: &impl ConnectionTrait, network_tuple: Option<ThirdPartyInstanceID>, search_filter: Option<&PublicRoomsFilter>, limit: Option<u32>, bounds: Option<(i32, String)>, forwards: bool, ignore_non_federatable: bool) -> Result<Vec<LargestRoomStats>, DbErr>",
+   "purpose": "Paginated public-room listing for GET/POST /publicRooms (ordered by joined_members desc, room_id). Same published-set + room_stats_* join as count_public_rooms; generic_search_term LIKE over name/topic/canonical_alias. Synapse get_largest_public_rooms."
+  }
+ ],
+ "dropped": [
+  "user_directory_stale_remote_users — federation remote-profile refresh queue (74/01); remote profile refresh is out of scope with federation.",
+  "user_directory_stream_pos — singleton cursor for Synapse's background current_state_delta directory updater. Not CS-reachable as a source of truth; directory rows are maintained write-through from local profile/membership paths. Not carried.",
+  "public_room_list_stream — dropped in Synapse 67/01; unused by schema 72. Not carried.",
+  "users_who_share_public_rooms — superseded by users_in_public_rooms (53/users_in_public_rooms.sql). Not carried.",
+  "user_directory.room_id — present in Synapse (nullable) but neither written nor read by current storage/handler code (legacy 42-era column). Dropped as unread/unwritten.",
+  "user_directory.avatar_localpart — mentioned in d2-storage-map detail but absent from schema 72 CREATE TABLE; not carried.",
+  "room_aliases, room_alias_servers — alias association tables; CS-visible under directory.yaml alias ops, but not in this domain's named scope (user_directory + room_list / public rooms + appservice_room_list). Left to another domain.",
+  "room_stats_state, room_stats_current — NOT this domain's tables (stats). Public-room listing is a pure reader (name, topic, canonical_alias, avatar, join_rules, guest_access, history_visibility, room_type, joined_members). Not owned here.",
+  "rooms.is_public — column on the rooms table (rooms domain). Written via set_room_is_public and read as the main published-room source. Not duplicated into a directory-owned table.",
+  "federation-only machinery: partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*, device_federation_*, ex_outlier_stream — out of scope, not designed.",
+  "out-of-scope CS families: sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices — not designed."
+ ],
+ "open_questions": [
+  "MySQL/MariaDB FTS dialect: Synapse only has Postgres (tsvector+GIN) and SQLite (fts4). SeaORM must support mysql:// per shitpost-data. Need a third path for user_directory_search — either FULLTEXT or a portable LIKE/prefix match over a concatenated `value` column. Abstraction is already required: SeaORM entity stores a text value; search is raw dialect SQL behind one repo function.",
+  "Cross-domain write: set_room_is_public updates rooms.is_public (rooms domain owns the table). Public-room list reads room_stats_* (stats domain). Ownership of those tables vs. the CS operations that mutate them needs a one-line contract in the rooms/stats domains so migration blocks do not fight.",
+  "Directory maintenance path: Synapse updates user_directory + share tables from a background current_state_delta stream (user_directory_stream_pos). This design treats that as write-through from the same callers (profile change, deactivation, membership) and does not carry a stream cursor. If a durable cursor is later required for crash-safe catch-up, add it as a one-row table in this domain's migration block.",
+  "user_directory_search_all_users config (Synapse): when true, search_user_dir skips users_in_public_rooms / users_who_share_private_rooms existence checks and only excludes the searcher. When false (default), those tables are load-bearing for CS search. Design keeps them; config is a handler concern, not schema.",
+  "user_directory_exclude_remote_users + user_directory_search_prefer_local_users + users.locked: search-time filters/joins against the users table (account domain). No directory columns needed; noted so the account domain keeps `locked` and `user_type` / `deactivated` available for the INNER/LEFT JOIN filter Synapse implements."
+ ]
+}

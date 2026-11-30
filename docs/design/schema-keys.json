@@ -1,0 +1,491 @@
+{
+ "domain": "keys",
+ "tables": [
+  {
+   "name": "e2e_device_keys_json",
+   "purpose": "Durable store of per-device identity keys (device_keys upload on POST /keys/upload; read by POST /keys/query). One row per (user,device); upsert replaces key_json. Used by delete_e2e_keys_by_device when a device is deleted.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:230-236 (+ UNIQUE e2e_device_keys_json_uniqueness at 1007-1008)",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "local MXID owning the device"
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "local device id"
+    },
+    {
+     "name": "ts_added_ms",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "ms timestamp of the last accepted write (Synapse ts_added_ms)"
+    },
+    {
+     "name": "key_json",
+     "ty": "String",
+     "nullable": false,
+     "notes": "canonical-JSON of the device_keys object; compared for equality to decide no-op upsert"
+    }
+   ],
+   "uniques": [
+    "user_id, device_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_one_time_keys_json",
+   "purpose": "One-time prekey inventory per device. POST /keys/upload inserts; POST /keys/claim deletes (oldest ts_added_ms first per algorithm) and returns key_json. Count is returned by upload (one_time_key_counts). No FK — device deletion must wipe via delete_e2e_keys_by_device.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:244-251 (+ UNIQUE e2e_one_time_keys_json_uniqueness at 1011-1012); delta 88/03 adds (user_id,device_id,algorithm,ts_added_ms) index",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "algorithm",
+     "ty": "String",
+     "nullable": false,
+     "notes": "e.g. signed_curve25519; claim matches on this partition"
+    },
+    {
+     "name": "key_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "client key id; claim returns f\"{algorithm}:{key_id}\""
+    },
+    {
+     "name": "ts_added_ms",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "FIFO order for claim (ORDER BY ts_added_ms)"
+    },
+    {
+     "name": "key_json",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON blob of the one-time key"
+    }
+   ],
+   "uniques": [
+    "user_id, device_id, algorithm, key_id"
+   ],
+   "indexes": [
+    "user_id, device_id, algorithm, ts_added_ms"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_fallback_keys_json",
+   "purpose": "Fallback prekeys (MSC3077). POST /keys/upload replaces per (user,device,algorithm); POST /keys/claim can mark used. At most one fallback key per algorithm per device.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:236-243; delta 58/11fallback.sql",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "algorithm",
+     "ty": "String",
+     "nullable": false,
+     "notes": "unique together with user/device — one live fallback per algorithm"
+    },
+    {
+     "name": "key_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "upload-suppression id (same as Synapse); not part of uniqueness"
+    },
+    {
+     "name": "key_json",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON blob of the fallback key"
+    },
+    {
+     "name": "used",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false",
+     "notes": "set true when claimed; CS reports only unused fallbacks in one_time_key_counts"
+    }
+   ],
+   "uniques": [
+    "user_id, device_id, algorithm"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_cross_signing_keys",
+   "purpose": "Cross-signing public keys (master / self_signing / user_signing). POST /keys/device_signing/upload inserts new rows (history); POST /keys/query returns the latest per keytype. stream_id is a multi-writer stream token (e2e_cross_signing_keys stream) allocated inside a transaction. Also drives CS /keys/changes via the cross-signing stream component of device-list tokens.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:217-222; deltas 83/05 (updatable_without_uia_before_ms), 85/02 (instance_name), 58/23 + 85/03 (stream index)",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "keytype",
+     "ty": "String",
+     "nullable": false,
+     "notes": "'master' | 'self_signing' | 'user_signing'"
+    },
+    {
+     "name": "keydata",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON of the CrossSigningKey object"
+    },
+    {
+     "name": "stream_id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "multi-writer stream id (sequence / max-id in txn); UNIQUE alone"
+    },
+    {
+     "name": "updatable_without_uia_before_ms",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "CS-visible UIAA grant for master-key replacement (83/05); NULL unless a grant is recorded"
+    },
+    {
+     "name": "instance_name",
+     "ty": "String",
+     "nullable": true,
+     "notes": "writer identity for MultiWriterIdGenerator (85/02); same role as on other stream tables"
+    }
+   ],
+   "uniques": [
+    "user_id, keytype, stream_id",
+    "stream_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_cross_signing_signatures",
+   "purpose": "Cross-signing signatures over devices or users. POST /keys/signatures/upload upserts. One signer (user_id,key_id) per (target_user_id,target_device_id); target_device_id is '' for user-signing signatures (CS-visible shape).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:223-229; delta 94/10 final UNIQUE (user_id,target_user_id,target_device_id,key_id) replaces 94/09 non-unique idx",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "signer user id"
+    },
+    {
+     "name": "key_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "signer public key id (e.g. 'ed25519:...')"
+    },
+    {
+     "name": "target_user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "user whose key/device is signed"
+    },
+    {
+     "name": "target_device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "device being signed; empty string when signing a user-signing key (CS packs signatures this way)"
+    }
+   ],
+   "uniques": [
+    "user_id, target_user_id, target_device_id, key_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_room_keys",
+   "purpose": "Megolm session backup data (key backup). PUT/GET/DELETE /room_keys/keys[/{roomId}[/{sessionId}]] against version query param. Uniqueness is (user_id,version,room_id,session_id). Merge policy (_should_replace_room_key) lives in the handler, not the table.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:252-261; delta 56/fix_room_keys_index.sql UNIQUE (user_id,version,room_id,session_id)",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "session_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "megolm session id"
+    },
+    {
+     "name": "version",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "backup version this session row belongs to; integer in Python/SQL (Synapse bigint)"
+    },
+    {
+     "name": "first_message_index",
+     "ty": "i32",
+     "nullable": true,
+     "notes": "from CS key_backup_data; Synapse allows NULL"
+    },
+    {
+     "name": "forwarded_count",
+     "ty": "i32",
+     "nullable": true
+    },
+    {
+     "name": "is_verified",
+     "ty": "bool",
+     "nullable": true
+    },
+    {
+     "name": "session_data",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON of key_backup_data.session_data (ciphertext etc.)"
+    }
+   ],
+   "uniques": [
+    "user_id, version, room_id, session_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "e2e_room_keys_versions",
+   "purpose": "Key-backup version metadata. POST /room_keys/version allocates MAX(version)+1 per user; GET/PUT/DELETE /room_keys/version[/{version}] operate here. deleted=0 marks live versions (current version = MAX(version) WHERE deleted=0). etag is bumped by the upload path (CS-visible).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:262-269 (+ UNIQUE e2e_room_keys_versions_idx at 1178); etag added delta 56/room_key_etag.sql",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "version",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "per-user monotonically increasing; allocated as MAX(version)+1 inside a txn (not a sequence)"
+    },
+    {
+     "name": "algorithm",
+     "ty": "String",
+     "nullable": false,
+     "notes": "backup algorithm (e.g. m.megolm_backup.v1.curve25519-aes-sha2); PUT rejects mismatch (400 M_INVALID_PARAM)"
+    },
+    {
+     "name": "auth_data",
+     "ty": "String",
+     "nullable": false,
+     "notes": "JSON auth_data (public key etc.)"
+    },
+    {
+     "name": "deleted",
+     "ty": "i16",
+     "nullable": false,
+     "default": "0",
+     "notes": "0 live / 1 deleted — keep Synapse's smallint, not bool; used in MAX(version) current-version lookup"
+    },
+    {
+     "name": "etag",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "backup etag; NULL read as 0 (Synapse); incremented on key upload"
+    }
+   ],
+   "uniques": [
+    "user_id, version"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "set_e2e_device_keys",
+   "signature": "pub async fn set_e2e_device_keys(db: &impl ConnectionTrait, user_id: &str, device_id: &str, time_now: i64, device_keys: &JsonDict) -> Result<bool, DbErr>",
+   "purpose": "Upsert device key_json; return true if it changed. Used by upload_keys_for_user / upload_device_keys_for_user."
+  },
+  {
+   "name": "get_e2e_device_keys_and_signatures",
+   "signature": "pub async fn get_e2e_device_keys_and_signatures(db: &impl ConnectionTrait, query_list: impl IntoIterator<Item = (String, Option<String>)>) -> Result<HashMap<(String, String), DeviceKeysRow>, DbErr>",
+   "purpose": "Fetch device key_json plus cross-signing signatures for a list of (user, device?) pairs. Backs query_local_devices / queryKeys."
+  },
+  {
+   "name": "get_e2e_device_keys_for_cs_api",
+   "signature": "pub async fn get_e2e_device_keys_for_cs_api(db: &impl ConnectionTrait, query_list: impl IntoIterator<Item = (String, Option<String>)>) -> Result<HashMap<(String, String), JsonDict>, DbErr>",
+   "purpose": "CS-shaped device_keys map (device_keys + signatures + unsigned). Used by queryKeys response assembly."
+  },
+  {
+   "name": "add_e2e_one_time_keys",
+   "signature": "pub async fn add_e2e_one_time_keys(db: &impl ConnectionTrait, user_id: &str, device_id: &str, time_now: i64, keys: impl IntoIterator<Item = (String, String, JsonDict)>) -> Result<(), DbErr>",
+   "purpose": "Insert OTKs (algorithm, key_id, key_json). Duplicate (user,device,algorithm,key_id) is a no-op/ignore (upload-suppression)."
+  },
+  {
+   "name": "count_e2e_one_time_keys",
+   "signature": "pub async fn count_e2e_one_time_keys(db: &impl ConnectionTrait, user_id: &str, device_id: &str) -> Result<HashMap<String, i32>, DbErr>",
+   "purpose": "Per-algorithm remaining OTK count (plus unused fallback keys) for one_time_key_counts."
+  },
+  {
+   "name": "get_e2e_one_time_keys",
+   "signature": "pub async fn get_e2e_one_time_keys(db: &impl ConnectionTrait, user_id: &str, device_id: &str, algorithm: &str, key_ids: impl IntoIterator<Item = &str>) -> Result<HashMap<String, JsonDict>, DbErr>",
+   "purpose": "Read specific OTKs without claiming (Synapse get_e2e_one_time_keys)."
+  },
+  {
+   "name": "claim_e2e_one_time_keys",
+   "signature": "pub async fn claim_e2e_one_time_keys(db: &impl ConnectionTrait, query_list: impl IntoIterator<Item = (String, String, String, u32)>) -> Result<HashMap<String, HashMap<String, JsonDict>>, DbErr>",
+   "purpose": "Atomically delete-and-return oldest OTKs by ts_added_ms for (user,device,algorithm,count). Backs POST /keys/claim."
+  },
+  {
+   "name": "claim_e2e_fallback_keys",
+   "signature": "pub async fn claim_e2e_fallback_keys(db: &impl ConnectionTrait, query_list: impl IntoIterator<Item = (String, String, String, bool)>) -> Result<HashMap<String, HashMap<String, JsonDict>>, DbErr>",
+   "purpose": "Claim fallback keys; optionally set used=true. Used when claim exhausts OTKs."
+  },
+  {
+   "name": "set_e2e_fallback_keys",
+   "signature": "pub async fn set_e2e_fallback_keys(db: &impl ConnectionTrait, user_id: &str, device_id: &str, fallback_keys: &JsonDict) -> Result<(), DbErr>",
+   "purpose": "Replace fallback keys per algorithm (one live row per algorithm)."
+  },
+  {
+   "name": "get_e2e_unused_fallback_key_types",
+   "signature": "pub async fn get_e2e_unused_fallback_key_types(db: &impl ConnectionTrait, user_id: &str, device_id: &str) -> Result<Vec<String>, DbErr>",
+   "purpose": "Algorithm types of unused fallback keys for one_time_key_counts."
+  },
+  {
+   "name": "delete_e2e_keys_by_device",
+   "signature": "pub async fn delete_e2e_keys_by_device(db: &impl ConnectionTrait, user_id: &str, device_id: &str) -> Result<(), DbErr>",
+   "purpose": "Delete device keys, OTKs, and fallback keys when a device is deleted (POST /devices/{id}/delete, admin deactivate). Does NOT touch dehydrated_devices (out of scope)."
+  },
+  {
+   "name": "set_e2e_cross_signing_key",
+   "signature": "pub async fn set_e2e_cross_signing_key(db: &impl ConnectionTrait, user_id: &str, key_type: &str, key: &JsonDict, stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "INSERT a cross-signing key row with caller-supplied stream_id (allocated via sequence/max-id in a transaction). Also reserves the device namespace (devices.hidden=true) for local users — write in the devices domain."
+  },
+  {
+   "name": "get_e2e_cross_signing_key",
+   "signature": "pub async fn get_e2e_cross_signing_key(db: &impl ConnectionTrait, user_id: &str, key_type: Option<&str>) -> Result<HashMap<String, JsonDict>, DbErr>",
+   "purpose": "Latest cross-signing key per keytype (ORDER BY stream_id DESC). Backs queryKeys cross_signing_keys."
+  },
+  {
+   "name": "get_e2e_cross_signing_keys_bulk",
+   "signature": "pub async fn get_e2e_cross_signing_keys_bulk(db: &impl ConnectionTrait, user_ids: impl IntoIterator<Item = &str>) -> Result<HashMap<String, HashMap<String, JsonDict>>, DbErr>",
+   "purpose": "Bulk latest cross-signing keys with signatures (queryKeys)."
+  },
+  {
+   "name": "store_e2e_cross_signing_signatures",
+   "signature": "pub async fn store_e2e_cross_signing_signatures(db: &impl ConnectionTrait, user_id: &str, signatures: impl IntoIterator<Item = SignatureListItem>) -> Result<(), DbErr>",
+   "purpose": "Upsert signatures from POST /keys/signatures/upload."
+  },
+  {
+   "name": "get_e2e_cross_signing_signatures_for_devices",
+   "signature": "pub async fn get_e2e_cross_signing_signatures_for_devices(db: &impl ConnectionTrait, user_id: &str, device_ids: impl IntoIterator<Item = &str>) -> Result<HashMap<String, HashMap<String, JsonDict>>, DbErr>",
+   "purpose": "Fetch signatures over given devices (query_local_devices)."
+  },
+  {
+   "name": "get_master_cross_signing_key_updatable_before",
+   "signature": "pub async fn get_master_cross_signing_key_updatable_before(db: &impl ConnectionTrait, user_id: &str) -> Result<(bool, Option<i64>), DbErr>",
+   "purpose": "UIAA gate for master-key replacement: (exists, updatable_without_uia_before_ms)."
+  },
+  {
+   "name": "allow_master_cross_signing_key_replacement_without_uia",
+   "signature": "pub async fn allow_master_cross_signing_key_replacement_without_uia(db: &impl ConnectionTrait, user_id: &str, duration_ms: i64) -> Result<Option<i64>, DbErr>",
+   "purpose": "Record UIAA-replacement window on the latest master key."
+  },
+  {
+   "name": "add_e2e_room_keys",
+   "signature": "pub async fn add_e2e_room_keys(db: &impl ConnectionTrait, user_id: &str, version: i64, room_keys: impl IntoIterator<Item = (String, String, RoomKey)>) -> Result<(), DbErr>",
+   "purpose": "Bulk insert room-key backup rows for a version. Bumps etag via update_e2e_room_keys_version at the caller."
+  },
+  {
+   "name": "update_e2e_room_key",
+   "signature": "pub async fn update_e2e_room_key(db: &impl ConnectionTrait, user_id: &str, version: i64, room_id: &str, session_id: &str, room_key: &RoomKey) -> Result<(), DbErr>",
+   "purpose": "Replace one session's backup row (merge policy decided by handler)."
+  },
+  {
+   "name": "get_e2e_room_keys",
+   "signature": "pub async fn get_e2e_room_keys(db: &impl ConnectionTrait, user_id: &str, version: i64, room_id: Option<&str>, session_id: Option<&str>) -> Result<Vec<JsonDict>, DbErr>",
+   "purpose": "GET /room_keys/keys[/{roomId}[/{sessionId}]] with optional version filter."
+  },
+  {
+   "name": "get_e2e_room_keys_multi",
+   "signature": "pub async fn get_e2e_room_keys_multi(db: &impl ConnectionTrait, user_id: &str, version: i64, room_and_session_ids: impl IntoIterator<Item = (String, String)>) -> Result<HashMap<String, JsonDict>, DbErr>",
+   "purpose": "Fetch many specific sessions at once."
+  },
+  {
+   "name": "count_e2e_room_keys",
+   "signature": "pub async fn count_e2e_room_keys(db: &impl ConnectionTrait, user_id: &str, version: i64) -> Result<i64, DbErr>",
+   "purpose": "COUNT(*) for version-info response."
+  },
+  {
+   "name": "delete_e2e_room_keys",
+   "signature": "pub async fn delete_e2e_room_keys(db: &impl ConnectionTrait, user_id: &str, version: i64, room_id: Option<&str>, session_id: Option<&str>) -> Result<(), DbErr>",
+   "purpose": "DELETE /room_keys/keys... scoped by version/room/session."
+  },
+  {
+   "name": "create_e2e_room_keys_version",
+   "signature": "pub async fn create_e2e_room_keys_version(db: &impl ConnectionTrait, user_id: &str, info: &JsonDict) -> Result<i64, DbErr>",
+   "purpose": "INSERT new version row with version=MAX(version)+1 (per user)."
+  },
+  {
+   "name": "get_e2e_room_keys_version_info",
+   "signature": "pub async fn get_e2e_room_keys_version_info(db: &impl ConnectionTrait, user_id: &str, version: Option<i64>) -> Result<JsonDict, DbErr>",
+   "purpose": "Version metadata; version=None means current (MAX(version) WHERE deleted=0). 404 if none."
+  },
+  {
+   "name": "update_e2e_room_keys_version",
+   "signature": "pub async fn update_e2e_room_keys_version(db: &impl ConnectionTrait, user_id: &str, version: i64, info: &JsonDict, version_etag: Option<i64>) -> Result<(), DbErr>",
+   "purpose": "PUT /room_keys/version/{version}; reject algorithm change in handler. Optionally set etag."
+  },
+  {
+   "name": "delete_e2e_room_keys_version",
+   "signature": "pub async fn delete_e2e_room_keys_version(db: &impl ConnectionTrait, user_id: &str, version: i64) -> Result<(), DbErr>",
+   "purpose": "DELETE /room_keys/version/{version}: delete keys for that version then mark deleted=1. 404 if missing/already deleted."
+  },
+  {
+   "name": "bulk_delete_backup_keys_and_versions_for_user",
+   "signature": "pub async fn bulk_delete_backup_keys_and_versions_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<(), DbErr>",
+   "purpose": "Wipe all backup keys and versions for a deactivated user (delta 74/04 semantics)."
+  }
+ ],
+ "dropped": [
+  "dehydrated_devices and any dehydrated-device columns — out of scope (must not appear); delete_e2e_keys_by_device will not delete its rows",
+  "sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices — out of scope; not designed",
+  "federation-only keys machinery: get_e2e_device_keys_for_federation_query, get_all_user_signature_changes_for_remotes, device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*",
+  "Synapse's process-local Linearizer / ReadWriteLock around e2e_room_keys upload and queryDevices (flag.process_local.e2e_room_keys_upload_lock) — forbidden process state; concurrency must be handled with explicit SQL transactions",
+  "appservice bulk helpers count_bulk_e2e_one_time_keys_for_as and get_e2e_bulk_unused_fallback_key_types — not CS ops in the 166",
+  "delete_old_otks_for_next_user_batch background job (purge 7-day-old libolm 6-char key_ids) — not CS-visible; not a table/column",
+  "cache invalidation streams / @cached for bare cross-signing keys and fallback types — recomputable memcached optimization, not durable schema",
+  "server_keys_json / server_signature_keys (federation server signing keys) — not in this domain's table set",
+  "Any column on these seven tables that nothing CS-visible reads or writes: none kept (every listed column is written and/or read by CS ops)"
+ ],
+ "open_questions": [
+  "Cross-signing key upload reserves a devices row with device_id=pubkey, hidden=true (Synapse _set_e2e_cross_signing_key_txn). That write lives in the devices domain — keys domain must call it inside the same transaction as set_e2e_cross_signing_key.",
+  "OTK claim uses DELETE...RETURNING on Postgres and SELECT-then-DELETE on SQLite (no RETURNING pre-3.35). SeaORM backend split: two claim implementations behind one free function, both keyed on ts_added_ms FIFO.",
+  "e2e_cross_signing_keys.stream_id is a multi-writer stream token. Architecture requires DB sequence / max-id allocation inside a transaction (Synapse MultiWriterIdGenerator equivalent). instance_name is kept for that; do not introduce an in-memory IdGenerator.",
+  "e2e_room_keys_versions.deleted is Synapse's smallint (not bool) and etag is nullable bigint read as 0 — kept as-is for MAX(version) WHERE deleted=0 semantics.",
+  "Signatures unique is (user_id, target_user_id, target_device_id, key_id) matching Synapse 94/10; there is no separate non-unique lookup index.",
+  "No FOREIGN KEYs: Synapse has none on these tables; device/room purge is explicit deletes. SeaORM schema should stay FK-free for backend neutrality and because devices/rooms live in other domains.",
+  "Cross-signing signature uniqueness is enforced; CS upload upserts on the 4-tuple. target_device_id is NOT NULL and is the empty string for user-signing signatures (CS packs signatures that way)."
+ ]
+}

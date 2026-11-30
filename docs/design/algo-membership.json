@@ -1,0 +1,101 @@
+{
+ "key": "membership",
+ "summary": "CS-visible membership transitions (invite/join/knock/leave/kick/ban/unban + forget) and the room-auth leftover after ruma-state-res. ruma 0.17's check_state_independent_auth_rules / check_state_dependent_auth_rules / auth_types_for_event / reverse_topological_power_sort already encode the rooms/v9 auth rules including _is_membership_change_allowed and _check_power_levels; nothing of that decision table is re-implemented here. What remains Synapse-side is (1) the CS membership orchestrator (RoomMembershipRestServlet → update_membership → _local_membership_update) with its pre-auth transition table and content synthesis (membership, profile injection, 3pid invite, reason), (2) the restricted-join allow-rule check (handlers/event_auth.check_restricted_join_rules) and 3pid-invite verification helper used only at redeem time, (3) durable membership state (room_memberships, local_current_membership, current_state_events, forgotten) written under explicit SQL transactions instead of Synapse's Linearizer, and (4) CS error surface (UnstableSpecAuthError codes BAD_STATE / ALREADY_JOINED / INSUFFICIENT_POWER / NOT_JOINED). Federation is out of scope: remote join/knock/reject, exchange_third_party_invite, partial-state, soft-fail, and outliers are not half-present. CS clients see 200 empty or {room_id} on membership writes and the usual filtered membership chunks on /members and /joined_members; restricted joins and 3pid redemption behave as one-local-server best-effort with the documented seams.",
+ "what_we_do": [
+  "Implement the CS membership surface exactly as Synapse's RoomMembershipRestServlet / KnockRoomAliasServlet / RoomForgetRestServlet: invite (User|3PID), joinRoomById, joinRoom, knockRoom, leaveRoom, kick, ban, unban, forgetRoom, plus rooms getMembersByRoom / getJoinedMembersByRoom / getJoinedRooms and list_joined_rooms / mutual_rooms as membership readers. Bodies parsed with ruma IncomingRequest; responses use ruma membership types; errors are ApiError = ruma::api::error::Error.",
+  "Implement RoomMemberHandler.update_membership / update_membership_locked as pure (Ctx, request) handlers: ratelimit (Redis buckets, not in-memory Ratelimiter), profile injection on join/knock/invite, 3pid invite content, blocked-room / guest-access pre-checks, and the Synapse pre-auth transition table (unban requires old_membership==ban; action not in {ban,unban,leave} on a banned user is 403 M_BAD_STATE; kick of leave/ban is AuthError 403; identical sender+membership+content is a no-op return of the old event_id) — all of which sit outside ruma's auth rules and are CS-visible via error codes.",
+  "Implement _local_membership_update as create_event + handle_new_client_event for m.room.member: build content.membership (+ kind=guest, + displayname/avatar_url for join/knock/invite), compute auth_events via ruma auth_types_for_event mapped through current_state_ids (no dropping of auth events), persist in a single SQL transaction, advance stream ordering from the database, and emit current_state_delta_stream / room_memberships / local_current_membership writes on the same transaction. Concurrency is DB transactions + unique constraints (user_id, room_id) on local_current_membership and event_id on room_memberships; no Linearizer.",
+  "Implement Synapse-side leftover restricted-join logic (handlers/event_auth.check_restricted_join_rules + get_rooms_that_allow_join + is_user_in_rooms + get_user_which_could_invite): when join_rule is restricted|knock_restricted and prev_membership is not join|invite, require membership in an allow-list room; unknown allow types → 400 UNABLE_AUTHORISE_JOIN; else 403. Local-only: no remote authoriser lookup.",
+  "Implement 3pid invite CS path (inviteBy3PID) and the CS-visible redeem path: m.room.third_party_invite membership content with third_party_invite.signed is validated by ruma-state-res (_verify_third_party_invite). Identity-server 3pid→mxid lookup is a seam (HTTP to id_server, same as Synapse's IdentityHandler); federation exchange_third_party_invite is dropped.",
+  "Implement membership read surface (getMembersByRoom with membership/not_membership/at filters, getJoinedMembersByRoom, getJoinedRooms) reading durable room_memberships + current_state_events + local_current_membership. Implement forgetRoom writing room_memberships.forgotten (0/1) under the same leave/ban-only pre-check; drop RoomForgetterHandler purge scheduling as non-CS (no purge API in the 166).",
+  "Implement rate limiting for joins/invites/3pid as Redis TTL buckets (crapost-ephemeral Temp::rate_limit), matching Synapse's rc_joins_* / rc_invites_* shape and 429 M_LIMIT_EXCEEDED + retry_after_ms. Drop in-process Ratelimiter dicts.",
+  "Keep guests as Synapse's local gate: guest join requires guest_access.can_join; no auth-rule change. Drop ShadowBanError as a load-bearing timer (sleep 1-10s); shadow-banned senders of invites fail as Synapse does if users.shadow_banned is kept, but no process-local timer.",
+  "Use ruma for everything membership auth: check_state_independent_auth_rules, check_state_dependent_auth_rules (includes _is_membership_change_allowed and _check_power_levels), auth_types_for_event, check_pdu_format. Room-version flags come from ruma::common::room_version_rules. CS-visible membership errors use ruma's UnstableSpec / ErrorKind codes exactly as Synapse raises them.",
+  "Divergences that are not CS-visible are allowed: no per-room Linearizer, no process-local membership caches, no stream-id generator in memory (MultiWriterStreamToken is allocated in the DB transaction), no lazy-load members LRU (that is sync's problem)."
+ ],
+ "what_we_drop": [
+  "Federation entirely: no remote join / send_join / make_join, no remote knock / rescind_knock, no remote_reject_invite, no exchange_third_party_invite over federation, no remote_hosts, no 3pid invite redeem over federation. CS responses that would change because of missing remote authorisers (restricted join UNABLE_AUTHORISE_JOIN remote branch) are not half-present — the local-only path is taken.",
+  "Partial-state / faster joins: no partial_state_* tables, no un_partial_stated_*, no timeline_gaps, no UNABLE_DUE_TO_PARTIAL_STATE, no approximate auth. assert_host_in_room's partial-state branch is gone.",
+  "Soft-fail and outliers: no soft-failed flags, no outlier PDUs, no _check_for_soft_fail. Client-only events always advance extremities if they persist.",
+  "MS C4242 state DAGs (prev_state_events / state_dags / msc4242_state_dags), MSC2716 batch send, delayed events (delay_id / MSC4140), dehydrated devices, thread_subscriptions, sliding sync — none of these tables or flags appear.",
+  "Process-local state that Synapse keeps: Linearizer (member_linearizer, member_as_limiter, room_event_creation_limit), Ratelimiter dicts (rc_joins_*, rc_invites_*, rc_third_party_invite), IdGenerator counters, lazy_loaded_members_cache ExpiringCache, typing map, presence timers, @cached / @cachedList, ResponseCache. They become SQL transactions + unique constraints or Redis TTLs in shitpost-ephemeral.",
+  "State-res v1 and room versions 1-5 as first-class: ruma-state-res does not implement v1; we implement room versions whose auth + state-res ruma provides (6+). Room-version flags for knocking / restricted / integer PLs follow ruma::room_version_rules, not Synapse's python table.",
+  "Spam checkers, third_party_event_rules modules, server-notices mxid, block_non_admin_invites, InviteRule (invite filtering), ConsentNotGivenError, server-admin bypasses — module hooks and server notices are out of the CS contract and not half-present.",
+  "Appservice guest / user-namespace behaviour and Application-Service quirks on getJoinedMembersByRoom are out of scope (no appservice binary in the membership group; the AS token is authentication elsewhere).",
+  "Room purge / forgotten-room retention (RoomForgetterHandler purge scheduling, forgotten_room_retention_period task scheduler) — forget only writes forgotten=0/1.",
+  "Prometheus metrics, opentracing, worker locks (NEW_EVENT_DURING_PURGE_LOCK), and shadow-ban sleep timers."
+ ],
+ "tables_touched": [
+  "rooms",
+  "room_memberships",
+  "local_current_membership",
+  "current_state_events",
+  "current_state_delta_stream",
+  "events",
+  "event_forward_extremities",
+  "room_depth",
+  "blocked_rooms",
+  "rooms_forgotten",
+  "stream_positions",
+  "profiles",
+  "users"
+ ],
+ "modules": [
+  {
+   "path": "crates/shitpost-handlers/src/room_member.rs",
+   "purpose": "CS membership orchestrator: update_membership, update_membership_locked, forget, 3pid invite content, pre-auth transition table, content synthesis (profile, membership), restricted-join authoriser pick. Pure (Ctx, request) handlers dispatching from operationIds in the room-membership service group."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/event_auth.rs",
+   "purpose": "Synapse leftover room-auth (not ruma): check_restricted_join_rules + get_rooms_that_allow_join + is_user_in_rooms + get_user_which_could_invite. compute_auth_events maps ruma auth_types_for_event through current_state_ids. No reimplementation of ruma's membership table."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/message.rs",
+   "purpose": "EventCreationHandler surface used by membership: create_event / handle_new_client_event for m.room.member (create + persist + notify). Shared with room-events send path; membership is one caller."
+  },
+  {
+   "path": "crates/shitpost-data/src/entity/",
+   "purpose": "One SeaORM module per table this algorithm touches: rooms, room_memberships, local_current_membership, current_state_events, current_state_delta_stream, events, event_forward_extremities, room_depth, blocked_rooms, rooms_forgotten, stream_positions, profiles, users."
+  },
+  {
+   "path": "crates/shitpost-data/src/repositories/",
+   "purpose": "Free-function repositories taking &impl ConnectionTrait / &DatabaseTransaction: get_room, get_local_current_membership_for_user_in_room, get_current_state_event, persist_events, forget, get_rooms_for_user, is_room_blocked. No repository structs, no hidden linearizer."
+  },
+  {
+   "path": "crates/shitpost-ephemeral/src/rate_limit.rs",
+   "purpose": "Redis TTL rate-limit buckets for joins / invites / 3pid invites (Synapse Ratelimiter shape). The only temporary store membership needs."
+  },
+  {
+   "path": "crates/shitpost-core/src/error.rs",
+   "purpose": "ApiError = ruma::api::error::Error only. UnstableSpec / ErrorKind codes for BAD_STATE, ALREADY_JOINED, INSUFFICIENT_POWER, NOT_JOINED, UNABLE_AUTHORISE_JOIN, UNABLE_TO_GRANT_JOIN."
+  },
+  {
+   "path": "crates/shitpost-core/src/token.rs",
+   "purpose": "RoomStreamToken / StreamToken / MultiWriterStreamToken / StreamInstances — durable positions allocated in the DB transaction, not IdGenerator counters."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/event_auth.py:574-820 _is_membership_change_allowed (entire membership decision table; delegated to ruma-state-res, not ported)",
+  "D:/shitpost/target/_research/synapse/synapse/event_auth.py:841-876 get_send_level; 879-923 _can_send_event; 1112-1168 get_user_power_level + get_named_level (power-level helpers; in ruma)",
+  "D:/shitpost/target/_research/synapse/synapse/event_auth.py:1171-1250 _verify_third_party_invite (3pid redeem; ruma-state-res)",
+  "D:/shitpost/target/_research/synapse/synapse/event_auth.py:96-160 validate_event_for_room_version; 163-343 check_state_independent_auth_rules; 346-448 check_state_dependent_auth_rules (room-version + state-dependent; ruma-state-res)",
+  "D:/shitpost/target/_research/synapse/synapse/event_auth.py:1253-1295 auth_types_for_event",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/room_member.py:318-352 forget; 379-394 ratelimit_invite; 397-539 _local_membership_update (txn_id, profile, guest, leave side-effect)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/room_member.py:579-696 update_membership (ratelimit, shadow-ban, Linearizer → DB tx)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/room_member.py:698-1235 update_membership_locked (profile, 3pid, blocked room, ban/unban transition table, remote join/knock/reject dropped)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/room_member.py:1259-1402 _should_perform_remote_join (restricted-join authoriser pick — local check_restricted_join_rules + get_user_which_could_invite)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/room_member.py:1481-1571 send_membership_event + _can_guest_join; 2237 RoomForgetterHandler",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/event_auth.py:60-87 check_auth_rules_from_context; 89-126 compute_auth_events; 128-165 get_user_which_could_invite; 200-372 check_restricted_join_rules",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/room.py:712 RoomMemberListRestServlet; 768 JoinedRoomMemberListRestServlet; 1154 RoomForgetRestServlet; 1187 RoomMembershipRestServlet; 1542 JoinedRoomsRestServlet; rest/client/knock.py:44 KnockRoomAliasServlet",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/57/local_current_membership.py (table + UNIQUE(user_id,room_id)); delta/27/forgotten_memberships.sql; databases/main/roommember.py",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/id_generators.py:74-1017 MultiWriterIdGenerator (forbidden in-memory; must be stream_positions allocation)",
+  "D:/shitpost/target/_research/synapse/synapse/util/async_helpers.py:625-824 Linearizer (forbidden; becomes DB transaction)"
+ ],
+ "open_questions": [
+  "Identity-server 3pid lookup for inviteBy3PID: Synapse contacts id_server over HTTP (IdentityHandler). If we drop outbound identity lookups, inviteBy3PID becomes 403/400 with a seam; if we keep them, the seam is a network call from the membership binary. redeeming third_party_signed on join is federation and is dropped either way.",
+  "Room versions 1-5 and state-res v1: ruma-state-res does not implement v1. Architecture says room versions 6+ only. Confirm CS createRoom / capabilities allowlist rejects 1-5 rather than half-implementing membership auth without state-res.",
+  "UnstableSpecAuthError codes vs ruma ErrorKind: Synapse uses M_BAD_STATE, M_ALREADY_JOINED, M_INSUFFICIENT_POWER, M_NOT_JOINED. Map 1:1 onto ruma::api::error::ErrorKind variants (or Custom) so CS-visible status+errcode match Synapse.",
+  "Whether to keep users.shadow_banned / blocked_rooms / server-notice reject-invite as CS-visible behaviour (they change 403 bodies) or drop them as module/server-local. blocked_rooms is trivially CS-visible and cheap to keep.",
+  "Restricted-join authoriser injection (io.element.join_authorised_via_users_server): when we ourselves authorise a local restricted join we must set this field or the join is unauthenticated. Confirm we keep Synapse's get_user_which_could_invite pick and the room-version.msc3757_enabled check on the authoriser."
+ ]
+}

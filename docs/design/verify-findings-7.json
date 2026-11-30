@@ -1,0 +1,223 @@
+{
+ "serious": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "The newly-joined fix is only half-done: generate_joined_room (mod.rs:648-650) correctly retargets compute_state_delta's since/full_state at the ROOM level, but the timeline fetch on the line above (mod.rs:628-640) still passes the request-level `since` into load_filtered_recents as the lower bound, and load_filtered_recents (mod.rs:871) has no `newly_joined_room` parameter at all. Synapse's _load_filtered_recents sets `since_key = None` when newly_joined_room (handlers/sync.py:778) so the page backfills unbounded below up to timeline_limit, and forces limited=True twice (sync.py:686-689 `potential_recents is None or newly_joined_room or ...`, sync.py:900 `limited=limited or newly_joined_room or gap_token is not None` \u2014 'to force client to paginate the gap').",
+   "failure_scenario": "Alice's last token is s50. She joins !big:example.org at s100; the room's recent history is 20 messages at s30-s49. GET /sync?since=s50: Synapse returns rooms.join.!big.timeline = the newest 10 events ending at her join (9 pre-join messages + the join) with limited=true and prev_batch before the oldest of those, so the client sees context and pages /messages. Rust returns timeline=[her join] with limited=false \u2014 the room renders as an empty, fully-delimited history and the client never paginates. The regression test a_newly_joined_room_ships_the_full_pre_join_state (mod.rs:5098 `assert_eq!(timeline_ids, vec![\"$join\"])`) pins this divergence: Synapse would return [$bobjoin,$name,$topic,$msg,$join] for that fixture.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "generate_left_room (mod.rs:782) never receives `newly_joined`, so the join-then-leave-in-one-window case misses the room-level full_state that Synapse forces on archived entries. Synapse's incremental loop deliberately computes newly_joined for rooms 'we joined at some point since the last sync (even if we have since left)' (sync.py:2426-2428) and writes `newly_joined=room_id in newly_joined_rooms` onto the archived builder (sync.py:2557); _generate_room_entry then does `full_state = room_builder.full_state or newly_joined or sync_result_builder.full_state` (sync.py:2759-2762). generate_rooms computes `newly_joined` (mod.rs:514-523) but only passes it to generate_joined_room (mod.rs:527), and newly_joined_rooms itself only queries current Join memberships (mod.rs:1950-1958), so a room whose final membership is leave/ban can never be flagged.",
+   "failure_scenario": "Alice's since is s50. She joins !big (an existing 100-member room with create/name/topic at s1-s40) at s80 and leaves again at s100, all inside one sync window. GET /sync?since=s50: Synapse's rooms.leave.!big carries full_state=True, so state = the room's full state at the leave minus the timeline's own events (previous_timeline_end={} per sync.py:1355-1382) \u2014 the client can render name/topic/members. Rust computes previous_state = state_ids_at(s50), which already holds the whole room, so the delta is only the two membership events; the client shows an unnamed, memberless room in rooms.leave. Same root cause as the blocker in verify-findings-6.json, just on the archived path the fix did not touch. No test covers join-then-leave.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "The leave emission gate `if !entry.is_empty()` (mod.rs:599) uses ruma LeftRoom::is_empty, which \u2014 exactly like the JoinedRoom pitfall the fix's own commentary documents at mod.rs:737-743 \u2014 treats a set `prev_batch` as non-empty (ruma-client-api 0.25.0 sync/sync_events/v3.rs Timeline::is_empty is `!limited && prev_batch.is_none() && events.is_empty()`), and load_filtered_recents always writes `prev_batch` (mod.rs:918, 954). Synapse gates archived rooms on `if archived_room_sync or always_include` (sync.py:2993-2997) where ArchivedSyncResult.__bool__ is `bool(self.timeline or self.state or self.account_data)` (sync.py:175-183) and TimelineBatch.__bool__ is `bool(self.events)` (sync.py:133-137). generate_rooms is ALSO missing Synapse's 'if the leave event happened before the since token then we bail' (sync.py:2531-2536): it loops every room whose membership is leave/ban (mod.rs:586-599) with no since check.",
+   "failure_scenario": "Alice has left 30 rooms over the years. Every GET /_matrix/client/v3/sync?since=... returns rooms.leave with all 30 rooms, each carrying timeline={limited:false, prev_batch:\"...\", events:[]} even though nothing changed. Synapse emits a leave entry only in the sync window where the membership changed. Clients re-surface left rooms as if something happened on every poll. The fix's author wrote the exact ruma-is_empty warning for the joined gate (mod.rs:737-743, joined_room_has_updates) and left the sibling left gate on `is_empty()`.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "The newly_joined token override (mod.rs:648-649 room_since/room_full_state) is applied only to compute_state_delta; generate_joined_room still passes the REQUEST-level since to load_filtered_recents (mod.rs:628-636). Synapse's `since_token=None if newly_joined else since_token` (handlers/sync.py:2603-2614) also feeds _load_filtered_recents, which forces limited=True for a new room (sync.py:688-691 and 897-902 `limited=limited or newly_joined_room`) and sets since_key=None (sync.py:778-781) so the fill loop paginates back with NO lower bound by topological ordering (sync.py:803-809) to fill the page with pre-join history. load_filtered_recents has no newly_joined parameter at all. The regression test a_newly_joined_room_ships_the_full_pre_join_state asserts timeline==[\"$join\"] (mod.rs:5135-5150), cementing the divergence.",
+   "failure_scenario": "Alice's since=s50; she joins !room with 5 pre-join events (bob join s1, name s10, topic s20, msg s40) and m.room.history_visibility left at the default 'shared'. GET /sync?since=s50: Rust returns rooms.join with timeline=[\"$join\"], limited=false, state=[bobjoin,name,topic]. Synapse (sync.py:2603-2614, 688-691, 778-781, 803-809, 897-902) returns timeline=[bobjoin,name,topic,msg,$join] (the fill loop runs because limited=True and 1 < timeline_limit) with limited=true and state=[] \u2014 the pre-join state events ride the timeline and are then subtracted by _calculate_state (sync.py:3120-3126). Same story on a 100-member room: Synapse's timeline holds the newest timeline_limit events ending at the join and state holds the remainder; Rust puts everything in state and only the join in timeline. The Rust client is told the timeline is complete (limited=false) so it never paginates back and initially renders far less history than Synapse's client. Note the fixer's claim 'Synapse sends the full state block' is only true for rooms too big to fit in the fill window; for small rooms Synapse's state block is empty because the events landed in the timeline.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "generate_presence's snapshot branch (mod.rs:1799-1827, the `None =>` arm of `windowed`) drops the requester's own presence when they share no rooms. The comment at mod.rs:1800-1801 claims `get_users_who_share_room_with_user` is 'self included', but that SQL (shitpost-data/src/repo/rooms.rs:1913-1926) is an INNER JOIN over the user's own joined rooms and returns empty when they have none. Synapse always adds the requester: `additional_users_interested_in.add(user_id)` (synapse/handlers/presence.py:2089-2090) is unioned into `interested_and_updated_users` in the `from_key is None` branch (presence.py:2157-2160), independent of room membership. The windowed branch DOES special-case self (mod.rs:1764-1766 `other.as_str() != user_id`), so the two branches are asymmetric.",
+   "failure_scenario": "Alice is online (a presence_stream row exists) but has never joined a room, or has just left her last room. Her first GET /_matrix/client/v3/sync (no since): Synapse returns presence.events=[{type:m.presence, sender:@alice, content:{presence:online, last_active_ago:...}}]; the Rust returns presence.events=[]. Her client renders herself offline/unknown until she joins a room. The regression test presence_initial_sync_carries_shared_room_snapshot (mod.rs:4050) cannot catch this: Alice is in the room and has no presence row, so the expected `[@bob]` holds either way.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "The presence fanout fold order is inverted vs Synapse, and the regression test presence_fanout_drops_join_then_kick_in_one_batch (mod.rs:4268-4353) asserts the divergent side. Synapse builds `extra_users_ids = set(newly_joined_or_invited_users)` from calculate_user_changes FIRST and then does `extra_users_ids.update(store.get_users_in_room(room_id))` for each newly_joined_room (synapse/handlers/sync.py:2179-2182) \u2014 the `update` only ADDS, so a current member the fold discarded is re-added. The Rust runs `get_users_in_room` first (mod.rs:1839-1847) and then the calculate_user_changes fold's `extra.remove(&state_key)` (mod.rs:1859) strips those members. The test hand-builds an inconsistent fixture (DB `local_current_membership` says Bob is joined via seed_membership, the synthetic entry.timeline says join-then-leave) and asserts `presence.events.is_empty()`; Synapse would emit Bob's EDU for exactly that fixture because get_users_in_room re-adds him after the fold.",
+   "failure_scenario": "With the test's fixture (DB: bob=join at stream 2; entry.timeline=[bob join, bob leave]; since.room_key=live(0) so the room is newly_joined and get_users_in_room returns {alice,bob}), Synapse sync.py:2179-2182 yields extra_users_ids={bob} and /sync carries Bob's m.presence EDU. The Rust returns presence.events=[] and the test passes. Any future fix that reorders the fanout to match Synapse breaks this test. In production the divergence is only reachable when get_users_in_room's current state disagrees with the window's trailing membership (e.g. Bob left inside the window and rejoined after `now` was sampled), so the API impact is a race \u2014 but the test permanently locks in the wrong order.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "load_filtered_recents (mod.rs:871-975) never learns newly_joined, so it misses both halves of Synapse's paging contract for a just-joined room: timeline.limited is not OR'd with `newly_joined_room or gap_token is not None` (synapse handlers/sync.py:888-891) and the fill loop's lower bound stays at the request since token instead of `since_key=None` (sync.py:778-780, fed by RoomSyncResultBuilder's `since_token=None if newly_joined else since_token` at sync.py:2603-2614). generate_joined_room has the flag (mod.rs:624) and uses it for compute_state_delta (mod.rs:648-649) but passes only `since.map(...)`/`now` to load_filtered_recents (mod.rs:628-636). The new test comment at mod.rs:5544 literally cites \"then `or newly_joined_room or gap_token is not None`, sync.py:888-891\" as the spec and neither implements nor tests it.",
+   "failure_scenario": "Alice's last sync token is s50; she joins !big:example.org at s100 (room's earlier history ends at s40). GET /sync?since=s50 returns rooms.join.!big.timeline=[her m.room.member join] with limited=false. Synapse forces limited=true (newly_joined_room) and, since_key=None, paginates by topological ordering to fill the page with the room's pre-join history that passes history_visibility=shared (sync.py:783-794 picks topological whenever since_key is None) \u2014 the client there is told to paginate /messages and sees recent context. Here the client is told there is no gap and stops at the join. Worse with a labels filter {\"room\":{\"timeline\":{\"limit\":10,\"org.matrix.labels\":[\"pin\"]}}}: the fill loop stops at the since token so Synapse's historical pinned page comes back empty. Neither the quiet-room gate tests nor timeline_labels_over_fetch_fills_the_page_from_older_events touch newly_joined, so this stays green. No gap_token support exists at all (Synapse's get_timeline_gaps, storage/databases/main/stream.py:2541), so the other half of the cited OR is also missing.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "labels-and-paging"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "generate_room_ephemeral (apply_labels_filter_json at mod.rs:1616) and generate_room_account_data (mod.rs:1680) implement only the MSC2326 labels matcher of the section filter. Synapse's filter_room_ephemeral / filter_room_account_data (api/filtering.py:266-278) run the FULL Filter._check over every EDU/blob \u2014 rooms, senders, types, not_types, labels, rel_types and contains_url (filtering.py:414-466) \u2014 plus the room-level rooms/not_rooms pass (`self._room_filter.filter(...)`). The in-code comment (mod.rs:1611-1614) claims to mirror \"Filter._check over each EDU including ... labels matchers\", which overstates what is implemented: the section's types/senders/rooms/contains_url rules are still dead, exactly the gap MINOR 2 described.",
+   "failure_scenario": "Client filter {\"room\":{\"ephemeral\":{\"types\":[\"m.receipt\"]}}} with one m.typing and one m.receipt in the window. Synapse drops the typing EDU (types matcher, api/filtering.py:421) and if the rule is the empty allowlist {\"types\":[]} then blocks_all_room_ephemeral (filtering.py:294-298) short-circuits the whole ephemeral fetch at handlers/sync.py:2243-2256 and the room may not be emitted at all. Rust emits both EDUs unfiltered and feeds the non-empty block to the emission gate, so a room Synapse omits is sent here with a block Synapse emptied. Same for room.account_data types/senders and for contains_url on both sections (grep shows contains_url is handled only in the /messages SQL path, room_events.rs:625-628).",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "labels-and-paging"
+  }
+ ],
+ "minor": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The replacement state gate (mod.rs:1474-1535) cites Synapse `filter_room_state` = `_room_state_filter.filter(_room_filter.filter(events))` (api/filtering.py:254-257) in its comment but only applies the `room.state` section's types/senders/not_*/labels. The `_room_filter` half \u2014 `room.rooms` / `room.not_rooms` (api/filtering.py:205-208) \u2014 is never applied to the state block (or the timeline; grep shows not_rooms only in blocks_all_room_timeline at mod.rs:1027-1028).",
+   "failure_scenario": "Filter {\"room\":{\"not_rooms\":[\"!big:example.org\"],\"timeline\":{\"limit\":10}}}. Synapse's filter_room_state and filter_room_timeline both drop every event of !big via _room_filter, so the room's state block and timeline come back empty. Rust ignores not_rooms and ships the room's full state delta anyway. Pre-existing (the old visibility gate did not apply it either), but the fix's own doc comment claims the full Synapse pipeline.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "generate_room_ephemeral (mod.rs:1560-1610) and generate_room_account_data now apply `apply_labels_filter_json` only; Synapse's filter_room_ephemeral / filter_room_account_data run the full `_check` over the section \u2014 types/senders/not_types/not_senders/limit AND labels (api/filtering.py:266-275, 414-466). The emission predicate joined_room_has_updates (mod.rs:743-747) then counts those unfiltered blocks, re-opening the over-emission the fix's gate was meant to close (verify-findings-6.json minor 'gate consults account_data and ephemeral blocks that are never passed through the client filter').",
+   "failure_scenario": "Client filter {\"room\":{\"ephemeral\":{\"types\":[\"m.receipt\"]}}} syncs while a room's only window activity is an m.typing EDU. Synapse's filter_room_ephemeral drops the EDU, ephemeral=[] and batch=[] -> the room is omitted (sync.py:2858-2866 / falsy __bool__). Rust emits the typing EDU and then emits the room because `!entry.ephemeral.is_empty()` is true. Same for an empty types allowlist ([] rejects everything in Synapse, keeps everything here) and for the `limit` field, which is never honoured on these sections.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Regression-test audit of the room-tokens fixes: a_newly_joined_room_ships_the_full_pre_join_state (mod.rs:4969) is REAL for the state half \u2014 reverting room_since/room_full_state (mod.rs:648-649) makes empty_linear zero the block and the assertion fails \u2014 but it asserts the divergent timeline (see finding 1) and never checks `timeline.limited`. left_room_state_and_timeline_stop_at_the_departure (mod.rs:5158) is REAL \u2014 reverting the leave_token clip leaks $msg*/$namenew and both assertions fail. joined_history_visibility_room_still_yields_pre_join_state (mod.rs:3573) is REAL \u2014 restoring visibility::filter_and_transform_events_for_client drops $create/$hv/$name via check_membership. Nothing tests join-then-leave full_state, nothing tests that a quiet left room is omitted, and limited_comes_from_the_raw_window_not_the_filter_drop (mod.rs:5548) cites 'or newly_joined_room' (sync.py:888-891) in its doc while load_filtered_recents has no such parameter.",
+   "failure_scenario": "A later edit re-introduces the request-level since for the timeline backfill (or joins generate_left_room to newly_joined) and no test goes red; the join-then-leave client keeps rendering an unnamed room in rooms.leave forever.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "room-tokens"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The new state gate (mod.rs:1491-1545) is only a partial Synapse filter_room_state. Synapse's filter_room_state is `_room_state_filter.filter(_room_filter.filter(events))` (api/filtering.py:254-257) and Filter._check additionally applies the `rooms` matcher and `contains_url` (api/filtering.py:404-436), and the state SECTION carries its own rooms/not_rooms. The inline filter covers only not_senders/senders/not_types/types plus the labels section; room-level and section-level rooms/not_rooms and contains_url are ignored (apply_timeline_filter has the same gap, so the pattern is consistent but incomplete \u2014 the new comment claims 'filter_room_state is the ONLY gate' while implementing part of it).",
+   "failure_scenario": "Client sends filter {\"room\":{\"state\":{\"contains_url\":true}}} or {\"room\":{\"not_rooms\":[\"!room:example.org\"]}} or {\"room\":{\"state\":{\"rooms\":[\"!other:example.org\"]}}}. Synapse's filter_room_state drops every state event and the state block comes back empty; Rust ships the full state delta. Low practical impact because state events seldom carry content.url and the rooms filter is unimplemented everywhere, hence minor.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The use_state_after full-sync arm (mod.rs:1407-1423, 'Full sync: current state (the batch ends at now here)') still returns raw get_current_state_ids with no rollback to end_token and no joined/leave distinction. Synapse _compute_state_delta_for_full_sync (sync.py:1303-1331) rolls current state back by replaying get_current_state_deltas_for_room(end_token -> room_max) in reverse, and uses get_state_ids_at(end_token) for rooms the user is not joined to. verify-findings-6 minor 10, still open after this fix even though the fixer rewrote this exact function.",
+   "failure_scenario": "Initial /sync with use_state_after=true: now_token is captured at T, then a state event lands before get_current_state_ids runs. The state_after block claims state newer than next_batch; the client's next incremental sync (since=next_batch) re-delivers the same change. Synapse's rollback makes state_after exactly the state at end_token.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Emission still over-emits versus Synapse's real decision: generate_rooms (mod.rs:542) computes state eagerly and lets a non-empty state pass joined_room_has_updates (mod.rs:743-747), while Synapse returns BEFORE compute_state_delta when the filtered batch is empty and there is no account_data/ephemeral/full_state/sticky (sync.py:2858-2866). A state delta Synapse never computes cannot re-include the room. verify-findings-6 minor 0, still open.",
+   "failure_scenario": "Alice ignores Bob. In one window Bob sends >= timeline_limit messages while Carol's m.room.topic change lands in the window but outside the truncated page. load_filtered_recents drops Bob's events via the ignore rule (timeline.events empty); compute_state_delta still yields the topic from end_state - previous_state. Synapse: batch falsy, early return at sync.py:2858, room omitted. Rust: state non-empty, room emitted with state:[topic]. Benign over-emission, but it is the slice of over-emission the gate fix set out to close.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "lazy_load_members is still ignored inside the rewritten compute_state_delta (mod.rs:1365-1556). Synapse restricts state_ids via StateFilter.from_lazy_load_member_list (sync.py:1272-1280, 1417-1423), dedups through the lazy-loaded-members cache (sync.py:1195-1226), and applies the LL tweak in _calculate_state (sync.py:3047-3053, previous_timeline_end_ids.difference_update of timeline_start members). filter.lazy_load_members() (filter.rs:225) is defined but never called in production code.",
+   "failure_scenario": "Client sends room.state.lazy_load_members=true on an initial sync of a 100-member room. Synapse's state block carries only the timeline senders' memberships (plus self) and the LL cache dedups what the client already saw; Rust ships all 100 memberships. Bandwidth and the client's lazy-load view diverge from the tie-breaker. Pre-existing gap, but the fixer rewrote this function and left it.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The newly_joined keying the fix added is not applied to left rooms. Synapse passes newly_joined=room_id in newly_joined_rooms on the archived RoomSyncResultBuilder (sync.py:2557) and _generate_room_entry then forces full_state = ... or newly_joined ... (sync.py:2759-2762); Synapse's newly_joined_rooms also includes rooms the user joined then left in the same window (sync.py:2436-2444). Rust's newly_joined_rooms (mod.rs:1950-1983) only returns rooms whose CURRENT membership is join (mod.rs:1954), and generate_left_room (mod.rs:782-822) never receives the flag and hardcodes full_state=false (mod.rs:809).",
+   "failure_scenario": "Alice joins !r at s60 and is kicked at s70; her since is s50. Synapse's rooms.leave entry ships the full pre-join state block (newly_joined=True forces the full-sync arm). Rust computes the incremental (s50, leave] delta and reports only the kick; the room name/topic/other members never appear in rooms.leave.state until unrelated later state changes accumulate past `previous`. Same root cause as the blocker the fix targeted (newly_joined token keying), only half wired.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Regression-test audit: REAL (would fail if the fix were reverted) are joined_history_visibility_room_still_yields_pre_join_state (mod.rs:3573 \u2014 reverting the visibility gate drops $name, since Alice has no membership at it under 'joined'; only $create/$hv survive the boundary rule) and a_newly_joined_room_ships_the_full_pre_join_state (mod.rs:4969 \u2014 reverting room_since/room_full_state lets empty_linear zero the state, mod.rs:1387-1394). VACUOUS as guards for this fix: full_sync_state_subtracts_the_timeline_state (mod.rs:3473), incremental_state_covers_changes_past_the_timeline_start (mod.rs:3711) and state_section_labels_filter_narrows_the_state_delta (mod.rs:4445) \u2014 none seeds m.room.history_visibility, so the old gate's effective-visibility fallback to 'shared' (visibility.rs:136-166) short-circuits and keeps every event, and state labels were already applied pre-fix (verify-findings-6 serious 1 put apply_labels_filter(FilterSection::State) at the old mod.rs:1313).",
+   "failure_scenario": "A partial revert that restores visibility::filter_and_transform_events_for_client over the state set but keeps the newly_joined keying leaves 3 of the 5 state tests green; only the one history-visibility test catches it. The suite would likewise not catch removal of the state labels rule via those three tests' expectations alone.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The fix moved serialization ahead of any drop path: to_sync_state_raw (mod.rs:1533-1541) propagates wire_json failures as Err and compute_state_delta aborts, where the old gate (visibility.rs:65-69) silently `continue`d past a malformed stored event. A corrupt row in the state set now 500s the whole /sync instead of being skipped.",
+   "failure_scenario": "One state event in the delta window has a stored shape wire_json cannot serialize (serde error in message.rs:1318+). Pre-fix /sync returned the rest of the state block with that one event omitted; post-fix compute_state_delta returns ApiError::internal_error and the client's sync loop stalls on repeated 500s until the row is repaired. Low likelihood (StoredEvent is already typed), robustness regression introduced by the rewrite.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "state-visibility"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The presence fanout (mod.rs:1865-1876) does not synthesize a default-offline UserPresenceState for users with no presence_stream row. Synapse's `PresenceHandler.get_states` (synapse/handlers/presence.py:300-311) explicitly appends `UserPresenceState.default(user_id)` (presence.py:105-115, state=OFFLINE, last_active_ts=0) for every requested user missing from `current_state_for_users`, and the fanout at sync.py:2185-2186 is NOT offline-filtered (the `include_offline` filter lives only inside get_new_events, presence.py:2181-2183). The Rust `get_presence_for_users` (shitpost-data/src/repo/ephemeral.rs:556-574) returns only rows that exist, so those users are silently dropped.",
+   "failure_scenario": "Alice joins !r:example.org where Bob is a member who has never synced (no presence_stream row). Synapse's /sync presence block includes {type:m.presence, sender:@bob:example.org, content:{presence:offline}} (from get_states' default). The Rust fanout calls get_presence_for_users which skips Bob entirely, so his EDU is absent. Same for every invited/knocked user surfaced by joined_room_member_changes who has no row. The snapshot branch is unaffected (it offline-filters anyway).",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "presence_fans_out_only_the_windowed_changes_as_an_age (mod.rs:3953-4047) is vacuous on its 'only the change inside the window' claim. Its sole out-of-window presence row is @old:example.org, who shares no room with the requester and is dropped by do_users_share_a_room (mod.rs:1764-1771) regardless of the window bounds; @bob is additionally carried by the newly_joined_rooms fanout because since.room_key is `..Default::default()` (RoomStreamToken::stream = 0) and Alice's membership is at stream 1, so newly_joined_rooms returns the room and get_users_in_room adds Bob. The assert_eq!(events.len(), 1) would hold even if get_presence_for_users_since ignored its (since, now] bounds entirely. Only the last_active_ago age range check (mod.rs:4035-4039) is load-bearing. Separately, presence_keeps_self_and_fans_out_newly_joined_rooms (mod.rs:3852) never exercises joined_room_member_changes (it passes Rooms::new()), so the only test covering the calculate_user_changes discard rule is the divergent one above.",
+   "failure_scenario": "Revert get_presence_for_users_since to `WHERE stream_id > since_stream_id` with no upper clip (or make it return every row): @old is still filtered by the share-a-room gate and @bob is already in the fanout, so events.len()==1 with sender @bob still holds and the test stays green. A test that actually pinned the window would need an out-of-window presence row for a user who shares a room with the requester and is NOT in a newly_joined room.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "presence"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The incremental window clips at now.presence_key (get_presence_for_users_since(presence_key, now.presence_key), mod.rs:1747-1752) and never advances the response token to get_current_presence_token(). Synapse's PresenceEventSource.get_new_events is explicitly unbounded above ('We don't try and limit the presence updates by the current token', synapse/handlers/presence.py:2014-2016) and _generate_sync_entry_for_presence replaces now_token.presence_key with the returned max_token (sync.py:2174-2177). Combined with update_presence culling older rows per user on write (ephemeral.rs:505-510, one row per user), a presence write between current_stream_token and get_presence_for_users_since culls the in-window row and leaves only an out-of-window one.",
+   "failure_scenario": "now.presence_key is sampled as 10. Bob's row is at stream 7. Before get_presence_for_users_since runs, Bob updates presence: the cull deletes row 7 and inserts row 11. The window (5,10] now finds nothing for Bob, so this /sync omits him; Synapse's get_all_entities_changed(5) still reports Bob and loads his current state. Bob is delivered one sync late. Also, presence_edu (mod.rs:2059) emits status_msg for Some(\"\") where Synapse's format_user_presence_state uses `if state.status_msg:` (presence.py:1973) and skips the empty string.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "define_filter (mod.rs:2658-2684) never calls validate_sections_labels, so the MINOR-4 malformed-labels 400 exists only on FilterCollection::resolve's load path (filter.rs:193, 208). Synapse's check_valid_filter runs at SAVE time: FilterCreateServlet.on_POST -> Filtering.add_user_filter -> self.check_valid_filter(user_filter) (rest/client/filter.py:102-105, api/filtering.py:160-163), and get_user_filter (api/filtering.py:155-159) does NOT re-validate what it loads.",
+   "failure_scenario": "POST /_matrix/client/v3/user/@alice:example.org/filter with body {\"room\":{\"timeline\":{\"org.matrix.labels\":[1,2]}}}. Synapse returns 400 (jsonschema \"items\" must be strings). Rust returns 201 and stores the blob verbatim (mod.rs:2675's \"ruma's decode is the validity check\" is wrong for labels \u2014 ruma's FilterDefinition drops them entirely, so nothing looks at them at save time). Then /sync?filter=<id> 400s at resolve (filter.rs:208 re-validating stored JSON), which Synapse would never have done for a filter it refused to store. The 400s land on the wrong request.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "labels-and-paging"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/filter.rs",
+   "severity": "minor",
+   "summary": "labels_from_value (filter.rs:392-412) maps a non-array org.matrix.labels to None (unrestricted) via `and_then(Value::as_array)`, and string_list filter_maps non-string items away. That is fine behind resolve()'s 400, but /messages and /context call it raw through room_events.rs:694-708 (label_filter_from_query) where Synapse builds Filter directly with NO check_valid_filter (rest/client/room.py:890-891, 1118-1119).",
+   "failure_scenario": "GET /_matrix/client/v3/rooms/!r/messages?filter=%7B%22org.matrix.labels%22%3A%22pin%22%7D (labels value is a bare string). Synapse's Filter.__init__ keeps the string (api/filtering.py:349) and _check_fields maps the label matcher over the string's CHARACTERS (filtering.py:453-456 map(match_func, \"pin\")), so `\"p\" in labels` etc. is False for every real event and the page comes back empty with 200. Rust's as_array() on a string is None -> no restriction -> the full page. ([1,2] and [1,\"pin\"] happen to agree with Synapse here, so only the bare-string/non-array case diverges.)",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "labels-and-paging"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-data/src/repo/relations.rs",
+   "severity": "minor",
+   "summary": "MINOR 6 is unfixed: RoomEventFilterSql.not_labels' doc (relations.rs:657-665) still claims the NOT EXISTS fold is \"the same result set as the post filter, and the only place it can live\", which contradicts the now-correct filter_to_sql comment (room_events.rs:631-638) that folding not_labels into SQL moves the page end token and limited flag off Synapse's (stream.py:536-542 deliberately leaves not_labels out of filter_to_clause). The relations.rs:2016 test still exercises and blesses the fold. Separately room_events.rs:643-644 still says \"the spec-flavoured spellings are accepted too\" after labels_from_value stopped reading bare labels/not_labels keys.",
+   "failure_scenario": "No current caller sets not_labels (filter_to_sql leaves the field empty \u2014 correct), so nothing misbehaves today. A future caller that trusts the field doc (or the green relations.rs test) and sets not_labels gets /messages pages whose end token and limited flag are computed AFTER the exclusion, the exact Synapse divergence filter_to_sql's comment forbids \u2014 and the stale \"spec-flavoured spellings are accepted too\" doc invites reintroducing the bare-key fallback the fix removed.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "labels-and-paging"
+  }
+ ],
+ "note": "residual after apply-verify-findings-6. Bar green: 694 tests. load_filtered_recents-newly_joined was reported independently by three verifiers (room-tokens, state-visibility, labels-and-paging) and is the top item."
+}

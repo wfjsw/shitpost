@@ -1,0 +1,353 @@
+{
+ "domain": "devices",
+ "tables": [
+  {
+   "name": "devices",
+   "purpose": "Local user devices: identity, display name, and last-seen bookkeeping. CS-visible via GET/PUT/DELETE /devices and /delete_devices; written at login/register (upsert) and by the device-list notify path. Rows with hidden=true are reserved IDs (appservice / soft-deactivation) and are excluded from every CS read.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; part of UNIQUE device_uniqueness. No FK to users (Synapse has none)."
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; part of UNIQUE device_uniqueness."
+    },
+    {
+     "name": "display_name",
+     "ty": "Option<String>",
+     "nullable": true,
+     "notes": "text; CS PUT /devices/{deviceId} body field."
+    },
+    {
+     "name": "last_seen",
+     "ty": "Option<i64>",
+     "nullable": true,
+     "notes": "bigint; denormalized from user_ips (devices_last_seen). CS GET /devices returns last_seen_ts from the user_ips merge, not this column alone."
+    },
+    {
+     "name": "ip",
+     "ty": "Option<String>",
+     "nullable": true,
+     "notes": "text; last client IP. Returned as last_seen_ip."
+    },
+    {
+     "name": "user_agent",
+     "ty": "Option<String>",
+     "nullable": true,
+     "notes": "text; last client UA. Synapse puts last_seen_user_agent in the handler dict then deletes it before the CS response."
+    },
+    {
+     "name": "hidden",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false",
+     "notes": "boolean DEFAULT false. CS never sets true; all CS reads filter hidden = false."
+    }
+   ],
+   "uniques": [
+    "user_id, device_id"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:208-216; delta/33/devices.sql; delta/56/devices_last_seen.sql; delta/56/hidden_devices.sql"
+  },
+  {
+   "name": "device_lists_stream",
+   "purpose": "Local user device-list change stream (device_lists MultiWriterIdGenerator). One row per (user_id, device_id) latest poke; older rows for the same pair are deleted on write. Feeds /keys/changes and the sync device_lists block. Companion of device_lists_changes_in_room.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "bigint; allocated by MultiWriterIdGenerator (durable stream_positions / max-id). Not unique."
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; the user whose device list changed."
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; the device that changed."
+    },
+    {
+     "name": "instance_name",
+     "ty": "Option<String>",
+     "nullable": true,
+     "notes": "text; MultiWriterIdGenerator writer name (delta 85/02). Required because every stream is multi-writer."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "device_lists_stream_id (stream_id, user_id)",
+    "device_lists_stream_user_id (user_id, device_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:203-207; delta/40/device_list_streams.sql; delta/85/02_add_instance_names.sql"
+  },
+  {
+   "name": "device_lists_changes_in_room",
+   "purpose": "Per-room view of a local user's device-list change: one row per (stream_id, room_id) the user is joined to. Read by GET /keys/changes (get_user_ids_changed / get_device_changes_for_users). Stream_id matches the corresponding device_lists_stream row.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text"
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text"
+    },
+    {
+     "name": "room_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text"
+    },
+    {
+     "name": "stream_id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "bigint; initially matches device_lists_stream.stream_id. No FK (Synapse deletes older device_lists_stream rows)."
+    },
+    {
+     "name": "instance_name",
+     "ty": "Option<String>",
+     "nullable": true,
+     "notes": "text; MultiWriterIdGenerator writer name (delta 85/02)."
+    }
+   ],
+   "uniques": [
+    "stream_id, room_id"
+   ],
+   "indexes": [
+    "device_lists_changes_in_stream_id UNIQUE (stream_id, room_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:168-175; delta/69/01device_list_oubound_by_room.sql"
+  },
+  {
+   "name": "device_lists_remote_cache",
+   "purpose": "Cache of a remote user's device list as last seen (device_keys-shaped JSON per device). CS-reachable via POST /keys/query for remote users (queryDevices → remote cache lookup). Without federation the table stays empty; the seam is real rather than half-present.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; remote MXID."
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text"
+    },
+    {
+     "name": "content",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; JSON-encoded device dict. Rows are deleted when the remote reports deleted:true."
+    }
+   ],
+   "uniques": [
+    "user_id, device_id"
+   ],
+   "indexes": [
+    "device_lists_remote_cache_unique_id UNIQUE (user_id, device_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:190-194; delta/40/device_list_streams.sql"
+  },
+  {
+   "name": "device_lists_remote_extremeties",
+   "purpose": "Per-remote-user extremity of the device-list stream as observed from the remote side. Paired with device_lists_remote_cache: the cache is only valid up to this stream_id. Upserted whenever the remote cache is written.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; remote MXID. UNIQUE (one extremity per remote user)."
+    },
+    {
+     "name": "stream_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text, not bigint. Synapse stores the remote stream id as a string (update_remote_device_list_cache coerces int → str). Keep the actual type; do not guess bigint."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [
+    "device_lists_remote_extremeties_unique_idx UNIQUE (user_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:195-198; delta/40/device_list_streams.sql"
+  },
+  {
+   "name": "device_lists_remote_resync",
+   "purpose": "Remote users whose cached device list is stale and must be resynced from the remote server. Written when a cache entry is known-stale; read/cleared on resync. One row per user_id.",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "text; remote MXID. UNIQUE."
+    },
+    {
+     "name": "added_ts",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "bigint; when the cache was marked stale."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [
+    "device_lists_remote_resync_idx UNIQUE (user_id)",
+    "device_lists_remote_resync_ts_idx (added_ts)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:199-202; delta/57/device_list_remote_cache_stale.sql"
+  }
+ ],
+ "repos": [
+  {
+   "name": "store_device",
+   "signature": "pub async fn store_device(conn: &impl ConnectionTrait, user_id: &UserId, device_id: &DeviceId, initial_device_display_name: Option<&str>) -> Result<bool, DbErr>",
+   "purpose": "Upsert a devices row (login/register). Returns whether the row was inserted. Errors if the (user_id, device_id) is already a hidden reservation."
+  },
+  {
+   "name": "get_device",
+   "signature": "pub async fn get_device(conn: &impl ConnectionTrait, user_id: &UserId, device_id: &DeviceId) -> Result<Option<DeviceRow>, DbErr>",
+   "purpose": "Fetch one non-hidden device (GET /devices/{deviceId})."
+  },
+  {
+   "name": "get_devices_by_user",
+   "signature": "pub async fn get_devices_by_user(conn: &impl ConnectionTrait, user_id: &UserId) -> Result<Vec<DeviceRow>, DbErr>",
+   "purpose": "List a user's non-hidden devices (GET /devices)."
+  },
+  {
+   "name": "update_device",
+   "signature": "pub async fn update_device(conn: &impl ConnectionTrait, user_id: &UserId, device_id: &DeviceId, new_display_name: Option<&str>) -> Result<u64, DbErr>",
+   "purpose": "Update display_name on a non-hidden device (PUT /devices/{deviceId}). 0 rows → NotFound."
+  },
+  {
+   "name": "delete_devices",
+   "signature": "pub async fn delete_devices(conn: &impl ConnectionTrait, user_id: &UserId, device_ids: &[DeviceId]) -> Result<u64, DbErr>",
+   "purpose": "Delete non-hidden devices (DELETE /devices/{deviceId}, POST /delete_devices, logout paths). Only touches devices; cascade to e2e keys / access tokens is other domains' repos called by the handler in the same transaction."
+  },
+  {
+   "name": "count_devices_by_users",
+   "signature": "pub async fn count_devices_by_users(conn: &impl ConnectionTrait, user_ids: &[UserId]) -> Result<u64, DbErr>",
+   "purpose": "Count non-hidden devices across users (registration device limits, admin-visible counts)."
+  },
+  {
+   "name": "add_device_change_to_streams",
+   "signature": "pub async fn add_device_change_to_streams(txn: &DatabaseTransaction, user_id: &UserId, device_ids: &[DeviceId], room_ids: &[RoomId]) -> Result<Option<i64>, DbErr>",
+   "purpose": "Persist a local user's device-list poke: insert into device_lists_stream + device_lists_changes_in_room and delete obsolete device_lists_stream rows. Caller opens the transaction; stream ids allocated inside it (MultiWriterIdGenerator)."
+  },
+  {
+   "name": "get_all_devices_changed",
+   "signature": "pub async fn get_all_devices_changed(conn: &impl ConnectionTrait, from_stream_id: i64, to_stream_id: i64) -> Result<Vec<(UserId, DeviceId, i64)>, DbErr>",
+   "purpose": "Scan device_lists_stream in (from, to] for the sync device_lists block and /keys/changes."
+  },
+  {
+   "name": "get_device_changes_for_users",
+   "signature": "pub async fn get_device_changes_for_users(conn: &impl ConnectionTrait, user_ids: &[UserId], from_stream_id: i64, to_stream_id: i64) -> Result<Vec<(UserId, DeviceId, i64)>, DbErr>",
+   "purpose": "Device-list changes for a specific set of users (sync + /keys/changes)."
+  },
+  {
+   "name": "get_users_whose_devices_changed",
+   "signature": "pub async fn get_users_whose_devices_changed(conn: &impl ConnectionTrait, user_ids: &[UserId], from_stream_id: i64, to_stream_id: i64) -> Result<Vec<UserId>, DbErr>",
+   "purpose": "Subset of user_ids whose device lists changed in the range."
+  },
+  {
+   "name": "get_user_ids_changed",
+   "signature": "pub async fn get_user_ids_changed(conn: &impl ConnectionTrait, user_id: &UserId, from_stream_id: i64, to_stream_id: i64) -> Result<HashSet<UserId>, DbErr>",
+   "purpose": "GET /keys/changes. Combines device_lists_stream with device_lists_changes_in_room over rooms the caller is/was joined to."
+  },
+  {
+   "name": "get_user_devices_from_cache",
+   "signature": "pub async fn get_user_devices_from_cache(conn: &impl ConnectionTrait, user_id: &UserId) -> Result<Vec<DeviceRow>, DbErr>",
+   "purpose": "Fetch cached remote-user devices (device_lists_remote_cache) for POST /keys/query."
+  },
+  {
+   "name": "get_cached_devices_for_user",
+   "signature": "pub async fn get_cached_devices_for_user(conn: &impl ConnectionTrait, user_id: &UserId) -> Result<Vec<DeviceRow>, DbErr>",
+   "purpose": "Replace-all cache of one remote user's devices."
+  },
+  {
+   "name": "update_remote_device_list_cache",
+   "signature": "pub async fn update_remote_device_list_cache(txn: &DatabaseTransaction, user_id: &UserId, devices: &[JsonDict], stream_id: i64) -> Result<(), DbErr>",
+   "purpose": "Replace the entire remote-user cache and upsert device_lists_remote_extremeties.stream_id (TEXT)."
+  },
+  {
+   "name": "update_remote_device_list_cache_entry",
+   "signature": "pub async fn update_remote_device_list_cache_entry(txn: &DatabaseTransaction, user_id: &UserId, device_id: &DeviceId, content: &JsonDict, stream_id: &str) -> Result<(), DbErr>",
+   "purpose": "Upsert or delete one remote device cache entry (deleted:true) and upsert the extremity."
+  },
+  {
+   "name": "get_device_list_last_stream_id_for_remote",
+   "signature": "pub async fn get_device_list_last_stream_id_for_remote(conn: &impl ConnectionTrait, user_id: &UserId) -> Result<Option<String>, DbErr>",
+   "purpose": "Read device_lists_remote_extremeties.stream_id for one remote user (TEXT)."
+  },
+  {
+   "name": "get_device_list_last_stream_id_for_remotes",
+   "signature": "pub async fn get_device_list_last_stream_id_for_remotes(conn: &impl ConnectionTrait, user_ids: &[UserId]) -> Result<HashMap<UserId, Option<String>>, DbErr>",
+   "purpose": "Batch read of remote extremities."
+  },
+  {
+   "name": "get_user_ids_requiring_device_list_resync",
+   "signature": "pub async fn get_user_ids_requiring_device_list_resync(conn: &impl ConnectionTrait, user_ids: Option<&[UserId]>) -> Result<HashSet<UserId>, DbErr>",
+   "purpose": "Return remote users whose cache is marked stale (device_lists_remote_resync)."
+  },
+  {
+   "name": "mark_remote_users_device_caches_as_stale",
+   "signature": "pub async fn mark_remote_users_device_caches_as_stale(txn: &DatabaseTransaction, user_ids: &[UserId], added_ts: i64) -> Result<(), DbErr>",
+   "purpose": "Insert into device_lists_remote_resync for the given remote users."
+  },
+  {
+   "name": "mark_remote_user_device_cache_as_valid",
+   "signature": "pub async fn mark_remote_user_device_cache_as_valid(conn: &impl ConnectionTrait, user_id: &UserId) -> Result<(), DbErr>",
+   "purpose": "Delete the device_lists_remote_resync row for a remote user."
+  }
+ ],
+ "dropped": [
+  "dehydrated_devices — dehydrated devices are out of scope (must not appear).",
+  "device_federation_inbox, device_federation_outbox — federation-only; device_federation_* is forbidden.",
+  "device_auth_providers — SSO IdP session linkage (auth_provider_id, auth_provider_session_id). Written at SSO login and read only by IdP-initiated logout, which is not a CS operation in the 166.",
+  "device_lists_outbound_pokes, device_lists_outbound_last_success — federation device-list pokes (destination, sent, ts, opentracing_context). CS does not read them; they are produced only to feed remote servers.",
+  "device_lists_remote_pending — partial-join replay buffer (\"device lists we have received for remote users while a partial join is in progress\"). partial-state / faster-joins are out of scope; must not be half-present.",
+  "device_lists_changes_converted_stream_position — cursor for converting device_lists_changes_in_room into device_lists_outbound_pokes (federation conversion).",
+  "device_lists_changes_in_room.converted_to_destinations — federation conversion flag; nothing CS-side reads it once outbound pokes are dropped.",
+  "device_lists_changes_in_room.opentracing_context — federation/opentracing only.",
+  "device_lists_changes_in_room.inserted_ts — pruning timestamp for the changes table; only needed with the prune path.",
+  "device_lists_changes_in_room_max_pruned_stream_id — pruning watermark (delta 94/04) so reads can detect pruned stream ids. Only exists to support prune of the changes table; not carried.",
+  "device_lists_changes_in_room instance_name on remote tables — instance_name kept only where MultiWriterIdGenerator indexes it (device_lists_stream, device_lists_changes_in_room).",
+  "device_lists_remote_extremeties.stream_id is TEXT in Synapse (remote stream ids are not local integers) — kept as text; the type is load-bearing.",
+  "devices has no PRIMARY KEY in Synapse, only UNIQUE (user_id, device_id) — mirrored as UNIQUE; SeaORM entity will use a composite PK equal to that unique.",
+  "stream_positions / instance_map / device_lists_sequence — shared multi-writer id machinery (architecture: MultiWriterIdGenerator is durable). Not invented in this domain's migration; the device_lists stream is allocated like every other stream via max-id / sequence inside a transaction.",
+  "user_signature_stream — cross-signing user-signature changes share the device_lists id gen in Synapse but live in the e2e / cross-signing domain, not devices.",
+  "device_inbox — to-device message table; the to_device domain, not devices."
+ ],
+ "open_questions": [
+  "device_lists_remote_* only ever holds remote-user data. Federation is out of scope, so nothing writes these rows today; they are carried because the domain names them and CS POST /keys/query is specified to work against remote users' cached keys via the remote cache. If the parent design decides remote key-query is fully severed at the API, these three tables can be dropped together.",
+  "Cascade on device delete: Synapse's storage.delete_devices also wipes e2e_device_keys_json / e2e_one_time_keys_json / e2e_fallback_keys_json (and dehydrated_devices) inside one txn. Those tables belong to the e2e domain; this domain's delete_devices only deletes from devices. Handlers must open the transaction and call both sides.",
+  "devices.last_seen / ip / user_agent are maintained from user_ips (delta 56 background update _devices_last_seen_update). Synapse's CS response last_seen_* is merged from user_ips via get_last_client_ip_by_device. The columns are kept because they are written and used (device expiry reads devices.last_seen); the user_ips table itself is not in this domain.",
+  "instance_name is nullable TEXT (ALTER TABLE in delta 85/02). Writers must always populate it on insert; nullability is for historical rows and matches Synapse.",
+  "No backend-specific indexes (no GIN/tsvector). All indexes are ordinary btree / unique btree, portable across Postgres, MySQL/MariaDB, and SQLite behind SeaORM."
+ ]
+}

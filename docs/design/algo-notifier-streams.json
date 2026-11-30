@@ -1,0 +1,217 @@
+{
+ "key": "notifier-streams",
+ "summary": "Notifier + stream wait is the CS-visible long-poll substrate for GET /sync, GET /events (and GET /messages pagination tokens). We port Synapse's stream model (MultiWriterIdGenerator current-vs-linear and min/max advance; StreamToken / RoomStreamToken / MultiWriterStreamToken wire format; EventSources; StreamChangeCache semantics) as durable SQL state: every stream is multi-writer, IDs come from database sequences inside a write transaction, and per-writer persisted positions live in stream_positions. The current token is MIN across writers (linear current) plus per-writer peek-ahead; copy_and_advance takes max per writer. The in-process Notifier (_NotifierUserStream, pending_new_room_events) is NOT load-bearing: long-poll wait is a pure wait_for_events loop that re-reads the durable current token each tick (Synapse's own wait_for_stream_token already polls at 500ms). Synapse's Linearizer / ReadWriteLock / IdGenerator counters / StreamChangeCache LRU are dropped; durable concurrency is worker_locks / worker_read_write_locks (SQL unique-constraint mutex with renewal) plus explicit transactions. ruma provides none of this machinery — only client-api token parse sites; the leftover Synapse surface is entirely storage/util/ (id_generators, lock, stream_change_cache), notifier.py, and streams/events.py.",
+ "what_we_do": [
+  "Implement MultiWriterIdGenerator semantics durably: allocate stream IDs from a DB sequence inside the write transaction, persist the backing rows and stream_positions in that same transaction, treat rolled-back IDs as permanent gaps (streams may skip). Current token = MIN persisted position across writers (linear current); per-writer peek-ahead is the instance_map of writers above that min (matches MultiWriterStreamToken::copy_and_advance / get_max_stream_pos already in crates/shitpost-core/src/token.rs).",
+  "Keep the existing StreamToken / RoomStreamToken / MultiWriterStreamToken wire format as the CS-visible next_batch / prev_batch / from / to encoding (crates/shitpost-core/src/token.rs). Live room tokens are s{stream} / m{min}~{id}.{pos}~...; historic tokens are t{topo}-{stream}. Tokens are positions AFTER an event.",
+  "Port stream keys and EventSources::get_current_token: room, presence, typing, receipt, account_data, push_rules, to_device, device_list. Rooms (via events.stream_ordering and current_state_delta_stream) are the hot path. Typing serials come from Redis INCR (already in shitpost-ephemeral), never a process-local counter.",
+  "CS-visible stream wait: GET /sync and GET /events long-poll on the durable current token. wait_for_events(user, timeout, callback, from_token) loops until callback returns non-empty or timeout fires; callback runs against (before_token, after_token). check_for_updates on /events fans out over EventSources sources with visibility filtering. wait_for_stream_token catches a worker up to a handed-out token (10s cap) before assembling a response.",
+  "Invalid-token behaviour that CS sees: unparseable token or unknown stream-writer instance id is 400 M_INVALID_PARAM (TokenError). Future tokens must be bounded to max-allocated (never wait on a position that can never arrive).",
+  "/events long-poll guest/peek semantics: explicit_room_id is polled only if the user is joined or the room is world-readable (m.room.history_visibility == world_readable); else 403 AuthError 'Non-joined access not allowed'. Peeking keys the notifier as _PEEKING_{room}_{user} so peek and /sync do not share a stream.",
+  "Port the pending-room-event rule from notifier.py: events can be persisted out of order across multi-writer IDs; a room-event entry whose PersistedEventPosition is after the max_room_stream_token is held back (the linear current is the notify floor). This is the min-vs-max advance of MultiWriterIdGenerator made CS-visible as 'when does /sync wake up'.",
+  "Implement worker_locks as the durable cross-process Linearizer (storage/databases/main/lock.py): UNIQUE(lock_name, lock_key) rows with instance_name + random token + last_renewed_ts; acquire is INSERT ... ON CONFLICT DO UPDATE WHERE stale OR same-instance; renewal every 30s; timeout 2 minutes; stale reaper. worker_read_write_locks adds the read/write mode with a mode table and reaper. These replace util.Linearizer for CS write serialisation (event persist, membership, purge).",
+  "StreamChangeCache's contract (has_entity_changed / get_entities_changed / get_all_entities_changed returning miss on positions before the earliest known) is a cache, not a source of truth: the underlying queries go to SQL with stream_id columns. Same for lazy-load member caches and device-list StreamChangeCache uses (those live in the sync algorithm, not here).",
+  "Stream-token wait/future-token bounding: bound_future_token caps each field at get_max_allocated_token when a caller-supplied token is ahead of the DB; wait_for_stream_token logs and times out rather than hanging. Both are required for multi-writer correctness after restarts.",
+  "Long-poll timeouts come from the request (timeout query in ms): /sync default 0 (return immediately), /events default DEFAULT_LONGPOLL_TIME_MS. Empty result at timeout is a 200 with empty lists and a next_batch equal to from (not a 404).",
+  "What CS-visible contract we pin: /sync and /events return when something new is available past `since`/`from` or on timeout; next_batch is a position in every stream; /messages prev_batch is a room-stream token. Anything Synapse does in the Notifier or Linearizer that changes these responses is a divergence.",
+  "What we implement vs drop after ruma provides event auth / state res / canonical JSON / redaction / push conditions: ruma::state_res, canonical_json, redaction, push, signatures, api::error cover those four algorithms. What is left is entirely Synapse storage/util: MultiWriterIdGenerator + sequence.py + stream_positions, StreamChangeCache, worker locks (lock.py + worker_* tables), notifier.py + streams/events.py EventSources, and the sync handler's use of stream keys. We implement that leftover; we do not re-derive event auth or state res.",
+  "Durable tables for this algorithm: events (stream_ordering, instance_name) as the room event stream; current_state_delta_stream keyed to event stream IDs; stream_positions; worker_locks and worker_read_write_locks; account_data / room_account_data / room_tags_revisions (account_data stream); device_inbox (to_device stream); device_lists_stream (device_lists stream); receipts_linearized (receipts stream); push_rules_stream; presence_stream (durable presence positions). Typing positions are Redis. No cache_invalidation_stream in the design (Synapse's cache invalidation is a cache-tier concern)."
+ ],
+ "what_we_drop": [
+  "Synapse's _NotifierUserStream / Notifier / ReplicationNotifier in-memory listener maps (user_to_user_stream, room_to_user_streams, pending_new_room_events). They are process-local wake-up wiring, not load-bearing CS state: wait_for_events is re-expressed as a poll of the durable current token.",
+  "util.Linearizer and util.async_helpers.ReadWriteLock entirely (process-local FIFO mutex). CS write serialisation becomes worker_locks / worker_read_write_locks and SQL transactions; nothing is a hidden linearizer.",
+  "storage/util/id_generators.py IdGenerator in-memory MAX+1 counters. MultiWriterIdGenerator is kept only as the durable protocol (sequence + stream_positions + unfinished-set bookkeeping); its counters are replaced by DB sequences and max-id allocation inside a transaction.",
+  "StreamChangeCache as a process-local SortedDict cache (util/caches/stream_change_cache.py). The same miss-on-too-old semantics can be re-derived from SQL; a memcached cache is an optimization, not a default.",
+  "Synapse's 'warn/forget' epoch-skip heuristics of MultiWriterIdGenerator (_known_persisted_positions gap skip / _max_seen_allocated_stream_id). We take the durable equivalent of the same CS-visible floor: linear current is MIN across writers of persisted_upto. Where a rolled-back ID leaves a permanent gap the heap would have skipped, we stall at MIN until a writer advances; tokens are still monotonic and never skip a live ID.",
+  "No process-local ResponseCache (Synapse SyncHandler.response_cache), no @cached, no pending_new_room_events list, no typing map, no presence timers, no ratelimit dicts. The stateless contract forbids them.",
+  "Federation Notifier wakeups (notify_replication, on_un_partial_stated_room, federation_sender.notify_new_events, _notify_pusher_pool / appservice hooks) are out of scope: no remote servers, no PDU persist from remote, no partial-state rooms. Those tables must not appear.",
+  "Sliding sync / delayed events / dehydrated devices / thread_subscriptions / sticky_events: out of scope. StreamToken already carries the corresponding field slots (already in token.rs) which stay 0; we do not design those streams or tables.",
+  "Rollback-gap handling: do NOT invent a reservation table or gapless-run optimisation. Drop Synapse's claim that gaps can be skipped by in-memory finished-id sets; we advance the linear current only over persisted rows (MIN across writers).",
+  "No second error type. TokenError maps to 400 M_INVALID_PARAM at the HTTP edge; everything else is ruma::api::error::Error."
+ ],
+ "tables_touched": [
+  "events (events.stream_ordering, events.instance_name, events.event_id) — room event stream (positive live / negative backfill; MultiWriterIdGenerator tables)",
+  "event_json — event JSON payload (parsed on read; not a stream table)",
+  "current_state_events (event_stream_ordering, event_id, room_id, type, state_key, membership) — current state map, denormalized membership",
+  "current_state_delta_stream (stream_id, room_id, type, state_key, event_id, prev_event_id, instance_name) — state change feed keyed to event stream IDs",
+  "event_forward_extremities2 (event_id, room_id) — room DAG tips (timeline advancement)",
+  "state_groups (id, room_id, event_id), state_groups_state, state_group_edges, event_to_state_groups",
+  "stream_positions (stream_name, instance_name, stream_id) — MultiWriterIdGenerator durable writer positions",
+  "worker_locks (lock_name, lock_key, instance_name, token, last_renewed_ts)",
+  "worker_read_write_locks (lock_name, lock_key, write_lock, instance_name, token, last_renewed_ts)",
+  "worker_read_write_locks_mode (lock_name, lock_key)",
+  "account_data (user_id, account_data_type, stream_id, content), room_account_data, room_tags, room_tags_revisions (account_data stream)",
+  "device_inbox (user_id, device_id, stream_id, message_json, instance_name) — to_device stream",
+  "device_lists_stream (stream_id, user_id, device_id, instance_name)",
+  "receipts_linearized (stream_id, room_id, receipt_type, user_id, event_id, data, instance_name, event_stream_ordering, thread_id)",
+  "push_rules_stream (stream_id, user_id, instance_name) — push_rules stream",
+  "presence_stream (stream_id, user_id, state, last_active_ts, last_user_sync_ts, currently_active, instance_name) — presence stream positions",
+  "filters (user_id, filter_id, filter_json) — /sync filter parameter storage",
+  "users (name, is_guest, ...) — access_tokens join, guest peek",
+  "rooms (room_id, room_version), room_memberships, local_current_membership, blocked_rooms"
+ ],
+ "modules": [
+  {
+   "path": "D:/shitpost/crates/shitpost-core/src/token.rs",
+   "purpose": "StreamToken / RoomStreamToken / MultiWriterStreamToken / StreamInstances / TokenError — the wire format for next_batch, prev_batch, from, to; multi-writer encode/decode and copy_and_advance."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-core/src/lib.rs",
+   "purpose": "Re-exports ApiError, Result, Config, token types, Session, GeneratedEndpoint."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-ephemeral/src/typing.rs",
+   "purpose": "Typing stream ids (Redis INCR) and per-room TTL. Typing is ephemeral and must not appear in SQL."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-ephemeral/src/presence.rs",
+   "purpose": "Presence liveness (last_active_ago) in Redis with TTL; presence_stream is the durable position table."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-ephemeral/src/rate_limit.rs",
+   "purpose": "Rate-limit buckets in Redis (CS-visible 429 M_LIMIT_EXCEEDED with retry_after_ms)."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-ephemeral/src/lib.rs",
+   "purpose": "Temp (Redis) + Cache (memcached) façade; the only module allowed to talk to either."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-data/src/lib.rs",
+   "purpose": "SeaORM connect / prelude only. Repositories are free functions on ConnectionTrait; stream_positions and worker_locks live here."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-handlers/src/lib.rs",
+   "purpose": "Handler shape (pub async fn handle(ctx: &Ctx, request: http::Request<Bytes>) -> Result<Response, ApiError>) and Ctx."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-server/src/lib.rs",
+   "purpose": "ServiceState / GeneratedEndpoint / OperationServer."
+  },
+  {
+   "path": "D:/shitpost/crates/shitpost-http/src/lib.rs",
+   "purpose": "HTTP lifecycle."
+  },
+  {
+   "path": "D:/shitpost/docs/ARCHITECTURE.md",
+   "purpose": "Contract: 166 CS ops, 16 binaries, three stores, stateless handlers, StreamToken encoding, worker_locks must not appear in the design."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/notifier.py",
+   "purpose": "_NotifierUserStream (notifier.py:140), Notifier (notifier.py:257), _PendingRoomEventEntry (notifier.py:247), wait_for_events (notifier.py:658), get_events_for (notifier.py:758), wait_for_stream_token (notifier.py:859)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/storage/util/id_generators.py",
+   "purpose": "MultiWriterIdGenerator (id_generators.py:185): _current_positions / _unfinished_ids / _finished_ids / _persisted_upto_position, get_next_txn (id_generators.py:574), get_persisted_upto_position (id_generators.py:787)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/lock.py",
+   "purpose": "LockStore (lock.py:61): worker_locks / worker_read_write_locks acquire/renew/release (lock.py:130, 218)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/streams/events.py",
+   "purpose": "EventSources::get_current_token (events.py:79), bound_future_token (events.py:110)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/util/caches/stream_change_cache.py",
+   "purpose": "StreamChangeCache (stream_change_cache.py:60): cache contract only; not a source of truth."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/types/__init__.py",
+   "purpose": "AbstractMultiWriterStreamToken (types/__init__.py:659), RoomStreamToken (types/__init__.py:802), MultiWriterStreamToken (types/__init__.py:1022), StreamKeyType (types/__init__.py:1123), StreamToken (types/__init__.py:1145), PersistedEventPosition (types/__init__.py:1560)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/docs/development/synapse_architecture/streams.md",
+   "purpose": "Streams formal model: current stream ID (per-writer and linear), multi-writer view (option 1 vs 2), reserve/complete. Cited as the design's own words."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/handlers/sync.py",
+   "purpose": "SyncHandler (sync.py:736, 1848): timeline / state delta / ephemeral / to_device / account_data; wait_for_sync_for_user long-poll."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/handlers/events.py",
+   "purpose": "EventStreamHandler.get_stream (events.py:53) — GET /events presence injection."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/rest/client/sync.py",
+   "purpose": "GET /sync (sync.py:79) with timeout / since / full_state / set_presence / use_state_after."
+  },
+  {
+   "path": "D:/shitpost/target/_research/synapse/synapse/rest/client/events.py",
+   "purpose": "GET /events (events.py:64) — DEFAULT_LONGPOLL_TIME_MS."
+  },
+  {
+   "path": "D:/shitpost/target/_research/d4-hard-algorithms.json",
+   "purpose": "Key-level map of the hard algorithms (stream id generators, Linearizer, caches)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/d2-storage-map.json",
+   "purpose": "Synapse schema + stream machinery (worker_locks, stream_positions)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/d3-handler-map.json",
+   "purpose": "Handler call graphs."
+  },
+  {
+   "path": "D:/shitpost/target/_research/d6-spec-semantics.json",
+   "purpose": "Spec semantics per operation (sync / old_sync / peeking_events)."
+  },
+  {
+   "path": "D:/shitpost/target/_research/critic.json",
+   "purpose": "23 gaps the first pass left open (notifier-streams is gap 7)."
+  }
+ ],
+ "synapse_source": [
+  "notifier.py:140-233 _NotifierUserStream (user_to_user_stream / room_to_user_streams; update_and_fetch_deferreds; new_listener).",
+  "notifier.py:247-255 _PendingRoomEventEntry (event_pos, extra_users, room_id, type, state_key, membership).",
+  "notifier.py:257-335 Notifier (UNUSED_STREAM_EXPIRY=10m; user_to_user_stream / room_to_user_streams / pending_new_room_events).",
+  "notifier.py:357-460 on_new_room_events / notify_new_room_events / create_pending_room_event_entry.",
+  "notifier.py:462-508 _notify_pending_new_room_events (persisted_after(max_room_stream_token) hold-back; extra_users / rooms / on_new_event).",
+  "notifier.py:562-641 on_new_event (users / rooms / stream_key / new_token).",
+  "notifier.py:658-756 wait_for_events (timeout, callback(prev_token, current_token)).",
+  "notifier.py:758-857 get_events_for (explicit_room_id peeking; is_guest).",
+  "notifier.py:859-944 wait_for_stream_token (10s timeout).",
+  "notifier.py:969-1027 remove_expired_streams / _register_with_keys / _user_joined_room / notify_user_joined_room / notify_remote_server_up / add_lock_released_callback.",
+  "id_generators.py:74-105 IdGenerator (in-memory MAX+1; forbidden).",
+  "id_generators.py:108-182 AbstractStreamIdGenerator (docstring: current stream ID; reserve / complete; positive or negative).",
+  "id_generators.py:185-700 MultiWriterIdGenerator (_current_positions / _unfinished_ids / _finished_ids / _in_flight_fetches / _persisted_upto_position / _known_persisted_positions).",
+  "id_generators.py:574-619 get_next_txn (call_after / call_on_exception _mark_ids_as_finished; notify_replication).",
+  "id_generators.py:668-727 _mark_ids_as_finished (advance current position over gapless runs).",
+  "id_generators.py:729-753 get_current_token == get_persisted_upto_position; get_current_token_for_writer.",
+  "id_generators.py:787-866 _add_persisted_position (heap gap-skip).",
+  "id_generators.py:886-911 _update_stream_positions_table_txn (upsert stream_positions).",
+  "lock.py:61-130 LockStore (docstring: durable mutex; try_acquire_lock).",
+  "lock.py:130-216 _try_acquire_lock (INSERT ... ON CONFLICT DO UPDATE WHERE last_renewed_ts < ? OR instance_name = EXCLUDED.instance_name).",
+  "lock.py:218-288 try_acquire_read_write_lock (write_lock flag; IntegrityError -> None).",
+  "lock.py:335-354 _reap_stale_read_write_locks (DELETE FROM worker_read_write_locks WHERE last_renewed_ts < ?).",
+  "lock.py:356-555 Lock context manager (renew every 30s; is_still_valid).",
+  "streams/events.py:47-62 _EventSourcesInner.get_sources (room / presence / typing / receipt / account_data).",
+  "streams/events.py:79-108 get_current_token (14-field StreamToken; groups_key unused).",
+  "streams/events.py:110-193 bound_future_token (cap each field at max-allocated).",
+  "types/__init__.py:659-799 AbstractMultiWriterStreamToken (stream / instance_map; copy_and_advance; bound_stream_token; is_before_or_eq).",
+  "types/__init__.py:802-875 RoomStreamToken (live s{stream} / historical t{topo}-{stream}).",
+  "types/__init__.py:1022-1123 MultiWriterStreamToken (m{min}~{id}.{pos}~...).",
+  "types/__init__.py:1123-1294 StreamToken (14 fields; from_string / to_string).",
+  "types/__init__.py:1546-1577 PersistedPosition / PersistedEventPosition (persisted_after).",
+  "util/caches/stream_change_cache.py:60-370 StreamChangeCache (has_entity_changed / get_entities_changed / get_all_entities_changed / entity_has_changed / _evict).",
+  "util/caches/stream_change_cache.py:39-57 AllEntitiesChangedResult (hit vs entities; must check hit).",
+  "storage/util/id_generators.py:96-106 _load_current_id (forbidden in-memory MAX+1).",
+  "storage/util/id_generators.py:224-325 MultiWriterIdGenerator.__init__ (writers list; positive / negative streams).",
+  "storage/util/id_generators.py:378-519 _load_current_ids (fill positions from stream_positions; delete stale writer rows).",
+  "storage/util/id_generators.py:521-547 _load_next_mult_id_txn (in-flight fetches).",
+  "docs/development/synapse_architecture/streams.md:22-93 Streams definition (append-only log T1..Tn, multi-writer, current stream ID per writer and linear; NB: a writer that never completes blocks advance).",
+  "docs/development/synapse_architecture/streams.md:95-126 Multi-writer streams (two views: per-writer vs single; cache invalidation stream example).",
+  "docs/development/synapse_architecture/streams.md:128-160 Writing to streams (reserve / complete / advance on contiguous run).",
+  "docs/development/synapse_architecture/streams.md:162-168 Subscribing to streams (REPLICATE / RDATA)."
+ ],
+ "open_questions": [
+  "Pending room events / linear current: is it CS-visible to advance the floor over a rolled-back ID (a permanent gap)? We take MIN across writers (no gap skip) so tokens never skip a live ID; a rolled-back ID can leave the stream one behind until the next writer advance. This is CS-visible only as stream-position lag.",
+  "Worker lock renewal: if a process dies while holding a lock, Synapse's 2-minute timeout means another process may proceed mid-request. We take the same best-effort semantics (no second error type).",
+  "Do we need a second persistence table for stream reservations (so a crashed writer's IDs can be skipped like Synapse's _known_persisted_positions heap)? We currently stall at the gap until the next writer advance.",
+  "Typing stream reset (Synapse comment at streams/events.py:142: 'Typing stream is allowed to reset, and so comparisons don't really make sense as is') is a divergence we accept: Redis INCR is monotonic.",
+  "CS-visible error codes for token parse: we map TokenError to 400 M_INVALID_PARAM. Future tokens are bounded to max-allocated (never waited on).",
+  "Divergences allowed where not CS-visible: we do not implement the Notifier's third-party on_new_event / appservice / pusher-pool / federation notify hooks (those are out of scope). The /events presence-injection path is unchanged.",
+  "What Synapse-side machinery is left after ruma provides event auth / state res / canonical JSON / redaction / push conditions: the entire streams + notifier + id_generators + lock layer (plus the sync handler's use of stream keys). ruma::state_res covers state resolution; the rest of the notifier machinery is not in ruma at all.",
+  "Typing /presence / rate-limit go to Redis (already in the architecture). The durable presence_stream positions remain a SQL table (durable vs ephemeral split is not yet pinned by the architecture).",
+  "The architecture's abbreviated StreamToken layout (8 fields) is not the same as token.rs's 14-field layout (groups_key is unused; thread_subscriptions_key / sticky_events_key / un_partial_stated_rooms_key / quarantined_media_key / profile_updates_key). Clients treat tokens as opaque so this is not CS-visible, but we keep the crate's 14-field layout (it is the one that already exists)."
+ ]
+}

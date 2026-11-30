@@ -1,0 +1,551 @@
+{
+ "domain": "media",
+ "tables": [
+  {
+   "name": "local_media_repository",
+   "purpose": "Metadata for media uploaded or created on this homeserver (mxc://<local>/<media_id>). Also backs pending uploads from createContent / uploadContentToMXC (media_length IS NULL until content is stored) and URL-preview image rows written by getUrlPreview (url_cache column holds the previewed URL). Content bytes live on the media filesystem, not in SQL; this row is the only durable identity. Written by uploadContent, uploadContentToMXC, createContent, and the URL previewer. Read by getContent / getContentThumbnail / getContentOverrideName (and their Authed variants), createContent pending-limit, uploadContentToMXC verify_can_upload, and hash-quarantine checks on upload.",
+   "columns": [
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Opaque 24-char id (Synapse random_string(24)); UNIQUE key. Local filesystem path is derived from media_id (no separate filesystem_id column, matching Synapse)."
+    },
+    {
+     "name": "media_type",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Content-Type. NULL while pending (store_local_media_id writes no type)."
+    },
+    {
+     "name": "media_length",
+     "ty": "integer",
+     "nullable": true,
+     "notes": "Byte length. NULL means pending upload (count_pending_media, verify_can_upload). Synapse type integer."
+    },
+    {
+     "name": "created_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms epoch at create/store. Used with last_access_ts for URL-cache expiry. Synapse allows NULL."
+    },
+    {
+     "name": "upload_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Client-supplied filename (Content-Disposition override on download)."
+    },
+    {
+     "name": "user_id",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Fully-qualified Matrix user id of the uploader. Set on createContent and full stores."
+    },
+    {
+     "name": "quarantined_by",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL = not quarantined. Non-NULL is the quarantining user or the literal 'system' when hash-quarantine matched on upload. Downloads 404 when set. Synapse: ALTER ... ADD COLUMN quarantined_by (delta 43)."
+    },
+    {
+     "name": "url_cache",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Previewed URL when this row was produced by url preview caching (delta 43). Non-NULL marks url_cache provenance; the dedicated url_cache history table points here via media_id."
+    },
+    {
+     "name": "last_access_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms epoch of last served access; updated by update_cached_last_access_time. NULL means never accessed (expiry falls back to created_ts)."
+    },
+    {
+     "name": "safe_from_quarantine",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "false",
+     "notes": "NOT NULL DEFAULT false (delta 58). Protects media from quarantine; read on quarantine decisions. Written by mark_local_media_as_safe."
+    },
+    {
+     "name": "authenticated",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "false",
+     "notes": "NOT NULL DEFAULT false (delta 86). Marks media as requiring the authenticated media endpoints (getContentAuthed / getContentThumbnailAuthed). Written at store time from enable_authenticated_media."
+    },
+    {
+     "name": "sha256",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Hex SHA-256 of content (delta 91). Read by get_is_hash_quarantined on upload to auto-quarantine matching content."
+    }
+   ],
+   "uniques": [
+    "media_id"
+   ],
+   "indexes": [
+    "user_id, created_ts",
+    "created_ts WHERE url_cache IS NOT NULL",
+    "sha256 WHERE sha256 IS NOT NULL"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres local_media_repository + UNIQUE local_media_repository_media_id_key; deltas 43/quarantine_media.sql, 43/url_cache.sql, 47/last_access_media.sql, 58/08_media_safe_from_quarantine.sql, 86/01_authenticate_media.sql, 91/01_media_hash.sql; store methods synapse/storage/databases/main/media_repository.py"
+  },
+  {
+   "name": "local_media_repository_thumbnails",
+   "purpose": "Generated thumbnails of local media. Rows appear after uploadContent / uploadContentToMXC thumbnail generation (and exact-thumb generation on getContentThumbnail). Unique key is the requested geometry + type + method so scale and crop thumbnails of the same size do not collide (Synapse delta 58 added method to the unique key). Filesystem path of the thumbnail is derived (media_id, width, height, type, method); no filesystem_id column, matching Synapse.",
+   "columns": [
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "FK-less reference to local_media_repository.media_id (Synapse has no FK)."
+    },
+    {
+     "name": "thumbnail_width",
+     "ty": "integer",
+     "nullable": false,
+     "notes": "Requested width."
+    },
+    {
+     "name": "thumbnail_height",
+     "ty": "integer",
+     "nullable": false,
+     "notes": "Requested height."
+    },
+    {
+     "name": "thumbnail_type",
+     "ty": "text",
+     "nullable": false,
+     "notes": "MIME type of the thumbnail (e.g. image/jpeg)."
+    },
+    {
+     "name": "thumbnail_method",
+     "ty": "text",
+     "nullable": false,
+     "notes": "crop | scale | (animated). Part of the unique key."
+    },
+    {
+     "name": "thumbnail_length",
+     "ty": "integer",
+     "nullable": true,
+     "notes": "Byte length of the thumbnail file. Synapse stores integer and updates this on upsert."
+    }
+   ],
+   "uniques": [
+    "media_id, thumbnail_width, thumbnail_height, thumbnail_type, thumbnail_method"
+   ],
+   "indexes": [
+    "media_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres local_media_repository_thumbnails; unique key local_media_repository_thumbn_media_id_width_height_method_key; store methods get_local_media_thumbnails / store_local_thumbnail"
+  },
+  {
+   "name": "local_media_repository_url_cache",
+   "purpose": "History-aware URL-preview cache for getUrlPreview. One row per (url, download_ts) generation of an OG response; media_id points at the preview image stored as local media. expires_ts is absolute (download_ts + server expiry). The media_id in media_id IS NOT NULL field is also the on-disk file id for the cached preview body (Synapse url_cache files use the same id).",
+   "columns": [
+    {
+     "name": "url",
+     "ty": "text",
+     "nullable": false,
+     "notes": "URL being previewed (query string as given after allow-list checks)."
+    },
+    {
+     "name": "response_code",
+     "ty": "integer",
+     "nullable": true,
+     "notes": "HTTP response code of the preview download. 2xx is treated as a cache hit."
+    },
+    {
+     "name": "etag",
+     "ty": "text",
+     "nullable": true,
+     "notes": "ETag header of the preview response. Written on store; never selected back (Synapse get_url_cache also omits it). Kept because store_url_cache writes it."
+    },
+    {
+     "name": "expires_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Absolute ms expiry. Indexed for the expire-url-cache background job."
+    },
+    {
+     "name": "og",
+     "ty": "text",
+     "nullable": true,
+     "notes": "JSON-encoded Open Graph payload returned to the client. TEXT in all backends (no backend-specific JSON type)."
+    },
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": true,
+     "notes": "local_media_repository.media_id of the cached preview image. Deletes of expired previews key on this column."
+    },
+    {
+     "name": "download_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms epoch when the preview was fetched; historical-aware lookup is ORDER BY download_ts DESC."
+    }
+   ],
+   "uniques": [
+    "url, download_ts"
+   ],
+   "indexes": [
+    "url, download_ts",
+    "expires_ts",
+    "media_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres local_media_repository_url_cache; created in 31/ + rewritten in 44/expire_url_cache.sql (expires -> expires_ts); store methods get_url_cache / store_url_cache / get_expired_url_cache / delete_url_cache*"
+  },
+  {
+   "name": "remote_media_cache",
+   "purpose": "Local cache of media whose origin is another serverName, fetched by getContent / getContentThumbnail with allow_remote (CS-visible even without federation: the (serverName, media_id) pair is the mxc id). Metadata only; bytes live under filesystem_id on the media filesystem. Quarantine and authenticated flags are mirrored here the same way as local media.",
+   "columns": [
+    {
+     "name": "media_origin",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Origin homeserver name (mxc://<origin>/<id>)."
+    },
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Media id at the origin. Together with media_origin forms the unique key."
+    },
+    {
+     "name": "media_type",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Content-Type as reported/fetched from the origin."
+    },
+    {
+     "name": "created_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms epoch when the cache entry was written (Synapse: time_now_ms at store)."
+    },
+    {
+     "name": "upload_name",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Filename as reported by the origin."
+    },
+    {
+     "name": "media_length",
+     "ty": "integer",
+     "nullable": true,
+     "notes": "Byte length of the cached content."
+    },
+    {
+     "name": "filesystem_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "On-disk object id for the cached remote content (unlike local media, this is not the media_id). NOT NULL — Synapse always stores a filesystem_id."
+    },
+    {
+     "name": "last_access_ts",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "ms epoch of last served access (delta 33). Used to expire old remote media."
+    },
+    {
+     "name": "quarantined_by",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL = not quarantined; otherwise the quarantining user or 'system' (delta 43)."
+    },
+    {
+     "name": "authenticated",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "false",
+     "notes": "NOT NULL DEFAULT false (delta 86). Authenticated-media flag mirrored from fetch policy."
+    },
+    {
+     "name": "sha256",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Hex SHA-256 of content (delta 91). Read by get_is_hash_quarantined."
+    }
+   ],
+   "uniques": [
+    "media_origin, media_id"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres remote_media_cache + UNIQUE remote_media_cache_media_origin_media_id_key; deltas 33/remote_media_ts.py, 43/quarantine_media.sql, 86, 91; store methods get_cached_remote_media / store_cached_remote_media / delete_remote_media"
+  },
+  {
+   "name": "remote_media_cache_thumbnails",
+   "purpose": "Thumbnails generated locally for cached remote media (get_remote_media_thumbnail / store_remote_media_thumbnail). Same unique geometry key as local thumbnails, plus filesystem_id because remote thumbnails are stored under their own file id.",
+   "columns": [
+    {
+     "name": "media_origin",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Origin homeserver name."
+    },
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Media id at the origin."
+    },
+    {
+     "name": "thumbnail_width",
+     "ty": "integer",
+     "nullable": false,
+     "notes": "Requested width."
+    },
+    {
+     "name": "thumbnail_height",
+     "ty": "integer",
+     "nullable": false,
+     "notes": "Requested height."
+    },
+    {
+     "name": "thumbnail_type",
+     "ty": "text",
+     "nullable": false,
+     "notes": "MIME type of the thumbnail."
+    },
+    {
+     "name": "thumbnail_method",
+     "ty": "text",
+     "nullable": false,
+     "notes": "crop | scale | (animated)."
+    },
+    {
+     "name": "thumbnail_length",
+     "ty": "integer",
+     "nullable": true,
+     "notes": "Byte length of the thumbnail file."
+    },
+    {
+     "name": "filesystem_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "On-disk object id for this thumbnail (NOT NULL; Synapse always stores one)."
+    }
+   ],
+   "uniques": [
+    "media_origin, media_id, thumbnail_width, thumbnail_height, thumbnail_type, thumbnail_method"
+   ],
+   "indexes": [
+    "media_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres remote_media_cache_thumbnails; UNIQUE remote_media_repository_thumbn_media_origin_id_width_height_met; store methods get_remote_media_thumbnail / store_remote_media_thumbnail / get_remote_media_thumbnails"
+  },
+  {
+   "name": "quarantined_media_changes",
+   "purpose": "Durable multi-writer stream of media (un)quarantine events. Backs StreamToken.quarantined_media_key (wire field 13 of /sync next_batch) so /sync tokens stay a pure function of database positions. origin is NULL for local media; (origin, media_id) identifies the object. Duplicates are explicitly allowed (Synapse comment in 94/03_quarantined_media_tracking.sql) because admin writes and the backfill background update can both insert. Domain table name 'quarantined_media' — kept Synapse's name to match the stream identifier quarantined_media_changes.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "PRIMARY KEY. Position in the quarantined-media stream. Allocated from a database sequence (Postgres: quarantined_media_id_seq; SQLite/MySQL: max-id allocation inside a transaction) — never a process-local IdGenerator counter."
+    },
+    {
+     "name": "instance_name",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Writer instance (multi-writer stream). Part of stream_positions bookkeeping; not the token itself. The durable form of MultiWriterIdGenerator tables=[('quarantined_media_changes', 'instance_name', 'stream_id')]."
+    },
+    {
+     "name": "origin",
+     "ty": "text",
+     "nullable": true,
+     "notes": "NULL if local media; else media_origin of the remote cache entry."
+    },
+    {
+     "name": "media_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Media id (local media_id or remote media_id)."
+    },
+    {
+     "name": "quarantined",
+     "ty": "boolean",
+     "nullable": false,
+     "notes": "True if quarantined at this stream position, false if released."
+    }
+   ],
+   "uniques": [
+    "stream_id"
+   ],
+   "indexes": [
+    "stream_id"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/delta/94/03_quarantined_media_tracking.sql + 94/03_quarantined_media_tracking_seq.sql.postgres; MultiWriterIdGenerator wiring in synapse/storage/databases/main/room.py; StreamToken.quarantined_media_key in synapse/types/__init__.py"
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_local_media",
+   "signature": "pub async fn get_local_media(db: &impl ConnectionTrait, media_id: &str) -> Result<Option<LocalMedia>, DbErr>",
+   "purpose": "Read local media metadata by media_id. Used by getContent* / createContent / uploadContentToMXC. Synapse MediaRepositoryStore.get_local_media."
+  },
+  {
+   "name": "store_local_media_id",
+   "signature": "pub async fn store_local_media_id(db: &impl ConnectionTrait, media_id: &str, time_now_ms: i64, user_id: &str, authenticated: bool) -> Result<(), DbErr>",
+   "purpose": "Create a pending local media row (createContent). media_type / media_length / upload_name stay NULL until content is stored. Synapse store_local_media_id."
+  },
+  {
+   "name": "store_local_media",
+   "signature": "pub async fn store_local_media(db: &impl ConnectionTrait, media_id: &str, media_type: &str, time_now_ms: i64, upload_name: Option<&str>, media_length: i32, user_id: &str, url_cache: Option<&str>, sha256: Option<&str>, quarantined_by: Option<&str>, authenticated: bool) -> Result<(), DbErr>",
+   "purpose": "Insert a fully populated local media row (uploadContent, URL-preview image store). Synapse store_local_media."
+  },
+  {
+   "name": "update_local_media",
+   "signature": "pub async fn update_local_media(db: &impl ConnectionTrait, media_id: &str, media_type: &str, upload_name: Option<&str>, media_length: i32, user_id: &str, sha256: &str, url_cache: Option<&str>, quarantined_by: Option<&str>) -> Result<(), DbErr>",
+   "purpose": "Fill content fields onto a pending local media row (uploadContentToMXC). Synapse update_local_media."
+  },
+  {
+   "name": "count_pending_media",
+   "signature": "pub async fn count_pending_media(db: &impl ConnectionTrait, user_id: &str, unused_expiration_time_ms: i64) -> Result<(i64, i64), DbErr>",
+   "purpose": "Count pending (media_length IS NULL) local media for createContent's pending-upload limit. Returns (count, earliest_expiration_ts). Synapse count_pending_media."
+  },
+  {
+   "name": "get_local_media_thumbnails",
+   "signature": "pub async fn get_local_media_thumbnails(db: &impl ConnectionTrait, media_id: &str) -> Result<Vec<ThumbnailInfo>, DbErr>",
+   "purpose": "List stored thumbnails for a local media_id. Synapse get_local_media_thumbnails."
+  },
+  {
+   "name": "store_local_thumbnail",
+   "signature": "pub async fn store_local_thumbnail(db: &impl ConnectionTrait, media_id: &str, thumbnail_width: i32, thumbnail_height: i32, thumbnail_type: &str, thumbnail_method: &str, thumbnail_length: i32) -> Result<(), DbErr>",
+   "purpose": "Upsert one local thumbnail row. Synapse store_local_thumbnail (simple_upsert on the 5-col unique key)."
+  },
+  {
+   "name": "get_url_cache",
+   "signature": "pub async fn get_url_cache(db: &impl ConnectionTrait, url: &str, ts: i64) -> Result<Option<UrlCache>, DbErr>",
+   "purpose": "History-aware URL-preview lookup (most recent download_ts <= ts, else oldest). Synapse get_url_cache."
+  },
+  {
+   "name": "store_url_cache",
+   "signature": "pub async fn store_url_cache(db: &impl ConnectionTrait, url: &str, response_code: i32, etag: Option<&str>, expires_ts: i64, og: &str, media_id: &str, download_ts: i64) -> Result<(), DbErr>",
+   "purpose": "Insert one URL-preview cache generation. Synapse store_url_cache."
+  },
+  {
+   "name": "get_expired_url_cache",
+   "signature": "pub async fn get_expired_url_cache(db: &impl ConnectionTrait, now_ts: i64) -> Result<Vec<String>, DbErr>",
+   "purpose": "media_ids of URL-cache rows past expires_ts (batch 500). Synapse get_expired_url_cache."
+  },
+  {
+   "name": "delete_url_cache",
+   "signature": "pub async fn delete_url_cache(db: &impl ConnectionTrait, media_ids: &[String]) -> Result<(), DbErr>",
+   "purpose": "Delete URL-cache rows by media_id after files are removed. Synapse delete_url_cache."
+  },
+  {
+   "name": "get_url_cache_media_before",
+   "signature": "pub async fn get_url_cache_media_before(db: &impl ConnectionTrait, before_ts: i64) -> Result<Vec<String>, DbErr>",
+   "purpose": "media_ids whose local media was created before cutoff and has url_cache IS NOT NULL (image-expiry job). Synapse get_url_cache_media_before."
+  },
+  {
+   "name": "delete_url_cache_media",
+   "signature": "pub async fn delete_url_cache_media(db: &impl ConnectionTrait, media_ids: &[String]) -> Result<(), DbErr>",
+   "purpose": "Delete local media + thumbnails for expired URL-preview images. Synapse delete_url_cache_media."
+  },
+  {
+   "name": "get_cached_remote_media",
+   "signature": "pub async fn get_cached_remote_media(db: &impl ConnectionTrait, origin: &str, media_id: &str) -> Result<Option<RemoteMedia>, DbErr>",
+   "purpose": "Read a remote media cache entry. Synapse get_cached_remote_media."
+  },
+  {
+   "name": "store_cached_remote_media",
+   "signature": "pub async fn store_cached_remote_media(db: &impl ConnectionTrait, origin: &str, media_id: &str, media_type: &str, media_length: i32, time_now_ms: i64, upload_name: Option<&str>, filesystem_id: &str, sha256: Option<&str>, authenticated: bool) -> Result<(), DbErr>",
+   "purpose": "Insert a remote media cache entry after fetch. Synapse store_cached_remote_media."
+  },
+  {
+   "name": "update_cached_last_access_time",
+   "signature": "pub async fn update_cached_last_access_time(db: &impl ConnectionTrait, local_media: &[String], remote_media: &[(String, String)], time_ms: i64) -> Result<(), DbErr>",
+   "purpose": "Refresh last_access_ts for served media. Synapse update_cached_last_access_time."
+  },
+  {
+   "name": "get_remote_media_thumbnails",
+   "signature": "pub async fn get_remote_media_thumbnails(db: &impl ConnectionTrait, origin: &str, media_id: &str) -> Result<Vec<ThumbnailInfo>, DbErr>",
+   "purpose": "List thumbnails for a remote cache entry. Synapse get_remote_media_thumbnails."
+  },
+  {
+   "name": "get_remote_media_thumbnail",
+   "signature": "pub async fn get_remote_media_thumbnail(db: &impl ConnectionTrait, origin: &str, media_id: &str, thumbnail_width: i32, thumbnail_height: i32, thumbnail_type: &str) -> Result<Option<ThumbnailInfo>, DbErr>",
+   "purpose": "Fetch one remote thumbnail by geometry + type (method is not in the lookup key — Synapse get_remote_media_thumbnail). Synapse get_remote_media_thumbnail."
+  },
+  {
+   "name": "store_remote_media_thumbnail",
+   "signature": "pub async fn store_remote_media_thumbnail(db: &impl ConnectionTrait, origin: &str, media_id: &str, filesystem_id: &str, thumbnail_width: i32, thumbnail_height: i32, thumbnail_type: &str, thumbnail_method: &str, thumbnail_length: i32) -> Result<(), DbErr>",
+   "purpose": "Upsert one remote thumbnail row. Synapse store_remote_media_thumbnail."
+  },
+  {
+   "name": "delete_remote_media",
+   "signature": "pub async fn delete_remote_media(db: &impl ConnectionTrait, media_origin: &str, media_id: &str) -> Result<(), DbErr>",
+   "purpose": "Delete a remote cache entry and its thumbnails (retention job). Synapse delete_remote_media."
+  },
+  {
+   "name": "get_is_hash_quarantined",
+   "signature": "pub async fn get_is_hash_quarantined(db: &impl ConnectionTrait, sha256: &str) -> Result<bool, DbErr>",
+   "purpose": "True if any local or remote media with this sha256 is quarantined. Read on uploadContent / uploadContentToMXC and URL-preview store to auto-quarantine. Synapse get_is_hash_quarantined."
+  },
+  {
+   "name": "get_media_uploaded_size_for_user",
+   "signature": "pub async fn get_media_uploaded_size_for_user(db: &impl ConnectionTrait, user_id: &str, since_ts: i64) -> Result<i64, DbErr>",
+   "purpose": "SUM(media_length) for upload limits (on_media_upload_limit_exceeded path). Synapse get_media_uploaded_size_for_user."
+  },
+  {
+   "name": "mark_local_media_as_safe",
+   "signature": "pub async fn mark_local_media_as_safe(db: &impl ConnectionTrait, media_id: &str, safe: bool) -> Result<(), DbErr>",
+   "purpose": "Set safe_from_quarantine on a local media row (quarantine protection). Synapse mark_local_media_as_safe."
+  },
+  {
+   "name": "quarantine_local_media_txn",
+   "signature": "pub async fn quarantine_local_media_txn(txn: &DatabaseTransaction, media_ids: &[String], sha256s: &[String], quarantined_by: Option<&str>) -> Result<u64, DbErr>",
+   "purpose": "Set / clear local_media_repository.quarantined_by and append matching quarantined_media_changes rows (stream_id allocated inside the txn). Synapse _quarantine_local_media_txn."
+  },
+  {
+   "name": "quarantine_remote_media_txn",
+   "signature": "pub async fn quarantine_remote_media_txn(txn: &DatabaseTransaction, remote: &[(String, String)], sha256s: &[String], quarantined_by: Option<&str>) -> Result<u64, DbErr>",
+   "purpose": "Set / clear remote_media_cache.quarantined_by and append quarantined_media_changes rows. Synapse _quarantine_remote_media_txn."
+  },
+  {
+   "name": "get_quarantined_media_changes",
+   "signature": "pub async fn get_quarantined_media_changes(db: &impl ConnectionTrait, instance_name: &str, last_id: i64, current_id: i64, limit: usize) -> Result<Vec<QuarantinedMediaUpdate>, DbErr>",
+   "purpose": "Page the quarantined-media stream (from_id exclusive). Advances StreamToken.quarantined_media_key. Synapse get_quarantined_media_changes."
+  },
+  {
+   "name": "get_current_quarantined_media_stream_id",
+   "signature": "pub async fn get_current_quarantined_media_stream_id(db: &impl ConnectionTrait) -> Result<i64, DbErr>",
+   "purpose": "Max persisted quarantined_media_changes.stream_id for multi-writer token formation (stream_positions). Synapse get_current_quarantined_media_stream_id."
+  },
+  {
+   "name": "get_max_allocated_quarantined_media_stream_id",
+   "signature": "pub async fn get_max_allocated_quarantined_media_stream_id(db: &impl ConnectionTrait) -> Result<i64, DbErr>",
+   "purpose": "Max allocated (not necessarily persisted) stream id — MultiWriterIdGenerator.get_max_allocated_token. Durable form of Synapse's sequence advance."
+  }
+ ],
+ "dropped": [
+  "Federation-only remote-media machinery: no device_federation_*, no PDU persist from remote, no soft-fail, no outliers, no faster-joins/partial_state_*, no un_partial_stated_*, no timeline_gaps, no msc4242_*, no delayed_events, no sliding_sync_*, no thread_subscriptions, no dehydrated_devices. remote_media_cache is kept only because CS getContent/getContentThumbnail address mxc://<otherServer>/<id> with allow_remote; the fetch-from-origin path is a seam left open rather than faked.",
+  "Out-of-scope table families the hard rules forbid: sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices — not designed here, not half-present.",
+  "Synapse's media blob filesystem layout (synapse/media/filepath.py, media_storage.py, storage_provider.py) is not a SQL table. Content bytes and thumbnails live on the media store; SQL only holds metadata. local media filesystem_id is the media_id (Synapse); remote cache has an explicit filesystem_id column. Noted rather than invented as a table.",
+  "Synapse admin-only media listing (get_local_media_by_user_paginate / MediaSortOrder, get_local_media_ids, delete_old_local_media / delete_old_remote_media, quarantine_media_ids_in_room, quarantine_media_by_id, quarantine_media_ids_by_user, get_media_uploaded_size_for_user admin wrappers) is not a CS op in the 166. The repository surface carries the quarantine writers the stream needs and the upload-limit reader; admin pagination is omitted.",
+  "Background-update machinery (background_updates table, local_media_repository_url_idx, local_media_repository_thumbnails_method_idx, remote_media_repository_thumbnails_method_idx, local_media_repository_sha256_idx, remote_media_cache_sha256_idx, users_have_local_media, media_repository_drop_index_wo_method*, flag_existing_quarantined_media) is not media-domain schema — the new migration creates the final indexes directly.",
+  "Synapse's legacy remote thumbnail path (remote_media_thumbnail_rel_legacy) is filesystem-only and is not carried as a column.",
+  "etag on local_media_repository_url_cache is written but never selected back (Synapse get_url_cache also omits it). Kept because store_url_cache writes it — not invented.",
+  "Synapse LocalMedia / RemoteMedia attr structs are not columns; they are the Rust entity shape the repositories return (media_id, media_type, media_length, upload_name, created_ts, url_cache, last_access_ts, quarantined_by, safe_from_quarantine, user_id, authenticated, sha256 / remote + filesystem_id).",
+  "Partial indexes (created_ts WHERE url_cache IS NOT NULL, sha256 WHERE sha256 IS NOT NULL) are supported on PostgreSQL and SQLite but not MySQL/MariaDB. Abstraction: declare them in SeaORM as index_with_where and accept a full index on MySQL, or omit the partial and let the expire jobs scan. Called out rather than silently dropped.",
+  "shitpost-core StreamToken.quarantined_media_key is typed i64 while Synapse's field is MultiWriterStreamToken. The durable table still carries instance_name so the multi-writer form can be encoded; reconciling the Rust type is left to the stream-token work, not this domain."
+ ],
+ "open_questions": [
+  "Does the CS-visible upload path (create_or_update_content hash-quarantine) need to append quarantined_media_changes, or only set quarantined_by? Synapse issue #19672 notes hash-quarantine may skip the stream (synapse/storage/databases/main/room.py _insert_quarantine_changes_txn). For /sync next_batch correctness the stream should be written on every quarantine transition; confirm with the stream-token owner.",
+  "Remote media fetch: CS getContent with a non-local serverName must populate remote_media_cache. Federation is out of scope, so the origin-fetch call is a seam. allow_remote=false must still 404 locally when the cache is cold — no remote call.",
+  "MySQL/MariaDB has no partial indexes. Confirm the SeaORM migration strategy (full index vs. omit) so local_media_repository_url_idx and local_media_repository_sha256 behave the same on all three backends.",
+  "quarantined_media_changes.stream_id is PRIMARY KEY alone (Synapse) while instance_name is also stored. Confirm this matches the MultiWriterIdGenerator contract (globally unique stream ids from a shared sequence) or that the unique key should be (stream_id, instance_name).",
+  "etag is stored on local_media_repository_url_cache and never read. Either start selecting it in get_url_cache or drop the column in a later cleanup; kept now because the write path sets it.",
+  "media_length is INTEGER in Synapse (32-bit signed on Postgres). Content-Length over 2GiB would overflow. Kept as integer to match; revisit if the upload limit config allows larger files.",
+  "animated thumbnail method (thumbnail_method='animated') is in the unique key and is CS-reachable via getContentThumbnail animated=true. No extra column needed; confirm nothing else is required for animated GIF/WebP."
+ ]
+}

@@ -1,0 +1,250 @@
+{
+ "domain": "ephemeral",
+ "tables": [
+  {
+   "name": "presence_stream",
+   "purpose": "Durable presence STATE for CS setPresence/getPresence and /sync presence. Culled to the latest row per user on write (old rows deleted per-user in the same txn). Liveness (online-timeout / currently-active ladders) is Redis (Temp) and is not authoritative; last_user_sync_ts / last_active_ts are persisted here so timeouts recompute after process restart. CS-visible fields: state, last_active_ts (last_active_ago), status_msg, currently_active.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Presence stream position. Allocated from sequence presence_stream_sequence (Synapse MultiWriterIdGenerator). Streams start at 2 (1 means 'seen')."
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Observed user. Not UNIQUE: Synapse culls old rows best-effort on write and never added the constraint."
+    },
+    {
+     "name": "state",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "online | offline | unavailable | unknown (CS PresenceState)."
+    },
+    {
+     "name": "last_active_ts",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Msec. CS last_active_ago = now - last_active_ts."
+    },
+    {
+     "name": "last_user_sync_ts",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Msec. Written when the user is /sync'ing; used by offline-timeout recomputation."
+    },
+    {
+     "name": "status_msg",
+     "ty": "TEXT",
+     "nullable": true
+    },
+    {
+     "name": "currently_active",
+     "ty": "BOOLEAN",
+     "nullable": false,
+     "default": "false",
+     "notes": "True while the user is actively syncing (CS currently_active)."
+    },
+    {
+     "name": "instance_name",
+     "ty": "TEXT",
+     "nullable": true,
+     "notes": "Multi-writer stream position bookkeeping (writer instance). NULL = historic master. Same shape as Synapse 59/12."
+    }
+   ],
+   "uniques": [],
+   "indexes": [
+    "presence_stream_id ON (stream_id, user_id)",
+    "presence_stream_user_id ON (user_id)",
+    "presence_stream_state_not_offline_idx ON (state) WHERE state <> 'offline'"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:544-566 (presence_stream + presence_stream_sequence); deltas 30/presence_stream.sql, 59/12presence_stream_instance.sql, 59/12presence_stream_instance_seq.sql.postgres, 63/04add_presence_stream_not_offline_index.sql; storage/databases/main/presence.py (update_presence/_update_presence_txn, get_presence_for_users, get_presence_for_all_users)"
+  },
+  {
+   "name": "receipts_linearized",
+   "purpose": "Durable read / fully-read / private-read receipts in linearized (event_id) form. Written by postReceipt and setReadMarker; read by /sync ephemeral (ReceiptEventSource), getNotifications, and the push unread-count path (get_last_unthreaded_receipt_for_user_txn). CS body thread_id is the unthreaded/threaded discriminator. Natural key is (room_id, receipt_type, user_id, thread_id) — one row per slot, upserted.",
+   "columns": [
+    {
+     "name": "stream_id",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "Receipt stream position (receipts_sequence). Overwritten on upsert; not the row key."
+    },
+    {
+     "name": "room_id",
+     "ty": "TEXT",
+     "nullable": false
+    },
+    {
+     "name": "receipt_type",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "m.read | m.read.private | m.fully_read (ReceiptTypes)."
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false
+    },
+    {
+     "name": "event_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Linearized receipt event."
+    },
+    {
+     "name": "event_stream_ordering",
+     "ty": "BIGINT",
+     "nullable": true,
+     "notes": "events.stream_ordering of event_id, when known. Used to refuse clobbering a newer receipt. NULL only if the event is not in the local events table (Synapse remote-receipt case; CS always has a local event)."
+    },
+    {
+     "name": "thread_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "default": "''",
+     "notes": "DIVERGENCE from Synapse (nullable TEXT): we use '' as the unthreaded/main sentinel so UNIQUE (room_id, receipt_type, user_id, thread_id) holds on every backend. Synapse uses NULL + a partial unique index WHERE thread_id IS NULL (full.sql.postgres:1078-1080, 1250-1253) because Postgres/SQLite treat NULLs as distinct. CS thread_id null/absent maps to ''. Not CS-visible."
+    },
+    {
+     "name": "data",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Canonical-JSON receipt data as sent/received (CS `data` object; includes `ts` and `thread_id` when present)."
+    },
+    {
+     "name": "instance_name",
+     "ty": "TEXT",
+     "nullable": true,
+     "notes": "Multi-writer stream position bookkeeping. NULL = historic master. Same shape as Synapse 83/03."
+    }
+   ],
+   "uniques": [
+    "room_id, receipt_type, user_id, thread_id"
+   ],
+   "indexes": [
+    "receipts_linearized_id ON (stream_id)",
+    "receipts_linearized_room_stream ON (room_id, stream_id)",
+    "receipts_linearized_user ON (user_id)",
+    "receipts_linearized_event_id ON (room_id, event_id)"
+   ],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:626-650; deltas 21/receipts.sql, 22/receipts_index.sql, 28/receipts_user_id_index.sql, 72/05receipts_event_stream_ordering.sql, 72/07thread_receipts.sql.*, 72/08thread_receipts.sql, 73/08thread_receipts_non_null.sql.*, 86/02_receipts_event_id_index.sql; storage/databases/main/receipts.py (_insert_linearized_receipt_txn, insert_receipt, get_receipts_for_user*, get_linearized_receipts_for_room*)"
+  },
+  {
+   "name": "receipts_graph",
+   "purpose": "Durable multi-receipt (graph) form: event_ids JSON array for one (room, type, user[, thread]) slot. Written on every insert_receipt alongside receipts_linearized. No CS Client-Server read of the graph form exists in the 166 (postReceipt always has one event_id); the pair is kept because the domain names it and purge_events.cull expects both. Graph->linear conversion only happens for multi-id inserts (federation EDU path; out of scope).",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "TEXT",
+     "nullable": false
+    },
+    {
+     "name": "receipt_type",
+     "ty": "TEXT",
+     "nullable": false
+    },
+    {
+     "name": "user_id",
+     "ty": "TEXT",
+     "nullable": false
+    },
+    {
+     "name": "event_ids",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "JSON array of event IDs (CS path writes exactly one)."
+    },
+    {
+     "name": "thread_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "default": "''",
+     "notes": "Same empty-string sentinel divergence as receipts_linearized.thread_id."
+    },
+    {
+     "name": "data",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Canonical-JSON receipt data, same as receipts_linearized.data."
+    }
+   ],
+   "uniques": [
+    "room_id, receipt_type, user_id, thread_id"
+   ],
+   "indexes": [],
+   "foreign_keys": [],
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:626-632; deltas 21/receipts.sql, 72/07thread_receipts.sql.*, 73/08thread_receipts_non_null.sql.*; storage/databases/main/receipts.py (_insert_graph_receipt)"
+  }
+ ],
+ "repos": [
+  {
+   "name": "update_presence",
+   "signature": "pub async fn update_presence<C: ConnectionTrait>(db: &C, presence_states: &[UserPresenceState]) -> Result<(i64, i64), DbErr>",
+   "purpose": "Write presence state rows (one per state). Opens a transaction: cull older rows for the same user_ids then insert. Returns (last_stream_id, current_token). Multi-statement write is explicit; no linearizer."
+  },
+  {
+   "name": "get_presence_for_users",
+   "signature": "pub async fn get_presence_for_users<C: ConnectionTrait>(db: &C, user_ids: &[&UserId]) -> Result<BTreeMap<OwnedUserId, UserPresenceState>, DbErr>",
+   "purpose": "Current presence for the given users (Synapse get_presence_for_users). Used by getPresence and /sync presence."
+  },
+  {
+   "name": "get_presence_for_all_users",
+   "signature": "pub async fn get_presence_for_all_users<C: ConnectionTrait>(db: &C, include_offline: bool) -> Result<BTreeMap<OwnedUserId, UserPresenceState>, DbErr>",
+   "purpose": "Current presence for every user in presence_stream (paginated). Used when /sync must send a full presence snapshot."
+  },
+  {
+   "name": "insert_receipt",
+   "signature": "pub async fn insert_receipt<C: ConnectionTrait>(db: &C, room_id: &RoomId, receipt_type: &str, user_id: &UserId, event_ids: &[EventId], thread_id: Option<&str>, data: serde_json::Value) -> Result<Option<PersistedPosition>, DbErr>",
+   "purpose": "Insert/replace one receipt slot. Opens a transaction: resolve event_stream_ordering, refuse to clobber a newer receipt, upsert receipts_linearized then receipts_graph. thread_id None => '' sentinel. Returns the new stream position, or None if the receipt was older."
+  },
+  {
+   "name": "get_receipts_for_user",
+   "signature": "pub async fn get_receipts_for_user<C: ConnectionTrait>(db: &C, user_id: &UserId, receipt_types: &[&str]) -> Result<BTreeMap<String, String>, DbErr>",
+   "purpose": "room_id -> event_id of the latest receipt of the given types for one user (Synapse get_receipts_for_user). Used by getNotifications."
+  },
+  {
+   "name": "get_receipts_for_user_with_orderings",
+   "signature": "pub async fn get_receipts_for_user_with_orderings<C: ConnectionTrait>(db: &C, user_id: &UserId, receipt_types: &[&str]) -> Result<BTreeMap<String, ReceiptOrderings>, DbErr>",
+   "purpose": "Same as get_receipts_for_user but keeps topological_ordering / stream_ordering of the receipted event (join to events). Used by getNotifications ordering."
+  },
+  {
+   "name": "get_linearized_receipts_for_rooms",
+   "signature": "pub async fn get_linearized_receipts_for_rooms<C: ConnectionTrait>(db: &C, room_ids: &[&RoomId], to_key: &MultiWriterStreamToken, from_key: Option<&MultiWriterStreamToken>) -> Result<Vec<serde_json::Value>, DbErr>",
+   "purpose": "Linearized receipts for /sync ephemeral (ReceiptEventSource.get_new_events). Filters by the multi-writer stream token range."
+  },
+  {
+   "name": "get_linearized_receipts_for_room",
+   "signature": "pub async fn get_linearized_receipts_for_room<C: ConnectionTrait>(db: &C, room_id: &RoomId, to_key: &MultiWriterStreamToken, from_key: Option<&MultiWriterStreamToken>) -> Result<Vec<serde_json::Value>, DbErr>",
+   "purpose": "Single-room form of get_linearized_receipts_for_rooms."
+  },
+  {
+   "name": "get_last_unthreaded_receipt_for_user_txn",
+   "signature": "pub async fn get_last_unthreaded_receipt_for_user_txn(db: &DatabaseTransaction, user_id: &UserId, room_id: &RoomId, receipt_types: &[&str]) -> Result<Option<(String, i64)>, DbErr>",
+   "purpose": "Latest unthreaded receipt (event_id, event_stream_ordering) for one user in one room. Takes a caller's transaction so the push unread-count path (event_push_actions._get_unread_counts_by_receipt_txn) can run it inside its own txn. thread_id match is the '' sentinel."
+  }
+ ],
+ "dropped": [
+  "presence (Synapse full.sql presence + dropped in 73/25 as unused) — presence_stream is the durable current+stream form; we do not recreate the twin table.",
+  "users_to_send_full_presence_to — only written from module_api send_full_presence_to_users (out of scope); no CS op in the 166 writes it. /sync full-presence is therefore a no-op without that write path and needs no table.",
+  "presence_stream.last_federation_update_ts — federation presence ping bookkeeping; nothing in the 166 CS reads or writes it.",
+  "presence_list / presence inbound+outbound_allow (Synapse deltas 54/13remove_presence_allow_inbound) — already gone; federation presence allow-lists.",
+  "Typing tables — Synapse has none (process-local wheel/timer); typing is Redis Temp only and is not this domain's durable schema.",
+  "receipts_graph readers + _graph_to_linear multi-id path — CS postReceipt always carries one event_id; multi-receipt / graph form is a federation EDU artifact. Table kept because the domain names it and insert_receipt writes it from CS.",
+  "get_linearized_receipts_for_events, get_linearized_receipts_for_user_in_rooms, get_rooms_with_receipts_between — sliding-sync-only readers (handlers/sliding_sync/extensions.py).",
+  "get_linearized_receipts_for_all_rooms + get_users_sent_receipts_between — appservice ephemeral push / unused; not called from any of the 166 CS ops.",
+  "Synapse @cached / StreamChangeCache / Linearizer / wheel_timer / unpersisted_users_changes / IdGenerator in-flight maps — process-local, forbidden; MultiWriterIdGenerator is the durable form (shared stream_positions + per-stream sequences).",
+  "Federation / worker-only machinery that must not appear: sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices, device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*."
+ ],
+ "open_questions": [
+  "stream_positions (Synapse full.sql:830) is shared by every multi-writer stream (events, presence, receipts, device_lists, …). Not owned here — likely a common/infra migration. Sequences presence_stream_sequence and receipts_sequence are this domain's.",
+  "thread_id sentinel: we store '' for CS-null thread_id (unthreaded/main) rather than SQL NULL so UNIQUE (room_id, receipt_type, user_id, thread_id) is enforceable on MySQL too. Synapse uses NULL + partial unique WHERE thread_id IS NULL. Confirm this is acceptable to the receipts/push domains' readers (get_last_unthreaded_receipt uses thread_id IS NULL in Synapse).",
+  "presence token is a plain i64 in Synapse's StreamToken (presence_key) even though the table has instance_name and a MultiWriterIdGenerator; our token.rs matches Synapse. If we later want multi-writer presence tokens, presence_key must become MultiWriterStreamToken (CS-visible token layout change).",
+  "Partial indexes (presence_stream_state_not_offline_idx WHERE state <> 'offline') are Postgres+SQLite only. SeaORM can express them for those backends; on MySQL we would need a generated column or accept a full scan. No CS op depends on the partial form — it is a startup / cull helper.",
+  "last_user_sync_ts and currently_active stay durable (timeout recomputation). Architecture puts 'presence liveness' in Redis — treated as the active-sync window / last_active bookkeeping, not a substitute for these columns.",
+  "Should receipts_graph be retained long-term? Domain names it and CS writes it; no CS reader. If a later pass wants the minimum correct schema, dropping the table and the _insert_graph_receipt write is CS-invisible."
+ ]
+}

@@ -1,0 +1,91 @@
+{
+ "domain": "threads",
+ "tables": [
+  {
+   "name": "threads",
+   "purpose": "Per-room thread tip index: one row per thread root (thread_id), storing the latest reply (latest_event_id) and its (topological_ordering, stream_ordering). Supports GET /rooms/{roomId}/threads (getThreadRoots / threads_list) recency ordering and pagination. Written during m.thread relation persist and repaired/deleted on redaction of thread replies. Distinct from event_relations (relation DAG, other domains) and from thread_subscriptions (out of scope).",
+   "synapse_source": "synapse/storage/schema/main/delta/73/09threads_table.sql:35-48 (CREATE TABLE threads + threads_uniqueness + threads_ordering_idx); column comments 92/06_threads_last_sent_stream_ordering_comments.sql.postgres; writes: synapse/storage/databases/main/events.py:_handle_event_relations (m.thread branch, ~3422-3452) and _handle_redact_relations (~3500-3542); reads: synapse/storage/databases/main/relations.py:get_threads (~936-997); upgrade backfill threads_backfill (73/09) not carried.",
+   "columns": [
+    {
+     "name": "room_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Matrix room ID. Part of threads_uniqueness. Scoped pagination key."
+    },
+    {
+     "name": "thread_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Thread root event ID (m.thread relates_to). Part of threads_uniqueness. Conceptually events.event_id; Synapse has no FK."
+    },
+    {
+     "name": "latest_event_id",
+     "ty": "TEXT",
+     "nullable": false,
+     "notes": "Denormalized ID of the tip reply (by (topological_ordering, stream_ordering)). Written on persist and on redaction repair. Synapse never SELECTs it from threads in any CS path; carried because the domain names it and the tip is maintained."
+    },
+    {
+     "name": "topological_ordering",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "events.topological_ordering of the tip (= event.depth at persist). Primary threads_list recency key: ORDER BY topological_ordering DESC, stream_ordering DESC."
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "BIGINT",
+     "nullable": false,
+     "notes": "events.stream_ordering of the tip. Tie-breaker for threads_list recency and the ThreadsNextBatch pagination token component."
+    }
+   ],
+   "uniques": [
+    "room_id,thread_id"
+   ],
+   "indexes": [
+    "threads_ordering_idx (room_id, topological_ordering, stream_ordering)"
+   ],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_threads",
+   "signature": "pub async fn get_threads(db: &impl ConnectionTrait, room_id: &str, from_token: Option<ThreadsNextBatch>, limit: u32) -> Result<(Vec<ThreadListRow>, Option<ThreadsNextBatch>), DbErr>",
+   "purpose": "List thread roots in a room ordered by tip recency (topological_ordering DESC, stream_ordering DESC). from_token is the last-returned tip pair; predicate topological_ordering <= ? AND stream_ordering < ?. Fetches limit+1 to derive next_batch. Returns thread_id + topological_ordering + stream_ordering per row. Synapse RelationsWorkerStore.get_threads. Callers: handlers.relations.get_threads (include=participated filter applied above this layer via event_relations)."
+  },
+  {
+   "name": "upsert_thread_on_thread_relation",
+   "signature": "pub async fn upsert_thread_on_thread_relation(txn: &DatabaseTransaction, room_id: &str, thread_id: &str, latest_event_id: &str, topological_ordering: i64, stream_ordering: i64) -> Result<(), DbErr>",
+   "purpose": "On persist of an m.thread relation, insert or advance the threads tip. ON CONFLICT (room_id, thread_id) DO UPDATE SET latest/topological/stream WHERE threads.topological_ordering <= excluded.topological_ordering AND threads.stream_ordering < excluded.stream_ordering (Synapse exact predicate). Must run in the same transaction as the event_relations insert (events persist path). Synapse EventsStore._handle_event_relations."
+  },
+  {
+   "name": "recompute_thread_latest_after_redact",
+   "signature": "pub async fn recompute_thread_latest_after_redact(txn: &DatabaseTransaction, room_id: &str, thread_id: &str) -> Result<(), DbErr>",
+   "purpose": "After a redaction deletes an event_relations m.thread row, recompute the threads tip from remaining event_relations+events (ORDER BY topological_ordering DESC, stream_ordering DESC LIMIT 1) and either upsert the tip or DELETE the threads row if the thread has no replies left. Caller supplies the redacted relation's relates_to_id as thread_id. Synapse EventsStore._handle_redact_relations (m.thread branch)."
+  },
+  {
+   "name": "ThreadsNextBatch",
+   "signature": "pub struct ThreadsNextBatch { pub topological_ordering: i64, pub stream_ordering: i64 }",
+   "purpose": "Opaque threads_list pagination token serialized as '{topological_ordering}_{stream_ordering}'. Parsed with 400 M_INVALID_PARAM on bad input. Synapse storage/databases/main/relations.py:ThreadsNextBatch. Placement: shitpost-core alongside other stream tokens, or shitpost-data if preferred; not a stream id."
+  }
+ ],
+ "dropped": [
+  "thread_subscriptions and ThreadSubscriptionsToken — OUT OF SCOPE (not in the 166; hard-banned table family)",
+  "sliding_sync_*, delayed_events, dehydrated_devices — OUT OF SCOPE (hard-banned table families); sliding-sync recency used threads.stream_ordering but sliding sync is not designed here",
+  "federation-only machinery: no ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*, device_federation_*; threads tip update WHERE that tolerates backfill (negative stream_ordering) is kept as Synapse writes it but no backfill path is designed",
+  "threads_backfill background update (73/09) — Synapse upgrade-only backfill of pre-1.70 relation data into threads; not needed for a green-field schema",
+  "event_push_actions.thread_id / event_push_actions_staging.thread_id / event_push_summary.thread_id — CS-visible as per-thread notif/unread but owned by the push domain tables; not re-invented here",
+  "receipts_linearized.thread_id — owned by the receipts domain (read-marker/receipt thread_id); not re-invented here",
+  "get_thread_summaries / get_threaded_messages_per_user / get_threads_participated / get_thread_id / get_thread_id_for_receipts — thread aggregation and participation predicates over event_relations (+ recursive parent walk), not over the threads table; relations domain",
+  "event_relations itself — relations domain (m.thread / m.replace / m.annotation / m.reference); threads maintenance reads it via JOIN events on persist-redact but does not own it",
+  "@cached / @cachedList / @cached(tree=True) on get_threads, get_thread_summary, get_thread_participated — process-local caches forbidden by the stateless contract; optional memcached later with invalidation on threads write and on event_relations thread delete"
+ ],
+ "open_questions": [
+  "latest_event_id is written (insert, conflict update, redaction repair) but never SELECTed from threads by any Synapse CS path. Domain statement names the column, so it is carried. Drop only if a later pass decides write-only denormalization is forbidden wholesale.",
+  "Redaction repair in Synapse deletes the threads row keyed on thread_id alone (not room_id). Preserve Synapse's key or tighten the key to (room_id, thread_id) for symmetry with the unique constraint. Either is CS-invisible today.",
+  "ON CONFLICT ... DO UPDATE WHERE uses Synapse's exact predicate (threads.topological_ordering <= excluded.topological_ordering AND threads.stream_ordering < excluded.stream_ordering). Comment claims (newer topo OR equal topo with newer stream) but SQL is AND. Without federation backfill (negative stream_ordering) the two only diverge on out-of-order tips. Keep Synapse SQL unless a product decision says otherwise.",
+  "Conditional tip-update WHERE is Postgres/SQLite ON CONFLICT ... DO UPDATE WHERE. MySQL/MariaDB INSERT ... ON DUPLICATE KEY UPDATE has no WHERE; SeaORM upsert cannot express it portably. Plan: raw SQL with engine branch (Synapse already branches Postgres vs SQLite for thread summaries) or a two-step UPDATE-then-INSERT in the persist transaction.",
+  "ThreadsNextBatch pagination type has no home in shitpost-core today. Listed under repos as the wire token for get_threads; if another domain (e.g. relations) also needs it, put it in shitpost-core.",
+  "threads_list include=participated and bundled thread summaries read event_relations (and events.sender), not this table. Domain boundary keeps those queries in relations; threads_list handlers will call both surfaces.",
+  "No FKs from threads.thread_id / latest_event_id to events.event_id — matches Synapse (no FKs) and keeps persist of the tip and the event in one transaction without backend-specific FK ordering."
+ ]
+}

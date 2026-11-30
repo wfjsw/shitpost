@@ -1,0 +1,1604 @@
+{
+ "domains": [
+  {
+   "name": "accounts",
+   "migration": "0100_accounts.sql",
+   "tables": [
+    "users",
+    "profiles",
+    "user_threepids",
+    "user_threepid_id_server",
+    "threepid_validation_session",
+    "threepid_validation_token",
+    "account_validity",
+    "user_external_ids",
+    "user_ips",
+    "registration_tokens",
+    "erased_users",
+    "users_pending_deactivation",
+    "user_id_seq"
+   ],
+   "extra_tables": [],
+   "repo_module": "accounts",
+   "notes": "login_tokens MOVED to auth (single owner). users owns the full CREATE TABLE including shadow_banned/suspended/locked (moderation free-functions operate on the row; moderation must not ALTER TABLE). user_id_seq is a one-row counter bumped with a rollback-safe max-id UPDATE inside the register txn. users_pending_deactivation is drained by the account binary's background user-parter."
+  },
+  {
+   "name": "auth",
+   "migration": "0200_auth.sql",
+   "tables": [
+    "access_tokens",
+    "refresh_tokens",
+    "ui_auth_sessions",
+    "ui_auth_sessions_credentials",
+    "ui_auth_sessions_ips",
+    "login_tokens",
+    "open_id_tokens",
+    "sessions",
+    "http_txn_id"
+   ],
+   "extra_tables": [
+    "http_txn_id"
+   ],
+   "repo_module": "auth",
+   "notes": "login_tokens owned here (accounts drops it). http_txn_id is the durable HttpTransactionCache (rest/client/transactions.py) - full column list in blockers_resolved http-txn-id. Tokens are opaque random strings; no JWT. get_user_by_access_token COALESCE(puppets_user_id, user_id)."
+  },
+  {
+   "name": "devices",
+   "migration": "0300_devices.sql",
+   "tables": [
+    "devices",
+    "device_lists_stream",
+    "device_lists_changes_in_room",
+    "device_lists_remote_cache",
+    "device_lists_remote_extremities",
+    "device_lists_remote_resync"
+   ],
+   "extra_tables": [],
+   "repo_module": "devices",
+   "notes": "device_lists_remote_* kept because the schema already lists them; NO CS path writes them and they stay empty (federation seam, not half-implemented: no readers pretend they work). dehydrated_devices and device_federation_* are BANNED and absent. device_lists_stream is the local device-list stream. delete_devices does not cascade; the handler opens the txn and calls keys+auth+to_device deletes."
+  },
+  {
+   "name": "rooms",
+   "migration": "0400_rooms.sql",
+   "tables": [
+    "rooms",
+    "room_aliases",
+    "room_depth",
+    "blocked_rooms",
+    "room_stats_current",
+    "room_stats_state",
+    "room_stats_earliest_token",
+    "local_current_membership",
+    "room_memberships",
+    "room_retention",
+    "event_edges",
+    "event_forward_extremities",
+    "stream_ordering_to_exterm",
+    "event_auth",
+    "event_auth_chains",
+    "event_auth_chain_links"
+   ],
+   "extra_tables": [],
+   "repo_module": "rooms",
+   "notes": "event_to_state_groups MOVED to state (single owner). event_auth* stay here (chain cover + get_auth_chain_difference) and are written from repo/persist.rs under the per-room row lock. event_backward_extremities and event_auth_chain_to_calculate are dropped (federation staging)."
+  },
+  {
+   "name": "events",
+   "migration": "0500_events.sql",
+   "tables": [
+    "events",
+    "event_json",
+    "event_txn_id_device_id",
+    "redactions",
+    "event_relations",
+    "event_search",
+    "event_labels"
+   ],
+   "extra_tables": [
+    "redactions",
+    "event_relations",
+    "event_search",
+    "event_labels"
+   ],
+   "repo_module": "events",
+   "notes": "stream_positions/instance_map MOVED to streams. ADDED the four contested tables (Synapse storage/databases/main/{events,relations,search}.py). events KEEPS rejection_reason (TEXT NULL) and outlier (BOOL NOT NULL DEFAULT false) - Synapse schema fidelity so stream.py's 'NOT outlier AND rejection_reason IS NULL' ports verbatim; local persist always writes false/NULL and never calls mark_event_rejected. The legacy rejections table is NOT created (events.rejection_reason is the single rejection store; Synapse delta 68/01 intent). event_search is written by the persist path (store_search_entries_txn cut) with dialect FTS: PG tsvector+GIN, SQLite fts4, MySQL LIKE over concatenated value."
+  },
+  {
+   "name": "state",
+   "migration": "0600_state.sql",
+   "tables": [
+    "current_state_events",
+    "current_state_delta_stream",
+    "state_groups",
+    "state_groups_state",
+    "state_group_edges",
+    "event_to_state_groups"
+   ],
+   "extra_tables": [],
+   "repo_module": "state",
+   "notes": "Sole owner of event_to_state_groups and the only writer of current_state_events (update_current_state). current_state_events.event_stream_ordering is a soft reference (no FK). state resolution results land in state_groups*."
+  },
+  {
+   "name": "streams",
+   "migration": "0700_streams.sql",
+   "tables": [
+    "stream_positions",
+    "instance_map",
+    "cache_invalidation_stream_by_instance",
+    "worker_locks",
+    "worker_read_write_locks",
+    "worker_read_write_locks_mode",
+    "stream_sequences"
+   ],
+   "extra_tables": [
+    "stream_sequences"
+   ],
+   "repo_module": "streams",
+   "notes": "Sole owner of stream_positions/instance_map. stream_sequences (stream_name PK, last_id) is the rollback-safe per-stream allocator row: allocate_stream_ids does UPDATE ... SET last_id = last_id + n RETURNING last_id inside the caller's persist txn (row lock held for the txn; NO Postgres SEQUENCE/nextval). Current token = MAX(stream_positions.stream_id) over configured writers. See blockers_resolved multiwriter-gap-skip. worker_locks* are advisory only; correctness always comes from in-txn row locks/unique constraints."
+  },
+  {
+   "name": "ephemeral",
+   "migration": "0800_ephemeral.sql",
+   "tables": [
+    "presence_stream",
+    "receipts_linearized",
+    "receipts_graph"
+   ],
+   "extra_tables": [],
+   "repo_module": "ephemeral",
+   "notes": "presence_stream is the durable presence stream; presence liveness is Redis TTL (hint only). Typing is NEVER SQL. receipts thread_id sentinel '' (NOT NULL) for unthreaded so UNIQUE is total on MySQL."
+  },
+  {
+   "name": "account_data",
+   "migration": "0900_account_data.sql",
+   "tables": [
+    "account_data",
+    "room_account_data",
+    "room_tags",
+    "room_tags_revisions",
+    "user_filters",
+    "ignored_users"
+   ],
+   "extra_tables": [
+    "ignored_users"
+   ],
+   "repo_module": "account_data",
+   "notes": "ignored_users RESTORED as owned here (placement_notes win over the schema drop list): denormalized from m.ignored_user_list on every account_data write including tombstone '{}'. filters/visibility and push bulk read it. user_filters keys on full MXID only."
+  },
+  {
+   "name": "to_device",
+   "migration": "1000_to_device.sql",
+   "tables": [
+    "device_inbox"
+   ],
+   "extra_tables": [],
+   "repo_module": "to_device",
+   "notes": "device_max_stream_id DROPPED (Synapse delta/58/21 dropped it; SYNAPSE WINS). to_device stream ids come from streams::allocate_stream_ids (stream_sequences) like every other stream. device_inbox.instance_name kept (MultiWriter writer label). Synapse has no UNIQUE (user_id, device_id, stream_id) - we keep index (user_id, device_id, stream_id) non-unique, matching Synapse; idempotency is http_txn_id not a device_inbox unique."
+  },
+  {
+   "name": "keys",
+   "migration": "1100_keys.sql",
+   "tables": [
+    "e2e_device_keys_json",
+    "e2e_one_time_keys_json",
+    "e2e_fallback_keys_json",
+    "e2e_cross_signing_keys",
+    "e2e_cross_signing_signatures",
+    "e2e_room_keys",
+    "e2e_room_keys_versions"
+   ],
+   "extra_tables": [],
+   "repo_module": "keys",
+   "notes": "Cross-signing upload reserves hidden devices rows via a devices-domain free function inside the same txn. OTK claim: DELETE..RETURNING (PG) / SELECT-then-DELETE (SQLite) behind one free function."
+  },
+  {
+   "name": "media",
+   "migration": "1200_media.sql",
+   "tables": [
+    "local_media_repository",
+    "local_media_repository_thumbnails",
+    "local_media_repository_url_cache",
+    "remote_media_cache",
+    "remote_media_cache_thumbnails",
+    "quarantined_media_changes"
+   ],
+   "extra_tables": [],
+   "repo_module": "media",
+   "notes": "remote_media_cache* kept (already listed) but NEVER populated: remote mxc is a 404 M_NOT_FOUND seam, not a fake fetch. quarantined_media_changes carries the quarantined_media stream (StreamToken.quarantined_media_key). Url preview is real outbound HTTP via shitpost-http when url_preview_enabled."
+  },
+  {
+   "name": "push",
+   "migration": "1300_push.sql",
+   "tables": [
+    "pushers",
+    "deleted_pushers",
+    "push_rules",
+    "push_rules_enable",
+    "push_rules_stream",
+    "event_push_actions",
+    "event_push_actions_staging",
+    "event_push_summary",
+    "event_push_summary_last_receipt_stream_id",
+    "event_push_summary_stream_ordering"
+   ],
+   "extra_tables": [],
+   "repo_module": "push",
+   "notes": "event_push_actions_staging KEPT (Synapse cut; placement_notes win). Persist stages then flushes in the SAME txn (_set_push_actions_for_event_and_users_txn cut). unread_thread_notifications (MSC3773, stable Matrix 1.4) counts come from event_push_summary thread_id rows; count-as-unread (MSC2654) default FALSE. event_push_actions.profile_tag stays NULLable with NULL-distinct uniqueness like Synapse."
+  },
+  {
+   "name": "directory",
+   "migration": "1400_directory.sql",
+   "tables": [
+    "user_directory",
+    "user_directory_search",
+    "users_in_public_rooms",
+    "users_who_share_private_rooms",
+    "appservice_room_list"
+   ],
+   "extra_tables": [],
+   "repo_module": "directory",
+   "notes": "appservice_room_list owned here (CS writer is updateAppserviceRoomDirectoryVisibility). directory is a pure reader of users.locked/user_type/deactivated (accounts columns). user_directory is maintained write-through from profile/membership paths (no user_directory_stream_pos cursor)."
+  },
+  {
+   "name": "appservice",
+   "migration": "1500_appservice.sql",
+   "tables": [
+    "application_services",
+    "application_services_state",
+    "application_services_txns",
+    "appservice_stream_position"
+   ],
+   "extra_tables": [],
+   "repo_module": "appservice",
+   "notes": "application_services rows are written ONLY by an idempotent config import at appservice-binary startup (Synapse keeps the registry in YAML; this table is the durable mirror). CS handlers only read. application_services_txns payloads are event_ids only. complete_appservice_txn has the correct signature (as_id, txn_id) and clears the txn row - do NOT copy get_oldest_unsent_txn."
+  },
+  {
+   "name": "moderation",
+   "migration": "1600_moderation.sql",
+   "tables": [
+    "event_reports",
+    "user_reports",
+    "room_reports"
+   ],
+   "extra_tables": [],
+   "repo_module": "moderation",
+   "notes": "users is NOT this domain's table (accounts owns CREATE TABLE users including shadow_banned/suspended/locked). moderation exposes free functions on the users row. blocked_rooms lives in rooms (is_room_blocked is a rooms-domain predicate used at persist)."
+  },
+  {
+   "name": "threads",
+   "migration": "1700_threads.sql",
+   "tables": [
+    "threads"
+   ],
+   "extra_tables": [],
+   "repo_module": "threads",
+   "notes": "threads summary row keyed (room_id, thread_id) with latest_event stream ordering. thread_subscriptions is BANNED (no table, no ThreadSubscriptionsToken slot work). Redaction repair updates threads WHERE (room_id, thread_id) matching the unique."
+  }
+ ],
+ "shared_types": [
+  {
+   "name": "UserInfo",
+   "domain": "accounts",
+   "definition": "pub struct UserInfo { pub user_id: String, pub is_guest: bool, pub appservice_id: Option<String>, pub shadow_banned: bool, pub suspended: bool, pub locked: bool, pub deactivated: bool }",
+   "placement": "crates/shitpost-data/src/repo/accounts.rs",
+   "purpose": "Cross-domain caller view of the users row (Synapse UserInfo). Returned by get_user_by_id / token lookup JOINs."
+  },
+  {
+   "name": "TokenLookupResult",
+   "domain": "auth",
+   "definition": "pub struct TokenLookupResult { pub user_id: String, pub device_id: Option<String>, pub token_id: Option<i64>, pub is_guest: bool, pub appservice_id: Option<String>, pub valid_until_ms: Option<i64> }",
+   "placement": "crates/shitpost-data/src/repo/auth.rs",
+   "purpose": "Result of get_user_by_access_token (AUTHORITY: COALESCE(puppets_user_id, user_id)). The only auth result type; ApiError::unknown_token on miss."
+  },
+  {
+   "name": "StoredEvent",
+   "domain": "events",
+   "definition": "pub struct StoredEvent { pub event: std::sync::Arc<ruma::events::TimelineEvent>, pub stream_ordering: i64, pub topological_ordering: i64 }",
+   "placement": "crates/shitpost-data/src/repo/events.rs",
+   "purpose": "Row shape of events + event_json after a read; every serializer and stream reader consumes this."
+  },
+  {
+   "name": "StateMap",
+   "domain": "state",
+   "definition": "pub type StateMap<T> = std::collections::BTreeMap<(String, String), T>; // (event_type, state_key) -> T",
+   "placement": "crates/shitpost-core/src/types.rs",
+   "purpose": "Synapse's StateMap; state resolution input/output and get_state_ids_for_event return type."
+  },
+  {
+   "name": "PersistResult",
+   "domain": "events",
+   "definition": "pub struct PersistResult { pub event_ids: Vec<String>, pub stream_orderings: Vec<i64>, pub max_stream_id: i64 }",
+   "placement": "crates/shitpost-data/src/repo/persist.rs",
+   "purpose": "Outcome of persist_events_txn for one batch; callers use max_stream_id to build RoomStreamToken without re-querying."
+  },
+  {
+   "name": "StreamFrontier",
+   "domain": "streams",
+   "definition": "pub struct StreamFrontier { pub current: i64, pub per_writer: std::collections::BTreeMap<String, i64> }",
+   "placement": "crates/shitpost-data/src/repo/streams.rs",
+   "purpose": "Durable MultiWriter token source: current = MAX(per_writer) under the stream_sequences allocator; per_writer feeds MultiWriterStreamToken.instance_map."
+  },
+  {
+   "name": "WorkerLockGuard",
+   "domain": "streams",
+   "definition": "pub struct WorkerLockGuard { pub lock_name: String, pub lock_key: String, pub token: String }",
+   "placement": "crates/shitpost-data/src/repo/streams.rs",
+   "purpose": "Advisory worker_locks lease (Synapse storage/databases/main/lock.py). NEVER load-bearing: every exclusive section also takes an in-txn row lock / unique constraint so a stolen lease cannot double-commit."
+  },
+  {
+   "name": "TxnCacheKey",
+   "domain": "auth",
+   "definition": "pub struct TxnCacheKey { pub requester_key: String, pub txn_id: String }",
+   "placement": "crates/shitpost-data/src/repo/auth.rs",
+   "purpose": "Durable HttpTransactionCache key (Synapse rest/client/transactions.py _get_transaction_key). requester_key is 'user:<uid>:<did>' | 'guest:<uid>' | 'appservice:<as_id>' | 'token:<token_id>'."
+  },
+  {
+   "name": "ApiError",
+   "domain": "accounts",
+   "definition": "pub type ApiError = ruma::api::client::error::Error;",
+   "placement": "crates/shitpost-core/src/error.rs",
+   "purpose": "The ONLY error type. UIAA failure is ErrorKind::Unauthorized(UiaaInfo) with the bare UiaaInfo body (Synapse incomplete-401 shape) and errcode M_FORBIDDEN per ruma's flattening; failed stages merge LoginError into the UiaaInfo flows/params."
+  }
+ ],
+ "handler_placement": [
+  {
+   "op": "deleteDevice",
+   "group": "account",
+   "handler_fn": "delete_device",
+   "synapse": "synapse/rest/client/devices.py:DeviceRestServlet + synapse/handlers/device.py",
+   "notes": "UIAA on delete; handler opens txn and calls keys+auth+to_device deletes (cross-domain contract)."
+  },
+  {
+   "op": "getAccount3PIDs",
+   "group": "account",
+   "handler_fn": "get_account_3pids",
+   "synapse": "synapse/rest/client/account.py:ThreepidRestServlet + synapse/handlers/account.py",
+   "notes": ""
+  },
+  {
+   "op": "getTokenOwner",
+   "group": "account",
+   "handler_fn": "get_token_owner",
+   "synapse": "synapse/rest/client/account.py:WhoamiRestServlet",
+   "notes": ""
+  },
+  {
+   "op": "getDevices",
+   "group": "account",
+   "handler_fn": "get_devices",
+   "synapse": "synapse/rest/client/devices.py:RestDevicesRestServlet + synapse/handlers/device.py",
+   "notes": ""
+  },
+  {
+   "op": "getDevice",
+   "group": "account",
+   "handler_fn": "get_device",
+   "synapse": "synapse/rest/client/devices.py:DeviceRestServlet + synapse/handlers/device.py",
+   "notes": ""
+  },
+  {
+   "op": "getAccountData",
+   "group": "account",
+   "handler_fn": "get_account_data",
+   "synapse": "synapse/rest/client/account_data.py + synapse/handlers/account_data.py",
+   "notes": ""
+  },
+  {
+   "op": "getAccountDataPerRoom",
+   "group": "account",
+   "handler_fn": "get_account_data_per_room",
+   "synapse": "synapse/rest/client/account_data.py + synapse/handlers/account_data.py",
+   "notes": ""
+  },
+  {
+   "op": "post3PIDs",
+   "group": "account",
+   "handler_fn": "post_3pids",
+   "synapse": "synapse/rest/client/account.py:ThreepidRestServlet + synapse/handlers/account.py",
+   "notes": "UIAA-wrapped; threepid_validation_token path."
+  },
+  {
+   "op": "add3PID",
+   "group": "account",
+   "handler_fn": "add_3pid",
+   "synapse": "synapse/rest/client/account.py:AddThreepidRestServlet + synapse/handlers/account.py",
+   "notes": "requestTokenTo* is the email/msisdn seam (see blockers_resolved network-seams)."
+  },
+  {
+   "op": "bind3PID",
+   "group": "account",
+   "handler_fn": "bind_3pid",
+   "synapse": "synapse/rest/client/account.py:ThreepidBindRestServlet + synapse/handlers/identity.py",
+   "notes": "Outbound identity-server bind is a SEAM: 400 'No identity server is configured' unless config wires one."
+  },
+  {
+   "op": "delete3pidFromAccount",
+   "group": "account",
+   "handler_fn": "delete_3pid_from_account",
+   "synapse": "synapse/rest/client/account.py:ThreepidDeleteRestServlet + synapse/handlers/account.py",
+   "notes": ""
+  },
+  {
+   "op": "requestTokenTo3PIDEmail",
+   "group": "account",
+   "handler_fn": "request_token_to_3pid_email",
+   "synapse": "synapse/rest/client/account.py + synapse/handlers/register.py",
+   "notes": "Email gateway seam: 400 'No email server is configured' when unset."
+  },
+  {
+   "op": "requestTokenTo3PIDMSISDN",
+   "group": "account",
+   "handler_fn": "request_token_to_3pid_msisdn",
+   "synapse": "synapse/rest/client/account.py + synapse/handlers/register.py",
+   "notes": "SMS gateway seam: same shape as email."
+  },
+  {
+   "op": "unbind3pidFromAccount",
+   "group": "account",
+   "handler_fn": "unbind_3pid_from_account",
+   "synapse": "synapse/rest/client/account.py:ThreepidUnbindRestServlet + synapse/handlers/identity.py",
+   "notes": "Local delete always runs; IS unbind is a seam (best-effort, ignored if no id_server)."
+  },
+  {
+   "op": "deactivateAccount",
+   "group": "account",
+   "handler_fn": "deactivate_account",
+   "synapse": "synapse/rest/client/account.py:AccountDeactivateRestServlet + synapse/handlers/deactivate_account.py",
+   "notes": "UIAA; user-parter background job runs the room parting (see blockers_resolved background-workers)."
+  },
+  {
+   "op": "changePassword",
+   "group": "account",
+   "handler_fn": "change_password",
+   "synapse": "synapse/rest/client/account.py:PasswordRestServlet + synapse/handlers/set_password.py",
+   "notes": "UIAA; logout_devices default true per spec."
+  },
+  {
+   "op": "requestTokenToResetPasswordEmail",
+   "group": "account",
+   "handler_fn": "request_token_to_reset_password_email",
+   "synapse": "synapse/rest/client/account.py:EmailPasswordRequestTokenRestServlet + synapse/handlers/register.py",
+   "notes": "Email gateway seam."
+  },
+  {
+   "op": "requestTokenToResetPasswordMSISDN",
+   "group": "account",
+   "handler_fn": "request_token_to_reset_password_msisdn",
+   "synapse": "synapse/rest/client/account.py + synapse/handlers/register.py",
+   "notes": "SMS gateway seam."
+  },
+  {
+   "op": "deleteDevices",
+   "group": "account",
+   "handler_fn": "delete_devices",
+   "synapse": "synapse/rest/client/devices.py:RestDeleteDevicesRestServlet + synapse/handlers/device.py",
+   "notes": "UIAA; multi-device delete txn composition."
+  },
+  {
+   "op": "updateDevice",
+   "group": "account",
+   "handler_fn": "update_device",
+   "synapse": "synapse/rest/client/devices.py:DeviceRestServlet + synapse/handlers/device.py",
+   "notes": ""
+  },
+  {
+   "op": "setAccountData",
+   "group": "account",
+   "handler_fn": "set_account_data",
+   "synapse": "synapse/rest/client/account_data.py + synapse/handlers/account_data.py",
+   "notes": "m.ignored_user_list write denormalizes ignored_users in the same txn."
+  },
+  {
+   "op": "setAccountDataPerRoom",
+   "group": "account",
+   "handler_fn": "set_account_data_per_room",
+   "synapse": "synapse/rest/client/account_data.py + synapse/handlers/account_data.py",
+   "notes": ""
+  },
+  {
+   "op": "pingAppservice",
+   "group": "appservice",
+   "handler_fn": "ping_appservice",
+   "synapse": "synapse/rest/client/appservice_ping.py + synapse/handlers/appservice.py",
+   "notes": "HTTP ping to the AS from the appservice binary (outbound, config-driven)."
+  },
+  {
+   "op": "updateAppserviceRoomDirectoryVisibility",
+   "group": "appservice",
+   "handler_fn": "update_appservice_room_directory_visibility",
+   "synapse": "synapse/rest/client/directory.py:AppServiceRoomDirectoryVisibilityRestServlet + synapse/handlers/directory.py",
+   "notes": "Writes appservice_room_list (directory domain table) and rooms.is_public (rooms column)."
+  },
+  {
+   "op": "getAuthMetadata",
+   "group": "authentication",
+   "handler_fn": "get_auth_metadata",
+   "synapse": "synapse/rest/client/auth_metadata.py",
+   "notes": "OAuth/OIDC server metadata from config; no IdP network call at request time."
+  },
+  {
+   "op": "registrationTokenValidity",
+   "group": "authentication",
+   "handler_fn": "registration_token_validity",
+   "synapse": "synapse/rest/client/register.py + synapse/handlers/register.py",
+   "notes": "Reads registration_tokens table."
+  },
+  {
+   "op": "generateLoginToken",
+   "group": "authentication",
+   "handler_fn": "generate_login_token",
+   "synapse": "synapse/rest/client/login_token_request.py + synapse/handlers/login.py",
+   "notes": "UIAA; writes login_tokens (auth domain) via a max-id bump in the insert txn."
+  },
+  {
+   "op": "getLoginFlows",
+   "group": "authentication",
+   "handler_fn": "get_login_flows",
+   "synapse": "synapse/rest/client/login.py:LoginRestServlet",
+   "notes": ""
+  },
+  {
+   "op": "redirectToSSO",
+   "group": "authentication",
+   "handler_fn": "redirect_to_sso",
+   "synapse": "synapse/rest/client/login.py:BaseSSORedirectServlet + synapse/handlers/sso.py",
+   "notes": "SEAM: with no IdP configured return 400 'No SSO provider configured'; CAS/SAML/OAuth stages are not implemented."
+  },
+  {
+   "op": "redirectToIdP",
+   "group": "authentication",
+   "handler_fn": "redirect_to_id_p",
+   "synapse": "synapse/rest/client/login.py:IdPRedirectionServlet + synapse/handlers/sso.py",
+   "notes": "SEAM as redirectToSSO."
+  },
+  {
+   "op": "checkUsernameAvailability",
+   "group": "authentication",
+   "handler_fn": "check_username_availability",
+   "synapse": "synapse/rest/client/register.py:UsernameAvailabilityRestServlet + synapse/handlers/register.py",
+   "notes": ""
+  },
+  {
+   "op": "login",
+   "group": "authentication",
+   "handler_fn": "login",
+   "synapse": "synapse/rest/client/login.py:LoginRestServlet + synapse/handlers/login.py + synapse/handlers/auth.py",
+   "notes": "password / m.login.token / guest; failed-attempt rate limit is a Redis leaky bucket."
+  },
+  {
+   "op": "logout",
+   "group": "authentication",
+   "handler_fn": "logout",
+   "synapse": "synapse/rest/client/logout.py:LogoutRestServlet + synapse/handlers/auth.py",
+   "notes": ""
+  },
+  {
+   "op": "logout_all",
+   "group": "authentication",
+   "handler_fn": "logout_all",
+   "synapse": "synapse/rest/client/logout.py:LogoutRestServlet + synapse/handlers/auth.py",
+   "notes": ""
+  },
+  {
+   "op": "refresh",
+   "group": "authentication",
+   "handler_fn": "refresh",
+   "synapse": "synapse/rest/client/login.py:TokenRefreshRestServlet + synapse/rest/client/tokenrefresh.py + synapse/handlers/auth.py",
+   "notes": "refresh_tokens rotation inside one txn."
+  },
+  {
+   "op": "register",
+   "group": "authentication",
+   "handler_fn": "register",
+   "synapse": "synapse/rest/client/register.py:RegisterRestServlet + synapse/handlers/register.py",
+   "notes": "UIAA; user_id_seq allocation is a max-id bump in the insert txn; guest registration supported."
+  },
+  {
+   "op": "requestTokenToRegisterEmail",
+   "group": "authentication",
+   "handler_fn": "request_token_to_register_email",
+   "synapse": "synapse/rest/client/register.py + synapse/handlers/register.py",
+   "notes": "Email gateway seam."
+  },
+  {
+   "op": "requestTokenToRegisterMSISDN",
+   "group": "authentication",
+   "handler_fn": "request_token_to_register_msisdn",
+   "synapse": "synapse/rest/client/register.py + synapse/handlers/register.py",
+   "notes": "SMS gateway seam."
+  },
+  {
+   "op": "requestOpenIdToken",
+   "group": "authentication",
+   "handler_fn": "request_openid_token",
+   "synapse": "synapse/rest/client/openid.py + synapse/storage/databases/main/openid.py",
+   "notes": "Writes open_id_tokens; never revoked by logout (Synapse behaviour), expiry only."
+  },
+  {
+   "op": "getSpaceHierarchy",
+   "group": "directory",
+   "handler_fn": "get_space_hierarchy",
+   "synapse": "synapse/rest/client/room.py:RoomHierarchyRestServlet + synapse/handlers/room_summary.py:get_room_hierarchy",
+   "notes": "Local-only BFS over m.space.child; see blockers_resolved space-hierarchy. No federation room filtering."
+  },
+  {
+   "op": "deleteRoomAlias",
+   "group": "directory",
+   "handler_fn": "delete_room_alias",
+   "synapse": "synapse/rest/client/directory.py:DirectoryRoomServlet + synapse/handlers/directory.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomVisibilityOnDirectory",
+   "group": "directory",
+   "handler_fn": "get_room_visibility_on_directory",
+   "synapse": "synapse/rest/client/directory.py:RoomDirectoryListServlet + synapse/handlers/directory.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomIdByAlias",
+   "group": "directory",
+   "handler_fn": "get_room_id_by_alias",
+   "synapse": "synapse/rest/client/directory.py:DirectoryRoomAliasServlet + synapse/handlers/directory.py",
+   "notes": ""
+  },
+  {
+   "op": "getPublicRooms",
+   "group": "directory",
+   "handler_fn": "get_public_rooms",
+   "synapse": "synapse/rest/client/room.py:PublicRoomListRestServlet + synapse/handlers/room_list.py",
+   "notes": "Reads room_stats_* + users_in_public_rooms; write-through maintained."
+  },
+  {
+   "op": "getLocalAliases",
+   "group": "directory",
+   "handler_fn": "get_local_aliases",
+   "synapse": "synapse/rest/client/room.py:RoomAliasListServlet + synapse/handlers/directory.py",
+   "notes": ""
+  },
+  {
+   "op": "queryPublicRooms",
+   "group": "directory",
+   "handler_fn": "query_public_rooms",
+   "synapse": "synapse/rest/client/room.py:PublicRoomListRestServlet + synapse/handlers/room_list.py",
+   "notes": "Search filter over public rooms; SQLite LIKE / PG ILIKE behind one free function."
+  },
+  {
+   "op": "search",
+   "group": "directory",
+   "handler_fn": "search",
+   "synapse": "synapse/rest/client/room.py:SearchRestServlet + synapse/handlers/search.py + synapse/storage/databases/main/search.py",
+   "notes": "event_search FTS (events domain). See blockers_resolved search."
+  },
+  {
+   "op": "searchUserDirectory",
+   "group": "directory",
+   "handler_fn": "search_user_directory",
+   "synapse": "synapse/rest/client/user_directory.py:UserDirectorySearchRestServlet + synapse/storage/databases/main/directory.py",
+   "notes": "user_directory_search dialect SQL behind one free function."
+  },
+  {
+   "op": "setRoomVisibilityOnDirectory",
+   "group": "directory",
+   "handler_fn": "set_room_visibility_on_directory",
+   "synapse": "synapse/rest/client/directory.py:RoomDirectoryListServlet + synapse/handlers/directory.py",
+   "notes": "Cross-domain write: rooms.is_public + users_in_public_rooms."
+  },
+  {
+   "op": "setRoomAlias",
+   "group": "directory",
+   "handler_fn": "set_room_alias",
+   "synapse": "synapse/rest/client/directory.py:DirectoryRoomServlet + synapse/handlers/directory.py",
+   "notes": ""
+  },
+  {
+   "op": "getVersions",
+   "group": "discovery",
+   "handler_fn": "get_versions",
+   "synapse": "synapse/rest/client/versions.py",
+   "notes": "Includes feature flags (m.lazy_load_members, m.thread, unread_thread_notifications etc.)."
+  },
+  {
+   "op": "getWellknown",
+   "group": "discovery",
+   "handler_fn": "get_wellknown",
+   "synapse": "synapse/rest/well_known.py:WellKnownResource",
+   "notes": "Config-served."
+  },
+  {
+   "op": "getWellknownPolicy",
+   "group": "discovery",
+   "handler_fn": "get_wellknown_policy",
+   "synapse": "synapse/rest/well_known.py",
+   "notes": "Config-served policy document or 404."
+  },
+  {
+   "op": "getCapabilities",
+   "group": "discovery",
+   "handler_fn": "get_capabilities",
+   "synapse": "synapse/rest/client/capabilities.py + synapse/handlers/capabilities.py",
+   "notes": "Room versions allowlist is 6+ only (state-res v1 absent)."
+  },
+  {
+   "op": "deleteRoomKeys",
+   "group": "keys",
+   "handler_fn": "delete_room_keys",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "deleteRoomKeysByRoomId",
+   "group": "keys",
+   "handler_fn": "delete_room_keys_by_room_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "deleteRoomKeyBySessionId",
+   "group": "keys",
+   "handler_fn": "delete_room_key_by_session_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "deleteRoomKeysVersion",
+   "group": "keys",
+   "handler_fn": "delete_room_keys_version",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": "UIAA."
+  },
+  {
+   "op": "getKeysChanges",
+   "group": "keys",
+   "handler_fn": "get_keys_changes",
+   "synapse": "synapse/rest/client/keys.py + synapse/handlers/e2e_keys.py",
+   "notes": "device_lists_stream window."
+  },
+  {
+   "op": "getRoomKeys",
+   "group": "keys",
+   "handler_fn": "get_room_keys",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomKeysByRoomId",
+   "group": "keys",
+   "handler_fn": "get_room_keys_by_room_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomKeyBySessionId",
+   "group": "keys",
+   "handler_fn": "get_room_key_by_session_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomKeysVersionCurrent",
+   "group": "keys",
+   "handler_fn": "get_room_keys_version_current",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "getRoomKeysVersion",
+   "group": "keys",
+   "handler_fn": "get_room_keys_version",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "claimKeys",
+   "group": "keys",
+   "handler_fn": "claim_keys",
+   "synapse": "synapse/rest/client/keys.py:ClaimKeysRestServlet + synapse/handlers/e2e_keys.py",
+   "notes": "OTK claim: DELETE..RETURNING on PG, SELECT-then-DELETE on SQLite, both FIFO by ts_added_ms."
+  },
+  {
+   "op": "uploadCrossSigningKeys",
+   "group": "keys",
+   "handler_fn": "upload_cross_signing_keys",
+   "synapse": "synapse/rest/client/keys.py:UploadSigningKeysRestServlet + synapse/handlers/e2e_keys.py",
+   "notes": "UIAA; reserves hidden devices rows via devices-domain free function in the same txn."
+  },
+  {
+   "op": "queryKeys",
+   "group": "keys",
+   "handler_fn": "query_keys",
+   "synapse": "synapse/rest/client/keys.py:KeyQueryServlet + synapse/handlers/e2e_keys.py",
+   "notes": "Local users only; remote users return empty (federation seam)."
+  },
+  {
+   "op": "uploadCrossSigningSignatures",
+   "group": "keys",
+   "handler_fn": "upload_cross_signing_signatures",
+   "synapse": "synapse/rest/client/keys.py:SignaturesUploadServlet + synapse/handlers/e2e_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "uploadKeys",
+   "group": "keys",
+   "handler_fn": "upload_keys",
+   "synapse": "synapse/rest/client/keys.py:KeyUploadServlet + synapse/handlers/e2e_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "postRoomKeysVersion",
+   "group": "keys",
+   "handler_fn": "post_room_keys_version",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "putRoomKeys",
+   "group": "keys",
+   "handler_fn": "put_room_keys",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "putRoomKeysByRoomId",
+   "group": "keys",
+   "handler_fn": "put_room_keys_by_room_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "putRoomKeyBySessionId",
+   "group": "keys",
+   "handler_fn": "put_room_key_by_session_id",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": ""
+  },
+  {
+   "op": "putRoomKeysVersion",
+   "group": "keys",
+   "handler_fn": "put_room_keys_version",
+   "synapse": "synapse/rest/client/room_keys.py + synapse/handlers/e2e_room_keys.py",
+   "notes": "UIAA on replace."
+  },
+  {
+   "op": "getConfigAuthed",
+   "group": "media",
+   "handler_fn": "get_config_authed",
+   "synapse": "synapse/rest/client/media.py + synapse/rest/media/config_resource.py",
+   "notes": ""
+  },
+  {
+   "op": "getContentAuthed",
+   "group": "media",
+   "handler_fn": "get_content_authed",
+   "synapse": "synapse/rest/client/media.py + synapse/rest/media/download_resource.py + synapse/media/media_repository.py",
+   "notes": "Remote mxc is a SEAM: 404 M_NOT_FOUND 'remote media is not supported'; remote_media_cache stays empty."
+  },
+  {
+   "op": "getContentOverrideNameAuthed",
+   "group": "media",
+   "handler_fn": "get_content_override_name_authed",
+   "synapse": "synapse/rest/client/media.py + synapse/rest/media/download_resource.py",
+   "notes": "Same remote-media seam."
+  },
+  {
+   "op": "getUrlPreviewAuthed",
+   "group": "media",
+   "handler_fn": "get_url_preview_authed",
+   "synapse": "synapse/rest/client/media.py + synapse/rest/media/preview_url_resource.py",
+   "notes": "Outbound HTTP via shitpost-http; 404 when url_preview_enabled=false; results cached in local_media_repository_url_cache."
+  },
+  {
+   "op": "getContentThumbnailAuthed",
+   "group": "media",
+   "handler_fn": "get_content_thumbnail_authed",
+   "synapse": "synapse/rest/client/media.py + synapse/rest/media/thumbnail_resource.py",
+   "notes": "Local thumbnails generated on demand; remote thumbnail is the remote-media seam."
+  },
+  {
+   "op": "createContent",
+   "group": "media",
+   "handler_fn": "create_content",
+   "synapse": "synapse/rest/media/create_resource.py",
+   "notes": "Create-then-PUT upload; allocates media id, writes local_media_repository row with empty content until uploadContentToMXC."
+  },
+  {
+   "op": "getConfig",
+   "group": "media",
+   "handler_fn": "get_config",
+   "synapse": "synapse/rest/media/config_resource.py",
+   "notes": ""
+  },
+  {
+   "op": "getContent",
+   "group": "media",
+   "handler_fn": "get_content",
+   "synapse": "synapse/rest/media/download_resource.py",
+   "notes": "Remote-media seam as getContentAuthed."
+  },
+  {
+   "op": "getContentOverrideName",
+   "group": "media",
+   "handler_fn": "get_content_override_name",
+   "synapse": "synapse/rest/media/download_resource.py",
+   "notes": ""
+  },
+  {
+   "op": "getUrlPreview",
+   "group": "media",
+   "handler_fn": "get_url_preview",
+   "synapse": "synapse/rest/media/preview_url_resource.py",
+   "notes": ""
+  },
+  {
+   "op": "getContentThumbnail",
+   "group": "media",
+   "handler_fn": "get_content_thumbnail",
+   "synapse": "synapse/rest/media/thumbnail_resource.py",
+   "notes": ""
+  },
+  {
+   "op": "uploadContent",
+   "group": "media",
+   "handler_fn": "upload_content",
+   "synapse": "synapse/rest/media/upload_resource.py",
+   "notes": "Stream to disk/DB; quarantined_media_changes stream row when quarantined."
+  },
+  {
+   "op": "uploadContentToMXC",
+   "group": "media",
+   "handler_fn": "upload_content_to_mxc",
+   "synapse": "synapse/rest/media/v1/upload_resource.py",
+   "notes": "PUT to a pre-created media id; unique on (media_id) completes createContent."
+  },
+  {
+   "op": "getWellknownSupport",
+   "group": "moderation",
+   "handler_fn": "get_wellknown_support",
+   "synapse": "synapse/rest/well_known.py + synapse/config/server.py (MSC1929 support page)",
+   "notes": "Config-served."
+  },
+  {
+   "op": "getAdminLockUser",
+   "group": "moderation",
+   "handler_fn": "get_admin_lock_user",
+   "synapse": "synapse/rest/admin/users.py + synapse/handlers/admin.py",
+   "notes": "users.locked column (accounts-owned row); moderation is a free function on users."
+  },
+  {
+   "op": "getAdminSuspendUser",
+   "group": "moderation",
+   "handler_fn": "get_admin_suspend_user",
+   "synapse": "synapse/rest/admin/users.py:SuspendAccountRestServlet + synapse/handlers/admin.py",
+   "notes": "users.suspended column."
+  },
+  {
+   "op": "setAdminLockUser",
+   "group": "moderation",
+   "handler_fn": "set_admin_lock_user",
+   "synapse": "synapse/rest/admin/users.py + synapse/handlers/admin.py",
+   "notes": "Admin-authz; also revokes access_tokens in the same txn (auth contract)."
+  },
+  {
+   "op": "setAdminSuspendUser",
+   "group": "moderation",
+   "handler_fn": "set_admin_suspend_user",
+   "synapse": "synapse/rest/admin/users.py:SuspendAccountRestServlet + synapse/handlers/admin.py",
+   "notes": ""
+  },
+  {
+   "op": "getWhoIs",
+   "group": "moderation",
+   "handler_fn": "get_who_is",
+   "synapse": "synapse/rest/admin/users.py:WhoisRestServlet",
+   "notes": "Reads user_ips (accounts domain)."
+  },
+  {
+   "op": "reportRoom",
+   "group": "moderation",
+   "handler_fn": "report_room",
+   "synapse": "synapse/rest/client/reporting.py + synapse/handlers/reports.py",
+   "notes": "room_reports."
+  },
+  {
+   "op": "reportEvent",
+   "group": "moderation",
+   "handler_fn": "report_event",
+   "synapse": "synapse/rest/client/reporting.py:ReportEventRestServlet + synapse/handlers/reports.py",
+   "notes": "event_reports; rejected/outlier events are excluded (always-true filters, see events-rejection-outlier)."
+  },
+  {
+   "op": "reportUser",
+   "group": "moderation",
+   "handler_fn": "report_user",
+   "synapse": "synapse/rest/client/reporting.py + synapse/handlers/reports.py",
+   "notes": "user_reports."
+  },
+  {
+   "op": "deleteProfileField",
+   "group": "profile",
+   "handler_fn": "delete_profile_field",
+   "synapse": "synapse/rest/client/profile.py:ProfileRestServlet + synapse/handlers/profile.py",
+   "notes": "Profile write emits profile updates via the profile_updates stream slot and updates user_directory write-through."
+  },
+  {
+   "op": "getUserProfile",
+   "group": "profile",
+   "handler_fn": "get_user_profile",
+   "synapse": "synapse/rest/client/profile.py:ProfileInfoRestServlet + synapse/handlers/profile.py",
+   "notes": ""
+  },
+  {
+   "op": "getProfileField",
+   "group": "profile",
+   "handler_fn": "get_profile_field",
+   "synapse": "synapse/rest/client/profile.py:ProfileRestServlet + synapse/handlers/profile.py",
+   "notes": ""
+  },
+  {
+   "op": "setProfileField",
+   "group": "profile",
+   "handler_fn": "set_profile_field",
+   "synapse": "synapse/rest/client/profile.py:ProfileRestServlet + synapse/handlers/profile.py",
+   "notes": ""
+  },
+  {
+   "op": "deletePushRule",
+   "group": "push",
+   "handler_fn": "delete_push_rule",
+   "synapse": "synapse/rest/client/push_rule.py:PushRuleRestServlet + synapse/handlers/push_rule.py",
+   "notes": "Writes push_rules_stream in the same txn."
+  },
+  {
+   "op": "getPushers",
+   "group": "push",
+   "handler_fn": "get_pushers",
+   "synapse": "synapse/rest/client/pusher.py:PushersRestServlet + synapse/handlers/pusher.py",
+   "notes": ""
+  },
+  {
+   "op": "getPushRules",
+   "group": "push",
+   "handler_fn": "get_push_rules",
+   "synapse": "synapse/rest/client/push_rule.py:PushRuleRestServlet + synapse/handlers/push_rule.py",
+   "notes": "Server-default rules merged from the Synapse base_rules.rs port."
+  },
+  {
+   "op": "getPushRulesGlobal",
+   "group": "push",
+   "handler_fn": "get_push_rules_global",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "getPushRule",
+   "group": "push",
+   "handler_fn": "get_push_rule",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "getPushRuleActions",
+   "group": "push",
+   "handler_fn": "get_push_rule_actions",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "isPushRuleEnabled",
+   "group": "push",
+   "handler_fn": "is_push_rule_enabled",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "postPusher",
+   "group": "push",
+   "handler_fn": "post_pusher",
+   "synapse": "synapse/rest/client/pusher.py:PusherSetRestServlet + synapse/handlers/pusher.py",
+   "notes": "Pusher delivery is a background loop in the push binary (SQL cursor + worker_locks lease)."
+  },
+  {
+   "op": "setPushRule",
+   "group": "push",
+   "handler_fn": "set_push_rule",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "setPushRuleActions",
+   "group": "push",
+   "handler_fn": "set_push_rule_actions",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "setPushRuleEnabled",
+   "group": "push",
+   "handler_fn": "set_push_rule_enabled",
+   "synapse": "synapse/rest/client/push_rule.py + synapse/handlers/push_rule.py",
+   "notes": ""
+  },
+  {
+   "op": "getRelatingEvents",
+   "group": "room-events",
+   "handler_fn": "get_relating_events",
+   "synapse": "synapse/rest/client/relations.py + synapse/handlers/relations.py",
+   "notes": "event_relations (events domain) + bundles."
+  },
+  {
+   "op": "getRelatingEventsWithRelType",
+   "group": "room-events",
+   "handler_fn": "get_relating_events_with_rel_type",
+   "synapse": "synapse/rest/client/relations.py + synapse/handlers/relations.py",
+   "notes": ""
+  },
+  {
+   "op": "getRelatingEventsWithRelTypeAndEventType",
+   "group": "room-events",
+   "handler_fn": "get_relating_events_with_rel_type_and_event_type",
+   "synapse": "synapse/rest/client/relations.py + synapse/handlers/relations.py",
+   "notes": ""
+  },
+  {
+   "op": "getThreadRoots",
+   "group": "room-events",
+   "handler_fn": "get_thread_roots",
+   "synapse": "synapse/rest/client/relations.py:ThreadRootsRestServlet + synapse/handlers/threads.py",
+   "notes": "threads table (threads domain) for participation/recency; relations rows are events domain."
+  },
+  {
+   "op": "getEventByTimestamp",
+   "group": "room-events",
+   "handler_fn": "get_event_by_timestamp",
+   "synapse": "synapse/rest/client/room.py:TimestampLookupRestServlet + synapse/handlers/message.py",
+   "notes": "Binary search over topological_ordering."
+  },
+  {
+   "op": "deleteRoomTag",
+   "group": "room-events",
+   "handler_fn": "delete_room_tag",
+   "synapse": "synapse/rest/client/tags.py + synapse/handlers/tags.py",
+   "notes": "room_tags + room_tags_revisions (account_data domain); tag writes bump the account_data stream."
+  },
+  {
+   "op": "getEventContext",
+   "group": "room-events",
+   "handler_fn": "get_event_context",
+   "synapse": "synapse/rest/client/room.py:RoomEventContextServlet + synapse/handlers/events.py:EventContextHandler",
+   "notes": "Visibility-filtered; end/begin tokens are RoomStreamToken."
+  },
+  {
+   "op": "roomInitialSync",
+   "group": "room-events",
+   "handler_fn": "room_initial_sync",
+   "synapse": "synapse/rest/client/room.py:RoomInitialSyncRestServlet + synapse/handlers/initial_sync.py:room_initial_sync",
+   "notes": "Lives in the room-events binary per service-groups.toml but shares handlers/src/sync/old_sync.rs snapshot builder with initialSync. See blockers_resolved old-sync."
+  },
+  {
+   "op": "getRoomEvents",
+   "group": "room-events",
+   "handler_fn": "get_room_events",
+   "synapse": "synapse/rest/client/room.py:RoomMessageListRestServlet + synapse/handlers/pagination.py",
+   "notes": "Chunked pagination; stream ids from streams::get_current_token (durable, see multiwriter-gap-skip)."
+  },
+  {
+   "op": "getRoomTags",
+   "group": "room-events",
+   "handler_fn": "get_room_tags",
+   "synapse": "synapse/rest/client/tags.py + synapse/handlers/tags.py",
+   "notes": ""
+  },
+  {
+   "op": "redactEvent",
+   "group": "room-events",
+   "handler_fn": "redact_event",
+   "synapse": "synapse/rest/client/room.py:RoomRedactEventRestServlet + synapse/handlers/message.py",
+   "notes": "txnId via http_txn_id + event_txn_id_device_id; writes redactions row and censors event_json (have_censored)."
+  },
+  {
+   "op": "sendMessage",
+   "group": "room-events",
+   "handler_fn": "send_message",
+   "synapse": "synapse/rest/client/room.py:RoomSendEventRestServlet + synapse/handlers/message.py",
+   "notes": "handle_new_client_event persist path; http_txn_id idempotency."
+  },
+  {
+   "op": "setRoomTag",
+   "group": "room-events",
+   "handler_fn": "set_room_tag",
+   "synapse": "synapse/rest/client/tags.py + synapse/handlers/tags.py",
+   "notes": ""
+  },
+  {
+   "op": "getMutualRooms",
+   "group": "room-membership",
+   "handler_fn": "get_mutual_rooms",
+   "synapse": "synapse/rest/client/mutual_rooms.py:MutualRoomsRestServlet + synapse/handlers/room_member.py",
+   "notes": "Pagination via last_user_id token."
+  },
+  {
+   "op": "getJoinedRooms",
+   "group": "room-membership",
+   "handler_fn": "get_joined_rooms",
+   "synapse": "synapse/rest/client/room.py:JoinedRoomsRestServlet + synapse/handlers/room_member.py",
+   "notes": ""
+  },
+  {
+   "op": "joinRoom",
+   "group": "room-membership",
+   "handler_fn": "join_room",
+   "synapse": "synapse/rest/client/room.py:JoinRoomAliasServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId; restricted-join authoriser injection per Synapse; third_party_signed is a federation SEAM (400 not supported)."
+  },
+  {
+   "op": "knockRoom",
+   "group": "room-membership",
+   "handler_fn": "knock_room",
+   "synapse": "synapse/rest/client/knock.py:KnockRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId; InviteRulesConfig (MSC4155) not applied (out of scope) - all knocks evaluated by normal auth."
+  },
+  {
+   "op": "ban",
+   "group": "room-membership",
+   "handler_fn": "ban",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "forgetRoom",
+   "group": "room-membership",
+   "handler_fn": "forget_room",
+   "synapse": "synapse/rest/client/room.py:RoomForgetRestServlet + synapse/handlers/room_member.py",
+   "notes": "Sets room_memberships.forgotten; rooms_forgotten is NOT a table."
+  },
+  {
+   "op": "inviteUser",
+   "group": "room-membership",
+   "handler_fn": "invite_user",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "inviteBy3PID",
+   "group": "room-membership",
+   "handler_fn": "invite_by_3pid",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py + synapse/handlers/identity.py",
+   "notes": "SEAM: 3pid lookup needs an identity server; with none configured return 400 'No identity server is configured' (Synapse shape). See blockers_resolved network-seams."
+  },
+  {
+   "op": "joinRoomById",
+   "group": "room-membership",
+   "handler_fn": "join_room_by_id",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "kick",
+   "group": "room-membership",
+   "handler_fn": "kick",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "leaveRoom",
+   "group": "room-membership",
+   "handler_fn": "leave_room",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "unban",
+   "group": "room-membership",
+   "handler_fn": "unban",
+   "synapse": "synapse/rest/client/room.py:RoomMembershipRestServlet + synapse/handlers/room_member.py:update_membership",
+   "notes": "txnId."
+  },
+  {
+   "op": "getRoomSummary",
+   "group": "rooms",
+   "handler_fn": "get_room_summary",
+   "synapse": "synapse/rest/client/room.py:RoomSummaryRestServlet + synapse/handlers/room_summary.py:get_room_summary",
+   "notes": "MSC3266 summary; local rooms only (no federation heroes for remote rooms)."
+  },
+  {
+   "op": "getOneRoomEvent",
+   "group": "rooms",
+   "handler_fn": "get_one_room_event",
+   "synapse": "synapse/rest/client/room.py:RoomEventServlet + synapse/handlers/events.py:EventHandler.get_event",
+   "notes": "redactions applied via redactions.have_censored."
+  },
+  {
+   "op": "getJoinedMembersByRoom",
+   "group": "rooms",
+   "handler_fn": "get_joined_members_by_room",
+   "synapse": "synapse/rest/client/room.py:JoinedRoomMemberListRestServlet + synapse/handlers/room_member.py",
+   "notes": ""
+  },
+  {
+   "op": "getMembersByRoom",
+   "group": "rooms",
+   "handler_fn": "get_members_by_room",
+   "synapse": "synapse/rest/client/room.py:RoomMemberListRestServlet + synapse/handlers/room_member.py",
+   "notes": "Membership event window + visibility."
+  },
+  {
+   "op": "getRoomState",
+   "group": "rooms",
+   "handler_fn": "get_room_state",
+   "synapse": "synapse/rest/client/room.py:RoomStateRestServlet + synapse/handlers/message.py",
+   "notes": "FilteredEvent membership=None on state endpoints (Synapse cut)."
+  },
+  {
+   "op": "getRoomStateWithKey",
+   "group": "rooms",
+   "handler_fn": "get_room_state_with_key",
+   "synapse": "synapse/rest/client/room.py:RoomStateEventRestServlet + synapse/handlers/message.py",
+   "notes": ""
+  },
+  {
+   "op": "createRoom",
+   "group": "rooms",
+   "handler_fn": "create_room",
+   "synapse": "synapse/rest/client/room.py:RoomCreateRestServlet + synapse/handlers/room.py:RoomCreationHandler",
+   "notes": "room_version < 6 rejected (400 M_UNSUPPORTED_ROOM_VERSION). Presets/creation_content/power_level_content_override per Synapse."
+  },
+  {
+   "op": "upgradeRoom",
+   "group": "rooms",
+   "handler_fn": "upgrade_room",
+   "synapse": "synapse/rest/client/room_upgrade_rest_servlet.py + synapse/handlers/room.py",
+   "notes": "m.room.tombstone + old_room join via the persist pipeline; room_version allowlist 6+."
+  },
+  {
+   "op": "setRoomStateWithKey",
+   "group": "rooms",
+   "handler_fn": "set_room_state_with_key",
+   "synapse": "synapse/rest/client/room.py:RoomStateEventRestServlet + synapse/handlers/message.py",
+   "notes": "txnId; persist pipeline."
+  },
+  {
+   "op": "getEvents",
+   "group": "sync",
+   "handler_fn": "get_events",
+   "synapse": "synapse/rest/client/events.py:EventStreamRestServlet + synapse/handlers/events.py:EventStreamHandler.get_stream",
+   "notes": "Old-sync long-poll over the room stream; durable-token poll + Redis wake (no process-local waiters). See blockers_resolved old-sync."
+  },
+  {
+   "op": "peekEvents",
+   "group": "sync",
+   "handler_fn": "peek_events",
+   "synapse": "synapse/rest/client/events.py:EventStreamRestServlet + synapse/handlers/events.py:EventStreamHandler.get_stream",
+   "notes": "Same servlet as getEvents; guest peek requires room_id and world_readable (is_peeking per Synapse)."
+  },
+  {
+   "op": "getOneEvent",
+   "group": "sync",
+   "handler_fn": "get_one_event",
+   "synapse": "synapse/rest/client/events.py:EventRestServlet + synapse/handlers/events.py:EventHandler.get_event",
+   "notes": "Same read path as rooms.getOneRoomEvent but without the room_id bound."
+  },
+  {
+   "op": "initialSync",
+   "group": "sync",
+   "handler_fn": "initial_sync",
+   "synapse": "synapse/rest/client/initial_sync.py:InitialSyncRestServlet + synapse/handlers/initial_sync.py:InitialSyncHandler.snapshot_all_rooms",
+   "notes": "Lives in the sync binary; shares the old_sync snapshot builder. See blockers_resolved old-sync."
+  },
+  {
+   "op": "getNotifications",
+   "group": "sync",
+   "handler_fn": "get_notifications",
+   "synapse": "synapse/rest/client/notifications.py + synapse/handlers/push/notifications.py",
+   "notes": "event_push_actions window + push rules for the 'actions' payload."
+  },
+  {
+   "op": "getPresence",
+   "group": "sync",
+   "handler_fn": "get_presence",
+   "synapse": "synapse/rest/client/presence.py + synapse/handlers/presence.py",
+   "notes": "presence_stream (SQL) is authoritative; Redis liveness is a TTL hint only."
+  },
+  {
+   "op": "sync",
+   "group": "sync",
+   "handler_fn": "sync",
+   "synapse": "synapse/rest/client/sync.py:SyncRestServlet + synapse/handlers/sync.py:SyncHandler.wait_for_sync_for_user",
+   "notes": "Long-poll = durable-token poll + Redis pub/sub wake. StreamToken 14-field layout. unread_thread_notifications is stable and emitted when the filter enables it."
+  },
+  {
+   "op": "getFilter",
+   "group": "sync",
+   "handler_fn": "get_filter",
+   "synapse": "synapse/rest/client/filter.py:FilterGetServlet + synapse/handlers/filtering.py",
+   "notes": "user_filters rows; Filter match ported from Synapse filtering.py (not ruma's)."
+  },
+  {
+   "op": "setReadMarker",
+   "group": "sync",
+   "handler_fn": "set_read_marker",
+   "synapse": "synapse/rest/client/read_marker.py:RoomReadMarkerRestServlet + synapse/handlers/read_marker.py",
+   "notes": "Fully-read + m.fully_read account data + receipts in one txn."
+  },
+  {
+   "op": "postReceipt",
+   "group": "sync",
+   "handler_fn": "post_receipt",
+   "synapse": "synapse/rest/client/receipts.py:ReceiptRestServlet + synapse/handlers/receipts.py",
+   "notes": "receipts_linearized (stream) + receipts_graph; thread_id '' for unthreaded."
+  },
+  {
+   "op": "defineFilter",
+   "group": "sync",
+   "handler_fn": "define_filter",
+   "synapse": "synapse/rest/client/filter.py:FilterCreateServlet + synapse/handlers/filtering.py",
+   "notes": "Returns filter id from a max-id bump in the insert txn."
+  },
+  {
+   "op": "setPresence",
+   "group": "sync",
+   "handler_fn": "set_presence",
+   "synapse": "synapse/rest/client/presence.py:PresenceStatusRestServlet + synapse/handlers/presence.py",
+   "notes": "presence_stream row + Redis liveness key; rate-limited via Redis leaky bucket."
+  },
+  {
+   "op": "setTyping",
+   "group": "sync",
+   "handler_fn": "set_typing",
+   "synapse": "synapse/rest/client/room.py:RoomTypingRestServlet + synapse/handlers/typing.py",
+   "notes": "Redis-only typing state with TTL; typing stream slot is clamped monotone (see blockers_resolved typing-presence-reset)."
+  },
+  {
+   "op": "sendToDevice",
+   "group": "sync",
+   "handler_fn": "send_to_device",
+   "synapse": "synapse/rest/client/sendtodevice.py:SendToDeviceRestServlet + synapse/handlers/devicemessage.py",
+   "notes": "Durable idempotency: http_txn_id row written in the SAME txn as device_inbox rows. See blockers_resolved sendtodevice-idempotency."
+  },
+  {
+   "op": "queryLocationByAlias",
+   "group": "third-party",
+   "handler_fn": "query_location_by_alias",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": "Protocol lookups are config-defined; no network by default."
+  },
+  {
+   "op": "queryLocationByProtocol",
+   "group": "third-party",
+   "handler_fn": "query_location_by_protocol",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": ""
+  },
+  {
+   "op": "getProtocols",
+   "group": "third-party",
+   "handler_fn": "get_protocols",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": ""
+  },
+  {
+   "op": "getProtocolMetadata",
+   "group": "third-party",
+   "handler_fn": "get_protocol_metadata",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": ""
+  },
+  {
+   "op": "queryUserByID",
+   "group": "third-party",
+   "handler_fn": "query_user_by_id",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": ""
+  },
+  {
+   "op": "queryUserByProtocol",
+   "group": "third-party",
+   "handler_fn": "query_user_by_protocol",
+   "synapse": "synapse/rest/client/thirdparty.py + synapse/handlers/thirdparty.py",
+   "notes": ""
+  },
+  {
+   "op": "getTurnServer",
+   "group": "voip",
+   "handler_fn": "get_turn_server",
+   "synapse": "synapse/rest/client/voip.py:TurnServerRestServlet",
+   "notes": "TURN URIs + HMAC credentials from config; no state."
+  }
+ ],
+ "blockers_resolved": [
+  {
+   "id": "missing-tables",
+   "decision": "events domain owns redactions, event_relations, event_search, event_labels (entity/redactions.rs, event_relations.rs, event_search.rs, event_labels.rs; 0500_events.sql). auth domain owns http_txn_id (0200_auth.sql). One CREATE per table: accounts drops login_tokens (auth keeps it); streams owns stream_positions+instance_map (events drops them); state owns event_to_state_groups (rooms drops it); account_data owns ignored_users (restored). moderation does not CREATE users. to_device drops device_max_stream_id (Synapse delta/58/21).",
+   "synapse_source": "storage/databases/main/events.py (redactions, events insert), storage/databases/main/relations.py (event_relations), storage/databases/main/search.py (event_search), storage/schema/main/full_schemas/72/full.sql.sqlite (event_labels, event_search FTS), rest/client/transactions.py (http txn cache semantics), delta/58/21drop_device_max_stream_id.sql"
+  },
+  {
+   "id": "old-sync",
+   "decision": "initialSync -> group sync, handler_fn initial_sync (handlers/src/sync/old_sync.rs::initial_sync). roomInitialSync -> group room-events, handler_fn room_initial_sync (same module, handlers/src/sync/old_sync.rs::room_initial_sync). getEvents and peekEvents are the SAME Synapse servlet (EventStreamRestServlet) -> group sync, handler_fn get_events / peek_events (handlers/src/sync/old_sync.rs), differing only in guest/peek flags (peekEvents requires room_id for guests and uses is_peeking). getOneEvent -> group sync, handler_fn get_one_event (handlers/src/sync/old_sync.rs::get_one_event, sharing EventHandler::get_event with rooms.getOneRoomEvent). Group assignment follows service-groups.toml / operation-catalog.json so the binary split is unchanged; the handler code is one shared old_sync module.",
+   "synapse_source": "rest/client/events.py:EventStreamRestServlet (GET /events), rest/client/events.py:EventRestServlet (GET /events/{eventId}), rest/client/initial_sync.py:InitialSyncRestServlet, rest/client/room.py:RoomInitialSyncRestServlet, handlers/initial_sync.py:InitialSyncHandler.snapshot_all_rooms / room_initial_sync, handlers/events.py:EventStreamHandler.get_stream"
+  },
+  {
+   "id": "search",
+   "decision": "event_search is an events-domain table written by the persist path (store_search_entries_txn cut, inside the persist txn after event_json insert). Algorithm: handlers/src/directory.rs::search (catalog group directory) -> repo/events.rs::search_msgs / search_rooms, visibility-gated by handlers/src/visibility.rs, contexts serialized by shitpost-core event serialize. FTS dialects behind one free function: PG tsvector+GIN (key, value columns), SQLite fts4 virtual table, MySQL LIKE over CONCAT(key,' ',value). FTS columns: event_id, room_id, sender, key, value (Synapse shape). Highlights are PG websearch_to_tsquery/ILIKE and SQLite LIKE, behind the same function. event_labels joins for Filter.labels.",
+   "synapse_source": "handlers/search.py:SearchHandler.search/_search/_search_by_rank/_search_by_recent/_calculate_event_contexts, storage/databases/main/search.py:SearchWorkerStore.store_search_entries_txn + SearchStore.search_msgs/search_rooms, storage/schema/main/full_schemas/72/full.sql.sqlite:45 CREATE VIRTUAL TABLE event_search USING fts4"
+  },
+  {
+   "id": "table-ownership",
+   "decision": "Exactly one owner and one migration file per table (list in domains). The impl-plan domain tables are the complete, deduplicated set the Scaffold agent must stub (110 tables). sticky has NO domain entry (block 1800-1899 stays reserved; the required 17 domain names exclude sticky).",
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.sqlite (single CREATE per table), placement.json placement_notes section 1"
+  },
+  {
+   "id": "events-rejection-outlier",
+   "decision": "KEEP both columns on events: rejection_reason TEXT NULL, outlier BOOL NOT NULL DEFAULT false. SYNAPSE WINS over placement_notes' drop (tie-breaker rule 1). Consequence: timeline/state SQL ports verbatim ('NOT events.outlier AND events.rejection_reason IS NULL' as in storage/databases/main/stream.py). Local persist ALWAYS writes outlier=false, rejection_reason=NULL; mark_event_rejected is a repo seam that only writes events.rejection_reason and is never reached by local client or (banned) federation paths. The legacy rejections TABLE is dropped (single source of truth = events.rejection_reason; Synapse delta 68/01 intent) even though Synapse still writes it - get_rejection_reason has no CS caller. The events schema file and placement_notes are both amended to agree with this KEEP.",
+   "synapse_source": "storage/schema/main/full_schemas/72/full.sql.sqlite:9 CREATE TABLE events (... outlier BOOL NOT NULL ... rejection_reason TEXT DEFAULT NULL ...), storage/databases/main/stream.py:1788-1789 'AND NOT outlier ... AND rejection_reason IS NULL', storage/databases/main/events.py:_store_rejections_txn / events_worker.py:mark_event_rejected_txn, delta/68/01shard_account_data.sql intent"
+  },
+  {
+   "id": "event-push-actions-staging",
+   "decision": "KEEP event_push_actions_staging (push domain, 1300_push.sql). Persist stages rows then flushes into event_push_actions in the SAME transaction (Synapse _set_push_actions_for_event_and_users_txn). The push-rules algorithm's 'drop staging' bullet is overruled; sync's tables_touched stops naming staging as absent. Do not reopen unless the local path is shown to write through staging for nothing.",
+   "synapse_source": "storage/databases/main/events.py:_set_push_actions_for_event_and_users_txn, storage/schema/main/full_schemas/72/full.sql.sqlite:120 CREATE TABLE event_push_actions_staging, placement_notes section 1"
+  },
+  {
+   "id": "http-txn-id",
+   "decision": "auth domain, 0200_auth.sql, entity/http_txn_id.rs. Full column list: id BIGINT PRIMARY KEY (auto), requester_key TEXT NOT NULL ('user:<uid>:<did>' | 'guest:<uid>' | 'appservice:<as_id>' | 'token:<token_id>'), txn_id TEXT NOT NULL ({txnId} path component, else '<METHOD> <path>'), method TEXT NOT NULL, path TEXT NOT NULL, status_code INTEGER NOT NULL, response_json TEXT NOT NULL, created_ts BIGINT NOT NULL (unix ms), UNIQUE (requester_key, txn_id). Semantics: handlers/src/auth/txn.rs::fetch_or_execute wraps every txnId endpoint (room send/redact/membership mutations, sendToDevice) exactly like Synapse's HttpTransactionCache.fetch_or_execute_request. Only completed (status_code, response_json) tuples are stored; raised errors (including UIAA ErrorKind::Unauthorized(UiaaInfo)) are NOT cached and re-execute. The row is INSERTed in the SAME DB transaction as the operation's durable side effects (for sendToDevice: the device_inbox rows), so a concurrent duplicate blocks on the UNIQUE and then replays the winner's response; a crash rolls back both cache row and side effects. Event sends additionally keep event_txn_id_device_id as the event_id authority (Synapse shape). A background reaper in the authentication binary deletes created_ts older than 3600s (Synapse keeps 30-60 min; 1h is the durable window).",
+   "synapse_source": "rest/client/transactions.py:HttpTransactionCache (_get_transaction_key, fetch_or_execute_request, CLEANUP_PERIOD 30min, exceptions not cached), rest/client/sendtodevice.py:SendToDeviceRestServlet, rest/client/room.py:TransactionRestServlet (createRoom/send/redact/membership)"
+  },
+  {
+   "id": "multiwriter-gap-skip",
+   "decision": "Allocation is rollback-safe and gap-free by construction, so Synapse's in-memory gap-skip heap has a durable equivalent that is simply MAX of writer watermarks. (1) streams::allocate_stream_ids(stream_name, n) does UPDATE stream_sequences SET last_id = last_id + n WHERE stream_name = ? RETURNING last_id INSIDE the caller's persist transaction. The row lock serializes allocation per stream for the duration of that txn, so ids commit in allocation order and a rollback gives the ids back (no holes, no reservation table, no reaper, no nextval). Postgres SEQUENCE objects are NOT used. (2) The same txn upserts stream_positions(stream_name, instance_name, stream_id) with the writer's new committed watermark (GREATEST on conflict) and writes the stream's rows. (3) get_current_token(stream_name) = MAX(stream_positions.stream_id) over the configured writer set (0 if none). Invariant: at any snapshot every id <= MAX(watermarks) has committed, because an in-flight allocation holds the allocator lock and its bump is invisible. Idle writers cannot stall the stream (unlike Synapse's MIN floor). (4) advance() is the watermark upsert; a crashed writer mid-txn leaves no watermark and no hole. Stale writer rows for deconfigured instances are pruned at startup (hygiene only; MAX is safe with them). (5) to_device, receipts, account_data, presence, push_rules_stream, device_lists_stream, quarantined_media, e2e_cross_signing all use this same allocator (device_max_stream_id dropped). (6) Backfill stream allocates downward with the same row lock (last_id decreases); its current token is MIN. (7) Hard requirement: unit tests 'rollback mid-alloc', 'crash between bump and commit (kill -9 -> txn abort)', 'two writers concurrent persist', 'idle writer never blocks frontier', 'to_device delete below watermark does not move token backwards'. MultiWriterStreamToken.instance_map still encodes per-writer watermarks for wire compatibility but can never exceed the linear current; RoomStreamToken encode/decode unchanged.",
+   "synapse_source": "storage/util/id_generators.py:MultiWriterIdGenerator (173-870: _unfinished_ids/_finished_ids/_known_persisted_positions, get_current_token==get_persisted_upto_position, _add_persisted_position gap-skip, _load_current_ids restart prefill, sequence last_value absorption), storage/util/sequence.py, types/__init__.py:StreamToken"
+  },
+  {
+   "id": "per-room-persist-race",
+   "decision": "No Linearizer, no chain-cover staging table. The persist transaction (repo/persist.rs::persist_events_txn) opens with SELECT 1 FROM rooms WHERE room_id = ? FOR UPDATE for every room in the batch, rooms sorted by room_id to avoid deadlock. That row lock is the per-room Linearizer substitute and covers DAG tip replacement (event_forward_extremities / event_edges), chain-cover index assignment (event_auth_chains / event_auth_chain_links via rooms::calculate_chain_cover_index_for_events), current_state updates (state::update_current_state) and threads tips. Unique constraints backstop duplicates (events.event_id UNIQUE, event_edges UNIQUE, current_state UNIQUE(room_id,type,state_key)). event_auth_chain_to_calculate stays dropped: the cover index is fully assigned inside the locked txn, so no staging table is needed (Synapse needed staging because its Linearizer and the cover write were split across async hops).",
+   "synapse_source": "handlers/events.py (handle_new_client_event, per-room Linearizer), storage/databases/main/events.py:_persist_events_and_state_updates_txn / calculate_chain_cover_index_for_events, storage/databases/main/event_federation.py (chain cover), util/linearizer.py"
+  },
+  {
+   "id": "background-workers",
+   "decision": "There is no 17th binary. Every long-lived loop is a thin 'background' section inside the binary that owns its domain's write path, started from that binary's main() after ServiceState init, and every loop is a durable SQL cursor + worker_locks advisory lease + Redis pub/sub wake (never a correctness-bearing timer or in-memory map). Placement: (a) pusher delivery + rotate_notifs/event_push_summary rotation -> operations/client-server/push (handlers/src/push/delivery.rs + handlers/src/push/rotate.rs), reading pushers from SQL and advancing pushers.last_stream_ordering / failing_since in the update txn; (b) appservice txn sender -> operations/client-server/appservice (handlers/src/appservice/background.rs), draining application_services_txns in txn_id order; (c) user-parter (users_pending_deactivation) + account_validity mailer -> operations/client-server/account (handlers/src/account/background.rs); (d) ui_auth_sessions / sessions / login_tokens expiry reaper + http_txn_id TTL reaper -> operations/client-server/authentication (handlers/src/auth/reaper.rs); (e) event_txn_id_device_id 24h cleanup + device_inbox consumer-side deletes are lazy/inline (no loop); (f) media url_cache expiry + remote_media_cache purge -> operations/client-server/media (handlers/src/media/background.rs); (g) OTK / fallback-key pruning -> operations/client-server/keys. Presence timers and typing expiry are pure Redis TTL (no loop). Lock renewal uses Synapse's 2-minute worker_locks timeout semantics but is advisory only (see linearizer-and-locks). Pusher delivery is woken by Redis pub/sub and falls back to polling the event_push_actions frontier from SQL.",
+   "synapse_source": "synapse/app/_base.py (start() background tasks), synapse/util/tasks.py, synapse/handlers/pusher.py (PusherPool -> our SQL cursor), synapse/replication/http/lock.py + storage/databases/main/lock.py, synapse/handlers/appservice.py (ApplicationServiceScheduler), synapse/handlers/deactivate_account.py, synapse/storage/databases/main/event_push_actions.py (_rotate_notifs)"
+  },
+  {
+   "id": "sendtodevice-idempotency",
+   "decision": "PUT /sendToDevice/{eventType}/{txnId} is idempotent per (requester_key, txn_id) via http_txn_id, written in the SAME transaction as the device_inbox inserts (see http-txn-id). No second table; no process-local map. The to_device stream id comes from streams::allocate_stream_ids. Replay after success returns the stored (200, {}) body without re-inserting inbox rows; replay after a failed/aborted attempt re-executes. device_inbox keeps only the Synapse index (user_id, device_id, stream_id) - no invented UNIQUE (Synapse has none).",
+   "synapse_source": "rest/client/sendtodevice.py:SendToDeviceRestServlet (HttpTransactionCache wrap), rest/client/transactions.py, handlers/devicemessage.py:DeviceMessageHandler.send_device_messages, storage/databases/main/deviceinbox.py"
+  },
+  {
+   "id": "space-hierarchy",
+   "decision": "getSpaceHierarchy -> group directory, handler_fn get_space_hierarchy (handlers/src/directory.rs), calling handlers/src/rooms/space.rs::get_room_hierarchy. Algorithm (Synapse handlers/room_summary.py:get_room_hierarchy cut, local-only): resolve roomIdOrAlias; BFS from the root over m.space.child events of rooms the REQUESTER can see (visibility gate per child room, not just the root); a child is included iff the requester could see it (peek allowed for world_readable); order children by the order key in m.space.child content (else origin_server_ts); pagination token is an opaque encoding of (last room_id, depth) bound to the root and the requester's filter - bounded pagination stops after 100 rooms per response (Synapse's limit); no 'suggested' federation expansion, no other_servers. Rooms from other servers referenced as children are omitted (federation seam, not faked). getRoomSummary (MSC3266) is the single-room cousin in the rooms binary (handlers/src/rooms.rs::get_room_summary) sharing the same summary builder. space hierarchy uses event_relations (m.space.child) from the events domain + room_stats_* summaries from the rooms domain.",
+   "synapse_source": "rest/client/room.py:RoomHierarchyRestServlet + RoomSummaryRestServlet, handlers/room_summary.py:RoomSummaryHandler.get_room_hierarchy / get_room_summary / _PaginationKey"
+  },
+  {
+   "id": "typing-presence-reset",
+   "decision": "presence: presence_stream (SQL) is the ONLY source of presence stream positions and of last_active_ts / last_user_sync_ts; Redis holds liveness TTLs as a pure hint. A Redis flush makes users look offline-until-active but CANNOT rewind a token (positions are SQL-monotone via the streams allocator). typing: state is Redis-only with TTL (typing:<room> -> (user, expiry)) and 'Typing is never SQL' stands. The StreamToken.typing_key is a monotone CLAMPED slot: handlers/src/typing.rs stores a Redis INCR counter typing:stream_id; every reader computes current = max(redis_counter, token.typing_key) and, when the Redis counter is observed to be <= the token (reset), it emits a full typing refresh (empty-or-full delta) and INCRs the counter past the token so the slot never moves backwards. Token comparisons therefore never see a rewind; a Redis reset is CS-visible only as 'typing cleared', matching Synapse's own 'Typing stream is allowed to reset' comment without breaking our monotone contract.",
+   "synapse_source": "handlers/typing.py (TypingNotificationHandler, _typing_stream), streams/events.py:142 comment 'Typing stream is allowed to reset', handlers/presence.py (PresenceHandler, last_active_ts/last_user_sync_ts), storage/databases/main/presence.py (presence_stream)"
+  },
+  {
+   "id": "streamtoken-out-of-scope-slots",
+   "decision": "Keep the existing 14-field StreamToken layout in crates/shitpost-core/src/token.rs (room_key, presence_key, typing_key, receipt_key, account_data_key, push_rules_key, to_device_key, device_list_key, groups_key, un_partial_stated_rooms_key, thread_subscriptions_key, sticky_events_key, quarantined_media_key, profile_updates_key). Out-of-scope slots ALWAYS encode as 0: groups_key (Synapse-obsolete), un_partial_stated_rooms_key (federation faster-joins), thread_subscriptions_key (BANNED), sticky_events_key (BANNED). profile_updates_key is LIVE (profile writes bump it; Synapse has no such slot but the crate does) and quarantined_media_key is LIVE (media quarantine stream). Decode: non-zero values in banned slots are ACCEPTED but ignored (treated as 0) so old/foreign tokens parse; they never gate a comparison. Parse errors map to 400 M_INVALID_PARAM at the dispatch edge. The 8-field architecture sketch is documentation-only; the 14-field crate layout is the wire format.",
+   "synapse_source": "types/__init__.py:StreamToken (13 fields; groups_key 'now unused', thread_subscriptions_key/sticky_events_key/un_partial_stated_rooms_key are slots for out-of-scope surfaces), crates/shitpost-core/src/token.rs (14 fields)"
+  },
+  {
+   "id": "unread-thread-notifications",
+   "decision": "unread_thread_notifications is a STABLE Matrix 1.4 CS filter/response field and is IMPLEMENTED (not sliding-sync, not dropped). Ownership: push computes per-thread counts (event_push_summary thread_id rows, MSC3773) and sync emits 'unread_thread_notifications' in joined-room sections when the client filter enables the flag (Filter.unread_thread_notifications). MSC2654 count-as-unread defaults FALSE (Synapse default): the 'unread' column counts only non-message-like events unless the experimental flag is on; org.matrix.msc2654.unread_count is emitted only under the unstable flag, the stable 'unread_notifications'/'notification_count'/'highlight_count' are ALWAYS emitted from event_push_summary. org.matrix.msc3773.unread_thread_notifications is emitted alongside the stable key while the flag is unstable in ruma; use ruma's serde for both names rather than hand-rolled JSON. org.matrix.msc4429.users (profile_updates payload) is emitted under its unstable key when profile updates are delivered; the profile_updates_key token slot is live.",
+   "synapse_source": "handlers/sync.py (unread thread notifications emission), push/bulk_push_rule_evaluator.py + storage/databases/main/event_push_actions.py (_set_unread_counts, thread_id), config/experimental_features.py (msc2654_enabled default false)"
+  },
+  {
+   "id": "network-seams",
+   "decision": "Outbound network that is not federation is either real or an explicit seam with Synapse-shaped errors - never faked. (1) Identity-server 3pid lookup (inviteBy3PID, bind3PID IS bind): with no id_server configured return ApiError::bad_request(\"No identity server is configured\") (Synapse's 400). With one configured the lookup is a real HTTP call from the room-membership/account binary via shitpost-http. redeeming third_party_signed on join is FEDERATION -> ApiError::bad_request(\"third_party_signed is not supported\"). (2) Email/SMS requestToken*: no gateway configured -> ApiError::bad_request(\"No email server is configured\") / (\"No identity server is configured\") matching Synapse; threepid_validation_token rows are still the durable session. (3) URL preview: url_preview_enabled=false -> 404; enabled -> real HTTP fetch via shitpost-http, cached in local_media_repository_url_cache. (4) Remote media (mxc://otherServer/...): ApiError::not_found() with M_NOT_FOUND 'Remote media is not supported'; remote_media_cache* rows are never written. (5) SSO/CAS/SAML/OAuth stages: seam returns 400 'No SSO provider configured'; only password / m.login.token / guest / registration-token UIAA stages exist.",
+   "synapse_source": "handlers/identity.py (IdentityHandler lookup/bind/unbind, 'No identity server is configured'), handlers/send_email.py, rest/media/preview_url_resource.py, media/media_repository.py (allow_remote fetch), handlers/sso.py"
+  },
+  {
+   "id": "linearizer-and-locks",
+   "decision": "util.Linearizer / ReadWriteLock / ResponseCache / Notifier waiters are NOT copied. Their replacements are all crash-safe inside one SQL transaction: per-room persist -> rooms row FOR UPDATE; UIAA stage complete -> single UPSERT on ui_auth_sessions with the session row locked; stream advance -> stream_sequences/stream_positions writes in the allocating txn; worker_locks / worker_read_write_locks (storage/databases/main/lock.py cut) are ADVISORY leases with a 2-minute timeout for scheduling mutual exclusion among background loops only. A stolen lease can never commit a second critical section because the section's own row lock/unique constraint/CAS still holds. Long-poll (/sync, /events) is a durable-token poll with Redis pub/sub as a non-authoritative wake (poll interval 1s with linear backoff to 5s; missed wake = latency, not correctness). Response-cache-shaped behaviour is http_txn_id (durable) or memcached Cache (recomputable).",
+   "synapse_source": "util/linearizer.py, util/async_helpers.py (ResponseCache), storage/databases/main/lock.py, notifier.py (process-local waiters - not copied), replication/http/lock.py"
+  },
+  {
+   "id": "overbuilt-surfaces",
+   "decision": "device_lists_remote_cache/extremities/resync and remote_media_cache/thumbnails are KEPT as empty schema (already listed by the design; the ban only forbids ADDING more) but have NO CS reader that pretends they work - remote paths return the seams in network-seams. application_services is KEPT with a pinned write path: idempotent config import at appservice-binary startup (not invented admin CRUD). worker_read_write_locks_mode and cache_invalidation_stream_by_instance are KEPT (streams domain): the former backs advisory RW locks, the latter feeds shitpost-ephemeral::Cache invalidation (memcached). receipts_graph is KEPT (threaded receipts graph, CS-visible via thread_id receipts). appservice complete_appservice_txn signature is (as_id, txn_id) and is NOT a copy of get_oldest_unsent_txn; appservice module paths are repo/appservice.rs (not persist_events.rs).",
+   "synapse_source": "storage/databases/main/devices.py (device_lists_remote_*), storage/databases/main/media_repository.py (remote media cache), synapse/config/appservice.py (YAML registry), storage/databases/main/cache.py (cache_invalidation_stream_by_instance), storage/databases/main/receipts.py (receipts_graph), storage/databases/main/appservice.py"
+  }
+ ],
+ "open_questions": [
+  "Poll interval/backoff for durable-token long-poll is pinned at 1s with linear backoff to 5s plus Redis wake; revisit only if latency SLOs demand it (non-authoritative).",
+  "MySQL/MariaDB has no partial indexes and no FTS parity: full btree or omission is decided per-index at DDL time behind a SeaORM backend branch (not CS-visible).",
+  "If the stream_sequences row lock measurably caps event-persist throughput, the documented upgrade is Postgres nextval + a durable stream_id_reservations ledger with explicit abandon records - the get_current_token contract (durable committed frontier) must not change."
+ ]
+}

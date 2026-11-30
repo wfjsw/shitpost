@@ -1,0 +1,358 @@
+[
+ {
+  "lens": "completeness-critic",
+  "findings": [
+   {
+    "severity": "major",
+    "claim": "Durable stream current tokens can stall permanently after a rollback or crashed writer: the design drops MultiWriterIdGenerator unfinished/gap-skip bookkeeping (\"_unfinished_ids, _finished_ids, _in_flight_fetches, _current_positions, _known_persisted_positions\" and \"No in-memory unfinished sets: a rollback never updates stream_positions\") while also taking \"linear current is MIN across writers (no gap skip)\" and admitting a \"stall at the gap until the next writer advance\". Allocation uses Postgres \"nextval per id\" (non-transactional) inside the persist txn, so a rolled-back persist leaves a permanent hole the MIN floor never crosses.",
+    "failure_scenario": "Room-events writer A allocates stream ids 5-100 in the same transaction as a persist, rolls back (or is killed mid-request after nextval), and never writes again while remaining in the configured writer set. stream_positions for A stays at 4. Every other writer's persisted_upto is >=5. /sync and /messages next_batch, prev_batch, and every multi-writer token freeze at MIN=4 forever even after live events at higher ids exist. Clients never see those events. Same class of bug is \"correct with one writer\" only if the gap-creating writer is also the one that next advances past the hole; with many writers it is worse (the stuck writer blocks the whole stream).",
+    "fix": "Make gap-skip durable and load-bearing: persist per-writer (stream_id, state) reservations inside the allocate txn (allocated/committed watermark) so get_current_token = max contiguous committed run over ALL writers' watermarks, and skip only ids recorded as abandoned. Do not rely on process-local finished-id heaps. Treat nextval as non-rollbackable; either accept documented holes via the reservation table or allocate with a rollback-safe max-id bump only at commit. Add the open-question unit test (rollback mid-alloc, crashed writer still in writer set) as a hard requirement, and fail the design if current token can stall below a live id."
+   },
+   {
+    "severity": "major",
+    "claim": "Per-room event persist is specified as correct under many writers without any per-room linearizer and without Synapse's chain-cover staging, so multi-writer room DAG/state writes race: event-persist says \"No per-room Linearizer: explicit SQL txn + unique constraints\" and drops \"event_auth_chain_to_calculate (staging)\" while still writing \"event_auth edges + chain cover (calculate_chain_cover_index_for_events)\" and extremities/current-state updates. Membership claims the same \"no Linearizer\". Unique indexes stop duplicate rows; they do not serialize tip replacement or cover-index assignment. This is exactly \"correct with one writer and wrong with many\".",
+    "failure_scenario": "Two room-events / room-membership processes persist m.room.message and m.room.member in the same room in overlapping transactions. Both compute forward extremities from the same prev set, both update event_forward_extremities / stream_ordering_to_exterm and current_state_events, and both insert event_auth_chains (chain_id, sequence_number) rows. One txn commits and the other's ON CONFLICT either silently drops a real extremity or forks the cover index. Subsequent state-res (get_auth_chain_difference) returns the wrong difference on a fork, so CS /messages, /context, /sync state deltas, and join-auth can be wrong after a double-commit. Crash mid-request leaves half-applied cover rows if they are not in one serializable room critical section.",
+    "fix": "Serialize room-scoped persist with a durable per-room exclusive section (worker_read_write_locks on (stream_writers|room_dag, room_id), or SELECT FOR UPDATE on a rooms row) held across chain-cover + extremities + current-state + txn-id writes, all in one SQL txn. If cover updates stay unserialized, bring back a durable staging/recompute path instead of half-present staging tables. Do not claim \"unique constraints\" replace Linearizer without a specified lock order."
+   },
+   {
+    "severity": "major",
+    "claim": "MICROSERVICE DECOMPOSITION and STATELESS CONTRACT leave an unlocated class of long-lived workers (pusher delivery, rotate_notifs, lock/session reapers, user-parter, appservice txn sender) with no binary in the \"16 binaries\" and an explicit contradiction about pusher notify: push-rules requires a \"Stateless: re-read pushers from SQL and advance last_stream_ordering / failing_since\" delivery loop while notifier-streams says \"we do not implement the Notifier's third-party on_new_event / appservice / pusher-pool / federation notify hooks\". Those loops are exactly where timers, in-flight maps, and process-local pusher dicts reappear.",
+    "failure_scenario": "Deploy the 16 declared binaries. Nothing ever calls delete_old_ui_auth_sessions, rotate_notifs, prune_old_user_ips, or completes application_services_txns. HTTP/email pushers never advance last_stream_ordering. Or, if any binary starts an in-process timer loop, a kill mid-delivery plus \"process can be killed mid-request\" means duplicate or stuck throttle state unless last_stream_ordering/failing_since are transactionally advanced with the send - the contract is not stated. Either way the microservice cut does not match the design.",
+    "fix": "Either (a) declare a fixed worker role per process class and forbid them from being CS operation handlers, and define every background loop as a durable SQL cursor + lease (worker_locks) with no in-memory timers required for correctness; or (b) make those effects lazy passes on the write/read path. If pusher delivery stays, it must be woken only via the three stores (poll or Redis pub/sub wake) and must not use PusherPool process-local state."
+   },
+   {
+    "severity": "major",
+    "claim": "Several schema-domain claims collide or leave durable half-present surfaces that the contract forbids: stream_positions + instance_map and event_to_state_groups and login_tokens each get CREATE TABLE in two domains (events+streams, rooms+state, accounts+auth) while placement warns \"Two CREATEs/ALTERs of the same table is the collision that multi-writer schema work cannot absorb\"; http_txn_id is \"created in 0200_auth.sql\" and in entity/cross_domain_contracts but is absent from the auth schema tables; ignored_users is owned by account_data in placement_notes but dropped in account_data.dropped; events schema still defines events.outlier and events.rejection_reason and a mark_event_rejected_txn repo while placement says \"DROP both columns (and mark_event_rejected_txn, and the rejections table)\" and event-persist says \"schema:rejections / events.rejection_reason must not remain as unused columns\".",
+    "failure_scenario": "Parallel implementers create login_tokens twice or give one table two owners' write paths. http_txn_id / ignored_users / rejection columns are either missing (callers cannot satisfy txnId / ignore-list / \"never store rejected\" contracts) or land as unused columns (the design's own definition of half-present). events.rejection_reason + mark_event_rejected_txn can become a live write of rejected PDUs on the local path after placement forbade it. None of this is a stateless escape hatch; it is the durable layer disagreeing with itself.",
+    "fix": "Force one owner and one CREATE per table: auth owns login_tokens (accounts drops it), streams owns stream_positions/instance_map (events drops them), state owns event_to_state_groups (rooms drops it), account_data owns ignored_users (placement already says so). Give http_txn_id a real CREATE TABLE in auth or delete every reference. Align events schema + repos with placement (no outlier, no rejection_reason, no mark_event_rejected_txn) or explicitly restore a used rejection store."
+   },
+   {
+    "severity": "major",
+    "claim": "http_txn_id / sendToDevice idempotency is left half-specified in a way that forces either a process-local transaction cache (forbidden) or a missing durable guarantee: to_device open_questions say \"Synapse's HttpTransactionCache is process-local (forbidden). A durable store is required ... Not invented here so it is not half-present\" while uia/txn already treats http_txn_id as a durable \"HttpTransactionCache replacement (path+requester-scoped idempotency)\" and the ENTITY LAYOUT creates entity/http_txn_id.rs. The AUTH schema never defines the table. sendToDevice's PUT /sendToDevice/{eventType}/{txnId} is required to be idempotent per (user, device, txn_id).",
+    "failure_scenario": "PUT /sendToDevice succeeds (inbox rows committed) and the process is killed before the transaction-cache row is written. Client retries the same txnId and the second message is delivered again. Implementing the cache as Synapse's ObservableDeferred dict (as the architecture's forbidden in-flight maps) would fix retry but breaks STATELESS CONTRACT and multi-writer replay. Crash with the opposite write order (cache first) makes a successful side-effect invisible on retry - wrong the other way.",
+    "fix": "Define http_txn_id in 0200_auth.sql with (path, requester_key, txn_id) UNIQUE and a serialized (status, body) or (event_id) result, written in the SAME transaction as the side effect (or as a claim + result pair with the claim UNIQUE). Unify sendToDevice on that store (or a to_device-local equivalent) so replay is durable and crash-safe. Remove the \"not invented here\" open question or delete the half-present table."
+   },
+   {
+    "severity": "major",
+    "claim": "The design drops every in-process linearizer (\"Linearizer, ReadWriteLock, ResponseCache\" and \"No hidden linearizer\") and replaces them with worker_locks / worker_read_write_locks that are themselves best-effort under kill-mid-request (\"if a process dies while holding a lock, Synapse's 2-minute timeout means another process may proceed mid-request. We take the same best-effort semantics\"), while still requiring durable exclusive writes for persist, UIAA, and stream advance. A process can be killed mid-request; two processes can then hold the same \"exclusive\" room persist or UIAA session machine.",
+    "failure_scenario": "Process P1 acquires the room persist lock and is killed after writing events but before committing extremities/cover/stream_positions (or after commit and before releasing). After the 2-minute timeout, P2 proceeds mid-request of a still-running critical section on another node and interleaves. UIAA stage completion can double-complete or overwrite serverdict (create_ui_auth_session \"retry on unique conflict\" only covers session_id, not concurrent stage upserts). CS sees duplicate txnIds accepted, lost extremity updates, or a UIA session whose completed stages do not match the durable side effects.",
+    "fix": "Define lock expiry as advisory only: every \"exclusive\" section must be crash-safe in one SQL transaction (row-level locks / unique constraints / compare-and-swap on stream_positions) so a stolen lock cannot commit a second critical section. Prefer SELECT ... FOR UPDATE on a durable mutex row inside the txn over a timed lease outside it. UIAA stage complete must be a single UPSERT with a transaction on the session row."
+   },
+   {
+    "severity": "major",
+    "claim": "Presence liveness and typing are specified as Redis-only \"temporary\" state with no durable recomputable path when Redis is lost (\"Typing is never SQL\", \"presence liveness is Redis (TTL'd, recomputable)\") and typing stream \"reset\" is accepted even though StreamToken.typing_key is a monotone CS-visible compare field (\"Redis INCR is monotonic\" / \"Typing stream is allowed to reset\"). That is \"temporary and durable in the wrong way\": the token contract assumes durable monotonic stream ids across three stores, but the typing key lives in a store whose loss/rewind is allowed.",
+    "failure_scenario": "Redis loses typing keys (restart without AOF). New typing stream ids restart lower than the since token's typing_key. /sync typing and /events miss typing until the token rewinds; a later monotone compare can hide typing forever for a client that observed a high typing_key. Same class of bug: after kill mid-/sync, last_user_sync_ts (SQL) vs Redis liveness (TTL) can disagree enough to flip currently_active, CS-visible in presence.",
+    "fix": "Either treat typing_key as explicitly non-monotone in token compare (documented CS-visible miss risk matching Synapse's comment) or persist a typing sequence in SQL/Redis that is not rewound. Keep presence last_active_ts/last_user_sync_ts as the durable source of timeouts and make Redis liveness a pure TTL hint - no CS field derived from Redis loss alone."
+   },
+   {
+    "severity": "minor",
+    "claim": "sendToDevice / to_device stream bookkeeping uses a durable singleton device_max_stream_id (\"Carried despite Synapse dropping it in 58/21\") while every other stream is a MultiWriterIdGenerator with instance_name + stream_positions; the design also drops device_inbox.instance_name. Correct with one writer and needlessly risky with many: max-id allocation must be exactly one UPDATE ... RETURNING / CAS in the insert txn, not max(id)+1 in application code.",
+    "failure_scenario": "Two to_device writers compute the next stream_id as SELECT MAX(device_inbox.stream_id)+1 (the only number available without the dropped MultiWriterIdGenerator unfinished set) and both insert. UNIQUE (user_id, device_id, stream_id) fails one writer or two batches share one id. next_batch (to_device_key) either skips a message or replays one; CS PUT /sendToDevice is not safe under multi-writer even before txnId idempotency.",
+    "fix": "Allocate the to_device stream with a single statement CAS on device_max_stream_id (or move to_device onto the shared streams::allocate_stream_ids helper and stream_positions) inside the insert transaction, and keep the current token equal to the CAS'd watermark so concurrent writers cannot interleave below the floor."
+   }
+  ]
+ },
+ {
+  "lens": "completeness-critic",
+  "findings": [
+   {
+    "severity": "major",
+    "claim": "event_relations is never designed as a table, yet the design's own algorithms treat it as load-bearing CS storage: event-serialize lists event_relations in tables_touched (\"event_relations (bundled aggregations + redaction_map fetch)\"), threads requires \"Must run in the same transaction as the event_relations insert\", and threads dropped list assigns it to a \"relations domain\" that does not exist in the 18 schema domains. Synapse has CREATE TABLE event_relations (event_id, relates_to_id, relation_type, aggregation_key) with UNIQUE(event_id).",
+    "failure_scenario": "A CS client reading /sync or /messages with bundled aggregations (m.replace edits, m.thread latest_event, m.reference) gets empty unsigned.m.relations, and GET /rooms/{roomId}/threads cannot recompute tips after redaction. The design ships no event_relations entity, repo, or migration and no other domain owns the write path used by persist.",
+    "fix": "Add event_relations to the events-domain schema (or an explicit relations domain): columns event_id/relates_to_id/relation_type/aggregation_key, UNIQUE(event_id), indexes on (relates_to_id, relation_type, aggregation_key). Persist writes it; threads repair and serialize/bundled-aggregations read it. Do not leave it as a phantom table named only in algorithm tables_touched."
+   },
+   {
+    "severity": "major",
+    "claim": "event_search is never designed. The 166 include search (POST /search); Synapse has CREATE TABLE event_search with a tsvector GIN index and event_id UNIQUE. The events domain dropped event_search as \"not this domain (push / relations / search / reports / expiry / redaction bookkeeping)\" with no owning domain and no schema.",
+    "failure_scenario": "CS searchEvents is unimplementable against the designed schema: no durable search index, no dialect FTS path, no repo surface. An implementer following the design cannot answer POST /search, which is in scope.",
+    "fix": "Own event_search in the events domain (or a named search domain): event_id, room_id, sender, key, vector/value, origin_server_ts, stream_ordering; backend-split FTS behind one free function as already required for user_directory_search. Write on persist; read from the search CS op."
+   },
+   {
+    "severity": "major",
+    "claim": "redactions is never designed. Synapse has CREATE TABLE redactions (event_id, redacts, have_censored, received_ts) and CS-visible reads: have_censored_event (used by room.py include_unredacted_content / MSC2815) and the load-time redaction_map that fills unsigned.redacted_by. The events domain dropped \"redactions\" as another domain's table; no domain designs it.",
+    "failure_scenario": "CS include_unredacted_content and unsigned.redacted_by / redacted_because cannot be computed from designed tables. The design's event-serialize explicitly requires \"pre-fetched redaction_map\" and get_prev_content annotation that Synapse builds from redactions.",
+    "fix": "Add redactions to the events domain: event_id UNIQUE, redacts, have_censored, received_ts. Persist writes it on redaction; load-time redaction annotation and have_censored_event read it. This is a CS-visible column family, not federation-only bookkeeping."
+   },
+   {
+    "severity": "major",
+    "claim": "event_labels is never designed. Synapse has CREATE TABLE event_labels (event_id, label, room_id, topological_ordering). CS stream filtering joins it when Filter.labels is set (stream.py LEFT JOIN event_labels). The events domain dropped event_labels as another domain's; no schema domain designs it.",
+    "failure_scenario": "CS Filter labels / not_labels (MSC2326, present in the CS filter schema the design cites) cannot match: the labels filter is a CS-visible timeline predicate and has no storage. Synapse persists labels at write time in events.py.",
+    "fix": "Own event_labels in the events domain (or relations): event_id, label, room_id, topological_ordering; UNIQUE/lookup on (event_id, label). Persist writes it; filter matching reads it."
+   },
+   {
+    "severity": "major",
+    "claim": "ignored_users is internally contradictory and CS-visible. The account_data domain explicitly dropped ignored_users (\"not in this domain's table list and not CS-reachable from the 166\"), while placement_notes says \"ACCOUNT_DATA owns ignored_users\", entity_layout lists entity/ignored_users.rs, and filters-visibility/visibility.py/sync all read ignored_users for CS ignore-list behaviour.",
+    "failure_scenario": "If implementers follow the account_data schema, ignore-list filtering silently vanishes: /sync and visibility stop dropping ignored senders. That is a client-visible visibility change versus Synapse's visibility.py ignore_list and sync.py ignored_users gates.",
+    "fix": "Restore ignored_users as an account_data-owned table (ignorer_user_id, ignored_user_id, UNIQUE both-way as Synapse) with a denormalizing writer on m.ignored_user_list. The placement_notes and entity_layout already require it; the schema dropped list is wrong."
+   },
+   {
+    "severity": "major",
+    "claim": "The design contradicts itself on event_push_actions_staging: placement_notes say \"event_push_actions_staging is kept (Synapse cut)\" while push-rules what_we_drop says \"Synapse's event_push_actions_staging table: we drop it and evaluate in the persist transaction\". Synapse keeps the table and flushes it in the persist txn.",
+    "failure_scenario": "Two implementers ship opposite halves: one drops staging writes and one keeps them without a flush, so push actions are missing or stale after persist. That is CS-visible via GET /notifications and /sync unread_notifications.",
+    "fix": "Pick one cut and make every algorithm agree. Prefer Synapse's cut (keep the table and flush staging → event_push_actions in the persist txn), then delete the push-rules \"we drop it\" claim so the write path is not half-present."
+   },
+   {
+    "severity": "major",
+    "claim": "The design drops events.rejection_reason and events.outlier (placement_notes: \"DROP both columns (and mark_event_rejected_txn, and the rejections table)\") even though the events domain schema still lists both columns and events.py get_event_id_for_timestamp / have_events_in_timeline filter on them. Synapse has both columns and uses them in CS timeline queries.",
+    "failure_scenario": "If the columns are actually dropped, CS timeline filters that Synapse implements as outlier=false / rejection_reason IS NULL become always-true, which is only safe because the local-only cut never stores rejected/outlier PDUs. But the design still documents those filters as required CS behaviour and still keeps the columns in the events schema, so an implementer will either keep the unused columns or implement filters that cannot express them.",
+    "fix": "Resolve the contradiction explicitly: if the local-only cut is kept, drop the columns and mark the CS filters as always-true in the same edit; if the columns are kept, restore the filters and the write paths. Do not leave both statements in the design."
+   },
+   {
+    "severity": "major",
+    "claim": "CS-visible stream-token semantics are changed without a durable replacement: the design drops MultiWriterIdGenerator's gapless-skip of finished ids (_known_persisted_positions) and takes MIN across writers of persisted positions (\"a rolled-back ID can leave a hole below the writer's persisted position forever, stalling the current token at min across writers\") without implementing the reservation table that would let a later writer pass the hole. Tokens are CS-visible next_batch / prev_batch positions.",
+    "failure_scenario": "After a crashed writer allocates but rolls back a stream id, the linear current can stall at that gap until the next writer advance. Clients see /sync (or /messages) next_batch freeze even though newer events are readable by a higher token. Synapse's gap-skip is exactly what prevents this CS-visible stall.",
+    "fix": "Add the durable gap-skip (reservation / known-persisted-positions) table the design already identified, or accept and document the stall as a CS-visible divergence. The current text only calls it \"stream-position lag\" while also noting \"a rolled-back ID can leave a hole below the writer's persisted position forever\"."
+   },
+   {
+    "severity": "major",
+    "claim": "Membership and visibility predicates are oversimplified in CS-visible ways: (1) MSC4155 InviteRules are \"treat all invites as allowed until the invite-rules surface is in scope\" while the design's own push algorithm consults InviteRule.IGNORE and get_invite_config_for_user; (2) is_peeking is a CS-visible SHARED-rooms gate that the design only defers (\"Follow Synapse's is_peeking flag as passed\") without a CS surface decision; (3) the design drops Synapse's MSC2815 include_unredacted_content path which reads have_censored_event and thus the redactions table it dropped.",
+    "failure_scenario": "Invite filtering changes who can be invited (CS 403 vs 200 on invite), and the include_unredacted_content CS flag cannot be honoured. Both change client-visible responses versus Synapse.",
+    "fix": "Either implement the invite-rules and include_unredacted_content surfaces or state that they are out of the 166 and must not be half-present. Resolve is_peeking as a CS-visible predicate (follow Synapse's flag) rather than leaving it open."
+   },
+   {
+    "severity": "minor",
+    "claim": "device_inbox is given a UNIQUE (user_id, device_id, stream_id) that Synapse does not have. The design itself flags this as a strengthening (\"PRIMARY KEY (user_id, device_id, stream_id) on device_inbox is a strengthening relative to Synapse\").",
+    "failure_scenario": "Two to-device messages to the same (user, device) with the same stream_id collide. Synapse's insert shape is one message per (user, device) per stream_id batch and the CS API is one message per device per request, so the risk is only real if a future path inserts more than one message per (user, device) per stream_id.",
+    "fix": "Keep the unique only if the insert path is proven one-row-per-(user, device) per stream_id; otherwise match Synapse's no-PK shape. Document the insert-path guarantee in the repo comment so the strengthening is not half-present."
+   },
+   {
+    "severity": "minor",
+    "claim": "ruma 0.17 ErrorKind::Unauthorized(UiaaInfo) wire shape is left as an open question while the design already asserts \"UIAA is ErrorKind::Unauthorized(UiaaInfo)\". Synapse's incomplete-401 body is bare UiaaInfo with no errcode (only a failed stage merges LoginError).",
+    "failure_scenario": "If ruma always adds errcode/error, CS clients see an extra top-level field on every incomplete UIA response, a client-visible divergence from Synapse's 401 body.",
+    "fix": "Pin the ruma ErrorBody flatten vs StandardErrorBody errcode at the boundary and document the exact 401 JSON. Treat this as a CS-visible shape, not an open question."
+   },
+   {
+    "severity": "minor",
+    "claim": "MSC-named CS fields (org.matrix.msc2654.unread_count, org.matrix.msc3773.unread_thread_notifications, org.matrix.msc4429.users) are left as an open question (\"CS emission is the question\") while the design already implements the spec-stable fields and keeps the token slots. Count-as-unread is gated on msc2654_enabled with \"Confirm the experimental-flag default before shipping unread counts\".",
+    "failure_scenario": "The design ships (or omits) unstable CS fields by accident, changing unread_notifications / unread_thread_notifications and profile_updates emission on /sync. That is a client-visible field set.",
+    "fix": "Decide the emission set now (spec-stable fields mandatory; MSC fields either always emitted or never), and pin the msc2654_enabled default so unread counts are not half-present."
+   },
+   {
+    "severity": "minor",
+    "claim": "Identity-server 3pid lookup for inviteBy3PID is left as a seam (\"If outbound identity lookups are dropped, inviteBy3PID becomes 403/400 with a seam\"). The CS operation inviteBy3PID is in the 166 and the design's own membership algorithm implements the redeem path.",
+    "failure_scenario": "inviteBy3PID either half-works (local-only) or fails with a documented seam, changing CS 403 vs 200 on a spec-visible operation.",
+    "fix": "Decide: implement the outbound identity lookup from the membership binary, or drop inviteBy3PID entirely with a CS-visible error. Do not leave a seam."
+   },
+   {
+    "severity": "minor",
+    "claim": "The design's own text says the architecture's StreamToken 8-field sketch is not the same as token.rs's 14-field layout and keeps the crate's 14-field layout \"it is the one that already exists\". That is a CS-invisible wire-format change only if tokens stay opaque, which the design also asserts.",
+    "failure_scenario": "If any CS path ever treats tokens as structured (e.g. a client or a later codegen), the 14-field layout is a CS-visible divergence from the architecture sketch. Not CS-visible today.",
+    "fix": "Keep the 14-field layout (clients treat tokens as opaque) and drop the architecture's abbreviated 8-field sketch from the load-bearing contract so the two cannot diverge again."
+   },
+   {
+    "severity": "minor",
+    "claim": "The design's event-push staging kept-vs-dropped contradiction is resolved in placement_notes (kept) but the push-rules algorithm still says \"we evaluate and insert in the persist transaction (local CS send has no batch-of-unpersisted-PEUDs)\". That is a second, CS-visible half of the same disagreement.",
+    "failure_scenario": "Implementers following push-rules drop staging while persist keeps it, leaving a half-present write path. CS push notifications and unread counts become non-deterministic.",
+    "fix": "Make push-rules's what_we_drop match placement_notes (keep staging and flush in the persist txn), or drop the table and the write together."
+   },
+   {
+    "severity": "minor",
+    "claim": "The design's event_push_actions unique key is (room_id, event_id, user_id, profile_tag) with profile_tag nullable, matching Synapse's \"NULL-distinct behaviour where Synapse relies on it\". The design also defaults pushers.profile_tag to '' \"so the unique is total\". That is a uniqueness/nullability change a handler would notice if it ever distinguished empty from NULL profile tags.",
+    "failure_scenario": "getPushers and event_push_actions unique behaviour diverge from Synapse on NULL profile_tag. Not CS-visible today because CS never reads profile_tag as a discriminator, but the change is real.",
+    "fix": "Keep Synapse's exact nullability (pushers.profile_tag nullable, event_push_actions.profile_tag nullable) so the unique is total only where Synapse's is. The design already calls out the divergence; just do not ship it."
+   },
+   {
+    "severity": "minor",
+    "claim": "The design's events domain drops event_search, event_labels, redactions, and event_relations as \"not this domain\" while the events schema still owns event_to_state_groups (rooms) and event_push_actions* (push). That is a half-present drop list.",
+    "failure_scenario": "An implementer following the events schema will miss four CS-visible tables and implement only the ones named in the schemas that did land. The design's own tables_touched lists three of the four.",
+    "fix": "Either design the four tables in a named domain or move them out of the dropped list and into the schema of a domain that will own them. A drop list that leaves half the CS surface out is a completeness failure."
+   },
+   {
+    "severity": "minor",
+    "claim": "The design's placement_notes drop event_push_actions_staging as \"kept (Synapse cut)\" and drop events.rejection_reason / events.outlier as \"the local-only cut\" in the same section, while also saying \"the architecture's abbreviated 8-field sketch is not load-bearing\" and \"we keep the crate's 14-field layout\". That is a pattern of resolved disagreements left half-present.",
+    "failure_scenario": "Later edits reopen the agreements, or implementers pick the side that contradicts the architecture. Not CS-visible on its own.",
+    "fix": "Land the resolved cuts as load-bearing edits in one place (schema + algorithm text), not as prose in placement_notes that a later pass can contradict."
+   }
+  ]
+ },
+ {
+  "lens": "completeness-critic",
+  "findings": [
+   {
+    "severity": "blocker",
+    "claim": "Five in-catalog old_sync/peeking operations cannot be placed: initialSync, roomInitialSync, getEvents, peekEvents, getOneEvent. They appear in d6-spec-semantics (old_sync.yaml, peeking_events.yaml) and in service-groups.toml (groups.sync: old_sync, peeking_events; groups.room-events: room_initial_sync). The sync algorithm explicitly refuses them: \"Old /sync-era ops that this algorithm does not own: GET /initialSync, GET /rooms/{roomId}/initialSync, GET /events, GET /events/{eventId} (deprecated old_sync category) — separate operations, separate design if implemented.\" No other algorithm in the DESIGN covers them.",
+    "failure_scenario": "Implementers follow algos/sync and leave the deprecated endpoints unimplemented; the 166-op surface is unshippable or silently truncated, and peekEvents' guest long-poll path is never designed.",
+    "fix": "Add a dedicated old_sync/peeking algorithm (or fold into sync) covering GET /events long-poll, initialSync/roomInitialSync builders, and getOneEvent visibility — matching Synapse's EventStreamRestServlet / InitialSyncRestServlet / RoomInitialSyncRestServlet."
+   },
+   {
+    "severity": "blocker",
+    "claim": "POST /search (search.yaml, groups.directory: search) has no algorithm and no durable tables. events domain \"dropped\" event_search (\"not this domain (push / relations / search / reports / expiry / redaction bookkeeping)\"), and nothing else claims it. filters-visibility only names \"search\" as a caller of visibility.",
+    "failure_scenario": "There is no event_search / FTS schema and no search handler; the search operation cannot be implemented at all. An implementer who ships it will invent a second search index outside the design.",
+    "fix": "Own event_search (or equivalent FTS tables) in a migration domain and add a search algorithm for POST /search (categories, filter, ranking, pagination). Synapse event_search is the reference."
+   },
+   {
+    "severity": "major",
+    "claim": "event_relations is required but has no owning schema domain. event-serialize lists repo/relations.rs and tables_touched includes event_relations; threads lists \"event_relations itself — relations domain\" and getThreadRoots \"via event_relations\". Yet the 18-domain layout has no relations domain, and events \"dropped\" event_relations as \"not this domain\".",
+    "failure_scenario": "getRelatingEvents*, getThreadRoots (include=participated), bundled aggregations (m.replace/m.thread/m.reference), and threads redaction repair all need event_relations; without an owner, either nothing persists relations or a second writer invents the table. CS-visible relation pagination cannot be placed.",
+    "fix": "Assign event_relations (and related relation helpers) to an owning domain with a migration file and persist path in event persist; implement relations pagination including recurse as Synapse RelationsWorkerStore.get_relations_for_event."
+   },
+   {
+    "severity": "major",
+    "claim": "redactions table is dropped with no owner while redactEvent is in the 166. events \"dropped\" ... \"redactions — not this domain (push / relations / search / reports / expiry / redaction bookkeeping)\". Synapse CREATE TABLE redactions (event_id, redacts, have_censored, ...) is load-bearing for redaction apply/repair. event-persist still talks about \"Redaction drops push actions of the redacted event\" and event-serialize about unsigned.redacted_by.",
+    "failure_scenario": "redactEvent can be accepted as a PDU, but redaction state is not durably tracked (redaction_map / prune at load / repair of thread tips / push-action purge). CS-visible unsigned.redacted_by + redacted_because cannot be produced correctly.",
+    "fix": "Add the redactions table to the events domain (or a dedicated redactions domain) with the write on persist and the load-time redaction_map / repair paths from Synapse events_worker."
+   },
+   {
+    "severity": "major",
+    "claim": "event_push_actions_staging is contradictory and half-present: placement_notes resolve \"KEEP the table (push domain)\" and push-rules tables_touched lists it, while push-rules what_we_drop says \"event_push_actions_staging table: we drop it and evaluate in the persist transaction\" (\"drop the table and the write together\").",
+    "failure_scenario": "Two implementers take opposite instructions: one ships staging tables/writes, the other deletes the persist-stage flush. Half-present staging is exactly the failure mode the architecture forbids; persist and push rotation cannot both be correct.",
+    "fix": "Pick one (Synapse cut = keep staging + same-txn flush) and make algos/push-rules what_we_drop, tables_touched, and placement_notes agree."
+   },
+   {
+    "severity": "major",
+    "claim": "Federation-only device-list tables are carried despite the federation ban: device_lists_remote_cache, device_lists_remote_extremeties, device_lists_remote_resync and their repos (get_user_devices_from_cache, update_remote_device_list_cache, mark_remote_users_device_caches_as_stale). devices open_questions admit \"Federation is out of scope, so nothing writes these rows today; they are carried because the domain names them.\" Media likewise keeps remote_media_cache for \"allow_remote\" CS fetches.",
+    "failure_scenario": "Schema and entity types for remote-server caches exist and are documented as needed by POST /keys/query for remote users, but no in-scope path writes them — the type shape is already half there for federation. Any remote key-query success path is fiction without federation.",
+    "fix": "Drop device_lists_remote_* (and remote-key-query success) together, or explicitly scope the CS key-query path to local keys only and delete the remote cache repos. Do not leave empty federation-shaped tables."
+   },
+   {
+    "severity": "major",
+    "claim": "events schema still defines events.rejection_reason and events.outlier while placement_notes say \"DROP both columns\" and \"Local persist never stores a rejected or outlier PDU\". events repos keep mark_event_rejected_txn and \"callers filter on rejection_reason\". push-rules even keeps \"rejected\" as a real local-reject gate while \"soft-fail ... never true here\".",
+    "failure_scenario": "Timeline queries \"that filter outlier=false become always-true\" only if nobody writes the columns. If a half-present writer sets them, clients would see rejected/outlier PDUs Synapse would hide. A column never set and never read is the forbidden half-present cut.",
+    "fix": "Follow the placement call and delete events.rejection_reason / events.outlier (and mark_event_rejected_txn / any rejection filters) from the events schema and repos."
+   },
+   {
+    "severity": "major",
+    "claim": "StreamToken wire layout keeps out-of-scope decode slots that the design says are live work elsewhere: 14 fields including thread_subscriptions_key / sticky_events_key / un_partial_stated_rooms_key / quarantined_media_key / profile_updates_key / groups_key (\"Stay 0. No tables\" / \"decode slots at 0\"). placement_notes also keep quarantined_media_changes for StreamToken field 13.",
+    "failure_scenario": "The type shape already half-carries sliding-sync / partial-state / sticky / thread_subscriptions / profile_updates streams. Later work can start filling slots and inventing tables the architecture bans; quarantine stream is only fed by admin quarantine paths.",
+    "fix": "Either zero and document the OOS slots as permanently reserved without related tables/columns, or reduce the token to the in-scope streams. Do not maintain quarantined_media_changes unless an in-scope CS writer is in the 166."
+   },
+   {
+    "severity": "major",
+    "claim": "getSpaceHierarchy is in the 166 (space_hierarchy.yaml, groups.directory) but has no algorithm. critic.json gap 14 already flagged room_summary hierarchy as under-captured (federation merge, accessibility, pagination sessions); the DESIGN has only get_room_summary / getRoomSummary.",
+    "failure_scenario": "Space hierarchy cannot be placed: no m.space.child walk, no pagination session, no visibility predicates, no rate-limit/403 shape. Implementers would have to invent the algorithm mid-flight.",
+    "fix": "Add a space-hierarchy algorithm (local-only; drop remote-room federation merge as a documented seam) and a repo surface for child/parent summary walks."
+   },
+   {
+    "severity": "major",
+    "claim": "sendToDevice (to_device.yaml, groups.sync) is in the 166 and must be idempotent per (user, device, txn_id). to_device open_questions still say HttpTransactionCache is forbidden and \"A durable store is required; decide whether that is a to_device-local table or a shared http-transaction table (cf. event_txn_id). Not invented here so it is not half-present.\" Meanwhile uia invents http_txn_id and event_txn_id_device_id separately.",
+    "failure_scenario": "Without a durable txnId map, a retried PUT /sendToDevice/{txnId} redelivers messages. The design leaves the required store unspecified so the CS idempotency contract cannot be met.",
+    "fix": "Pin http_txn_id (or a to_device-local equivalent) as the durable sendToDevice idempotency map and implement the PUT path against it."
+   },
+   {
+    "severity": "minor",
+    "claim": "Ownership collisions are \"resolved\" in placement_notes while the contested tables remain in the losing domain's schema/modules: accounts still lists login_tokens (placement: \"AUTH owns login_tokens\"), rooms still lists event_to_state_groups (placement: \"STATE owns\"), account_data still \"dropped\" ignored_users (placement: \"ACCOUNT_DATA owns ignored_users\"), membership tables_touched lists rooms_forgotten (placement: \"rooms_forgotten does not exist\").",
+    "failure_scenario": "Parallel implementers create or drop the same table twice (or never). rooms_forgotten is a phantom table listed as touched. Inconsistent ownership is how multi-writer schema work collides.",
+    "fix": "Align every schema/repo list with placement_notes: move login_tokens to auth, event_to_state_groups to state, add ignored_users to account_data, delete rooms_forgotten from membership."
+   },
+   {
+    "severity": "minor",
+    "claim": "tables_touched invent tables the design elsewhere deletes or renames: sync lists \"presence\" (ephemeral dropped presence as unused); notifier-streams lists \"event_forward_extremities2\" and \"filters\"; event-persist / events keep rejection_reason language after placement DROP. push-rules what_we_drop also claims \"no unread_thread_notifications\" while filters-visibility implements that stable CS filter flag.",
+    "failure_scenario": "Repo/migration authors following tables_touched create deleted or wrong-named tables; unread_thread_notifications is either missing (CS filter broken) or invented as sliding-sync.",
+    "fix": "Reconcile tables_touched with the final DDL names and the keep/drop list; remove unread_thread_notifications from the sliding-sync drop list."
+   },
+   {
+    "severity": "minor",
+    "claim": "SSO / identity seams are left half-open despite in-catalog ops: redirectToSSO and redirectToIdP (sso_login_redirect, authentication) are in the 166; UIAA drops SSO/CAS/SAML/OAuth stages as \"external-provider stages\" and inviteBy3PID (third_party_membership) is a documented HTTP identity-server seam (\"inviteBy3PID becomes 403/400 with a seam\").",
+    "failure_scenario": "SSO redirect and 3PID-invite ops have no table/repo/algorithm if outbound identity is dropped; if kept, membership gains an outbound network call. Either way the 166 op is not fully specified.",
+    "fix": "Decide once: implement redirectToSSO/redirectToIdP + identity lookup seams with explicit error contracts, or state the 403/400 behaviour as the implemented CS response. Do not leave the ops undesignated."
+   }
+  ]
+ },
+ {
+  "lens": "completeness-critic",
+  "findings": [
+   {
+    "severity": "blocker",
+    "claim": "Three load-bearing tables have no owning domain and are only mentioned as \"dropped\" or as consumers of a \"relations domain\" that never lands: `redactions`, `event_relations`, and `event_search`.",
+    "failure_scenario": "event-serialize claims it \"fetch[es] missing redaction events via store.get_events\" and pre-fetched `redaction_map`, threads claims it JOINs `event_relations` on redact, and the relations filter/participation predicates need the same table. Synapse `full.sql.postgres` creates `redactions` (659), `event_relations` (373), and `event_search` (388). The events domain's dropped list names all three as \"not this domain\" and no later domain claims them. Implementers will invent tables or leave redaction repair / getRelatingEvents / search unimplementable.",
+    "fix": "Assign `redactions` + `event_relations` to a relations/events domain (write path is persist + redaction repair) and decide whether `event_search` is owned by a search surface or search is deferred. Put the tables in migration blocks and entity modules; do not leave them only in algorithms."
+   },
+   {
+    "severity": "blocker",
+    "claim": "`events.rejection_reason` and `events.outlier` remain in the events schema while placement_notes DROP both (\"must not remain as unused columns\").",
+    "failure_scenario": "An implementer following the events schema creates `events.rejection_reason` and `events.outlier` and then has no writer (local auth failure is a request failure) and no CS reader that must filter them. That is exactly the forbidden half-present state: \"A column that is never set and never read is half-present by definition.\" The same instruction also drops `mark_event_rejected_txn` and the `rejections` table, so the schema and the algorithm disagree.",
+    "fix": "Delete `rejection_reason` and `outlier` from the events table definition (and the `event_contains_url_index` WHERE clause that mentions `outlier = false`) so timeline queries that filter `outlier=false` are always-true. Keep the drop lists and placement_notes as the single statement."
+   },
+   {
+    "severity": "blocker",
+    "claim": "`event_push_actions_staging` is simultaneously kept (placement_notes + push domain tables) and dropped (push-rules algorithm + its tables_touched + sync tables).",
+    "failure_scenario": "placement_notes: \"KEEP the table (push domain). Persist stages then flushes in the same transaction… event-persist (the writer) stages; push-rules wanted to drop staging as a local-only optimization.\" push-rules' what_we_drop says: \"Synapse's event_push_actions_staging table: we evaluate and insert in the persist transaction\" and tables_touched includes the table. Whichever team wins leaves a half-present drop or a half-present write. Sync also lists the table as touched.",
+    "fix": "Pick one cut and update every list. If keeping (Synapse cut), remove the push-rules drop bullet and sync's mention of staging. If dropping, remove the table from the push domain, persist composition, and sync tables_touched together."
+   },
+   {
+    "severity": "blocker",
+    "claim": "`http_txn_id` is named as the durable txnId store (auth domain, uia algorithm, tables_touched) but never appears in any domain's `tables` list.",
+    "failure_scenario": "placement_notes: \"`http_txn_id` (uia algorithm, no domain claimed it) → AUTH domain (0200_auth.sql, entity/http_txn_id.rs)\" and uia lists it in tables_touched. The auth domain's tables are only access_tokens, refresh_tokens, ui_auth_*, login_tokens, open_id_tokens, sessions. UIAA + to-device PUT + event send all rely on the durable txnId cache the design promised, because HttpTransactionCache is process-local and forbidden.",
+    "fix": "Add `http_txn_id` (and its unique key / TTL columns) to the auth domain tables and migration file, matching the uia algorithm's stated semantics."
+   },
+   {
+    "severity": "blocker",
+    "claim": "CS-visible unread_thread_notifications is treated as sliding-sync-only and dropped in push-rules, while sync requires the stable Matrix 1.4 flag.",
+    "failure_scenario": "push-rules what_we_drop: \"Sliding sync entirely… no unread_thread_notifications.\" sync open_questions: \"unread_thread_notifications is a stable CS filter flag (Matrix 1.4) whose counts are computed by push (bulk_push_rule_evaluator) — implement the flag here.\" Dropping it because of sliding-sync is a half-drop of a stable CS field (unread_thread_notifications filter + unread_notifications always).",
+    "fix": "Restore unread_thread_notifications as a stable CS filter flag owned by push (counts) + sync (emission). Keep thread_subscriptions out. Do not classify the flag as sliding-sync."
+   },
+   {
+    "severity": "major",
+    "claim": "The design claims the full 166 CS operations but never inventories which operations are designed; a large CS-visible surface has no algorithm, no schema owner, or only open questions.",
+    "failure_scenario": "Category surface from the 166 (d6-spec-semantics) that has no algorithm module and/or no table ownership: search (POST /search), space_hierarchy (getSpaceHierarchy), relations (getRelatingEvents*), threads_list (getThreadRoots), old_sync + peeking (getEvents/initialSync/roomInitialSync/peekEvents), room_upgrades (upgradeRoom), room_summary (getRoomSummary, signedRequest), capabilities (getCapabilities), admin (getAdminSuspendUser/getAdminLockUser), registration/login/sso/oauth/openid/password/3pid, key_backup + cross_signing, media/content + url preview, third_party_*, voip, appservice_*, policy_server (getWellknownPolicy), support (getWellknownSupport), wellknown (getWellknown), versions (getVersions), whoami, reports, notifications, directory, tags, read_markers, receipts, typing, presence, to_device, keys, devices, filters, account_data, profile, moderation. The design's own algos list is only event-persist, event-serialize, uia, push-rules, sync, notifier-streams, filters-visibility, membership. Coverage bound is quietly too small.",
+    "fix": "Emit a 166-op coverage matrix (opId → service group → designed module / deferred with reason). Add algorithm passes for the missing CS categories that already have named tables or high CS risk (search, relations/threads, space hierarchy, old_sync/peek, capabilities/upgrade, 3pid/SSO/OAuth, directory, media, reports, notifications, appservice, openid). Defer explicitly rather than silently."
+   },
+   {
+    "severity": "major",
+    "claim": "Domain ownership of contested tables is resolved in placement_notes but contradicted by the schema lists, so parallel implementers will collide on the same DDL.",
+    "failure_scenario": "`event_to_state_groups` is listed in both rooms and state (placement_notes: STATE owns; rooms' claim \"dropped\"). `stream_positions` + `instance_map` are listed in both events and streams (placement_notes: STREAMS owns). `login_tokens` is listed in both accounts and auth (placement_notes: AUTH owns). accounts claims CREATE TABLE users including moderation columns while moderation says it \"only ADDs these three columns\". The design's own \"What this design does NOT defer\" section says domain ownership is fixed — the tables lists disagree.",
+    "fix": "Apply the placement_notes ownership to every tables list (one CREATE, one entity module, one migration file). Remove the losing copies from the other domains."
+   },
+   {
+    "severity": "major",
+    "claim": "Sync's tables_touched invents tables the rest of the design dropped (`presence`, `event_push_actions_staging`) and membership's list invents `rooms_forgotten` as a table.",
+    "failure_scenario": "sync tables_touched includes `presence` (ephemeral dropped: \"presence (Synapse full.sql presence + dropped in 73/25 as unused)\") and `event_push_actions_staging`. membership tables_touched includes `rooms_forgotten` while placement_notes: \"NOT A TABLE. forget writes room_memberships.forgotten.\" Implementers will create the twins the design told them not to invent.",
+    "fix": "Align every tables_touched list with the dropped/placement notes: no `presence`, no staging (or keep staging everywhere), no `rooms_forgotten` table."
+   },
+   {
+    "severity": "major",
+    "claim": "Over-built federation-adjacent surfaces remain even though federation is out of scope: `device_lists_remote_*`, `remote_media_cache*`, and an invented `application_services` registry that CS never writes.",
+    "failure_scenario": "devices open_questions: \"Federation is out of scope, so nothing writes these rows today… If the parent design decides remote key-query is fully severed at the API, these three tables can be dropped together.\" media keeps remote_media_cache with an origin-fetch \"seam\" and never says what CS getContent with allow_remote=false does when the cache is cold (it 404s — fine — but the write path is unwired). appservice: \"INVENTED (no Synapse table)… Write path is config import / admin upsert; CS handlers only read.\" These are write-only / never-written tables no CS op in the 166 can fill.",
+    "fix": "Drop `device_lists_remote_*` and `remote_media_cache*` (or document the cache-only read path and the seam's CS error contract). Keep application_services only if the migration write path is specified as config import; otherwise do not invent the table."
+   },
+   {
+    "severity": "major",
+    "claim": "Push-rules' /sync unread_thread_notifications drop and the design's dual stance on count-as-unread (MSC2654 default false) leave CS-visible unread counts under-determined.",
+    "failure_scenario": "push-rules: \"Count-as-unread is gated on msc2654_enabled (Synapse default false). Confirm the experimental-flag default before shipping unread counts, since turning it on changes /sync unread_notifications and event_push_summary.unread_count.\" The same design already implements the stable unread_thread_notifications filter. Without pinning the default, two implementers can ship different /sync unread_notifications.",
+    "fix": "Pin the msc2654 default and the unread_thread_notifications emission rule as load-bearing CS behaviour (Synapse default false unless we decide otherwise). Move them out of open_questions."
+   },
+   {
+    "severity": "major",
+    "claim": "CS-visible open questions the design defers rather than resolving: durable sendToDevice txnId idempotency, MultiWriter gap-skip stall, UnstableSpecAuthError mapping, Ruma UiaaInfo wire shape, long-poll without process-local waiters, presence last_user_sync_ts vs Redis liveness.",
+    "failure_scenario": "to_device open_questions: \"A durable store is required; decide whether that is a to_device-local table or a shared http-transaction table… Not invented here so it is not half-present.\" notifier-streams: \"Do we need a second persistence table for stream reservations… We currently stall at the gap until the next writer advance.\" uia: \"ruma 0.17 ErrorKind::Unauthorized(UiaaInfo) wire shape… if ruma always adds errcode that is a client-visible extra field.\" These are exactly the CS-visible divergences the design's own process treats as load-bearing (\"What this design does NOT defer\").",
+    "fix": "Resolve each CS-visible open question now (or pin the chosen divergence). For sendToDevice: reuse http_txn_id or add a to_device-local unique (user, device, txn_id). For tokens: pin gap-skip vs stall. For UIAA: pin the 401 body shape. For long-poll: pin poll/backoff as non-authoritative wake."
+   },
+   {
+    "severity": "major",
+    "claim": "Space hierarchy and search have no algorithm and (for search) no `event_search` table despite being CS ops that need visibility filtering and FTS dialects.",
+    "failure_scenario": "getSpaceHierarchy (1 op) and search (1 op) are in the 166. Synapse search uses `event_search` (vector + GIN) with the same visibility filter the design claims to port. Design's event-serialize tables_touched includes `event_relations` and its \"relations\" algorithm is only bundled aggregations. getRoomSummary (room_summary, signedRequest) is barely mentioned. A from-scratch impl gets these wrong even if schema is complete.",
+    "fix": "Add algorithm + schema coverage for search (event_search + dialect SQL) and space hierarchy (room summary, visibility, pagination), or defer them explicitly in the coverage matrix."
+   },
+   {
+    "severity": "major",
+    "claim": "Old-sync-era CS surface is left as \"not designed here\" despite notifier-streams claiming GET /events and the design claiming to cover peek/guest semantics.",
+    "failure_scenario": "sync what_we_drop: \"Old /sync-era ops… (GET /initialSync, GET /rooms/{roomId}/initialSync, GET /events, GET /events/{eventId} (deprecated old_sync category) — separate operations, separate design if implemented).\" notifier-streams claims GET /events long-poll and peek semantics. If they are in scope (the 166), a half-present notifier-streams that assumes /events is designed is incomplete; if out of scope, the algorithm is over-built.",
+    "fix": "Either design old_sync + peeking as a first-class CS algorithm (they share /events and /messages surfaces) or remove /events from notifier-streams and list them deferred."
+   },
+   {
+    "severity": "major",
+    "claim": "Identity-server 3pid lookup and URL-preview outbound HTTP remain undefined network seams while CS ops (inviteBy3PID, requestTokenTo*, getUrlPreview) are in the 166.",
+    "failure_scenario": "membership open_questions: \"If outbound identity lookups are dropped, inviteBy3PID becomes 403/400 with a seam; if kept, the seam is a network call from the membership binary.\" media open_questions: \"Remote media fetch… The seam is real rather than half-present.\" The design does not pin the CS error contract for the dropped path (what error body the client gets, which status).",
+    "fix": "Pin the CS-visible failure for outbound identity / remote media when the fetch is dropped (status + errcode). Document that choice in the algorithm, not only open_questions."
+   },
+   {
+    "severity": "major",
+    "claim": "Over-built: `worker_read_write_locks_mode` + `cache_invalidation_stream_by_instance` + `application_services` + `receipts_graph` + `device_lists_remote_*` are designed with more surface than any CS op reaches, while a CS-visible drop (soft-fail / outlier) is left half-present elsewhere.",
+    "failure_scenario": "receipts_graph: \"No CS Client-Server read of the graph form exists in the 166… the pair is kept because the domain names it and purge_events.cull expects both.\" pusher_throttle is correctly dropped as a worker-only artifact. The design's own converse question (\"what is over-built?\") applies: these tables have write paths (or federation writers) that no CS operation invokes, so their presence invites inventing writers that CS cannot reach.",
+    "fix": "Drop write-only Synapse leftovers that CS cannot reach (or mark them explicitly as CS-invisible with a defined non-CS writer). Keep tables only when a CS read/write reaches them. Reconcile the soft-fail / outlier / staging columns with the same rule."
+   },
+   {
+    "severity": "minor",
+    "claim": "appservice `complete_appservice_txn` is a copy of `get_oldest_unsent_txn` (wrong signature), and module paths disagree with the placement files (`persist_events.rs` vs `repo/persist.rs`, `room_member.rs` vs `room_membership.rs`, `handlers/src/visibility.rs` vs `sync/visibility.rs`).",
+    "failure_scenario": "A coder following the algorithm modules and a coder following placement_notes will create different free-function surfaces and different dispatch names. The wrong signature on complete_appservice_txn is a clear typo that will be copied.",
+    "fix": "Fix the complete_appservice_txn signature and make one canonical module path list (prefer the placement_notes / handler_layout names)."
+   },
+   {
+    "severity": "minor",
+    "claim": "Over-built empty reserved domains (`sticky` 1800-1899 empty) plus half-scoped MSC fields (MSC4155, MSC3440, MSC2326, MSC2716, MSC3874) leave the design with more scaffolding than resolved CS semantics.",
+    "failure_scenario": "MSC4155 is open (\"treat all invites as allowed until the invite-rules surface is in scope\") while MSC1763 retention is in-scope (\"implement… even though get_retention_configuration and purge_history are not in the 166\"). That is a half-present MSC policy. The reserved sticky block is fine, but sticky_events are dropped without being listed in the architecture's must-not-appear set, which invites reintroduction.",
+    "fix": "Resolve each named MSC as in-scope implement / out-of-scope absent. Prefer one consistent rule when an MSC is partly in the 166 (e.g. retention hide vs purge)."
+   }
+  ]
+ }
+]

@@ -1,0 +1,291 @@
+{
+ "domain": "appservice",
+ "tables": [
+  {
+   "name": "application_services",
+   "purpose": "Durable application-service registry (id, as_token, sender MXID, namespaces, protocols, outbound AS API identity). Synapse keeps these definitions in YAML (config/appservice.py load_appservices + appservice.ApplicationService) and never has this table; we put them in SQL because CS token/namespace/exclusive-user checks and multi-process AS interest matching must share one authority. CS only reads; writes are config import / admin upsert.",
+   "synapse_source": "INVENTED (no Synapse table). Shape derived from synapse/appservice/__init__.py ApplicationService + synapse/config/appservice.py load_appservices/_load_appservice; consumers: storage/databases/main/appservice.py get_app_service_by_{id,token,user_id}, api/auth/base.py get_appservice_user, handlers/register.py appservice_register, handlers/directory.py, handlers/appservice.py.",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "as_id. Synapse forbids '|' in it. PK. Referenced by application_services_state.as_id, application_services_txns.as_id, appservice_room_list.appservice_id (no FK in Synapse; none here)."
+    },
+    {
+     "name": "token",
+     "ty": "text",
+     "nullable": false,
+     "notes": "as_token. CS auth for m.login.application_service and AS-only register; also used as the AS credential when the HS calls out. UNIQUE (Synapse rejects duplicate as_token at load)."
+    },
+    {
+     "name": "sender",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Full MXID of the appservice's own user (ApplicationService.sender, domain == server_name). UNIQUE. get_app_service_by_user_id matches this column."
+    },
+    {
+     "name": "url",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Base URL of the AS. Required for pingAppservice, thirdparty lookups, and AS transaction push. Synapse rstrips trailing '/'."
+    },
+    {
+     "name": "hs_token",
+     "ty": "text",
+     "nullable": true,
+     "notes": "Token the HS presents to the AS on outbound AS-API calls (ping, thirdparty, user query)."
+    },
+    {
+     "name": "namespaces",
+     "ty": "text",
+     "nullable": true,
+     "notes": "JSON object {users,aliases,rooms:[{regex,exclusive}]}. Exclusive-user matching for /register and validate_appservice_can_control_user_id. Stored as text JSON (SeaORM Json) so it is backend-neutral."
+    },
+    {
+     "name": "protocols",
+     "ty": "text",
+     "nullable": true,
+     "notes": "JSON array of protocol names (AS 'protocols'). CS thirdparty protocol/location/user lookups and getProtocols. SeaORM Json."
+    },
+    {
+     "name": "rate_limited",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "true",
+     "notes": "ApplicationService.rate_limited. When false, AS-API calls from the HS skip rate limiting. Read on the outbound path only."
+    },
+    {
+     "name": "supports_ephemeral",
+     "ty": "boolean",
+     "nullable": false,
+     "default": "false",
+     "notes": "ApplicationService.supports_ephemeral / supports_unstable_ephemeral collapsed to one flag (MSC2409/ephemeral in AS txns). Read when enqueueing AS transactions."
+    },
+    {
+     "name": "ip_range_whitelist",
+     "ty": "text",
+     "nullable": true,
+     "notes": "JSON array of CIDR strings. Checked in api/auth/base.py get_appservice_user when authenticating an AS token."
+    }
+   ],
+   "uniques": [
+    "id",
+    "token",
+    "sender"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "application_services_state",
+   "purpose": "Per-AS delivery bookkeeping: connectivity state ('up'/'down'/NULL) and the per-stream-type catch-up positions for read_receipt, presence, to_device, device_list. Written by the AS scheduler / txn completer; read by AS interest fan-out and by get_type_stream_id_for_appservice.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:46-53 + PK at 989-990; deltas 15/appservice_txns.sql, 58/21as_device_stream.sql, 68/02_msc2409_add_device_id_appservice_stream_type.sql, 68/06_msc3202_add_device_list_appservice_stream_type.sql, 72/04drop_column_application_services_state_last_txn.sql (drops unused last_txn).",
+   "columns": [
+    {
+     "name": "as_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "PK. Logical id of an application service."
+    },
+    {
+     "name": "state",
+     "ty": "text",
+     "nullable": true,
+     "notes": "VARCHAR(5) in Synapse. 'up' | 'down' | NULL. NULL means 'we have a row (stream positions recorded) but have not yet learned a state' — see get_appservice_state."
+    },
+    {
+     "name": "read_receipt_stream_id",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Last receipts-linearized stream id delivered for this AS type. NULL = never sent. Default lookup when absent is 1 (Synapse: stream tokens start at 1)."
+    },
+    {
+     "name": "presence_stream_id",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Last presence_stream id delivered. NULL = never sent."
+    },
+    {
+     "name": "to_device_stream_id",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Last device_inbox stream id delivered. NULL = never sent (avoids a dump at startup; see matrix-org/synapse#10836)."
+    },
+    {
+     "name": "device_list_stream_id",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Last device_lists_stream id delivered. NULL = never sent."
+    }
+   ],
+   "uniques": [
+    "as_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "application_services_txns",
+   "purpose": "Outstanding AS transactions (the durable side of Synapse's AS txn queue). Only the event id list is persisted — ephemeral / to-device / OTK / unused-fallback / device_list_summary are Synapse-ephemeral and are not carried. Rows are deleted on complete_appservice_txn; the oldest txn_id per as_id is the retry head.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:54-64 (application_services_txn_id_seq + table), UNIQUE 991-992, INDEX 1145; written by storage/databases/main/appservice.py create_appservice_txn / get_oldest_unsent_txn / complete_appservice_txn.",
+   "columns": [
+    {
+     "name": "as_id",
+     "ty": "text",
+     "nullable": false,
+     "notes": "Target application service."
+    },
+    {
+     "name": "txn_id",
+     "ty": "bigint",
+     "nullable": false,
+     "notes": "Monotonic id allocated by application_services_txn_id_seq (Postgres SEQUENCE; SQLite/MySQL fall back to max(txn_id)+1 inside the insert transaction). Globally increasing, unique per (as_id, txn_id)."
+    },
+    {
+     "name": "event_ids",
+     "ty": "text",
+     "nullable": false,
+     "notes": "JSON array of event_id strings (Synapse json_encoder.encode / db_to_json). Catch-up replays these; the events themselves come from the events table."
+    }
+   ],
+   "uniques": [
+    "as_id,txn_id"
+   ],
+   "indexes": [
+    "as_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "appservice_stream_position",
+   "purpose": "Singleton row for the appservice sender's cursor into the events stream (stream_ordering). Multi-writer equivalent of Synapse's set_appservice_last_pos; the AS notifier advances this as it drains events. Seed row ('X', 0).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:70-74 + INSERT 1327; delta 34/appservice_stream.sql. API: storage/databases/main/appservice.py get_appservice_last_pos / set_appservice_last_pos.",
+   "columns": [
+    {
+     "name": "lock",
+     "ty": "char(1)",
+     "nullable": false,
+     "default": "'X'",
+     "notes": "Singleton key. CHECK (lock = 'X'). UNIQUE. This is Synapse's lock column, kept so the singleton is expressible on all three backends."
+    },
+    {
+     "name": "stream_ordering",
+     "ty": "bigint",
+     "nullable": true,
+     "notes": "Events stream_ordering the appservice sender has processed up to. Seeded to 0."
+    }
+   ],
+   "uniques": [
+    "lock"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "get_app_service_by_id",
+   "signature": "pub async fn get_app_service_by_id(db: &impl ConnectionTrait, as_id: &str) -> Result<Option<ApplicationService>, DbErr>",
+   "purpose": "Resolve an AS by id. Used when requester.app_service_id must be re-checked (scope checks, validate_appservice_can_control_user_id)."
+  },
+  {
+   "name": "get_app_service_by_token",
+   "signature": "pub async fn get_app_service_by_token(db: &impl ConnectionTrait, token: &str) -> Result<Option<ApplicationService>, DbErr>",
+   "purpose": "Resolve an AS by as_token. Authority for m.login.application_service and appservice register (api/auth/base.py get_appservice_user, handlers/register.py appservice_register)."
+  },
+  {
+   "name": "get_app_service_by_sender",
+   "signature": "pub async fn get_app_service_by_sender(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<ApplicationService>, DbErr>",
+   "purpose": "Map an MXID to the AS that owns it (ApplicationService.sender). Used when authenticating as the AS sender without a device."
+  },
+  {
+   "name": "list_app_services",
+   "signature": "pub async fn list_app_services(db: &impl ConnectionTrait) -> Result<Vec<ApplicationService>, DbErr>",
+   "purpose": "Enumerate registered ASes (fan-out of new events, exclusive-user checks, getProtocols). Synapse's get_app_services, minus the process-local cache."
+  },
+  {
+   "name": "upsert_app_service",
+   "signature": "pub async fn upsert_app_service(db: &impl ConnectionTrait, model: &application_services::ActiveModel) -> Result<(), DbErr>",
+   "purpose": "Create/replace one AS registry row. Write path is config import (Synapse load_appservices equivalent) or admin; CS handlers never write this table."
+  },
+  {
+   "name": "get_appservice_state",
+   "signature": "pub async fn get_appservice_state(db: &impl ConnectionTrait, as_id: &str) -> Result<Option<ApplicationServiceState>, DbErr>",
+   "purpose": "Read the AS connectivity state ('up'/'down'/None). ApplicationServiceTransactionWorkerStore.get_appservice_state."
+  },
+  {
+   "name": "set_appservice_state",
+   "signature": "pub async fn set_appservice_state(db: &impl ConnectionTrait, as_id: &str, state: ApplicationServiceState) -> Result<(), DbErr>",
+   "purpose": "Upsert AS connectivity state. Synapse simple_upsert on application_services_state."
+  },
+  {
+   "name": "get_appservices_by_state",
+   "signature": "pub async fn get_appservices_by_state(db: &impl ConnectionTrait, state: ApplicationServiceState) -> Result<Vec<ApplicationService>, DbErr>",
+   "purpose": "List ASes currently in the given state (scheduler recovery of DOWN services). Joins back to application_services."
+  },
+  {
+   "name": "get_type_stream_id_for_appservice",
+   "signature": "pub async fn get_type_stream_id_for_appservice(db: &impl ConnectionTrait, as_id: &str, stream_type: AsStreamType) -> Result<i64, DbErr>",
+   "purpose": "Last delivered stream id for read_receipt | presence | to_device | device_list. Missing row/column => 1. Synapse get_type_stream_id_for_appservice."
+  },
+  {
+   "name": "set_appservice_stream_type_pos",
+   "signature": "pub async fn set_appservice_stream_type_pos(db: &impl ConnectionTrait, as_id: &str, stream_type: AsStreamType, pos: Option<i64>) -> Result<(), DbErr>",
+   "purpose": "Advance (or set) one per-type stream cursor on application_services_state."
+  },
+  {
+   "name": "create_appservice_txn",
+   "signature": "pub async fn create_appservice_txn(db: &impl ConnectionTrait, as_id: &str, event_ids: Vec<EventId>) -> Result<ApplicationServiceTxn, DbErr>",
+   "purpose": "Allocate a new txn_id and insert (as_id, txn_id, event_ids JSON). Only event ids are persisted; ephemeral/to_device/otk/device_list are not (matches Synapse)."
+  },
+  {
+   "name": "get_oldest_unsent_txn",
+   "signature": "pub async fn get_oldest_unsent_txn(db: &impl ConnectionTrait, as_id: &str) -> Result<Option<ApplicationServiceTxn>, DbErr>",
+   "purpose": "The lowest txn_id still in application_services_txns for as_id (retry head). Caller hydrates events from event_ids."
+  },
+  {
+   "name": "complete_appservice_txn",
+   "signature": "pub async fn get_oldest_unsent_txn(db: &impl ConnectionTrait, as_id: &str) -> Result<Option<ApplicationServiceTxn>, DbErr>",
+   "purpose": "Delete (as_id, txn_id) after the AS accepted the transaction. Synapse complete_appservice_txn."
+  },
+  {
+   "name": "get_appservice_last_pos",
+   "signature": "pub async fn get_appservice_last_pos(db: &impl ConnectionTrait) -> Result<i64, DbErr>",
+   "purpose": "Read the singleton appservice_stream_position.stream_ordering."
+  },
+  {
+   "name": "set_appservice_last_pos",
+   "signature": "pub async fn set_appservice_last_pos(db: &impl ConnectionTrait, pos: i64) -> Result<(), DbErr>",
+   "purpose": "Write the singleton appservice_stream_position.stream_ordering."
+  },
+  {
+   "name": "is_interested_in_user",
+   "signature": "pub fn is_interested_in_user(service: &ApplicationService, user_id: &UserId) -> bool",
+   "purpose": "Namespace match against service.namespaces.users. Pure; used by register exclusivity and validate_appservice_can_control_user_id."
+  },
+  {
+   "name": "is_exclusive_user",
+   "signature": "pub fn is_exclusive_user(service: &ApplicationService, user_id: &UserId) -> bool",
+   "purpose": "Exclusive-user namespace match (registration stores appservice_id only when exclusive). Pure."
+  }
+ ],
+ "dropped": [
+  "application_services_state.last_txn — unused after the AS txn sequence; dropped by Synapse delta 72/04. Not carried.",
+  "appservice_room_list (appservice_id, network_id, room_id UNIQUE) — NOT in this domain's table list, so not designed here. CS op updateAppserviceRoomDirectoryVisibility writes it via handlers/directory.py edit_published_appservice_room_list / storage set_room_is_public_appservice. If no directory domain carries it, it must come back to appservice.",
+  "users.appservice_id — registration/users domain (Synapse users.appservice_id). CS register exclusive-user path sets it; this domain only supplies the AS id.",
+  "received_transactions / received_transaction_* — federation server-server receive path. Out of scope. AS outbound delivery uses application_services_txns only.",
+  "Synapse YAML application-service config (app_service_config_files / load_appservices / ApplicationService) as a process-local source of truth — replaced by the application_services table. Divergence declared: YAML is a deployment artifact and cannot be the multi-process authority for as_token and namespaces.",
+  "ApplicationService columns we are not carrying: hs_token-side MSC flags (msc3202_transaction_extensions, msc4190_device_management), scopes (MSC4502), proxy_url / proxy_prefix (MSC4512). Dropped as not readable/writable from the 166 CS operations.",
+  "ApplicationServiceTransaction payload columns Synapse never persists (ephemeral, to_device_messages, one_time_keys_count, unused_fallback_keys, device_list_summary) — not carried. Catch-up path in Synapse also leaves them empty.",
+  "appservice_room_list-side public_room_list_stream.appservice_id / network_id columns (Synapse delta 39) — directory/public room list domain if that stream is designed.",
+  "Federation-only machinery not used by this domain and not designed: device_federation_*, ex_outlier_stream, partial_state_*, un_partial_stated_*, timeline_gaps, msc4242_*."
+ ],
+ "open_questions": [
+  "application_services is invented (Synapse has no such table). Write path is assumed to be config-file import / admin upsert; CS handlers only read. Confirm before migration work.",
+  "appservice_room_list is CS-reachable (updateAppserviceRoomDirectoryVisibility in the 166) but was not listed in this domain's tables. Needs an owning domain or fold-in.",
+  "txn_id allocation: Synapse uses a Postgres SEQUENCE (application_services_txn_id_seq). Backend-neutral plan is max(txn_id)+1 inside the insert transaction with UNIQUE(as_id,txn_id) guarding races on SQLite. Confirm if a dedicated sequence/allocator table is preferred.",
+  "namespaces are kept as one JSON column (Synapse shape). Exclusive-user checks will scan all ASes in-process rather than via a SQL regex index; acceptable at AS counts of interest but not normalized.",
+  "ip_range_whitelist is carried as a nullable JSON CIDR list because get_appservice_user enforces it on AS-token CS auth. Confirm whether that ACL is in scope for v1.19."
+ ]
+}

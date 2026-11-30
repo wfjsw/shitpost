@@ -1,0 +1,97 @@
+{
+ "serious": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "newly_joined_rooms current-join half (mod.rs:2092-2118) uses a naive prev_is_join check (immediately-previous membership of the current event) instead of Synapse's two-rule test: (1) any non-join membership event in the window while still joined => newly_joined (sync.py:2435-2447), else (2) membership AT since is not JOIN => newly_joined (sync.py:2449-2461). The doc comment at mod.rs:2079-2081 claims 'Synapse compares the membership at since' but the code never does \u2014 it compares the predecessor event, which diverges whenever 2+ membership changes land in one window and the last is a join whose predecessor is also a join.",
+   "failure_scenario": "Alice is not a member of !room at since=s50. She joins at s60 and a profile change (m.room.member membership=join) fires at s70, all inside one window. Synapse: membership_change_events=[join@60, join@70], non_joins=[], membership at since is None -> newly_joined_rooms contains !room (sync.py:2458-2461), so _generate_sync_entry_for_presence unions get_users_in_room(!room) (sync.py:2180-2183) and generate_joined_room forces room_full_state (sync.py:2759-2762). Rust: stream of current join@70 > since, prev is join@60, prev_is_join=true -> !room is NOT in newly_joined_rooms. The presence fanout misses every member of !room and generate_joined_room sends an incremental state delta instead of the full pre-join state. Same divergence for leave-then-rejoin-then-profile-change (Synapse rule 1 fires on the leave; Rust only sees prev=join). No test covers any 2-membership-change window.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence-fanout"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "blocks_all_global_account_data is unimplemented AND the underlying per-event global-account-data filter is missing entirely: generate_global_account_data (mod.rs:1787, called at mod.rs:470) takes no filter parameter, and FilterCollection::account_data_filter (filter.rs:517) has zero callers anywhere in the workspace. Synapse gates the block on `not blocks_all_global_account_data()` (handlers/sync.py:1758, api/filtering.py:287-292) and then runs `filter_collection.filter_global_account_data` over every blob (handlers/sync.py:2124-2131, api/filtering.py:249-252).",
+   "failure_scenario": "PUT /_matrix/client/v3/user/{u}/account_data/m.custom then GET /sync?filter={\"account_data\":{\"types\":[]}}. Synapse: blocks_all_global_account_data() is True (types == [], api/filtering.py:362-363) so _generate_sync_entry_for_account_data is never called (sync.py:1758) and the response has no account_data block. Rust: generate_global_account_data ignores the filter and ships the m.custom blob. Same divergence for {\"account_data\":{\"not_types\":[\"*\"]}} (Synapse blocks via `\"*\" in not_types`) and for a narrowing allowlist like {\"account_data\":{\"types\":[\"m.push_rules\"]}} (Synapse filters at sync.py:2124-2131; Rust ships every blob including push rules that the allowlist excluded).",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "major",
+   "summary": "blocks_all_rooms is unimplemented. Synapse's `blocks_all_rooms()` (api/filtering.py:278-279, filters_all_rooms at 368-369) is True for the reachable spelling `\"rooms\": []`, and the guard at handlers/sync.py:1784-1787 then skips `_generate_sync_entry_for_rooms` ENTIRELY when presence is also suppressed \u2014 so joined, invited, knocked and left all stay empty. Rust's generate_rooms (mod.rs:493) runs unconditionally; generate_invited_room (mod.rs:859) and generate_knocked_room (mod.rs:870) apply no filter at all, and the joined gate `joined_room_has_updates(&entry) || full_state` (mod.rs:542) emits empty joined rooms when full_state is set.",
+   "failure_scenario": "Alice is joined to !r:example.org and invited to !i:example.org. GET /_matrix/client/v3/sync?filter={\"room\":{\"rooms\":[]},\"presence\":{\"types\":[]}} (initial, no since). Synapse: blocks_all_rooms() is True and blocks_all_presence() is True so include_presence_data is False (sync.py:1774) and include_device_list_updates is False with no since token \u2014 the guard at sync.py:1784-1787 skips _generate_sync_entry_for_rooms, sync_result_builder.invited is never extended (sync.py:2347 is inside that function), and the response carries no rooms at all. Rust: generate_rooms runs, generate_invited_room applies no filter so rooms.invite carries !i (the client asked for zero rooms and gets an invite back), and with &full_state=true rooms.join carries !r as an empty entry. The same leak occurs with {\"presence\":{\"not_types\":[\"*\"]}} or with presence disabled in config.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  }
+ ],
+ "minor": [
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The left emission gate `if left_room_has_updates(&entry)` (mod.rs:684) is missing the `|| full_state` that Synapse's shared archived gate has and that the joined gate already implements. Synapse appends an archived room when `archived_room_sync or always_include` (handlers/sync.py:2988), where `always_include=sync_result_builder.full_state` (sync.py:2341). The joined gate correctly mirrors this (`|| full_state`, mod.rs:542) but the left gate does not, so an otherwise-empty left room is dropped on a full_state request where Synapse emits it.",
+   "failure_scenario": "Alice is banned from !b inside the sync window (leave stream > since.room_key). GET /sync?since=S&full_state=true with filter {\"room\":{\"state\":{\"types\":[]},\"timeline\":{\"types\":[]}}} and no room account-data. Synapse: the state delta's room.state filter empties the full state, the timeline filter empties the recents, account_data is empty -> ArchivedSyncResult.__bool__ is False, but `or always_include` (always_include=True) still appends !b to rooms.leave as an empty entry (sync.py:2988). Rust: room_full_state=true forces the full state at the departure, but apply_section_filter(State) drops it (types:[]), the timeline is filtered empty, account_data is empty -> left_room_has_updates is false (mod.rs:684) and !b is omitted entirely, so the client never learns it was banned. The joined shape would have emitted via `|| full_state`.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "leave-loop"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Regression-test quality: quiet_left_room_is_not_emitted_on_every_sync (mod.rs:6009) seeds no state group and no room account data, so it passes whether or not the leave-before-since bail (mod.rs:611) exists -- it is vacuous for the bail in isolation and only fails if BOTH the bail AND the left_room_has_updates gate are reverted together. The fixer DID add old_left_room_bails_on_the_since_token_even_with_full_state (mod.rs:6347), which is REAL (seeds a state group + full_state=true and fails if the bail is reverted), so the practical gap is filled; but 6009 itself guards neither the bail nor the gate alone.",
+   "failure_scenario": "Revert only the leave-before-since bail (delete mod.rs:611's `continue`) and quiet_left_room_is_not_emitted_on_every_sync still passes: its fixture (leave at s10, since s50, no state group, no account data) yields an empty entry via left_room_has_updates either way. Only old_left_room_bails_on_the_since_token_even_with_full_state (6347) fails. Conversely, reverting only left_room_has_updates to ruma LeftRoom::is_empty leaves 6009 green because the bail still skips the room before the gate is reached.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "leave-loop"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "Finding minor-4 (missing default offline presence for fanout users with no presence_stream row) is NOT fixed. The fanout fetch at mod.rs:1945-1956 still uses get_presence_for_users, which returns only users with rows. Synapse's get_states (presence.py:300-311) appends UserPresenceState.default(user_id) \u2014 offline \u2014 for every missing user, and sync.py:2184-2186 extends the result WITHOUT passing it through _filter_offline_presence_state. The fix's comment at mod.rs:1942-1943 ('a fresher read of the same rows, so it wins') assumes every fanout user has a row; Synapse does not.",
+   "failure_scenario": "Alice's since=s50; she joins !room at s100. Bob is a current member who registered but never synced, so he has no presence_stream row. GET /sync?since=s50: Synapse's get_states returns bob's default offline state (presence.py:308-309) and presence.events carries {type:m.presence, sender:@bob, content:{presence:'offline'}}. Rust's get_presence_for_users returns nothing for bob, so presence.events=[] and the client renders Bob with unknown presence instead of offline.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "presence-fanout"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "join_then_leave_in_one_window_forces_full_state_on_the_leave (mod.rs:5839) is VACUOUS as a regression test for the newly_joined_rooms departed-loop fix: generate_rooms has its own newly_joined_before_leave compensation at mod.rs:658-673 (pre-existing), so the test passes whether or not the departed loop in newly_joined_rooms exists. Reverting the departed loop fails only presence_fans_out_newly_joined_room_members_after_join_then_leave (mod.rs:4183), which is REAL. The presence-fanout tests (4183, 4696) are genuine: 4183 fails if the departed loop is removed; 4696 fails if the fold/union order is flipped. Neither exercises a 2-membership-change window, so the prev_is_join divergence above is untested.",
+   "failure_scenario": "Revert the departed loop in newly_joined_rooms (mod.rs:2119-2140) and run the test suite: join_then_leave_in_one_window_forces_full_state_on_the_leave still passes (generate_rooms' || newly_joined_before_leave at mod.rs:658-673 covers it), but presence_fans_out_newly_joined_room_members_after_join_then_leave fails. The 704-test suite therefore overstates coverage of the fix: one of the two join-then-leave tests cannot detect the fix's absence, and no test at all detects the prev_is_join bug.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "presence-fanout"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "blocks_all_room_ephemeral / blocks_all_room_account_data remain unimplemented (Synapse short-circuits at handlers/sync.py:2242-2246 and 2226-2229, api/filtering.py:294-305), BUT serious-3's failure scenario is REJECTED as wrong about Synapse: its `\"*\"`-in-not_senders/not_rooms trigger cannot reach either server \u2014 Synapse check_valid_filter 400s it (USER_FILTER_SCHEMA's matrix_user_id/matrix_room_id formats run UserID.is_valid/RoomID.is_valid, api/filtering.py:108-114/138-146/175-186, asserted by tests/api/test_filtering.py:52-64) and ruma's OwnedUserId/OwnedRoomId decode fails the same way, which is exactly what the new star_id_filter_entries_are_rejected_like_synapses_check_valid_filter test (filter.rs:841-868) pins. For every REACHABLE blocks-all spelling of those two sections ({\"types\":[]}, not_types:[\"*\"], senders:[], rooms:[]) the per-event matcher event_matches (filter.rs:436-497) already drops every blob, so the missing short-circuit cannot change event visibility \u2014 only fetch cost.",
+   "failure_scenario": "Filter {\"room\":{\"ephemeral\":{\"not_senders\":[\"*\"]}}} (serious-3's exact trigger) is a 400 on Synapse at rest/client/sync.py:222 and a serde error on Rust \u2014 no divergence is reachable. A reachable spelling such as {\"room\":{\"ephemeral\":{\"types\":[]}}} empties the block on both sides: Synapse via blocks_all_room_ephemeral, Rust via event_matches' empty-allowlist rule (`not any([])`, filtering.py:453-456). Residual gap is therefore performance (and Synapse's now_token not being advanced by ephemeral_by_room when the short-circuit trips), not wire behaviour.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "The blocks_all_presence regression test is VACUOUS. presence_filter_not_senders_and_blocks_all (mod.rs:4503) asserts at mod.rs:4595-4607 that `presence.types == []` drops the whole block, but presence_matches' empty-allowlist rule (mod.rs:2063-2065) already does that independently of the presence_blocks_all short-circuit at mod.rs:1851. Reverting the fix (deleting the short-circuit) leaves the test green. The one reachable case where the short-circuit actually changes behaviour is untested.",
+   "failure_scenario": "Delete `if presence_blocks_all(filter.presence_filter()) { return Ok(out); }` at mod.rs:1851 and rerun presence_filter_not_senders_and_blocks_all: both assertions still pass, because `if let Some(types) = &filter.types && !types.iter().any(|ty| ty == \"m.presence\")` rejects every entry for types: []. The untested discriminating case is {\"presence\":{\"not_types\":[\"*\"]}}: presence_matches compares exactly (ty == \"m.presence\", matching Synapse's `EduTypes.PRESENCE == v` at api/filtering.py:387 \u2014 no wildcard) and KEEPS the EDUs, while blocks_all_presence (api/filtering.py:281-285, `\"*\" in not_types`) drops the whole block. A future revert of only the short-circuit passes every test and silently reintroduces that divergence.",
+   "stateless_violation": false,
+   "diverges_from_synapse": false,
+   "source_cluster": "blocks-all"
+  },
+  {
+   "file": "D:/shitpost/crates/shitpost-handlers/src/sync/mod.rs",
+   "severity": "minor",
+   "summary": "No regression test exercises blocks_all_room_timeline through load_filtered_recents, and the star test guards the ruma type choice rather than either helper. Deleting blocks_all_room_timeline (mod.rs:1156-1165) and rewriting the gate at mod.rs:1049 to `if !limited` fails zero tests. timeline_types_and_senders_follow_synapses_allowlist_semantics (mod.rs:7027) calls apply_section_filter directly and never reaches the `limited` short-circuit; star_id_filter_entries_are_rejected_like_synapses_check_valid_filter (filter.rs:841) only asserts serde rejection of \"*\" and stays green if every blocks_all_* helper is removed.",
+   "failure_scenario": "Revert mod.rs:1049 to `if !limited` and delete the helper, then GET /sync with filter {\"room\":{\"timeline\":{\"not_types\":[\"*\"]}}} on a room whose window exceeds the timeline limit. Synapse: block_all_timeline is True (\"*\" in not_types, api/filtering.py:362-363/308-314) so load_filtered_recents takes the `if not limited or block_all_timeline` branch (sync.py:749-764) and returns TimelineBatch(events=[], limited=False). Rust after the revert: blocks_all_room_timeline is gone, the retry loop runs five pages, every event is dropped by type_matches(\"*\") but `limited` stays true on a non-exhausted window, and the client receives an empty timeline with limited=true and a prev_batch it will paginate forever. No test in the suite detects this.",
+   "stateless_violation": false,
+   "diverges_from_synapse": true,
+   "source_cluster": "blocks-all"
+  }
+ ],
+ "note": "residual after apply-verify-findings-8. Bar green at 704 tests. leave-loop is CLEAN. Remaining: 3 majors + vacuous-test repairs."
+}

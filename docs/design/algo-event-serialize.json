@@ -1,0 +1,101 @@
+{
+ "key": "event-serialize",
+ "summary": "Pin the CS-visible client event shape produced by serialize_event / _prepare_serialization / FilteredEvent / unsigned additions / bundled aggregations (MSC4115 membership, redacted_by + redacted_because, age, transaction_id, field allowlist), and what remains after ruma supplies redaction + canonical JSON + room-version rules. Redaction pruning happens at event-load time (ruma redaction); client serialization is a pure fold of already-fetched maps into the /sync-style event dict. Federation-visible redaction recheck / soft-fail / outliers / OOB membership / admin raw format are out of scope and must not be half-present. Synapse leftover after ruma: the client-event formatter, FilteredEvent, load-time redacted_by + prev_content annotation, and relations bundling. Tables this algorithm reads: events, event_json, event_relations (bundled aggregations + redaction_map fetch), plus state via the visibility annotator. No writes. No process-local state.",
+ "what_we_do": [
+  "Implement serialize_events (batch core) and serialize_event (single): always inject event_id; fold unsigned.age = time_now_ms - age_ts (omit if age_ts missing or out of i64); set unsigned.transaction_id / delay_id only when requester.user_id == event.sender AND (device_id match OR token_id match OR guest/appservice fallback); inject unsigned.redacted_by + unsigned.redacted_because from the pre-fetched redaction_map (redacted_because is the serialized redaction event, without nested bundles).",
+  "EventFormat ClientV1 / ClientV2 / ClientV2WithoutRoomId: drop federation keys (auth_events, prev_events, hashes, signatures, depth, origin, prev_state); ClientV1 additionally copies age, redacted_because, replaces_state, prev_content, invite_room_state, knock_room_state to top level and user_id = sender. EventFormat::Raw is identity (federation shape) and is not required by any CS endpoint we implement.",
+  "FilteredEvent wraps (event, membership): produced by visibility.filter_and_transform_events_for_client, which annotates the requesting user's membership at the event (from state_after_event, or the event itself if it is the user's own membership; LEAVE if absent). FilteredEvent.state() / admin paths omit membership. Serialization injects unsigned.membership only when membership is Some (MSC4115).",
+  "prune_event = ruma::canonical_json::redaction::redact (room-version redaction rules). Applied at event-load / redaction-apply time, not at serialize time. Redacted events surface already pruned, with internal_metadata.redacted_by set at load. m.room.create is never redacted (events_worker._maybe_redact_event_row).",
+  "Implement _prepare_serialization batch prep: collect events + bundled-aggregation sub-events (replace, thread.latest_event); fetch missing redaction events via store.get_events; module-callback unsigned_additions are dropped (no module API) so unsigned_additions is always empty.",
+  "Implement inject_bundled_aggregations: unsigned.m.relations gets m.reference ({chunk:[{event_id}]}), m.replace (full serialized edit event per MSC3925, no nested bundles), m.thread ({latest_event, count, current_user_participated}). State events never get bundled aggregations. Edits are not applied to redacted originals (get_applicable_edits).",
+  "Implement event_field_allowlist (CS Filter.event_fields, dotted paths with backslash escaping) as a filter applied after the unsigned fold and BEFORE bundled aggregations — so allowlist can suppress unsigned.redacted_because while aggregations still land (tests/events/test_utils.py).",
+  "include_stripped_room_state: strip unsigned.invite_room_state / knock_room_state unless the caller asks (CS /sync and /initialSync invite/knock). Stripped state only has type, state_key, content, sender (strip_event).",
+  "Bundled aggregations only for non-state events; assemble only non-empty bundles. Thread summary is CS-visible (count + current_user_participated + latest_event).",
+  "What Synapse-side machinery is left over after ruma (event auth / state res / canonical JSON / redaction / push conditions): client-event formatter, FilteredEvent, load-time redacted_by + prev_content/prev_sender annotation (events_worker get_events get_prev_content), relations bundling (handlers/relations.get_bundled_aggregations), visibility membership annotation. prune_event becomes a thin wrapper over ruma redaction."
+ ],
+ "what_we_drop": [
+  "Federation-visible behaviour that changes CS responses if half-present: soft-fail (internal_metadata.soft_failed + visibility soft-fail filter + admin return_soft_failed_events), policy_server_spammy, outliers (and FilteredEvent outlier path), out-of-band membership (returning federation invites past visibility), partial_state / event_visible_to_server, recheck_redaction (EventRedactBehaviour domain recheck). No remote servers, no PDU persist from remote.",
+  "Admin-only CS decorations: include_admin_metadata (unsigned.io.element.synapse.soft_failed / policy_server_spammy), FilteredEvent.admin_override, EventFormat::Raw admin endpoint, as_client_event=false. Admin is not in the 166.",
+  "MSC4354 sticky events: sticky_events table, unsigned.msc4354_sticky_duration_ttl_ms, msc4354_enabled. MSC4140 delayed events: unsigned.org.matrix.msc4140.delay_id, delay_id persistence. Sliding sync, dehydrated devices, thread_subscriptions (endpoints + subscriptions) — out of scope.",
+  "Module API: ADD_EXTRA_FIELDS_TO_UNSIGNED_CLIENT_EVENT_CALLBACK / register_add_extra_fields_to_unsigned_client_event_callback (unsigned_additions).",
+  "format_event_for_client_v1/v2/v2_without_room_id / format_event_raw back-compat re-exports (nothing in Synapse itself should use them).",
+  "copy_and_fixup_power_levels_contents (event-builder / auth-time, not serialize). maybe_upsert_event_field (persist-time replaces_state upsert + PDU size) — belongs to message persist.",
+  "event_visible_to_server (federation history-visibility).",
+  "Synapse @cached / Linearizer / process-local maps: get_applicable_edit @cached, ResponseCache, lazy_loaded_members_cache, etc. — forbidden; they become SQL / transactions."
+ ],
+ "tables_touched": [
+  "events",
+  "event_json",
+  "event_relations"
+ ],
+ "modules": [
+  {
+   "path": "crates/shitpost-core/src/events/mod.rs",
+   "purpose": "Client event shape: FilteredEvent, SerializeEventConfig, EventFormat, serialize_events / serialize_event (pure fold of already-fetched maps). Replaces Synapse rust/src/events/serialize.rs + events/utils.py wrapper."
+  },
+  {
+   "path": "crates/shitpost-core/src/events/unsigned.rs",
+   "purpose": "Unsigned field names and fold semantics (age, redacted_by, redacted_because, transaction_id, membership, prev_content/prev_sender, invite/knock_room_state). Mirrors rust/src/events/constants.rs unsigned_field + Unsigned."
+  },
+  {
+   "path": "crates/shitpost-core/src/events/relations.rs",
+   "purpose": "BundledAggregations + ThreadAggregation (m.relations / m.replace / m.thread). Mirrors rust/src/events/relations.rs."
+  },
+  {
+   "path": "crates/shitpost-core/src/events/internal_metadata.rs",
+   "purpose": "Event internal metadata keys used at load time: redacted_by (load-time annotation, not persisted), txn_id, token_id, device_id. Matches rust/src/events/internal_metadata.rs."
+  },
+  {
+   "path": "crates/shitpost-data/src/repo/relations.rs",
+   "purpose": "Free functions for event_relations: get_applicable_edits, get_references_for_events, thread summaries / participation. Storage counterpart of synapse/storage/databases/main/relations.py. Read-only for serialize."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/relations.rs",
+   "purpose": "CS relations aggregation: get_bundled_aggregations(filtered_events, user_id) — thread/reference/edit bundles, ignore-list. Port of synapse/handlers/relations.py RelationsHandler."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/visibility.rs",
+   "purpose": "filter_and_transform_events_for_client: history visibility, ignore list, erased senders, retention, call-invite public-room filter; produces FilteredEvent + MSC4115 membership annotation. Port of synapse/visibility.py (minus soft-fail / outlier / OOB paths)."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:88-96 prune_event",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:110-151 FilteredEvent (membership, state(), admin_override)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:154-221 EventClientSerializer.create_config (include_admin_metadata, include_stripped_room_state, event_field_allowlist)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:223-269 serialize_event",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:271-350 _prepare_serialization (redaction_map fetch + module unsigned_additions)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:352-411 serialize_events batch",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:518-556 maybe_upsert_event_field + strip_event",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:28-113 Unsigned (persisted age_ts, replaces_state, invite_room_state, knock_room_state + in-memory prev_content/prev_sender)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:83-131 EventFormat + SerializeEventConfig",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:214-293 serialize_event (redacted_by, allowlist, then bundles)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:298-380 inject_bundled_aggregations (m.reference / m.replace full edit MSC3925 / m.thread)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:384-585 serialize_event_value + apply_event_format (age, txn_id, create MSC4291 room_id, redaction redacts dual-loc)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/serialize.rs:676-755 only_fields / split_field (event_field_allowlist)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/utils.rs:102-283 redact (prune_event; room-version redaction rules; m.relates_to MSC3389)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/relations.rs:28-144 BundledAggregations + ThreadAggregation",
+  "D:/shitpost/target/_research/synapse/rust/src/events/constants.rs:70-111 unsigned_field + relation_type (MSC4115 membership)",
+  "D:/shitpost/target/_research/synapse/rust/src/events/internal_metadata.rs:277-284 redacted_by set at load time, not persisted",
+  "D:/shitpost/target/_research/synapse/rust/src/events/internal_metadata.rs:55-69 TxnId/DelayId/TokenId/DeviceId",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:77-242 filter_and_transform_events_for_client (MSC4115 membership annotate 215-236)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py:108-143 soft-fail filter (federation-visible; dropped)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/relations.py:434-569 get_bundled_aggregations (state events skip 459-461; edits not for redacted 527-540)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/relations.py:526-605 get_applicable_edits",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events_worker.py:780-830 redact_behaviour + get_prev_content fills prev_content/prev_sender",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events_worker.py:1758-1838 _maybe_redact_event_row (m.room.create never redacted; redacted_by set at load)",
+  "D:/shitpost/target/_research/synapse/synapse/state/__init__.py:424-433 unsigned.replaces_state",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:736-746 txn_id / device_id saved to internal metadata for transaction_id echo",
+  "D:/shitpost/target/_research/synapse/tests/events/test_utils.py:884-928 event_field_allowlist can drop unsigned.redacted_because",
+  "D:/shitpost/target/_research/synapse/tests/events/test_utils.py:50-78 maybe_upsert_event_field size behaviour (persist path)",
+  "D:/shitpost/target/_research/synapse/tests/rest/client/test_redactions.py:132-167 unsigned.redacted_by CS-visible",
+  "D:/shitpost/target/_research/synapse/tests/rest/client/test_relations.py:1075-1343 bundled aggregations / m.relations CS-visible"
+ ],
+ "open_questions": [
+  "MSC4115 membership: Synapse only includes unsigned.membership when FilteredEvent.membership is Some (timeline via visibility; None for state endpoints / admin). We follow Synapse; the spec allows omitting membership when expensive to compute. Whether /sync state deltas must also omit it is a CS-visible choice (Synapse uses FilteredEvent.state).",
+  "EventFormat::Raw / as_client_event=false is only used by admin + appservice in Synapse. No remaining CS endpoint requires the federation PDU shape; keep the enum but do not surface Raw unless a later algorithm needs it.",
+  "Room-version flags MSC4291 (create room_id reinsertion) and MSC4242 (prev_state_events / auth_events) come from ruma room_version_rules. We support room versions 6+ (ruma state-res); whether any CS response depends on MSC4242 specifically is unresolved and should not be invented.",
+  "Thread summary count + current_user_participated: get_thread_summary / get_threads_participated is storage-side (event_relations). CS-visible shape is pinned; exact SQL is free to match Synapse. Thread subscriptions (MSC4306) are out of scope and must not leak into the summary.",
+  "prev_content / prev_sender are filled at event-load when unsigned.replaces_state is present (events_worker get_events get_prev_content). That load-time mutation is shared with visibility (prev_content for membership checks). Serialize does not recompute them.",
+  "Ignored users / erased senders / retention policies / call-invite public-room filter live in visibility (FilteredEvent production), not in serialize. They remain CS-visible and must be implemented even though they are not the serialize algorithm."
+ ]
+}

@@ -1,0 +1,126 @@
+{
+ "key": "sync",
+ "summary": "CS-visible behaviour of GET /_matrix/client/v3/sync (operationId `sync`) end to end: Synapse's SyncHandler + SyncRestServlet encode path, StreamToken/RoomStreamToken multi-writer model, lazy-loaded members, invite/knock/leave rooms, per-room timelines + state deltas (incl. use_state_after), filters, ephemeral typing/receipts, to-device, account data, presence fanout, device lists, and unread counts. NOT sliding sync. After ruma provides event auth / state res / canonical JSON / redaction / push conditions, what remains is this sync result builder, token model, visibility, event serialization, filters, and stream plumbing — implemented statelessly against SQL + Redis + memcached. Out-of-scope federation machinery (soft-fail, outliers, partial state, faster-joins, out-of-band membership) must not appear; where a CS response would change because federation is missing, say so.",
+ "what_we_do": [
+  "CS surface: GET /_matrix/client/v3/sync. Query: filter (id or JSON), since, full_state, set_presence {offline|online|unavailable}, timeout ms long-poll, use_state_after. Auth bearer access token (guests allowed). Response: next_batch + presence + account_data + to_device + device_lists.{changed,left} + device_one_time_keys_count + device_unused_fallback_key_types + rooms.{join,invite,knock,leave}. Events are client-format with unsigned (age, redactions, relations, invite_room_state) via a shared EventClientSerializer equivalent.",
+  "Handler shape is the contract: pure handle(Ctx, request) -> Result<Response, ApiError>. Bodies/query parsed with ruma IncomingRequest. ApiError is ruma::api::client::error::Error only. No process-local Linearizer, ResponseCache, ExpiringCache, typing map, presence wheel, or IdGenerator — those become SQL transactions/sequences, Redis TTLs, or memcached (invalidated or TTL'd, never authoritative).",
+  "Token model (already in crates/shitpost-core/src/token.rs, matching Synapse wire): StreamToken is 14 underscore-separated fields (room_key, presence, typing, receipt, account_data, push_rules, to_device, device_list, groups, un_partial_stated_rooms, thread_subscriptions, sticky_events, quarantined_media, profile_updates). RoomStreamToken is live s{n} / historical t{topo}-{stream} / multi-writer m{min}~{id}.{pos}~…; tokens are positions AFTER an event. Encoding is the wire format; decode tolerates short legacy tokens and the `m5~` bug form. StreamInstances comes from stream_positions (passed in, never cached in-process). Parse failures map to TokenError → 400 M_INVALID_PARAM.",
+  "wait_for_sync_for_user / long-poll: bound_future_token sanitises since positions ahead of DB. timeout==0 | since==None | full_state returns immediately; otherwise wait on stream progress until timeout then emit empty SyncResult with fresh OTK counts. On since present, delete to-device messages at or below since.to_device_key (ack). Empty results are not cached (we forbid ResponseCache anyway).",
+  "generate_sync_result builds: account_data (global, plus push_rules if changed), presence (if enabled and not filtered), rooms via _generate_sync_entry_for_rooms, to_device, OTK/unused-fallback counts, profile_updates (org.matrix.msc4429.users). get_sync_result_builder: room list snapshot BEFORE now_token, then fold membership_change_events in (since.room_key, now.token] for join/leave races; exclude globally-configured rooms.",
+  "Rooms first pass (_get_room_changes_for_*): membership diffs classify invite / knock / leave / join (newly_joined, forced_newly_joined). Invites respect ignored_users + InviteRule.IGNORE. Initial sync includes only KNOWN_ROOM_VERSIONS rooms and sends leave/ban as archived with full_state. Incremental: get_room_events_stream_for_rooms (BACKWARDS, limit+1) plus per-room builders for leave.",
+  "_load_filtered_recents (timeline): limited = empty | newly_joined | over timeline_limit | timeline gap. Initial sync paginates BACKWARDS by topological_ordering; incremental BACKWARDS by stream_ordering. Client filter + visibility via filter_and_transform_events_for_client; always_include_ids = current-state IDs among recents. prev_batch is upto_token with room stream = first_filtered.stream_ordering-1. If limited: bundle aggregations. limited=True on newly_joined or gap.",
+  "compute_state_delta: state between end of previous sync and START of the current timeline (clients overlay timeline to get end). _calculate_state = (timeline_end | timeline_start) − previous_timeline_end − timeline_contains, with LL membership special-case. full_state / include_redundant_members / lazy_load_members as Synapse. use_state_after (spec name) yields state at end of batch in `state_after` and omits `state`. Final state filtered by filter_room_state and drops m.room.aliases (MSC2261).",
+  "Lazy-load members: members_to_fetch = timeline senders (and, without use_state_after, only those not already in timeline_state). include_redundant_members forces sending all LL memberships. Synapse's (user,device)→LruCache of sent members + blake2b profile-field cache are process-local ExpiringCaches — they become memcached with TTL 30min, keyed (user,device)→member→event_id / field-hash→value-hash. Cleared on since==None. include_redundant_members / full_state still apply LL as Synapse.",
+  "Room entry extras: summary (joined/invited counts + heroes) when LL and membership changed; unread_notifications {notification_count, highlight_count} + unread_count; unread_thread_notifications gated by filter (we implement the main-timeline counts always, thread split if unread_thread_notifications). Ephemeral woven per room: typing + receipts, room_id stripped per spec. Tags as m.tag account data. Leave/archived rooms use upto_token=leave_token, full_state=False.",
+  "Invite / knock rooms: always reported (InvitedSyncResult.__bool__ True). encode_invited emits stripped invite event with unsigned.invite_room_state plus MSC4319 strip_event(invite) appended. Knocked same shape. Out-of-band membership (remote invite reject) is federation — must not be half-present: no such events, so the out_of_band batch_events special case is unused.",
+  "Filters (ruma filter types + FilterCollection): event_format client|federation, event_fields allowlist, timeline/room_state/room_ephemeral/room_account_data/global_account_data/presence, include_leave, lazy_load_members, include_redundant_members, unread_thread_notifications, org.matrix.msc4429.profile_fields.ids. Invalid filter JSON → 400 M_NOT_JSON / M_INVALID_PARAM as Synapse. Unknown filter id → 400 M_INVALID_PARAM.",
+  "Presence woven in: on /sync, set_presence (default online) + ratelimit → presence_handler.user_syncing (per-device coalesce BUSY>ONLINE>UNAVAILABLE>OFFLINE, timeouts ONLINE→UNAVAILABLE→OFFLINE). _generate_sync_entry_for_presence fans out users from newly_joined / newly_joined_or_invited_or_knocked via calculate_user_changes. Presence liveness is Redis (TTL'd, recomputable); presence_stream is SQL. Typing is Redis only (ephemeral).",
+  "Device lists: _generate_sync_entry_for_device_list when since present and device_list_key non-zero, from devices_lists_stream + membership changes. To-device: messages in (since.to_device_key, now.to_device_key] deleted on next sync at ≤ since. Account data: global + room tags, push_rules on change (push_rules_key). OTK / unused fallback always present (device_id required for appservice-free sync).",
+  "Visibility + serialization (CS-visible): filter_and_transform_events_for_client applies history_visibility and ignore list; always_include current state. Serialize with unsigned.age, redacted_by + redaction_map, bundled aggregations (reactions/edits) when limited. Client v2 without room_id for client format. Federation event format only if filter asks (we keep the field).",
+  "Storage reads (and the two writes /sync does): SQL is the only source of truth. /sync deletes device_inbox ≤ since, and updates presence last_user_sync_ts (and possibly presence_stream). All other paths are reads. Multi-writer current token = min persisted across writers (stream_positions / sequences). Repositories are free functions on &impl ConnectionTrait. Writes that need atomicity open an explicit transaction.",
+  "Service placement: `/sync` is one operationId in the `sync` service-group binary (operations/client-server/sync/). That binary may not call other binaries; it reads the three stores. Dispatch is generated match over operationId → shitpost_handlers::sync::handle. Appservice users using /sync directly remain NotImplemented / rejected (Matrix MSC1144).",
+  "What Synapse-side machinery is left over after ruma: event serialization (unsigned/redaction/bundled), visibility, filters, stream tokens (already ported), StreamChangeCache-equivalent invalidation, EventSources / bound_future_token, notifier long-poll wait, compute_state_delta + _calculate_state, lazy-load LL cache semantics, relations bundling, presence fanout + user_syncing, device-list generate_sync_entry, to-device, account data, push-rule → unread counts (bulk push already covered by push algorithm), rooms_to_exclude_from_sync. ruma::state_res / redaction / push conditions / signatures are provided; we do not re-port them.",
+  "Tests (from ARCHITECTURE): unit tests for stream tokens (already in token.rs), _calculate_state, LL member selection, invite classification, filter defaults; integration tests through dispatch on SQLite in-memory. cargo fmt / check / clippy -D warnings / test must pass."
+ ],
+ "what_we_drop": [
+  "Sliding sync (MSC3575 / POST /sync): handlers/sliding_sync/*, SlidingSyncStreamToken, sliding_sync_* tables, per-connection state. Out of scope and must not be half-present.",
+  "Delayed events (delayed_events*), dehydrated devices (dehydrated_devices), thread_subscriptions (table + ThreadSubscriptionsToken stream work). Out of scope: not in the 166.",
+  "Sticky events (MSC4354): sticky_events* tables, sticky_events_by_room, StreamToken.sticky_events_key as live work (keep the decode slot as Synapse does). Experimental, not in CS v1.19 catalog.",
+  "Federation-shaped CS effects that MUST NOT be half-present: remote servers, PDU persist from remote, soft-fail filtering, outliers, partial-state / faster-joins, un_partial_stated_* rooms, out-of-band membership, timeline_gaps from lazy-join, federated presence/router, appservice /sync. Where a CS response would change (e.g. no invite_room_state from remote servers, no partial-state LL membership recovery _find_missing_partial_state_memberships), the local behaviour is the only behaviour and there is no seam pretending otherwise.",
+  "Old /sync-era ops that this algorithm does not own: GET /initialSync, GET /rooms/{roomId}/initialSync, GET /events, GET /events/{eventId} (deprecated old_sync category) — separate operations, separate design if implemented.",
+  "Process-local Synapse state FORBIDDEN and therefore not copied: SyncHandler.response_cache (ResponseCache), lazy_loaded_members_cache / lazy_loaded_profile_fields_cache (ExpiringCache+LruCache), Linearizer / ReadWriteLock / ResponseCache, presence WheelTimer + unpersisted changes + external_sync_linearizer, typing maps, IdGenerator counters (in-memory), json_filter_cache, _seen_updates ExpiringCache. Linearizer-equivalent is DB transaction + unique constraint only.",
+  "Typing / presence as durable+local: typing entirely Redis; presence liveness Redis. We do not copy wheel timers (TTL + recomputation). Presence \"mark everyone offline while disabled\" is a Synapse ops behaviour, not required.",
+  "MSC leftovers we do not half-implement even though Synapse has them: MSC2732 / MSC3773 dual thread keys, MSC2654 unread_count key, MSC4429 profile_updates (token slot kept), MSC4319 extra stripped member on invites (CS-visible — we DO implement strip), MSC4222 (we implement the stable query/response names).",
+  "quota / mau / auth_blocking, server notices on_user_syncing hook (other owners), rooms_to_exclude_from_sync honoured but not a /sync-local concept."
+ ],
+ "tables_touched": [
+  "events",
+  "event_json",
+  "current_state_events",
+  "current_state_delta_stream",
+  "stream_positions",
+  "device_inbox",
+  "account_data",
+  "room_account_data",
+  "room_tags_revisions",
+  "receipts_linearized",
+  "presence_stream",
+  "presence",
+  "push_rules",
+  "push_rules_stream",
+  "event_push_actions",
+  "event_push_summary",
+  "device_lists_stream",
+  "devices",
+  "user_filters",
+  "rooms",
+  "local_current_membership",
+  "room_memberships",
+  "profiles",
+  "threads",
+  "event_push_actions_staging"
+ ],
+ "modules": [
+  {
+   "path": "crates/shitpost-handlers/src/sync.rs",
+   "purpose": "GET /sync operation handler: SyncConfig, SyncResult* builders, generate_sync_result, room classification, _load_filtered_recents, compute_state_delta / _calculate_state, ephemeral/to-device/account-data/presence/device-lists, encode_response. Pure functions of (Ctx, request)."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/sync/filter.rs",
+   "purpose": "FilterCollection + FilterCollection-like helpers over ruma filter types (lazy_load, include_redundant, unread_thread, profile_fields, event_format, event_fields, timeline limit cap)."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/sync/visibility.rs",
+   "purpose": "filter_and_transform_events_for_client equivalent: history_visibility, ignored senders, always_include_ids (current-state). CS-visible gate on every timeline."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/sync/serialize.rs",
+   "purpose": "EventClientSerializer equivalent: client format, unsigned.age/redacted_by/redactions, bundled aggregations, strip_event for invites. Mirrors synapse/events/utils.py."
+  },
+  {
+   "path": "crates/shitpost-core/src/token.rs",
+   "purpose": "Already present: MultiWriterStreamToken, RoomStreamToken, StreamToken, StreamInstances, TokenError. Wire format + tests. Instances passed in from stream_positions."
+  },
+  {
+   "path": "crates/shitpost-core/src/types.rs",
+   "purpose": "Already present: Session and shared types. Add sync-level types (FilterCollection, use_state_after, etc.) only if they do not belong in handlers."
+  },
+  {
+   "path": "crates/shitpost-core/src/error.rs",
+   "purpose": "Already present: ApiError = ruma::api::client::error::Error, Result. TokenError → 400 M_INVALID_PARAM at the edge. No second error type."
+  },
+  {
+   "path": "crates/shitpost-data/src/lib.rs",
+   "purpose": "Already present: connect_from_env(), connect(), prelude. Add free-function repositories for stream reads (events, current_state, account_data, to_device, receipts, presence, device_lists, push summaries) + the two writes (/sync to-device delete, presence last_user_sync_ts)."
+  },
+  {
+   "path": "crates/shitpost-ephemeral/src/lib.rs",
+   "purpose": "Already present: Temp (Redis: typing, presence liveness, rate limiting) and Cache (memcached). Lazy-load members / profile-field caches go here (TTL 30min), never into handlers."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/handlers/sync.py:736-3708 (full /sync algorithm: _load_filtered_recents 736-983, compute_summary 985-1102, compute_state_delta 1151-1347, full/incr state 1349-1715, _find_missing_partial_state_memberships 1717-1829, unread_notifs 1831-1846, generate_sync_result 1848-2019, get_sync_result_builder 2021-2165, to_device 2168-2215, account_data 2217-2272, profile_updates 2274-2567, presence 2569-2630, rooms 2631-2796, _get_room_changes_* 2818-3161, _generate_room_entry 3163-3447, _calculate_state 3461-3571, SyncResultBuilder 3574+)",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/sync.py:79-400 (SyncRestServlet: parse, filter, request_key, encode_response. use_state_after 178-184; encode_invited strip 448-485; state vs state_after 634-636; unread_thread_notifications 664-670)",
+  "D:/shitpost/target/_research/synapse/synapse/types/__init__.py:802-1294 (RoomStreamToken 802-920, MultiWriterStreamToken, StreamToken 1145+, to_room_stream_token 1567) + D:/shitpost/target/_research/synapse/synapse/streams/events.py:50-120 (EventSources, bound_future_token)",
+  "D:/shitpost/target/_research/synapse/synapse/api/filtering.py:92-352 (lazy_load_members, include_redundant_members, unread_thread_notifications, profile_fields_filter, FilterCollection)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/presence.py:23-73 (docstring policy), 259+ (user_syncing), 500 (is_visible), 583 (send_user_sync), 2002-2059 (PresenceEventSource.get_new_events)",
+  "D:/shitpost/target/_research/synapse/synapse/visibility.py (filter_and_transform_events_for_client; history_visibility, soft-fail gate is federation-side and must not be half-present)",
+  "D:/shitpost/target/_research/synapse/synapse/events/utils.py:177-323 (serialize_event, include_stripped_room_state, redacted_by), 542 (strip_event)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/stream.py (paginate_room_events_*, get_room_events_stream_for_rooms, get_timeline_gaps, position_for_event) + D:/shitpost/target/_research/synapse/synapse/storage/util/id_generators.py:74-1017 (MultiWriterIdGenerator)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/account_data.py (account_data/tags streams), deviceinbox.py (to_device), receipts.py, devices.py (device_lists_stream), push_rule.py (push_rules_stream), roommember.py (extract_heroes_from_room_summary)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/device.py:720-740 (generate_sync_entry_for_device_list), D:/shitpost/target/_research/synapse/synapse/handlers/account_data.py:318 (AccountDataEventSource.get_new_events)",
+  "D:/shitpost/target/_research/synapse/synapse/util/caches/{lrucache,expiringcache,stream_change_cache,response_cache}.py + D:/shitpost/target/_research/synapse/synapse/util/async_helpers.py:625-824 (Linearizer, ReadWriteLock) — FORBIDDEN as process-local, listed as left-over machinery only"
+ ],
+ "open_questions": [
+  "Long-poll without process-local waiters: Synapse's Notifier.wait_for_events is in-process. Multi-writer / multi-binary requires a wait that is not a lost-wakeup hazard. Candidate: poll SQL/Redis current tokens with backoff, using Redis pub/sub only as a non-authoritative wake-up (missed notification costs latency, not correctness). Needs a concrete design before implementation.",
+  "use_state_after / state_after naming: v1.19 OpenAPI uses the stable names (`use_state_after` query, `state_after` response field, MUST omit `state`). Synapse still parses/emits `org.matrix.msc4222.*`. CS-visible — implement the stable spec names and document the divergence from Synapse (open question only if we care about matching Synapse's MSC names).",
+  "MSC-named CS fields we will or will not emit: org.matrix.msc2654.unread_count, org.matrix.msc3773.unread_thread_notifications, org.matrix.msc4429.users (profile_updates). Spec-stable fields: unread_thread_notifications (filter), unread_notifications (always). Token slots exist; CS emission is the question.",
+  "Gappy incremental syncs and LL: Synapse disables LL filtering on gappy syncs (riot-web#7211) and on use_state_after incremental it returns all state deltas including memberships. Confirm we copy that CS-visible behaviour verbatim.",
+  "Lazy-load members cache is an ExpiringCache+LruCache in Synapse (FIXME 19978: lost on interrupted sync). memcached equivalent: TTL 30min, never authoritative, no write invalidation — same CS behaviour as Synapse's cache miss (may resend a member). confirm include_redundant_members bypasses it entirely.",
+  "Bound-future-token + multi-writer: Synapse clamps since positions ahead of DB and returns empty on catch-up timeout. Need to match CS-visible empty-response behaviour including OTK counts.",
+  "Appservice users: Synapse raises NotImplementedError on /sync (MSC1144). Confirm we return 501 / equivalent rather than a half working sync.",
+  "rooms_to_exclude_from_sync and presence ratelimit ignored-affect: config / ops behaviour that changes CS responses. Keep Synapse's semantics but they are not load-bearing algorithms.",
+  "Presence writes on /sync (last_user_sync_ts, optional device state poke) must stay consistent with Redis liveness + presence_stream SQL. Typing is Redis-only; do not persist typing to SQL.",
+  "Whether /sync must honour include_leave for initial sync of LEAVE membership — Synapse does (skip if not include_leave and membership==LEAVE and user_id==sender). Copy verbatim."
+ ]
+}

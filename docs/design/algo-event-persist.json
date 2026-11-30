@@ -1,0 +1,110 @@
+{
+ "key": "event-persist",
+ "summary": "LOCAL message persist (no federation): txnId idempotency, event build/hash/sign, local auth, depth, extremities, current state, push-actions staging + persist, and accepted-only persistence. CS-visible shape is sendMessage / setRoomStateWithKey / redactEvent returning {event_id}, plus the subsequent read surfaces (/messages, /state, /context, /sync) that observe stream_ordering, depth, extremities, and current state. Synapse's per-room persist Linearizer/queue, IdGenerator counters, and @cached LRU are forbidden: room-persist atomicity becomes an explicit SQL transaction with unique constraints; stream_ordering is allocated durable (stream_positions / MultiWriterIdGenerator); txnId map is event_txn_id_device_id with a unique (room_id,user_id,device_id,txn_id). Soft-fail, outliers, rejected-event persistence, partial-state, delayed events, sliding sync, MSC4242 state-DAGs, and all federation PDU paths are out of scope and must not be half-present. ruma provides event auth / state res / canonical JSON / redaction / push conditions / PDU format; what is left over is Synapse's EventContext + persist controller (extremities, chain cover, current state, push staging, txn map) and the durable multi-writer stream allocator.",
+ "what_we_do": [
+  "txnId idempotency: unique (room_id, user_id, device_id, txn_id) on event_txn_id_device_id (Synapse drop 74/05; event_txn_id dropped 83/01). Lookup via get_event_id_from_transaction_id_and_device_id (events_worker.py:2321-2338). A hit returns the stored event_id (200) and does not re-persist. Races are resolved in-transaction like get_already_persisted_events (events_worker.py:2340-2382); the write is _persist_transaction_ids_txn (events.py:1738-1778). 24h inserted_ts cleanup is a background job, not process-local state.",
+  "Event build (local): EventBuilder fills prev_events from forward extremities, auth_events via compute_auth_events, depth = max(prev depths)+1 capped at MAX_DEPTH (builder.py:265-277). Room-version event format for v6+ is ROOM_V3 / ROOM_V4_PLUS (d4 event format versions). ruma::canonical_json + ruma::signatures for hash/sign; validate_new (events/validator.py:46+) for locally created events.",
+  "Local auth is the full non-outlier path: validate_event_for_room_version + check_state_independent_auth_rules + check_state_dependent_auth_rules (handlers/event_auth.py:60-87) against auth_events computed from prev state. ruma::state_res supplies all of event_auth for room versions 6+. AuthError → 403 and the event is not persisted (handle_new_client_event raises; message.py:1627-1629).",
+  "txnId scoping and client echo: internal_metadata.txn_id / device_id set at create (message.py:736-743) so the sending device's view can carry unsigned.transaction_id; same device + same txn is the idempotency key (not user-wide).",
+  "State dedup: deduplicate_state_event (message.py:884-917) — if a prior event in prev state has same sender and same content, return that event_id instead of persisting (CS-visible: same response body for a retried state send with a new txn).",
+  "Auth chain: persist event_auth edges + chain cover (calculate_chain_cover_index_for_events, events.py:873+). Chain cover is not federation-only: ruma state-res needs get_auth_chain_difference, which Synapse implements over the cover. Reject-path cover logic is unused.",
+  "Depth / extremities / current state: _calculate_new_forward_extremities_and_state_delta (persist_events.py:719-840) updates event_forward_extremities and current_state_events + current_state_delta_stream. CS-visible via /messages, /context, /state, /sync state deltas and stream tokens.",
+  "Push-actions staging + persist: BulkPushRuleEvaluator.action_for_events_by_user stages rows in event_push_actions_staging (bulk_push_rule_evaluator.py:348-548); _set_push_actions_for_event_and_users_txn copies into event_push_actions and deletes staging (events.py:3628-3683). Staging is cleaned on persist failure (message.py:1835-1839). Redaction drops push actions of the redacted event (events.py:3058-3064). _should_count_as_unread applies.",
+  "Multi-writer stream_ordering: allocate from durable stream_positions (MultiWriterIdGenerator semantics — current token is max completed ≤ allocated, not last allocated). No in-process IdGenerator. Instance map is required so /sync tokens minted by the room-events binary are readable by others.",
+  "Replace Synapse's _EventPeristenceQueue (persist_events.py:200-340 process-local room queue) and create_and_send Linearizer with explicit SQL transactions + unique constraints. No hidden linearizer.",
+  "Relation validation at create is CS-visible and kept (message.py:1471-1519): M_DUPLICATE_ANNOTATION, same-room / unknown-parent 400s. Rate limiting is Redis buckets (util/ratelimit.py map), not process-local dicts.",
+  "Failed txnId checks and failed auth return ApiError = ruma ErrorKind (403 M_FORBIDDEN, 400 M_*). There is no second error type."
+ ],
+ "what_we_drop": [
+  "Federation PDU persist from remote: on_receive_pdu, _auth_and_persist_outliers, _load_or_fetch_auth_events / /event_auth fetch, backfill (negative stream_ordering), send-federation notify. No remote servers contacted.",
+  "Soft-fail entirely. _check_for_soft_fail (federation_event.py:2000-2112) is federation-only (marks internal_metadata.soft_failed so the event is persisted but hidden from clients). visibility.py soft-fail filter, return_soft_failed_events admin override, and sticky_events un-soft-fail must not be half-present — no soft_failed column that is never set and never filtered.",
+  "Outliers / de-outlier / ex_outlier_stream. Outliers exist only to hold federation auth fetches; without federation there is no de-outlier path and no ex_outlier_stream table.",
+  "Partial-state / faster-joins (partial_state_*, un_partial_stated_*, timeline_gaps). No partial-state auth, no soft-fail skip.",
+  "Rejected-vs-accepted persist split: _store_rejected_events_txn + rejections table (events.py:2998-3023) are the federation path for events that fail auth and are still stored. Local auth failure is a request failure and the event is not stored. Drop the rejections table and RejectedReason plumbing rather than leave them unused.",
+  "Delayed events (delay_id, delayed_events tables), sliding sync tables (sliding_sync_*), sticky_events, thread_subscriptions — not in the 166.",
+  "MSC4242 state DAG (prev_state_events, msc4242_state_dag_*). Room versions 6+ and ruma state-res do not provide it; leaving flags that change auth is half-present.",
+  "Process-local machinery Synapse uses as load-bearing: _EventPeristenceQueue / Linearizer (message.py:518 limiter, persist_events.py queue), IdGenerator counters (storage/util/id_generators.py), @cached LRU (get_latest_event_ids_in_room etc. — default is no cache), typing map, presence timers, ratelimit dicts. They become DB transactions + stream_positions + Redis/memcached or they go away.",
+  "State res v1 (state/v1.py) and all room versions < 6: ruma-state-res 0.18 does not implement v1 (d5/critic). Room create must reject room_version < 6 rather than half-support it.",
+  "Synapse extras not in the CS catalog as implemented: third-party event rules, shadow-ban sleep (the 403 is kept), MSC2716 batch_send, retention expiry scheduling, appservice, auth blocking / consent / suspension beyond simple SQL lookups. Opt-in config that changes what an operation is allowed to do is forbidden by the architecture contract anyway.",
+  "Joined-hosts external cache + federation sender notify (cache_joined_hosts_for_events, message.py:1842+)."
+ ],
+ "tables_touched": [
+  "events",
+  "event_json",
+  "current_state_events",
+  "current_state_delta_stream",
+  "state_groups",
+  "state_groups_state",
+  "state_group_edges",
+  "event_to_state_groups",
+  "event_forward_extremities",
+  "event_edges",
+  "event_auth",
+  "event_auth_chains",
+  "event_auth_chain_links",
+  "event_push_actions",
+  "event_push_actions_staging",
+  "event_push_summary",
+  "event_txn_id_device_id",
+  "stream_positions"
+ ],
+ "modules": [
+  {
+   "path": "crates/shitpost-handlers/src/message.rs",
+   "purpose": "EventCreationHandler: create_event, create_new_client_event, deduplicate_state_event, get_event_id_from_transaction, handle_new_client_event / persist_and_notify_client_events (local send path)"
+  },
+  {
+   "path": "crates/shitpost-handlers/src/event_auth.rs",
+   "purpose": "Local PDU auth: validate_event_for_room_version, check_auth_rules_from_context, compute_auth_events (ruma::state_res primitives; no second error type)"
+  },
+  {
+   "path": "crates/shitpost-data/src/persist_events.rs",
+   "purpose": "Persist controller: transactional batch persist, forward-extremity / current-state delta, chain-cover, push-action staging flush. Free functions taking &DatabaseTransaction."
+  },
+  {
+   "path": "crates/shitpost-data/src/events_worker.rs",
+   "purpose": "event_json / events reads, txnId map (get_event_id_from_transaction_id_and_device_id, get_already_persisted_events)"
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/bulk.rs",
+   "purpose": "BulkPushRuleEvaluator: who to notify, unread, staging insert. Delegates conditions to ruma::push."
+  },
+  {
+   "path": "crates/shitpost-core/src/token.rs",
+   "purpose": "Existing MultiWriterStreamToken / RoomStreamToken — stream_ordering and /sync fields are positions in shared durable state allocated from stream_positions."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:884-951 deduplicate_state_event + get_event_id_from_transaction (device-scoped txnId map)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:1249-1469 create_new_client_event (depth, auth_events, outlier flag, third-party rules, relation validation)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:1528-1660 handle_new_client_event (state dedup, validate_event_for_room_version, check_auth_rules_from_context, AuthError not persisted)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/message.py:1949+ persist_and_notify_client_events (ratelimit, then _persist_events)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/controllers/persist_events.py:200-340 _EventPeristenceQueue — process-local room queue, forbidden as load-bearing",
+  "D:/shitpost/target/_research/synapse/synapse/storage/controllers/persist_events.py:593-840 _persist_event_batch + _calculate_new_forward_extremities_and_state_delta (txnId race, extremities, current state)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events.py:1065-1225 _persist_events_txn (store event, auth chain, rejected filter, metadata tables, current state)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events.py:1738-1778 _persist_transaction_ids_txn (event_txn_id_device_id write)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events.py:2998-3067 _store_rejected_events_txn + _update_metadata_tables_txn (push actions, redaction purge, extremities)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events.py:3628-3695 _set_push_actions_for_event_and_users_txn (staging → event_push_actions)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/events_worker.py:2321-2394 get_event_id_from_transaction_id_and_device_id + get_already_persisted_events + 24h cleanup",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/74/05_events_txn_id_device_id.sql:48-72 UNIQUE(room_id,user_id,device_id,txn_id)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/delta/58/19txn_id.sql:44-59 legacy event_txn_id (dropped 83/01)",
+  "D:/shitpost/target/_research/synapse/synapse/events/builder.py:130-331 build (auth_events, depth, format, hashes/signatures)",
+  "D:/shitpost/target/_research/synapse/synapse/events/snapshot.py:81-165 EventContext (rejected, prev state, outlier, state delta)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/event_auth.py:60-108 check_auth_rules_from_context + compute_auth_events",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/federation_event.py:2000-2112 _check_for_soft_fail — federation-only, dropped (CS-visible if reintroduced half-way)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/federation_event.py:2227-2270 _run_push_actions_and_persist_event (min_depth push skip, staging cleanup)",
+  "D:/shitpost/target/_research/synapse/synapse/push/bulk_push_rule_evaluator.py:92-548 _should_count_as_unread + action_for_events_by_user (staging)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/controllers/persist_events.py:542-591 _calculate_current_state (state res across extremities)",
+  "D:/shitpost/target/_research/synapse/synapse/events/validator.py:46-228 validate_new / validate_builder (local-only, stricter than received-PDU checks)"
+ ],
+ "open_questions": [
+  "Chain cover (event_auth_chains / event_auth_chain_links) is kept because ruma state-res's auth-chain difference needs Synapse's cover-index algorithm. Confirm we port that DB differencer rather than an on-the-fly walk; correctness on state forks is CS-visible.",
+  "ruma-state-res 0.18 has no v1. Contract already says room versions 6+ only — room create must reject room_version < 6 outright rather than half-support v1/v2 rooms.",
+  "Soft-fail is dropped. That also drops the CS visibility filter (visibility.py soft-fail gate, admin return_soft_failed_events). Correct for local-only; 'must not be half-present' forbids a soft_failed bit that is never set and never filtered.",
+  "Rejected-event persistence is dropped (local auth failure is request failure). schema:rejections / events.rejection_reason must not remain as unused columns.",
+  "Multi-writer events stream: stream_ordering must be allocated inside the same transaction as the events insert (rollback leaves a gap that a later writer may pass, matching MultiWriterIdGenerator). Stream token encoding is already in crates/shitpost-core/src/token.rs.",
+  "Does room-membership persist reuse this algorithm (same handle_new_client_event path in Synapse, with extra prev_events/restricted-join checks in room_member.py)? Treat membership as the same persist pipeline; the restricted-join check is membership-specific.",
+  "event_txn_id_device_id 24h cleanup is a periodic SQL DELETE, not a timer in process memory. Confirm it is a standalone job or a lazy pass.",
+  "Batch persist chunk size 100 (persist_events.py:639-641) is a Synapse implementation detail, not CS-visible. No batch client API remains after dropping MSC2716; create_and_send_new_client_events is not exposed."
+ ]
+}

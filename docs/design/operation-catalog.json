@@ -1,0 +1,1644 @@
+[
+ {
+  "group": "account",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/devices/{deviceId}",
+  "auth": "true",
+  "ops": [
+   "deleteDevice"
+  ],
+  "file": "account/src/endpoints/v3/delete_matrix_client_devices_device_id.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/account/3pid",
+  "auth": "true",
+  "ops": [
+   "getAccount3PIDs"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_account_3pid.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/account/whoami",
+  "auth": "true",
+  "ops": [
+   "getTokenOwner"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_account_whoami.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/devices",
+  "auth": "true",
+  "ops": [
+   "getDevices"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_devices.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/devices/{deviceId}",
+  "auth": "true",
+  "ops": [
+   "getDevice"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_devices_device_id.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/user/{userId}/account_data/{type}",
+  "auth": "true",
+  "ops": [
+   "getAccountData"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_user_user_id_account_data_type.rs"
+ },
+ {
+  "group": "account",
+  "method": "GET",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/{type}",
+  "auth": "true",
+  "ops": [
+   "getAccountDataPerRoom"
+  ],
+  "file": "account/src/endpoints/v3/get_matrix_client_user_user_id_rooms_room_id_account_data_type.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid",
+  "auth": "true",
+  "ops": [
+   "post3PIDs"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/add",
+  "auth": "true",
+  "ops": [
+   "add3PID"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_add.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/bind",
+  "auth": "true",
+  "ops": [
+   "bind3PID"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_bind.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/delete",
+  "auth": "true",
+  "ops": [
+   "delete3pidFromAccount"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_delete.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/email/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenTo3PIDEmail"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_email_request_token.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/msisdn/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenTo3PIDMSISDN"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_msisdn_request_token.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/3pid/unbind",
+  "auth": "true",
+  "ops": [
+   "unbind3pidFromAccount"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_3pid_unbind.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/deactivate",
+  "auth": "false",
+  "ops": [
+   "deactivateAccount"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_deactivate.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/password",
+  "auth": "false",
+  "ops": [
+   "changePassword"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_password.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/password/email/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenToResetPasswordEmail"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_password_email_request_token.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/account/password/msisdn/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenToResetPasswordMSISDN"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_account_password_msisdn_request_token.rs"
+ },
+ {
+  "group": "account",
+  "method": "POST",
+  "route": "/_matrix/client/v3/delete_devices",
+  "auth": "true",
+  "ops": [
+   "deleteDevices"
+  ],
+  "file": "account/src/endpoints/v3/post_matrix_client_delete_devices.rs"
+ },
+ {
+  "group": "account",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/devices/{deviceId}",
+  "auth": "true",
+  "ops": [
+   "updateDevice"
+  ],
+  "file": "account/src/endpoints/v3/put_matrix_client_devices_device_id.rs"
+ },
+ {
+  "group": "account",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/user/{userId}/account_data/{type}",
+  "auth": "true",
+  "ops": [
+   "setAccountData"
+  ],
+  "file": "account/src/endpoints/v3/put_matrix_client_user_user_id_account_data_type.rs"
+ },
+ {
+  "group": "account",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/{type}",
+  "auth": "true",
+  "ops": [
+   "setAccountDataPerRoom"
+  ],
+  "file": "account/src/endpoints/v3/put_matrix_client_user_user_id_rooms_room_id_account_data_type.rs"
+ },
+ {
+  "group": "appservice",
+  "method": "POST",
+  "route": "/_matrix/client/v1/appservice/{appserviceId}/ping",
+  "auth": "true",
+  "ops": [
+   "pingAppservice"
+  ],
+  "file": "appservice/src/endpoints/v1/post_matrix_client_appservice_appservice_id_ping.rs"
+ },
+ {
+  "group": "appservice",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/directory/list/appservice/{networkId}/{roomId}",
+  "auth": "true",
+  "ops": [
+   "updateAppserviceRoomDirectoryVisibility"
+  ],
+  "file": "appservice/src/endpoints/v3/put_matrix_client_directory_list_appservice_network_id_room_id.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v1/auth_metadata",
+  "auth": "false",
+  "ops": [
+   "getAuthMetadata"
+  ],
+  "file": "authentication/src/endpoints/v1/get_matrix_client_auth_metadata.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v1/register/m.login.registration_token/validity",
+  "auth": "false",
+  "ops": [
+   "registrationTokenValidity"
+  ],
+  "file": "authentication/src/endpoints/v1/get_matrix_client_register_m_login_registration_token_validity.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v1/login/get_token",
+  "auth": "true",
+  "ops": [
+   "generateLoginToken"
+  ],
+  "file": "authentication/src/endpoints/v1/post_matrix_client_login_get_token.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v3/login",
+  "auth": "false",
+  "ops": [
+   "getLoginFlows"
+  ],
+  "file": "authentication/src/endpoints/v3/get_matrix_client_login.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v3/login/sso/redirect",
+  "auth": "false",
+  "ops": [
+   "redirectToSSO"
+  ],
+  "file": "authentication/src/endpoints/v3/get_matrix_client_login_sso_redirect.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v3/login/sso/redirect/{idpId}",
+  "auth": "false",
+  "ops": [
+   "redirectToIdP"
+  ],
+  "file": "authentication/src/endpoints/v3/get_matrix_client_login_sso_redirect_idp_id.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "GET",
+  "route": "/_matrix/client/v3/register/available",
+  "auth": "false",
+  "ops": [
+   "checkUsernameAvailability"
+  ],
+  "file": "authentication/src/endpoints/v3/get_matrix_client_register_available.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/login",
+  "auth": "false",
+  "ops": [
+   "login"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_login.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/logout",
+  "auth": "true",
+  "ops": [
+   "logout"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_logout.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/logout/all",
+  "auth": "true",
+  "ops": [
+   "logout_all"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_logout_all.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/refresh",
+  "auth": "false",
+  "ops": [
+   "refresh"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_refresh.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/register",
+  "auth": "false",
+  "ops": [
+   "register"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_register.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/register/email/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenToRegisterEmail"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_register_email_request_token.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/register/msisdn/requestToken",
+  "auth": "false",
+  "ops": [
+   "requestTokenToRegisterMSISDN"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_register_msisdn_request_token.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v3/user/{userId}/openid/request_token",
+  "auth": "true",
+  "ops": [
+   "requestOpenIdToken"
+  ],
+  "file": "authentication/src/endpoints/v3/post_matrix_client_user_user_id_openid_request_token.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/hierarchy",
+  "auth": "true",
+  "ops": [
+   "getSpaceHierarchy"
+  ],
+  "file": "directory/src/endpoints/v1/get_matrix_client_rooms_room_id_hierarchy.rs"
+ },
+ {
+  "group": "directory",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/directory/room/{roomAlias}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomAlias"
+  ],
+  "file": "directory/src/endpoints/v3/delete_matrix_client_directory_room_room_alias.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v3/directory/list/room/{roomId}",
+  "auth": "false",
+  "ops": [
+   "getRoomVisibilityOnDirectory"
+  ],
+  "file": "directory/src/endpoints/v3/get_matrix_client_directory_list_room_room_id.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v3/directory/room/{roomAlias}",
+  "auth": "false",
+  "ops": [
+   "getRoomIdByAlias"
+  ],
+  "file": "directory/src/endpoints/v3/get_matrix_client_directory_room_room_alias.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v3/publicRooms",
+  "auth": "false",
+  "ops": [
+   "getPublicRooms"
+  ],
+  "file": "directory/src/endpoints/v3/get_matrix_client_public_rooms.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/aliases",
+  "auth": "true",
+  "ops": [
+   "getLocalAliases"
+  ],
+  "file": "directory/src/endpoints/v3/get_matrix_client_rooms_room_id_aliases.rs"
+ },
+ {
+  "group": "directory",
+  "method": "POST",
+  "route": "/_matrix/client/v3/publicRooms",
+  "auth": "true",
+  "ops": [
+   "queryPublicRooms"
+  ],
+  "file": "directory/src/endpoints/v3/post_matrix_client_public_rooms.rs"
+ },
+ {
+  "group": "directory",
+  "method": "POST",
+  "route": "/_matrix/client/v3/search",
+  "auth": "true",
+  "ops": [
+   "search"
+  ],
+  "file": "directory/src/endpoints/v3/post_matrix_client_search.rs"
+ },
+ {
+  "group": "directory",
+  "method": "POST",
+  "route": "/_matrix/client/v3/user_directory/search",
+  "auth": "true",
+  "ops": [
+   "searchUserDirectory"
+  ],
+  "file": "directory/src/endpoints/v3/post_matrix_client_user_directory_search.rs"
+ },
+ {
+  "group": "directory",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/directory/list/room/{roomId}",
+  "auth": "true",
+  "ops": [
+   "setRoomVisibilityOnDirectory"
+  ],
+  "file": "directory/src/endpoints/v3/put_matrix_client_directory_list_room_room_id.rs"
+ },
+ {
+  "group": "directory",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/directory/room/{roomAlias}",
+  "auth": "true",
+  "ops": [
+   "setRoomAlias"
+  ],
+  "file": "directory/src/endpoints/v3/put_matrix_client_directory_room_room_alias.rs"
+ },
+ {
+  "group": "discovery",
+  "method": "GET",
+  "route": "/_matrix/client/versions",
+  "auth": "false",
+  "ops": [
+   "getVersions"
+  ],
+  "file": "discovery/src/endpoints/unversioned/get_matrix_client_versions.rs"
+ },
+ {
+  "group": "discovery",
+  "method": "GET",
+  "route": "/.well-known/matrix/client",
+  "auth": "false",
+  "ops": [
+   "getWellknown"
+  ],
+  "file": "discovery/src/endpoints/unversioned/get_well_known_matrix_client.rs"
+ },
+ {
+  "group": "discovery",
+  "method": "GET",
+  "route": "/.well-known/matrix/policy_server",
+  "auth": "false",
+  "ops": [
+   "getWellknownPolicy"
+  ],
+  "file": "discovery/src/endpoints/unversioned/get_well_known_matrix_policy_server.rs"
+ },
+ {
+  "group": "discovery",
+  "method": "GET",
+  "route": "/_matrix/client/v3/capabilities",
+  "auth": "true",
+  "ops": [
+   "getCapabilities"
+  ],
+  "file": "discovery/src/endpoints/v3/get_matrix_client_capabilities.rs"
+ },
+ {
+  "group": "keys",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/room_keys/keys",
+  "auth": "true",
+  "ops": [
+   "deleteRoomKeys"
+  ],
+  "file": "keys/src/endpoints/v3/delete_matrix_client_room_keys_keys.rs"
+ },
+ {
+  "group": "keys",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomKeysByRoomId"
+  ],
+  "file": "keys/src/endpoints/v3/delete_matrix_client_room_keys_keys_room_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}/{sessionId}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomKeyBySessionId"
+  ],
+  "file": "keys/src/endpoints/v3/delete_matrix_client_room_keys_keys_room_id_session_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/room_keys/version/{version}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomKeysVersion"
+  ],
+  "file": "keys/src/endpoints/v3/delete_matrix_client_room_keys_version_version.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/keys/changes",
+  "auth": "true",
+  "ops": [
+   "getKeysChanges"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_keys_changes.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/room_keys/keys",
+  "auth": "true",
+  "ops": [
+   "getRoomKeys"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_room_keys_keys.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}",
+  "auth": "true",
+  "ops": [
+   "getRoomKeysByRoomId"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_room_keys_keys_room_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}/{sessionId}",
+  "auth": "true",
+  "ops": [
+   "getRoomKeyBySessionId"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_room_keys_keys_room_id_session_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/room_keys/version",
+  "auth": "true",
+  "ops": [
+   "getRoomKeysVersionCurrent"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_room_keys_version.rs"
+ },
+ {
+  "group": "keys",
+  "method": "GET",
+  "route": "/_matrix/client/v3/room_keys/version/{version}",
+  "auth": "true",
+  "ops": [
+   "getRoomKeysVersion"
+  ],
+  "file": "keys/src/endpoints/v3/get_matrix_client_room_keys_version_version.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/keys/claim",
+  "auth": "true",
+  "ops": [
+   "claimKeys"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_keys_claim.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/keys/device_signing/upload",
+  "auth": "true",
+  "ops": [
+   "uploadCrossSigningKeys"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_keys_device_signing_upload.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/keys/query",
+  "auth": "true",
+  "ops": [
+   "queryKeys"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_keys_query.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/keys/signatures/upload",
+  "auth": "true",
+  "ops": [
+   "uploadCrossSigningSignatures"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_keys_signatures_upload.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/keys/upload",
+  "auth": "true",
+  "ops": [
+   "uploadKeys"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_keys_upload.rs"
+ },
+ {
+  "group": "keys",
+  "method": "POST",
+  "route": "/_matrix/client/v3/room_keys/version",
+  "auth": "true",
+  "ops": [
+   "postRoomKeysVersion"
+  ],
+  "file": "keys/src/endpoints/v3/post_matrix_client_room_keys_version.rs"
+ },
+ {
+  "group": "keys",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/room_keys/keys",
+  "auth": "true",
+  "ops": [
+   "putRoomKeys"
+  ],
+  "file": "keys/src/endpoints/v3/put_matrix_client_room_keys_keys.rs"
+ },
+ {
+  "group": "keys",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}",
+  "auth": "true",
+  "ops": [
+   "putRoomKeysByRoomId"
+  ],
+  "file": "keys/src/endpoints/v3/put_matrix_client_room_keys_keys_room_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/room_keys/keys/{roomId}/{sessionId}",
+  "auth": "true",
+  "ops": [
+   "putRoomKeyBySessionId"
+  ],
+  "file": "keys/src/endpoints/v3/put_matrix_client_room_keys_keys_room_id_session_id.rs"
+ },
+ {
+  "group": "keys",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/room_keys/version/{version}",
+  "auth": "true",
+  "ops": [
+   "putRoomKeysVersion"
+  ],
+  "file": "keys/src/endpoints/v3/put_matrix_client_room_keys_version_version.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/client/v1/media/config",
+  "auth": "true",
+  "ops": [
+   "getConfigAuthed"
+  ],
+  "file": "media/src/endpoints/v1/get_matrix_client_media_config.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/client/v1/media/download/{serverName}/{mediaId}",
+  "auth": "true",
+  "ops": [
+   "getContentAuthed"
+  ],
+  "file": "media/src/endpoints/v1/get_matrix_client_media_download_server_name_media_id.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/client/v1/media/download/{serverName}/{mediaId}/{fileName}",
+  "auth": "true",
+  "ops": [
+   "getContentOverrideNameAuthed"
+  ],
+  "file": "media/src/endpoints/v1/get_matrix_client_media_download_server_name_media_id_file_name.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/client/v1/media/preview_url",
+  "auth": "true",
+  "ops": [
+   "getUrlPreviewAuthed"
+  ],
+  "file": "media/src/endpoints/v1/get_matrix_client_media_preview_url.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/client/v1/media/thumbnail/{serverName}/{mediaId}",
+  "auth": "true",
+  "ops": [
+   "getContentThumbnailAuthed"
+  ],
+  "file": "media/src/endpoints/v1/get_matrix_client_media_thumbnail_server_name_media_id.rs"
+ },
+ {
+  "group": "media",
+  "method": "POST",
+  "route": "/_matrix/media/v1/create",
+  "auth": "true",
+  "ops": [
+   "createContent"
+  ],
+  "file": "media/src/endpoints/v1/post_matrix_media_create.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/media/v3/config",
+  "auth": "true",
+  "ops": [
+   "getConfig"
+  ],
+  "file": "media/src/endpoints/v3/get_matrix_media_config.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/media/v3/download/{serverName}/{mediaId}",
+  "auth": "false",
+  "ops": [
+   "getContent"
+  ],
+  "file": "media/src/endpoints/v3/get_matrix_media_download_server_name_media_id.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/media/v3/download/{serverName}/{mediaId}/{fileName}",
+  "auth": "false",
+  "ops": [
+   "getContentOverrideName"
+  ],
+  "file": "media/src/endpoints/v3/get_matrix_media_download_server_name_media_id_file_name.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/media/v3/preview_url",
+  "auth": "true",
+  "ops": [
+   "getUrlPreview"
+  ],
+  "file": "media/src/endpoints/v3/get_matrix_media_preview_url.rs"
+ },
+ {
+  "group": "media",
+  "method": "GET",
+  "route": "/_matrix/media/v3/thumbnail/{serverName}/{mediaId}",
+  "auth": "false",
+  "ops": [
+   "getContentThumbnail"
+  ],
+  "file": "media/src/endpoints/v3/get_matrix_media_thumbnail_server_name_media_id.rs"
+ },
+ {
+  "group": "media",
+  "method": "POST",
+  "route": "/_matrix/media/v3/upload",
+  "auth": "true",
+  "ops": [
+   "uploadContent"
+  ],
+  "file": "media/src/endpoints/v3/post_matrix_media_upload.rs"
+ },
+ {
+  "group": "media",
+  "method": "PUT",
+  "route": "/_matrix/media/v3/upload/{serverName}/{mediaId}",
+  "auth": "true",
+  "ops": [
+   "uploadContentToMXC"
+  ],
+  "file": "media/src/endpoints/v3/put_matrix_media_upload_server_name_media_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "GET",
+  "route": "/.well-known/matrix/support",
+  "auth": "false",
+  "ops": [
+   "getWellknownSupport"
+  ],
+  "file": "moderation/src/endpoints/unversioned/get_well_known_matrix_support.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "GET",
+  "route": "/_matrix/client/v1/admin/lock/{userId}",
+  "auth": "true",
+  "ops": [
+   "getAdminLockUser"
+  ],
+  "file": "moderation/src/endpoints/v1/get_matrix_client_admin_lock_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "GET",
+  "route": "/_matrix/client/v1/admin/suspend/{userId}",
+  "auth": "true",
+  "ops": [
+   "getAdminSuspendUser"
+  ],
+  "file": "moderation/src/endpoints/v1/get_matrix_client_admin_suspend_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "PUT",
+  "route": "/_matrix/client/v1/admin/lock/{userId}",
+  "auth": "true",
+  "ops": [
+   "setAdminLockUser"
+  ],
+  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_lock_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "PUT",
+  "route": "/_matrix/client/v1/admin/suspend/{userId}",
+  "auth": "true",
+  "ops": [
+   "setAdminSuspendUser"
+  ],
+  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_suspend_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "GET",
+  "route": "/_matrix/client/v3/admin/whois/{userId}",
+  "auth": "true",
+  "ops": [
+   "getWhoIs"
+  ],
+  "file": "moderation/src/endpoints/v3/get_matrix_client_admin_whois_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/report",
+  "auth": "true",
+  "ops": [
+   "reportRoom"
+  ],
+  "file": "moderation/src/endpoints/v3/post_matrix_client_rooms_room_id_report.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/report/{eventId}",
+  "auth": "true",
+  "ops": [
+   "reportEvent"
+  ],
+  "file": "moderation/src/endpoints/v3/post_matrix_client_rooms_room_id_report_event_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "POST",
+  "route": "/_matrix/client/v3/users/{userId}/report",
+  "auth": "true",
+  "ops": [
+   "reportUser"
+  ],
+  "file": "moderation/src/endpoints/v3/post_matrix_client_users_user_id_report.rs"
+ },
+ {
+  "group": "profile",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/profile/{userId}/{keyName}",
+  "auth": "true",
+  "ops": [
+   "deleteProfileField"
+  ],
+  "file": "profile/src/endpoints/v3/delete_matrix_client_profile_user_id_key_name.rs"
+ },
+ {
+  "group": "profile",
+  "method": "GET",
+  "route": "/_matrix/client/v3/profile/{userId}",
+  "auth": "false",
+  "ops": [
+   "getUserProfile"
+  ],
+  "file": "profile/src/endpoints/v3/get_matrix_client_profile_user_id.rs"
+ },
+ {
+  "group": "profile",
+  "method": "GET",
+  "route": "/_matrix/client/v3/profile/{userId}/{keyName}",
+  "auth": "false",
+  "ops": [
+   "getProfileField"
+  ],
+  "file": "profile/src/endpoints/v3/get_matrix_client_profile_user_id_key_name.rs"
+ },
+ {
+  "group": "profile",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/profile/{userId}/{keyName}",
+  "auth": "true",
+  "ops": [
+   "setProfileField"
+  ],
+  "file": "profile/src/endpoints/v3/put_matrix_client_profile_user_id_key_name.rs"
+ },
+ {
+  "group": "push",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}",
+  "auth": "true",
+  "ops": [
+   "deletePushRule"
+  ],
+  "file": "push/src/endpoints/v3/delete_matrix_client_pushrules_global_kind_rule_id.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushers",
+  "auth": "true",
+  "ops": [
+   "getPushers"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushers.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushrules/",
+  "auth": "true",
+  "ops": [
+   "getPushRules"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushrules.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushrules/global/",
+  "auth": "true",
+  "ops": [
+   "getPushRulesGlobal"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushrules_global.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}",
+  "auth": "true",
+  "ops": [
+   "getPushRule"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushrules_global_kind_rule_id.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}/actions",
+  "auth": "true",
+  "ops": [
+   "getPushRuleActions"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushrules_global_kind_rule_id_actions.rs"
+ },
+ {
+  "group": "push",
+  "method": "GET",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}/enabled",
+  "auth": "true",
+  "ops": [
+   "isPushRuleEnabled"
+  ],
+  "file": "push/src/endpoints/v3/get_matrix_client_pushrules_global_kind_rule_id_enabled.rs"
+ },
+ {
+  "group": "push",
+  "method": "POST",
+  "route": "/_matrix/client/v3/pushers/set",
+  "auth": "true",
+  "ops": [
+   "postPusher"
+  ],
+  "file": "push/src/endpoints/v3/post_matrix_client_pushers_set.rs"
+ },
+ {
+  "group": "push",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}",
+  "auth": "true",
+  "ops": [
+   "setPushRule"
+  ],
+  "file": "push/src/endpoints/v3/put_matrix_client_pushrules_global_kind_rule_id.rs"
+ },
+ {
+  "group": "push",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}/actions",
+  "auth": "true",
+  "ops": [
+   "setPushRuleActions"
+  ],
+  "file": "push/src/endpoints/v3/put_matrix_client_pushrules_global_kind_rule_id_actions.rs"
+ },
+ {
+  "group": "push",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/pushrules/global/{kind}/{ruleId}/enabled",
+  "auth": "true",
+  "ops": [
+   "setPushRuleEnabled"
+  ],
+  "file": "push/src/endpoints/v3/put_matrix_client_pushrules_global_kind_rule_id_enabled.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/relations/{eventId}",
+  "auth": "true",
+  "ops": [
+   "getRelatingEvents"
+  ],
+  "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_relations_event_id.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/relations/{eventId}/{relType}",
+  "auth": "true",
+  "ops": [
+   "getRelatingEventsWithRelType"
+  ],
+  "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_relations_event_id_rel_type.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "?",
+  "auth": "true",
+  "ops": [
+   "getRelatingEventsWithRelTypeAndEventType"
+  ],
+  "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_relations_event_id_rel_type_event_type.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/threads",
+  "auth": "true",
+  "ops": [
+   "getThreadRoots"
+  ],
+  "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_threads.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/timestamp_to_event",
+  "auth": "true",
+  "ops": [
+   "getEventByTimestamp"
+  ],
+  "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_timestamp_to_event.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomTag"
+  ],
+  "file": "room-events/src/endpoints/v3/delete_matrix_client_user_user_id_rooms_room_id_tags_tag.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/context/{eventId}",
+  "auth": "true",
+  "ops": [
+   "getEventContext"
+  ],
+  "file": "room-events/src/endpoints/v3/get_matrix_client_rooms_room_id_context_event_id.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/initialSync",
+  "auth": "true",
+  "ops": [
+   "roomInitialSync"
+  ],
+  "file": "room-events/src/endpoints/v3/get_matrix_client_rooms_room_id_initial_sync.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/messages",
+  "auth": "true",
+  "ops": [
+   "getRoomEvents"
+  ],
+  "file": "room-events/src/endpoints/v3/get_matrix_client_rooms_room_id_messages.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "GET",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/tags",
+  "auth": "true",
+  "ops": [
+   "getRoomTags"
+  ],
+  "file": "room-events/src/endpoints/v3/get_matrix_client_user_user_id_rooms_room_id_tags.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}",
+  "auth": "true",
+  "ops": [
+   "redactEvent"
+  ],
+  "file": "room-events/src/endpoints/v3/put_matrix_client_rooms_room_id_redact_event_id_txn_id.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}",
+  "auth": "true",
+  "ops": [
+   "sendMessage"
+  ],
+  "file": "room-events/src/endpoints/v3/put_matrix_client_rooms_room_id_send_event_type_txn_id.rs"
+ },
+ {
+  "group": "room-events",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}",
+  "auth": "true",
+  "ops": [
+   "setRoomTag"
+  ],
+  "file": "room-events/src/endpoints/v3/put_matrix_client_user_user_id_rooms_room_id_tags_tag.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "GET",
+  "route": "/_matrix/client/v1/mutual_rooms",
+  "auth": "true",
+  "ops": [
+   "getMutualRooms"
+  ],
+  "file": "room-membership/src/endpoints/v1/get_matrix_client_mutual_rooms.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "GET",
+  "route": "/_matrix/client/v3/joined_rooms",
+  "auth": "true",
+  "ops": [
+   "getJoinedRooms"
+  ],
+  "file": "room-membership/src/endpoints/v3/get_matrix_client_joined_rooms.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/join/{roomIdOrAlias}",
+  "auth": "true",
+  "ops": [
+   "joinRoom"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_join_room_id_or_alias.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/knock/{roomIdOrAlias}",
+  "auth": "true",
+  "ops": [
+   "knockRoom"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_knock_room_id_or_alias.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/ban",
+  "auth": "true",
+  "ops": [
+   "ban"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_ban.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/forget",
+  "auth": "true",
+  "ops": [
+   "forgetRoom"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_forget.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/invite",
+  "auth": "true",
+  "ops": [
+   "inviteUser",
+   "inviteBy3PID"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_invite.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/join",
+  "auth": "true",
+  "ops": [
+   "joinRoomById"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_join.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/kick",
+  "auth": "true",
+  "ops": [
+   "kick"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_kick.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/leave",
+  "auth": "true",
+  "ops": [
+   "leaveRoom"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_leave.rs"
+ },
+ {
+  "group": "room-membership",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/unban",
+  "auth": "true",
+  "ops": [
+   "unban"
+  ],
+  "file": "room-membership/src/endpoints/v3/post_matrix_client_rooms_room_id_unban.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v1/room_summary/{roomIdOrAlias}",
+  "auth": "true",
+  "ops": [
+   "getRoomSummary"
+  ],
+  "file": "rooms/src/endpoints/v1/get_matrix_client_room_summary_room_id_or_alias.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/event/{eventId}",
+  "auth": "true",
+  "ops": [
+   "getOneRoomEvent"
+  ],
+  "file": "rooms/src/endpoints/v3/get_matrix_client_rooms_room_id_event_event_id.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/joined_members",
+  "auth": "true",
+  "ops": [
+   "getJoinedMembersByRoom"
+  ],
+  "file": "rooms/src/endpoints/v3/get_matrix_client_rooms_room_id_joined_members.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/members",
+  "auth": "true",
+  "ops": [
+   "getMembersByRoom"
+  ],
+  "file": "rooms/src/endpoints/v3/get_matrix_client_rooms_room_id_members.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/state",
+  "auth": "true",
+  "ops": [
+   "getRoomState"
+  ],
+  "file": "rooms/src/endpoints/v3/get_matrix_client_rooms_room_id_state.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "GET",
+  "route": "/_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}",
+  "auth": "true",
+  "ops": [
+   "getRoomStateWithKey"
+  ],
+  "file": "rooms/src/endpoints/v3/get_matrix_client_rooms_room_id_state_event_type_state_key.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "POST",
+  "route": "/_matrix/client/v3/createRoom",
+  "auth": "true",
+  "ops": [
+   "createRoom"
+  ],
+  "file": "rooms/src/endpoints/v3/post_matrix_client_create_room.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/upgrade",
+  "auth": "true",
+  "ops": [
+   "upgradeRoom"
+  ],
+  "file": "rooms/src/endpoints/v3/post_matrix_client_rooms_room_id_upgrade.rs"
+ },
+ {
+  "group": "rooms",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}",
+  "auth": "true",
+  "ops": [
+   "setRoomStateWithKey"
+  ],
+  "file": "rooms/src/endpoints/v3/put_matrix_client_rooms_room_id_state_event_type_state_key.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/events",
+  "auth": "true",
+  "ops": [
+   "getEvents",
+   "peekEvents"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_events.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/events/{eventId}",
+  "auth": "true",
+  "ops": [
+   "getOneEvent"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_events_event_id.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/initialSync",
+  "auth": "true",
+  "ops": [
+   "initialSync"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_initial_sync.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/notifications",
+  "auth": "true",
+  "ops": [
+   "getNotifications"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_notifications.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/presence/{userId}/status",
+  "auth": "true",
+  "ops": [
+   "getPresence"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_presence_user_id_status.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/sync",
+  "auth": "true",
+  "ops": [
+   "sync"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_sync.rs"
+ },
+ {
+  "group": "sync",
+  "method": "GET",
+  "route": "/_matrix/client/v3/user/{userId}/filter/{filterId}",
+  "auth": "true",
+  "ops": [
+   "getFilter"
+  ],
+  "file": "sync/src/endpoints/v3/get_matrix_client_user_user_id_filter_filter_id.rs"
+ },
+ {
+  "group": "sync",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/read_markers",
+  "auth": "true",
+  "ops": [
+   "setReadMarker"
+  ],
+  "file": "sync/src/endpoints/v3/post_matrix_client_rooms_room_id_read_markers.rs"
+ },
+ {
+  "group": "sync",
+  "method": "POST",
+  "route": "/_matrix/client/v3/rooms/{roomId}/receipt/{receiptType}/{eventId}",
+  "auth": "true",
+  "ops": [
+   "postReceipt"
+  ],
+  "file": "sync/src/endpoints/v3/post_matrix_client_rooms_room_id_receipt_receipt_type_event_id.rs"
+ },
+ {
+  "group": "sync",
+  "method": "POST",
+  "route": "/_matrix/client/v3/user/{userId}/filter",
+  "auth": "true",
+  "ops": [
+   "defineFilter"
+  ],
+  "file": "sync/src/endpoints/v3/post_matrix_client_user_user_id_filter.rs"
+ },
+ {
+  "group": "sync",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/presence/{userId}/status",
+  "auth": "true",
+  "ops": [
+   "setPresence"
+  ],
+  "file": "sync/src/endpoints/v3/put_matrix_client_presence_user_id_status.rs"
+ },
+ {
+  "group": "sync",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/rooms/{roomId}/typing/{userId}",
+  "auth": "true",
+  "ops": [
+   "setTyping"
+  ],
+  "file": "sync/src/endpoints/v3/put_matrix_client_rooms_room_id_typing_user_id.rs"
+ },
+ {
+  "group": "sync",
+  "method": "PUT",
+  "route": "/_matrix/client/v3/sendToDevice/{eventType}/{txnId}",
+  "auth": "true",
+  "ops": [
+   "sendToDevice"
+  ],
+  "file": "sync/src/endpoints/v3/put_matrix_client_send_to_device_event_type_txn_id.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/location",
+  "auth": "true",
+  "ops": [
+   "queryLocationByAlias"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_location.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/location/{protocol}",
+  "auth": "true",
+  "ops": [
+   "queryLocationByProtocol"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_location_protocol.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/protocols",
+  "auth": "true",
+  "ops": [
+   "getProtocols"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_protocols.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/protocol/{protocol}",
+  "auth": "true",
+  "ops": [
+   "getProtocolMetadata"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_protocol_protocol.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/user",
+  "auth": "true",
+  "ops": [
+   "queryUserByID"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_user.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/user/{protocol}",
+  "auth": "true",
+  "ops": [
+   "queryUserByProtocol"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_user_protocol.rs"
+ },
+ {
+  "group": "voip",
+  "method": "GET",
+  "route": "/_matrix/client/v3/voip/turnServer",
+  "auth": "true",
+  "ops": [
+   "getTurnServer"
+  ],
+  "file": "voip/src/endpoints/v3/get_matrix_client_voip_turn_server.rs"
+ }
+]

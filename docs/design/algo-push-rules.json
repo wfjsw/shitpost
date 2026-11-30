@@ -1,0 +1,116 @@
+{
+ "key": "push-rules",
+ "summary": "Push rule evaluation is the producer of event_push_actions: at persist time Synapse (and we) compute per-user actions from the user's FilteredPushRules against the just-persisted event, store them, and let /notifications, /sync unread counts, and the HTTP/email pushers consume those rows. CS-visible surface is the nine pushrules CRUD ops, two pushers ops, GET /notifications, and unread counts in /sync — none of which expose the evaluator directly, but all of which depend on what the evaluator stored. ruma 0.17 gives us condition/action types (ruma::push) and Ruleset/action types; the evaluator itself (glob matching, flatten, related-event match, first-match-wins, FilteredPushRules MSC gating, clientformat) is ours and must match Synapse's rust/src/push/evaluator.rs. We use ruma::api::error::Error as the only error type; unknown push conditions fail the rule rather than inventing a new error. Out of scope and therefore absent: thread_subscriptions (MSC4306), sliding sync, delayed events, dehydrated devices, federation (no remote PDU persist, no soft-fail, no outliers). After those exclusions the leftover Synapse machinery is the bulk evaluator, event_push_actions storage + rotation, push_rules storage, pushers, httppusher/emailpusher, and the visibility/unread gates on top of the evaluator.",
+ "what_we_do": [
+  "Implement the push rule evaluator (port of Synapse rust/src/push/evaluator.rs + utils.rs + mod.rs types) on top of ruma::push condition/action types: iterate FilteredPushRules in order (override, content, room, sender, underride), first matching rule's actions after filtering dont_notify/coalesce. Condition kinds: event_match (Word glob on content.body, Whole otherwise), event_match_type (user_id | user_localpart), event_property_is, event_property_contains (arrays only), contains_display_name (empty/None display_name never matches), room_member_count (regex ^([=<>]*)([0-9]+)$), sender_notification_permission (sender_power_level >= notifications[key] default 50), related_event_match (MSC3664, include_fallbacks / im.vector.is_falling_back), room_version_supports (MSC3931). Unknown condition kinds fail the rule (match_condition returns false). Flatten event keys with periods and backslashes escaped (Synapse _flatten_dict); simple values and arrays of simple values only. Related-event flattening includes m.in_reply_to as a pseudo-relation with im.vector.is_falling_back on thread fallbacks. has_mentions = m.mentions in content. Empty display_name / missing display_name never matches contains_display_name.",
+  "Implement FilteredPushRules MSC gating (CS-visible via which base rules fire): drop legacy mention rules (contains_display_name, contains_user_name, roomnotif) when has_mentions or msc4210; drop msc1767/msc3933, msc3664, msc3930, msc4028, msc4075 rules when their flag is off. Base rules are ported from Synapse rust/src/push/base_rules.rs (the safe/extended sets including .m.rule.master, .m.rule.suppress_notices, .m.rule.invite_for_me, .m.rule.member_event, .m.rule.contains_display_name, .m.rule.roomnotif, .m.rule.tombstone, .m.rule.suppress_edits, .m.rule.contains_user_name, underride set); ruma::push server_default rules are available but Synapse's set is the reference if they diverge.",
+  "Bulk push rule evaluation at persist time (port of bulk_push_rule_evaluator.py): who to evaluate — m.room.member only the target (and only if sender != state_key and target already in room); invite membership also the invitee if not blocked (InviteRule). Otherwise all local users currently in the room minus appservice users. Then visibility filter (filter_event_for_clients_with_state) so users who cannot see the event are not pushed. Skip if not event.internal_metadata.is_notifiable(). Never evaluate for the event's sender. Power levels from the event's auth events (or prev state) via get_user_power_level. Thread id from relation (m.thread parent or parent's thread_id).",
+  "Count-as-unread (CS-visible via /sync unread_notifications and event_push_summary.unread_count): false if rejected or soft-failed (soft-fail is federation-only and therefore never true here) or msgtype==m.notice or rel_type==replace; true if content.body non-empty str, or state type in {topic, name, room avatar, tombstone}, or type==m.room.encrypted. Gated on msc2654_enabled as Synapse does.",
+  "event_push_actions storage is what the evaluation is FOR. Columns: (room_id, event_id, user_id, profile_tag, actions, topological_ordering, stream_ordering, notif, highlight, unread, thread_id). Synapse stages into event_push_actions_staging before commit; we evaluate and insert in the same persist transaction (local CS send has no batch-of-unpersisted-PEUDs). Actions serialized with the DEFAULT_NOTIF_ACTION / DEFAULT_HIGHLIGHT_ACTION compression (empty string). Read path: get_unread_event_push_actions_by_room_for_user and get_unread_counts_by_room_for_user — the receipt-aware summary in event_push_summary (notif_count, unread_count, last_receipt_stream_ordering) plus event_push_actions after the rotated-upto stream. Highlights are never summarised.",
+  "Push rules CRUD (9 ops): push_rules table (user_name, rule_id, priority_class, priority, conditions, actions) + push_rules_enable. Multi-writer stream push_rules_stream. Storage as free functions over &impl ConnectionTrait. set_rule_attr (enabled|actions) with RuleNotFoundException / InvalidRuleException mapped to ApiError. format_push_rules_for_user (clientformat) for CS shape; _convert_type_to_value substitutes pattern_type/value_type with user_id / localpart. rule_id may not contain slashes; '.'-prefixed rule_ids reserved for server default (cannot add new ones). Size limit on conditions+actions JSON.",
+  "Pushers CRUD (2 ops) + pusher delivery: pushers table UNIQUE(app_id, pushkey, user_name) with kind in {http, email}, profile_tag, data, last_stream_ordering, last_success, failing_since. deleted_pushers for federated deletion (federation out of scope — the table is a leftover we keep as a CS-side tombstone). HTTP pusher validates url path /_matrix/push/v1/notify and converts actions to tweaks (tweaks_for_actions: only set_tweak, absent value assumed True). PusherPool's self.pushers dict is FORBIDDEN process-local state; delivery re-reads from SQL and advances last_stream_ordering. Email pusher + mailer remain as CS-visible kind=email.",
+  "Unread / notif counts and /notifications: NotifCounts (notify_count, unread_count, highlight_count) and RoomNotifCounts (main_timeline + threads map) computed from event_push_summary + event_push_actions against the user's receipts. /notifications reads UserPushAction (event_id, room_id, stream_ordering, actions, topological_ordering, highlight, profile_tag). Unread for http is get_unread_push_actions_for_user_in_range_for_http. Badge count for HTTP pushers uses invites + unread by room (group_by_room).",
+  "Stream / notifier: push_rules stream is part of StreamToken (multi-writer). On any push_rules write, notify via the push_rules stream (StreamKeyType.PUSH_RULES). Push rules stream is the same class of multi-writer stream as events; IdGenerator is forbidden (it is a process-local MAX+1) and must become a DB sequence / MultiWriterIdGenerator equivalent.",
+  "Handlers take (Ctx, request) and return Result<Response, ApiError>. Bodies parsed with ruma IncomingRequest types. No second error type. Unknown conditions and invalid actions surface as ApiError(400) or as a failed rule, never as a new error kind. Caches (get_push_rules_for_user, get_unread_event_push_actions_by_room_for_user) are memcached and invalidated on write; the default is no cache and query SQL."
+ ],
+ "what_we_drop": [
+  "thread_subscriptions entirely (MSC4306, out of scope): drop Msc4306ThreadSubscription condition (unknown condition fails the rule), drop the postcontent priority class and its base rules, drop get_subscribers_to_thread and the msc4306_thread_subscription_state parameter. Must not be half-present.",
+  "Sliding sync entirely (out of scope): no sliding_sync_* tables, no unread_thread_notifications, no connection state, no per-connection lazy-load.",
+  "Delayed events entirely (out of scope): no delayed_events table, no delayed-event cancellation of push actions (the delayed-event visibility comment in bulk_push_rule_evaluator does not apply).",
+  "Federation entirely (out of scope): no remote servers, no PDU persist from remote, no soft-fail, no outliers, no partial-state / faster-joins. CS-visible consequences we must say so about: _should_count_as_unread's soft-fail / rejected gate is dead code for soft-fail (rejected is still real for local rejects); outliers never get push rules (sender_power_level is None) which is already the case without federation; deleted_pushers is unused for federation deletions; no out-of-band membership / invite-room-state context for email pusher.",
+  "Synapse's process-local Linearizer, @cached / @cachedList, StreamChangeCache, and IdGenerator counters (push_rules, push_rules_enable) are FORBIDDEN and become DB transactions + unique constraints + sequences. PusherPool's self.pushers dict and its timed_call / backoff state are FORBIDDEN and become durable last_stream_ordering / failing_since columns read by a stateless dispatcher.",
+  "Synapse's event_push_actions_staging table: we evaluate and insert in the persist transaction (local send has no batch-of-unpersisted-PEUDs, and staging exists only to bridge that gap).",
+  "ruma::push's ThreadSubscription condition and any ruma surface for sliding sync / delayed events / dehydrated devices: they are not in the 166 and must not be half-present. ruma's EventMatch / EventPropertyIs / RoomVersionSupports condition types are used as-is where they coincide with the evaluator."
+ ],
+ "tables_touched": [
+  "event_push_actions",
+  "event_push_actions_staging",
+  "event_push_summary",
+  "event_push_summary_stream_ordering",
+  "event_push_summary_last_receipt_stream_id",
+  "pushers",
+  "deleted_pushers",
+  "push_rules",
+  "push_rules_enable",
+  "push_rules_stream",
+  "receipts_linearized",
+  "local_current_membership"
+ ],
+ "modules": [
+  {
+   "path": "crates/shitpost-handlers/src/push/evaluator.rs",
+   "purpose": "Port of Synapse rust/src/push/evaluator.rs: PushRuleEvaluator, match_condition, glob matching (Word vs Whole), related-event match, flatten. CS-visible via what actions get stored."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/base_rules.rs",
+   "purpose": "Port of Synapse rust/src/push/base_rules.rs: BASE_PREPEND_OVERRIDE_RULES / BASE_APPEND_* and BASE_RULES_BY_ID. CS-visible via which default rules fire."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/clientformat.rs",
+   "purpose": "Port of Synapse push/clientformat.py: format_push_rules_for_user, _convert_type_to_value. CS-visible in getPushRules / getPushRule responses."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/bulk.rs",
+   "purpose": "Port of Synapse push/bulk_push_rule_evaluator.py: who to evaluate, unread logic, related events, visibility filter, power levels. Runs at persist time (room-events)."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/pusher.rs",
+   "purpose": "Port of Synapse push/httppusher.py + emailpusher.py + pusherpool.py: pusher CRUD, tweaks_for_actions, badge count, stateless delivery dispatcher. CS-visible via getPushers / postPusher."
+  },
+  {
+   "path": "crates/shitpost-handlers/src/push/mod.rs",
+   "purpose": "Push rule handler (set_rule_attr, check_actions) and pusher handler. Pure (Ctx, request) -> Result<Response, ApiError>."
+  },
+  {
+   "path": "crates/shitpost-data/src/entity/event_push_actions.rs",
+   "purpose": "event_push_actions, event_push_actions_staging, event_push_summary, event_push_summary_stream_ordering, event_push_summary_last_receipt_stream_id entities."
+  },
+  {
+   "path": "crates/shitpost-data/src/entity/pushers.rs",
+   "purpose": "pushers, deleted_pushers entities."
+  },
+  {
+   "path": "crates/shitpost-data/src/entity/push_rules.rs",
+   "purpose": "push_rules, push_rules_enable, push_rules_stream entities."
+  },
+  {
+   "path": "crates/shitpost-data/src/migrations/NN_push.sql",
+   "purpose": "One migration file per domain, numbered in the fixed per-domain block."
+  }
+ ],
+ "synapse_source": [
+  "D:/shitpost/target/_research/synapse/rust/src/push/evaluator.rs:70-551 (PushRuleEvaluator: flattened_keys, has_mentions, room_member_count, notification_power_levels, sender_power_level, related_events_flattened; run() first-match; match_condition kinds; event_match Word vs Whole; related_event_match include_fallbacks; sender_notification_permission default 50; room_member_count regex ^([=<>]*)([0-9]+)$)",
+  "D:/shitpost/target/_research/synapse/rust/src/push/mod.rs:22-547 (push rules kinds, Action, Condition/KnownCondition, EventMatchCondition, FilteredPushRules, PushRules::iter order, get_base_rule_ids)",
+  "D:/shitpost/target/_research/synapse/rust/src/push/utils.rs:29-120 (glob_to_regex, GlobMatchType::Word vs Whole, get_localpart_from_id)",
+  "D:/shitpost/target/_research/synapse/rust/src/push/base_rules.rs:22-349 (BASE_PREPEND_OVERRIDE_RULES, BASE_APPEND_OVERRIDE_RULES including .m.rule.suppress_notices / .m.rule.invite_for_me / .m.rule.member_event / .m.rule.contains_display_name / .m.rule.roomnotif / .m.rule.tombstone / .m.rule.suppress_edits / .m.rule.contains_user_name, BASE_APPEND_UNDERRIDE_RULES)",
+  "D:/shitpost/target/_research/synapse/synapse/push/bulk_push_rule_evaluator.py:81-635 (_should_count_as_unread; _get_rules_for_event; _get_power_levels_and_sender_level; _related_events; _action_for_event_by_user; _flatten_dict)",
+  "D:/shitpost/target/_research/synapse/synapse/push/clientformat.py:30-127 (format_push_rules_for_user, _convert_type_to_value, _rule_to_template)",
+  "D:/shitpost/target/_research/synapse/synapse/push/__init__.py:22-94 (diagram: BulkPushRuleEvaluator -> EventPushActionsWorkerStore; Notifier -> PusherPool -> HttpPusher/EmailPusher; PusherConfig)",
+  "D:/shitpost/target/_research/synapse/synapse/push/httppusher.py:72-200 (tweaks_for_actions: only set_tweak, value default True; HttpPusher backoff, badge count, disable_badge_count)",
+  "D:/shitpost/target/_research/synapse/synapse/push/pusherpool.py:56-150 (PusherPool: self.pushers dict, last_stream_ordering, add_or_update_pusher)",
+  "D:/shitpost/target/_research/synapse/synapse/push/push_tools.py:29-53 (get_badge_count)",
+  "D:/shitpost/target/_research/synapse/synapse/push/rulekinds.py:22-33 (PRIORITY_CLASS_MAP underride=1 sender=2 room=3 content=4 override=5 postcontent=6)",
+  "D:/shitpost/target/_research/synapse/synapse/push/rulekinds.py:22-33 (PRIORITY_CLASS_MAP)",
+  "D:/shitpost/target/_research/synapse/synapse/handlers/push_rules.py:38-165 (RuleSpec, set_rule_attr, notify_user, push_rules_for_user, check_actions)",
+  "D:/shitpost/target/_research/synapse/synapse/rest/client/push_rule.py:50-120 (PushRuleRestServlet: Linearizer for PUT/DELETE, _rule_spec_from_path, _rule_tuple_from_request_object)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/event_push_actions.py:22-80 (module docstring: two uses of event_push_actions; rotation; receipt race), :117-250 (DEFAULT_NOTIF_ACTION / DEFAULT_HIGHLIGHT_ACTION, _serialize_action, NotifCounts, RoomNotifCounts), :250-491 (get_unread_counts_by_room_for_user, get_unread_event_push_actions_by_room_for_user), :838-950 (get_unread_push_actions_for_user_in_range_for_http)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/databases/main/push_rule.py:67-337 (_load_rules, PushRulesWorkerStore, push_rules_stream MultiWriterIdGenerator, get_push_rules_for_user, bulk_get_push_rules)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/invite_rule.py:14-80 (InviteRule, MSC4155InviteRulesConfig: get_invite_rule(inviter))",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/full_schemas/72/full.sql.postgres:332-372 (event_push_actions, event_push_actions_staging, event_push_summary, event_push_summary_last_receipt_stream_id, event_push_summary_stream_ordering)",
+  "D:/shitpost/target/_research/synapse/synapse/storage/schema/main/full_schemas/72/full.sql.postgres:604-620 (pushers UNIQUE(app_id,pushkey,user_name), last_stream_ordering / last_success / failing_since)",
+  "D:/shitpost/target/_research/d4-hard-algorithms.json:push_rule_evaluator (location rust/src/push/evaluator.rs:70-551) and :bulk_push_rule_evaluator (location synapse/push/bulk_push_rule_evaluator.py:81-635)",
+  "D:/shitpost/target/_research/d4-hard-algorithms.json:redaction rules (rust/src/events/utils.rs:102-283) — keep content for m.room.power_levels users / notifications map used by sender_notification_permission",
+  "D:/shitpost/target/_research/d5-rust-surface.json:ruma_common::push (Ruleset, Simple|Conditional|PatternedPushRule, NewPushRule, RuleKind, HttpPusherData, PushFormat, insert_and_move_rule; condition::{EventMatch,RoomMemberCount,SenderNotificationPermission,RoomVersionSupports,EventPropertyIs|Contains,ThreadSubscription} + PushConditionRoomCtx; predefined server_default rules; action::{Action,Tweak,SoundTweakValue,HighlightTweakValue})",
+  "D:/shitpost/target/_research/d2-storage-map.json:event_push_actions (UNIQUE(room_id,event_id,user_id,profile_tag); notif/highlight/unread + thread_id) and :pushers",
+  "D:/shitpost/target/_research/d2-storage-map.json:stream id generators (IdGenerator is in-memory MAX+1 for access_tokens/push_rules — forbidden)"
+ ],
+ "open_questions": [
+  "Does ruma 0.17's ruma::push provide a condition-matching API (applies / Ruleset::get_actions) or only the condition/action types? Synapse's evaluator.rs does its own match_condition (Word vs Whole glob, related-event flatten, property-contains arrays). CS-visible if we diverge. Follow-up: read ruma-common 0.20.0/src/push/ from the cargo registry or vendor tree.",
+  "Do ruma's predefined server_default rules match Synapse's base_rules.rs set (including .m.rule.invite_for_me, .m.rule.suppress_edits, the MSC4028/MSC4075/MSC3930/MSC3664 extras, and the msc4210 gating)? CS-visible if we take one and not the other. Prefer Synapse's base_rules.rs if they diverge.",
+  "Invite rules (MSC4155) are consulted at push time via get_invite_config_for_user and skip the invitee when blocked/ignored. MSC4155 is not in the 166; do we implement the account-data ruleset (CS-visible via push for invite) or treat all invites as allowed? Treat as allowed until the invite-rules surface is in scope.",
+  "event_push_actions_staging: we drop it and evaluate in the persist transaction (local CS send has no batch-of-unpersisted-PEUDs). Confirm no other path depends on staging (e.g. historical / backfill) before the migration is written.",
+  "Pusher delivery dispatcher must not hold process-local pushers / timed_call state (Synapse does). The delivery loop's contract is not CS-visible except via badge counts and the pushers table; follow-up: confirm the read-and-advance path (last_stream_ordering, failing_since) is enough to be a stateless dispatcher.",
+  "Count-as-unread is gated on msc2654_enabled (Synapse default false). Confirm the experimental-flag default before shipping unread counts, since turning it on changes /sync unread_notifications and event_push_summary.unread_count.",
+  "threads table (thread_id / thread_id NOT NULL on event_push_actions) is in scope as a column on the push-actions table; thread_subscriptions is out of scope. Confirm the get_thread_id store method is only used for the push-actions thread_id column and not for thread subscriptions."
+ ]
+}

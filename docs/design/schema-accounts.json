@@ -1,0 +1,969 @@
+{
+ "domain": "accounts",
+ "tables": [
+  {
+   "name": "users",
+   "purpose": "Local Matrix account. The MXID (users.name) is the durable user key referenced by devices, memberships, and every other user-scoped table. Carries password, admin/guest/support flags, terms-consent, registration approval, and admin lock/suspend state.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:942-956 + deltas 28/upgrade_times, 28/users_is_guest, 48/add_user_consent, 48/add_user_consent_server_notice_sent, 49, 53/add_user_type_to_users, 55/users_alter_deactivated, 58/09shadow_ban, 72/06add_consent_ts_to_users, 73/03users_approved_column, 80/01_users_alter_locked, 85/01_add_suspended",
+   "columns": [
+    {
+     "name": "name",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID, e.g. @alice:example.com. PRIMARY KEY. Synapse has UNIQUE(name) with no PK; we take PK as strictly better and not CS-visible."
+    },
+    {
+     "name": "password_hash",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Argon2/bcrypt hash. NULL for guest and SSO-only accounts."
+    },
+    {
+     "name": "creation_ts",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Unix ms at registration."
+    },
+    {
+     "name": "admin",
+     "ty": "i16",
+     "nullable": false,
+     "default": "0",
+     "notes": "0/1 server admin flag. Smallint in Synapse."
+    },
+    {
+     "name": "upgrade_ts",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Written at register_user. Not read by any CS serializer; kept because registration writes it and account-validity backfill may consult it."
+    },
+    {
+     "name": "is_guest",
+     "ty": "i16",
+     "nullable": false,
+     "default": "0",
+     "notes": "0/1 guest flag. Guest login path in authentication."
+    },
+    {
+     "name": "appservice_id",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Set when an appservice registers the user (M_EXCLUSIVE namespace)."
+    },
+    {
+     "name": "consent_version",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Terms-of-service version the user accepted (m.login.terms / register)."
+    },
+    {
+     "name": "consent_server_notice_sent",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Server-notice consent reminder already sent."
+    },
+    {
+     "name": "consent_ts",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Unix ms when consent_version was accepted."
+    },
+    {
+     "name": "user_type",
+     "ty": "String",
+     "nullable": true,
+     "notes": "One of UserTypes (support, bot, …) or NULL for a normal user. Gates is_real_user / is_support_user."
+    },
+    {
+     "name": "deactivated",
+     "ty": "i16",
+     "nullable": false,
+     "default": "0",
+     "notes": "0/1. Set by deactivateAccount. Soft-logout and password change behaviour depend on it."
+    },
+    {
+     "name": "shadow_banned",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "Admin shadow-ban. Synapse has no DEFAULT (NULLable)."
+    },
+    {
+     "name": "approved",
+     "ty": "bool",
+     "nullable": true,
+     "notes": "Registration approval. NULL means 'not in approval mode'."
+    },
+    {
+     "name": "locked",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false",
+     "notes": "Admin lock: blocks login. Set via admin user PUT."
+    },
+    {
+     "name": "suspended",
+     "ty": "bool",
+     "nullable": false,
+     "default": "false",
+     "notes": "Admin suspend. Set via admin suspend endpoint."
+    }
+   ],
+   "uniques": [
+    "name"
+   ],
+   "indexes": [
+    "users_creation_ts"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "profiles",
+   "purpose": "Public profile of a local user: displayname, avatar_url, and (via fields) arbitrary custom profile fields. One row per user, created at registration.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:567-571 + deltas 76/01_add_profiles_full_user_id_column, 77/01_add_profiles_not_valid_check, 77/03bg_populate_full_user_id_profiles, 88/01_custom_profile_fields",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID. UNIQUE. Divergence: Synapse also stores a redundant full_user_id column after 76/01; we keep one key."
+    },
+    {
+     "name": "displayname",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "avatar_url",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "fields",
+     "ty": "Json",
+     "nullable": true,
+     "notes": "JSON object of custom profile field name -> string value (MSC profile fields). Backend-neutral Json; Synapse uses JSONB. No GIN index (Synapse also skips one)."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_threepids",
+   "purpose": "Third-party identifiers (email / msisdn) bound to a local account. CS: GET/POST /account/3pid, POST /account/3pid/{add,delete,bind,unbind}, used by register and password-reset to map threepid -> user_id.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:935-941 + deltas 17/user_threepids, 22/user_threepids_unique, 37/user_threepids",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "medium",
+     "ty": "String",
+     "nullable": false,
+     "notes": "'email' | 'msisdn'."
+    },
+    {
+     "name": "address",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Normalized address (email lowercased by Synapse delta 37)."
+    },
+    {
+     "name": "validated_at",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms."
+    },
+    {
+     "name": "added_at",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms."
+    }
+   ],
+   "uniques": [
+    "medium, address"
+   ],
+   "indexes": [
+    "user_threepids_user_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_threepid_id_server",
+   "purpose": "Identity-server bind records for 3pids. CS: POST /account/3pid/bind and /unbind. One row per (user, medium, address, id_server).",
+   "synapse_source": "synapse/storage/schema/main/delta/53/user_threepid_id.sql:36-43",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "medium",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "address",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "id_server",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Hostname of the identity server the 3pid is published on."
+    }
+   ],
+   "uniques": [
+    "user_id, medium, address, id_server"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "threepid_validation_session",
+   "purpose": "In-flight 3pid validation sessions (email / msisdn requestToken). Tracks client_secret, send attempts, and when the token was validated.",
+   "synapse_source": "synapse/storage/schema/main/delta/55/track_threepid_validations.sql:34-41; full.sql.postgres:841-848",
+   "columns": [
+    {
+     "name": "session_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Server-generated session id. PK."
+    },
+    {
+     "name": "medium",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "address",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "client_secret",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "last_send_attempt",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms. Rate-limits resends (Synapse: 1 per 1s per session)."
+    },
+    {
+     "name": "validated_at",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "NULL until the client proves ownership."
+    }
+   ],
+   "uniques": [
+    "session_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "threepid_validation_token",
+   "purpose": "Single-use tokens mailed/SMS'd during 3pid validation. One session can have several tokens; lookup is by token, cull is by expires.",
+   "synapse_source": "synapse/storage/schema/main/delta/55/track_threepid_validations.sql:43-50; full.sql.postgres:849-854",
+   "columns": [
+    {
+     "name": "token",
+     "ty": "String",
+     "nullable": false,
+     "notes": "PK."
+    },
+    {
+     "name": "session_id",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "next_link",
+     "ty": "String",
+     "nullable": true,
+     "notes": "Optional redirect after validation (homeserver-side)."
+    },
+    {
+     "name": "expires",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms."
+    }
+   ],
+   "uniques": [
+    "token"
+   ],
+   "indexes": [
+    "threepid_validation_token_session_id"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "account_validity",
+   "purpose": "Account-expiration (MSC3013-style) state: when the account expires, whether the renewal mail was sent, and the one-shot renewal token. Optional feature; row absent when the user has no expiry.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:39-45 (token_used_ts_ms from 59/12) + delta/54/account_validity_with_renewal.sql:41-49",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID. PK."
+    },
+    {
+     "name": "expiration_ts_ms",
+     "ty": "i64",
+     "nullable": false
+    },
+    {
+     "name": "email_sent",
+     "ty": "bool",
+     "nullable": false,
+     "notes": "Whether the expiry warning mail has been sent."
+    },
+    {
+     "name": "renewal_token",
+     "ty": "String",
+     "nullable": true,
+     "notes": "One-shot token for the account-validity renewal UI."
+    },
+    {
+     "name": "token_used_ts_ms",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "When the renewal token was consumed."
+    }
+   ],
+   "uniques": [
+    "user_id",
+    "renewal_token"
+   ],
+   "indexes": [
+    "account_validity_email_sent_idx (email_sent, expiration_ts_ms)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_external_ids",
+   "purpose": "Mapping from SSO / identity-provider subject (auth_provider, external_id) to a local MXID. Written at SSO login/register and by external-id replace.",
+   "synapse_source": "synapse/storage/schema/main/delta/56/user_external_ids.sql:38-43; full.sql.postgres:895-899",
+   "columns": [
+    {
+     "name": "auth_provider",
+     "ty": "String",
+     "nullable": false,
+     "notes": "IdP identifier (synapse auth provider id)."
+    },
+    {
+     "name": "external_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Subject as seen by the IdP."
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    }
+   ],
+   "uniques": [
+    "auth_provider, external_id"
+   ],
+   "indexes": [
+    "user_external_ids_user_id_idx"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_ips",
+   "purpose": "Per-user client connection metadata (IP + user agent + last_seen) keyed by the access-token string that carried the request. Written on authenticated requests; read by whois / last-seen.",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:911-918 + deltas 16/users, 33/user_ips_index, 48, 49, 53",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    },
+    {
+     "name": "access_token",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Opaque token string used for the request. NOT an FK to access_tokens.id — Synapse stores the raw token and this is the only form whois returns."
+    },
+    {
+     "name": "device_id",
+     "ty": "String",
+     "nullable": true
+    },
+    {
+     "name": "ip",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "user_agent",
+     "ty": "String",
+     "nullable": false
+    },
+    {
+     "name": "last_seen",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms."
+    }
+   ],
+   "uniques": [
+    "user_id, access_token, ip"
+   ],
+   "indexes": [
+    "user_ips_device_id (user_id, device_id, last_seen)",
+    "user_ips_last_seen (user_id, last_seen)",
+    "user_ips_last_seen_only (last_seen)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "registration_tokens",
+   "purpose": "Shared-secret tokens for m.login.registration_token (MSC3282). usages are tracked with pending/completed counters so concurrent registrations cannot overspend uses_allowed.",
+   "synapse_source": "synapse/storage/schema/main/delta/63/01create_registration_tokens.sql:35-50; full.sql.postgres:674-680",
+   "columns": [
+    {
+     "name": "token",
+     "ty": "String",
+     "nullable": false,
+     "notes": "PK. Client-visible secret."
+    },
+    {
+     "name": "uses_allowed",
+     "ty": "i32",
+     "nullable": true,
+     "notes": "NULL means unlimited."
+    },
+    {
+     "name": "pending",
+     "ty": "i32",
+     "nullable": false,
+     "default": "0",
+     "notes": "Registrations currently holding the token."
+    },
+    {
+     "name": "completed",
+     "ty": "i32",
+     "nullable": false,
+     "default": "0",
+     "notes": "Registrations that finished with the token."
+    },
+    {
+     "name": "expiry_time",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Unix ms, NULL means never expires."
+    }
+   ],
+   "uniques": [
+    "token"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "login_tokens",
+   "purpose": "Short-lived m.login.token tokens (MSC3882 / SSO). Created by POST /login/get_token, consumed by POST /login, optionally invalidated by SSO session id.",
+   "synapse_source": "synapse/storage/schema/main/delta/73/10login_tokens.sql:38-53",
+   "columns": [
+    {
+     "name": "token",
+     "ty": "String",
+     "nullable": false,
+     "notes": "PK."
+    },
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID the token may log in as."
+    },
+    {
+     "name": "expiry_ts",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Unix ms."
+    },
+    {
+     "name": "used_ts",
+     "ty": "i64",
+     "nullable": true,
+     "notes": "Set on consume; NULL means unused."
+    },
+    {
+     "name": "auth_provider_id",
+     "ty": "String",
+     "nullable": true,
+     "notes": "SSO IdP that issued the token."
+    },
+    {
+     "name": "auth_provider_session_id",
+     "ty": "String",
+     "nullable": true,
+     "notes": "IdP session; used to bulk-invalidate."
+    }
+   ],
+   "uniques": [
+    "token"
+   ],
+   "indexes": [
+    "login_tokens_auth_provider_idx (auth_provider_id, auth_provider_session_id)",
+    "login_tokens_expiry_time_idx (expiry_ts)"
+   ],
+   "foreign_keys": []
+  },
+  {
+   "name": "erased_users",
+   "purpose": "Marker rows for accounts that requested erasure on deactivate. CS: deactivateAccount body erase=true. Read by every path that would otherwise resurrect erased profile/3pid data.",
+   "synapse_source": "synapse/storage/schema/main/delta/50/erasure_store.sql:36-40; full.sql.postgres:270-272",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    }
+   ],
+   "uniques": [
+    "user_id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "users_pending_deactivation",
+   "purpose": "Queue of accounts whose rooms/devices must still be cleaned up after deactivateAccount. Durable form of Synapse's user-parter work list (the parter loop itself is a process, not in-process state).",
+   "synapse_source": "synapse/storage/schema/main/delta/48/deactivated_users.sql:42; full.sql.postgres:961-963",
+   "columns": [
+    {
+     "name": "user_id",
+     "ty": "String",
+     "nullable": false,
+     "notes": "Full MXID."
+    }
+   ],
+   "uniques": [],
+   "indexes": [],
+   "foreign_keys": []
+  },
+  {
+   "name": "user_id_seq",
+   "purpose": "Durable monotonic allocator for numeric MXC localparts (generate_user_id). Divergence: Synapse uses a bare Postgres sequence; we use a one-row counter so the same allocation works on Postgres/MySQL/SQLite. Allocation always happens inside the registering transaction (SELECT ... FOR UPDATE / equivalent).",
+   "synapse_source": "synapse/storage/schema/main/full_schemas/72/full.sql.postgres:905-910 + delta/58/11user_id_seq.py:38",
+   "columns": [
+    {
+     "name": "id",
+     "ty": "i64",
+     "nullable": false,
+     "notes": "Singleton row (id = 0). last_allocated holds the last value handed out."
+    },
+    {
+     "name": "last_allocated",
+     "ty": "i64",
+     "nullable": false,
+     "default": "0"
+    }
+   ],
+   "uniques": [
+    "id"
+   ],
+   "indexes": [],
+   "foreign_keys": []
+  }
+ ],
+ "repos": [
+  {
+   "name": "register_user",
+   "signature": "pub async fn register_user(db: &impl ConnectionTrait, user_id: &str, password_hash: Option<&str>, create_profile: bool, make_guest: bool, user_type: Option<&str>, appservice_id: Option<&str>) -> Result<UserInfo>",
+   "purpose": "Insert users (+ profiles when requested). Used by /register and appservice registration. Opens its own transaction."
+  },
+  {
+   "name": "get_user_by_id",
+   "signature": "pub async fn get_user_by_id(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<UserInfo>>",
+   "purpose": "Fetch a users row. CS: /account/whoami, login, registration."
+  },
+  {
+   "name": "get_users_by_id_case_insensitive",
+   "signature": "pub async fn get_users_by_id_case_insensitive(db: &impl ConnectionTrait, user_id: &str) -> Result<BTreeMap<String, String>>",
+   "purpose": "Detect case-insensitive MXID collisions at registration."
+  },
+  {
+   "name": "is_server_admin",
+   "signature": "pub async fn is_server_admin(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Gate admin servlets."
+  },
+  {
+   "name": "set_server_admin",
+   "signature": "pub async fn set_server_admin(db: &impl ConnectionTrait, user_id: &str, admin: bool) -> Result<()>",
+   "purpose": "Admin user PUT."
+  },
+  {
+   "name": "get_user_deactivated_status",
+   "signature": "pub async fn get_user_deactivated_status(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Login / whoami / access-token validation."
+  },
+  {
+   "name": "get_user_locked_status",
+   "signature": "pub async fn get_user_locked_status(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Login gate; admin lock."
+  },
+  {
+   "name": "get_user_suspended_status",
+   "signature": "pub async fn get_user_suspended_status(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Login / send gate; admin suspend."
+  },
+  {
+   "name": "set_user_locked_status",
+   "signature": "pub async fn set_user_locked_status(db: &impl ConnectionTrait, user_id: &str, locked: bool) -> Result<()>",
+   "purpose": "Admin user PUT locked field."
+  },
+  {
+   "name": "set_user_suspended_status",
+   "signature": "pub async fn set_user_suspended_status(db: &impl ConnectionTrait, user_id: &str, suspended: bool) -> Result<()>",
+   "purpose": "Admin suspend endpoint."
+  },
+  {
+   "name": "set_shadow_banned",
+   "signature": "pub async fn set_shadow_banned(db: &impl ConnectionTrait, user_id: &str, shadow_banned: bool) -> Result<()>",
+   "purpose": "Admin shadow-ban."
+  },
+  {
+   "name": "set_user_type",
+   "signature": "pub async fn set_user_type(db: &impl ConnectionTrait, user_id: &str, user_type: Option<&str>) -> Result<()>",
+   "purpose": "Admin user-type mutation; feeds is_real_user / is_support_user."
+  },
+  {
+   "name": "is_trial_user",
+   "signature": "pub async fn is_trial_user(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Registration rate-limit / trial gating."
+  },
+  {
+   "name": "is_guest",
+   "signature": "pub async fn is_guest(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Login / registration / peeking predicates."
+  },
+  {
+   "name": "generate_user_id",
+   "signature": "pub async fn generate_user_id(db: &impl ConnectionTrait) -> Result<String>",
+   "purpose": "Allocate the next numeric localpart from user_id_seq inside a transaction (durable form of Synapse's IdGenerator)."
+  },
+  {
+   "name": "get_user_id_by_threepid",
+   "signature": "pub async fn get_user_id_by_threepid(db: &impl ConnectionTrait, medium: &str, address: &str) -> Result<Option<String>>",
+   "purpose": "Lookup used by register, login via 3pid, and 3pid uniqueness checks."
+  },
+  {
+   "name": "user_add_threepid",
+   "signature": "pub async fn user_add_threepid(db: &impl ConnectionTrait, user_id: &str, medium: &str, address: &str, validated_at: i64, added_at: i64) -> Result<()>",
+   "purpose": "POST /account/3pid, /account/3pid/add, register with 3pids."
+  },
+  {
+   "name": "user_get_threepids",
+   "signature": "pub async fn user_get_threepids(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<ThreepidResult>>",
+   "purpose": "GET /account/3pid and admin user GET."
+  },
+  {
+   "name": "user_delete_threepid",
+   "signature": "pub async fn user_delete_threepid(db: &impl ConnectionTrait, user_id: &str, medium: &str, address: &str) -> Result<()>",
+   "purpose": "POST /account/3pid/delete."
+  },
+  {
+   "name": "add_user_bound_threepid",
+   "signature": "pub async fn add_user_bound_threepid(db: &impl ConnectionTrait, user_id: &str, medium: &str, address: &str, id_server: &str) -> Result<()>",
+   "purpose": "POST /account/3pid/bind."
+  },
+  {
+   "name": "user_get_bound_threepids",
+   "signature": "pub async fn user_get_bound_threepids(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<(String, String)>>",
+   "purpose": "GET /account/3pid (bound ids) and unbind."
+  },
+  {
+   "name": "remove_user_bound_threepid",
+   "signature": "pub async fn remove_user_bound_threepid(db: &impl ConnectionTrait, user_id: &str, medium: &str, address: &str, id_server: &str) -> Result<()>",
+   "purpose": "POST /account/3pid/unbind."
+  },
+  {
+   "name": "get_id_servers_user_bound",
+   "signature": "pub async fn get_id_servers_user_bound(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<String>>",
+   "purpose": "Which identity servers the user has any 3pid published on."
+  },
+  {
+   "name": "get_threepid_validation_session",
+   "signature": "pub async fn get_threepid_validation_session(db: &impl ConnectionTrait, session_id: Option<&str>, client_secret: &str) -> Result<Option<ThreepidValidationSession>>",
+   "purpose": "requestToken + validation endpoints. Looks up by session_id and/or client_secret."
+  },
+  {
+   "name": "delete_threepid_session",
+   "signature": "pub async fn delete_threepid_session(db: &impl ConnectionTrait, session_id: &str) -> Result<()>",
+   "purpose": "Drop a validation session after the 3pid is claimed."
+  },
+  {
+   "name": "cull_expired_threepid_validation_tokens",
+   "signature": "pub async fn cull_expired_threepid_validation_tokens(db: &impl ConnectionTrait) -> Result<u64>",
+   "purpose": "Delete expired validation tokens. Invoked on the requestToken path; safe to call concurrently (row delete)."
+  },
+  {
+   "name": "set_account_validity_for_user",
+   "signature": "pub async fn set_account_validity_for_user(db: &impl ConnectionTrait, user_id: &str, expiration_ts: i64, email_sent: bool) -> Result<()>",
+   "purpose": "Set / extend account expiry."
+  },
+  {
+   "name": "get_expiration_ts_for_user",
+   "signature": "pub async fn get_expiration_ts_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<i64>>",
+   "purpose": "Account-validity check on login and authenticated requests."
+  },
+  {
+   "name": "is_account_expired",
+   "signature": "pub async fn is_account_expired(db: &impl ConnectionTrait, user_id: &str, current_ts: i64) -> Result<bool>",
+   "purpose": "CS-visible expiry predicate."
+  },
+  {
+   "name": "set_renewal_token_for_user",
+   "signature": "pub async fn set_renewal_token_for_user(db: &impl ConnectionTrait, user_id: &str, renewal_token: &str) -> Result<String>",
+   "purpose": "Issue the one-shot renewal token."
+  },
+  {
+   "name": "get_user_from_renewal_token",
+   "signature": "pub async fn get_user_from_renewal_token(db: &impl ConnectionTrait, renewal_token: &str) -> Result<Option<(String, i64)>>",
+   "purpose": "Resolve a renewal token to (user_id, expiry)."
+  },
+  {
+   "name": "get_renewal_token_for_user",
+   "signature": "pub async fn get_renewal_token_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<String>",
+   "purpose": "Re-fetch the renewal token for the account-validity mail."
+  },
+  {
+   "name": "get_users_expiring_soon",
+   "signature": "pub async fn get_users_expiring_soon(db: &impl ConnectionTrait) -> Result<Vec<(String, i64)>>",
+   "purpose": "Account-validity reminder mailer (background job reads SQL; no process-local timer state)."
+  },
+  {
+   "name": "set_renewal_mail_status",
+   "signature": "pub async fn set_renewal_mail_status(db: &impl ConnectionTrait, user_id: &str, email_sent: bool) -> Result<()>",
+   "purpose": "Mark the expiry warning as sent."
+  },
+  {
+   "name": "delete_account_validity_for_user",
+   "signature": "pub async fn delete_account_validity_for_user(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "Clear expiry (admin / account purge)."
+  },
+  {
+   "name": "record_user_external_id",
+   "signature": "pub async fn record_user_external_id(db: &impl ConnectionTrait, auth_provider: &str, external_id: &str, user_id: &str) -> Result<()>",
+   "purpose": "SSO login / register: persist the IdP subject mapping."
+  },
+  {
+   "name": "remove_user_external_id",
+   "signature": "pub async fn remove_user_external_id(db: &impl ConnectionTrait, auth_provider: &str, external_id: &str) -> Result<()>",
+   "purpose": "Drop an IdP subject mapping."
+  },
+  {
+   "name": "replace_user_external_id",
+   "signature": "pub async fn replace_user_external_id(db: &impl ConnectionTrait, auth_provider: &str, external_id: &str, user_id: &str) -> Result<()>",
+   "purpose": "Atomically move an external id to a different user."
+  },
+  {
+   "name": "get_user_by_external_id",
+   "signature": "pub async fn get_user_by_external_id(db: &impl ConnectionTrait, auth_provider: &str, external_id: &str) -> Result<Option<String>>",
+   "purpose": "SSO login: resolve IdP subject to a local MXID."
+  },
+  {
+   "name": "get_external_ids_by_user",
+   "signature": "pub async fn get_external_ids_by_user(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<(String, String)>>",
+   "purpose": "Admin user GET external_ids."
+  },
+  {
+   "name": "get_profileinfo",
+   "signature": "pub async fn get_profileinfo(db: &impl ConnectionTrait, user_id: &str) -> Result<ProfileInfo>",
+   "purpose": "GET /profile/{user_id} — displayname + avatar_url."
+  },
+  {
+   "name": "get_profile_displayname",
+   "signature": "pub async fn get_profile_displayname(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<String>>",
+   "purpose": "GET /profile/{user_id}/displayname."
+  },
+  {
+   "name": "get_profile_avatar_url",
+   "signature": "pub async fn get_profile_avatar_url(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<String>>",
+   "purpose": "GET /profile/{user_id}/avatar_url."
+  },
+  {
+   "name": "get_profile_field",
+   "signature": "pub async fn get_profile_field(db: &impl ConnectionTrait, user_id: &str, field: &str) -> Result<Option<String>>",
+   "purpose": "GET /profile/{user_id}/{field}."
+  },
+  {
+   "name": "get_profile_fields",
+   "signature": "pub async fn get_profile_fields(db: &impl ConnectionTrait, user_id: &str) -> Result<serde_json::Map<String, serde_json::Value>>",
+   "purpose": "Full custom-field map for GET /profile."
+  },
+  {
+   "name": "create_profile",
+   "signature": "pub async fn create_profile(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "Insert the empty profiles row at registration."
+  },
+  {
+   "name": "set_profile_field",
+   "signature": "pub async fn set_profile_field(db: &impl ConnectionTrait, user_id: &str, field: &str, value: &str) -> Result<()>",
+   "purpose": "PUT /profile/{user_id}/{field} (also used for displayname / avatar_url)."
+  },
+  {
+   "name": "delete_profile_field",
+   "signature": "pub async fn delete_profile_field(db: &impl ConnectionTrait, user_id: &str, field: &str) -> Result<()>",
+   "purpose": "DELETE /profile/{user_id}/{field}."
+  },
+  {
+   "name": "delete_profile",
+   "signature": "pub async fn delete_profile(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "Account erasure / deactivation cleanup."
+  },
+  {
+   "name": "get_user_ip_and_agents",
+   "signature": "pub async fn get_user_ip_and_agents(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<UserIpResult>>",
+   "purpose": "Admin whois: last-seen IPs and user agents."
+  },
+  {
+   "name": "get_last_seen_for_user_id",
+   "signature": "pub async fn get_last_seen_for_user_id(db: &impl ConnectionTrait, user_id: &str) -> Result<Option<i64>>",
+   "purpose": "whoami / admin last_seen."
+  },
+  {
+   "name": "insert_user_ip",
+   "signature": "pub async fn insert_user_ip(db: &impl ConnectionTrait, user_id: &str, access_token: &str, device_id: Option<&str>, ip: &str, user_agent: &str, last_seen: i64) -> Result<()>",
+   "purpose": "Record/update last_seen for (user_id, access_token, ip). UPSERT on the unique index."
+  },
+  {
+   "name": "prune_old_user_ips",
+   "signature": "pub async fn prune_old_user_ips(db: &impl ConnectionTrait) -> Result<u64>",
+   "purpose": "Drop user_ips rows older than the retention setting (background job)."
+  },
+  {
+   "name": "registration_token_is_valid",
+   "signature": "pub async fn registration_token_is_valid(db: &impl ConnectionTrait, token: &str) -> Result<bool>",
+   "purpose": "GET /register/m.login.registration_token/validity and the registration gate."
+  },
+  {
+   "name": "set_registration_token_pending",
+   "signature": "pub async fn set_registration_token_pending(db: &impl ConnectionTrait, token: &str) -> Result<()>",
+   "purpose": "Increment pending at the start of a registration using the token."
+  },
+  {
+   "name": "use_registration_token",
+   "signature": "pub async fn use_registration_token(db: &impl ConnectionTrait, token: &str) -> Result<()>",
+   "purpose": "Move pending -> completed when registration finishes."
+  },
+  {
+   "name": "get_registration_tokens",
+   "signature": "pub async fn get_registration_tokens(db: &impl ConnectionTrait) -> Result<Vec<serde_json::Value>>",
+   "purpose": "Admin list of registration tokens."
+  },
+  {
+   "name": "get_one_registration_token",
+   "signature": "pub async fn get_one_registration_token(db: &impl ConnectionTrait, token: &str) -> Result<Option<serde_json::Value>>",
+   "purpose": "Admin fetch of a single registration token."
+  },
+  {
+   "name": "create_registration_token",
+   "signature": "pub async fn create_registration_token(db: &impl ConnectionTrait, token: &str, length: i32, uses_allowed: Option<i32>, expiry_time: Option<i64>) -> Result<bool>",
+   "purpose": "Admin create."
+  },
+  {
+   "name": "update_registration_token",
+   "signature": "pub async fn update_registration_token(db: &impl ConnectionTrait, token: &str, length: i32, uses_allowed: Option<i32>, expiry_time: Option<i64>) -> Result<serde_json::Value>",
+   "purpose": "Admin update."
+  },
+  {
+   "name": "delete_registration_token",
+   "signature": "pub async fn delete_registration_token(db: &impl ConnectionTrait, token: &str) -> Result<bool>",
+   "purpose": "Admin delete."
+  },
+  {
+   "name": "add_login_token_to_user",
+   "signature": "pub async fn add_login_token_to_user(db: &impl ConnectionTrait, user_id: &str, token: &str, expiry_ts: i64, auth_provider_id: Option<&str>, auth_provider_session_id: Option<&str>) -> Result<String>",
+   "purpose": "POST /login/get_token (MSC3882). Issues a short-lived login token."
+  },
+  {
+   "name": "consume_login_token",
+   "signature": "pub async fn consume_login_token(db: &impl ConnectionTrait, token: &str) -> Result<LoginTokenLookupResult>",
+   "purpose": "POST /login with m.login.token. Atomically mark used_ts and return the lookup."
+  },
+  {
+   "name": "invalidate_login_tokens_by_session_id",
+   "signature": "pub async fn invalidate_login_tokens_by_session_id(db: &impl ConnectionTrait, session_id: &str) -> Result<u64>",
+   "purpose": "SSO logout / session completion: drop any login tokens issued for an IdP session."
+  },
+  {
+   "name": "get_user_pending_deactivation",
+   "signature": "pub async fn get_user_pending_deactivation(db: &impl ConnectionTrait) -> Result<Option<String>>",
+   "purpose": "Pop one pending deactivation from the work list (user-parter loop)."
+  },
+  {
+   "name": "add_user_pending_deactivation",
+   "signature": "pub async fn add_user_pending_deactivation(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "Enqueue during deactivateAccount."
+  },
+  {
+   "name": "del_user_pending_deactivation",
+   "signature": "pub async fn del_user_pending_deactivation(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "Remove once the parter loop finishes."
+  },
+  {
+   "name": "mark_user_erased",
+   "signature": "pub async fn mark_user_erased(db: &impl ConnectionTrait, user_id: &str) -> Result<()>",
+   "purpose": "deactivateAccount with erase=true."
+  },
+  {
+   "name": "is_user_erased",
+   "signature": "pub async fn is_user_erased(db: &impl ConnectionTrait, user_id: &str) -> Result<bool>",
+   "purpose": "Read the erased_users marker before any profile/3pid re-surface."
+  }
+ ],
+ "dropped": [
+  "sliding_sync_*",
+  "delayed_events",
+  "thread_subscriptions",
+  "dehydrated_devices",
+  "device_federation_*",
+  "ex_outlier_stream",
+  "partial_state_*",
+  "un_partial_stated_*",
+  "timeline_gaps",
+  "msc4242_*",
+  "access_tokens, refresh_tokens",
+  "devices",
+  "threepid_guest_access_tokens",
+  "monthly_active_users",
+  "user_daily_visits",
+  "profile_updates",
+  "profile_updates_per_user",
+  "users.full_user_id (profiles)",
+  "profiles.full_user_id",
+  "profiles.fields CHECK constraint (77/01)",
+  "open_id_tokens"
+ ],
+ "open_questions": [
+  "users.upgrade_ts is written by register_user but never read by a CS path; kept because dropping a write column would diverge from Synapse's insert. Confirm and drop if no consumer is planned.",
+  "account_validity feature is optional in Synapse (config.auth.account_validity). Schema always carries the table; a disabled feature means 'never create rows', which is the same as Synapse.",
+  "login_tokens.auth_provider_id is free text in Synapse (no FK). If an SSO-config table ever lands in another domain, this stays a plain String.",
+  "user_id_seq is modelled as a one-row counter rather than a native sequence so SQLite/MySQL share the Postgres allocation path. Confirm the register path's FOR UPDATE / last-write-wins story on SQLite.",
+  "user_ips.access_token stores the raw opaque token string (Synapse shape). If token format ever becomes a secret with a stored hash, this column must move to access_tokens.id — that is a devices/auth-domain change, not accounts."
+ ]
+}
