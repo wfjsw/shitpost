@@ -72,6 +72,12 @@ if [ "$avail_kb" -lt $((5 * 1024 * 1024)) ]; then
     exit 1
 fi
 
+# A previous aborted run leaves the same compose project behind; its pgdata
+# volume would make every migration re-run against an already-applied schema
+# (psql exit 3). Start from a clean slate every time.
+echo "--- pre-clean ---"
+"${COMPOSE[@]}" --profile client down -v --remove-orphans --rmi local 2>/dev/null || true
+
 export BUILDKIT_PROGRESS=plain
 build_log=$(mktemp)
 
@@ -113,7 +119,7 @@ fi
 
 if [ "$code" = "200" ]; then
     echo "--- CS flow ---"
-    if "${COMPOSE[@]}" --profile client run --rm client; then
+    if "${COMPOSE[@]}" --profile client run --rm -T client; then
         ok "CS flow"
     else
         no "CS flow"
