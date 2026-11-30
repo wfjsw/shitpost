@@ -2237,12 +2237,23 @@ async fn generate_presence(
 
     // sync.py:2188-2190: `filter_collection.filter_presence(presence)` —
     // api/filtering.py:244-247 + `Filter._check`'s `UserPresenceState` branch
-    // (api/filtering.py:384-390).
-    out.events = entries
+    // (api/filtering.py:384-390). Synapse then runs `add_user_fields_to_presence`
+    // (handlers/presence.py) so each payload carries the shared profile fields.
+    let mut rendered = Vec::new();
+    for (other, state) in entries
         .iter()
         .filter(|(other, _)| presence_matches(filter.presence_filter(), other))
-        .map(|(other, state)| raw_of(&presence_edu(other, state, now_ms())))
-        .collect::<Result<Vec<_>>>()?;
+    {
+        let profile = shitpost_data::repo::accounts::get_profileinfo(&ctx.database, other).await?;
+        rendered.push(raw_of(&presence_edu(
+            other,
+            state,
+            now_ms(),
+            profile.display_name.as_deref(),
+            profile.avatar_url.as_deref(),
+        ))?);
+    }
+    out.events = rendered;
     Ok(out)
 }
 
@@ -2540,8 +2551,17 @@ fn now_ms() -> i64 {
 /// Synapse `handlers/presence.py:format_user_presence_state` inside the
 /// `encode_presence` EDU wrapper (`type`/`sender`, `include_user_id=False`):
 /// `last_active_ago` is the age in ms, `status_msg` only when set, and
-/// `currently_active` only for `online`.
-fn presence_edu(user_id: &str, state: &shitpost_core::types::UserPresenceState, now: i64) -> Value {
+/// `currently_active` only for `online`. `displayname` / `avatar_url` come
+/// from `add_user_fields_to_presence` (handlers/presence.py, called from
+/// `_generate_sync_entry_for_presence`) and are only emitted when the profile
+/// has them.
+fn presence_edu(
+    user_id: &str,
+    state: &shitpost_core::types::UserPresenceState,
+    now: i64,
+    display_name: Option<&str>,
+    avatar_url: Option<&str>,
+) -> Value {
     let mut content = json!({ "presence": state.state });
     if state.last_active_ts > 0 {
         content["last_active_ago"] = json!(now.saturating_sub(state.last_active_ts));
@@ -2551,6 +2571,12 @@ fn presence_edu(user_id: &str, state: &shitpost_core::types::UserPresenceState, 
     }
     if state.state == "online" {
         content["currently_active"] = json!(state.currently_active);
+    }
+    if let Some(display_name) = display_name {
+        content["displayname"] = json!(display_name);
+    }
+    if let Some(avatar_url) = avatar_url {
+        content["avatar_url"] = json!(avatar_url);
     }
     json!({
         "type": "m.presence",
@@ -8880,5 +8906,72 @@ mod tests {
             rooms.invite.is_empty(),
             "a standing invite older than since must not be re-sent"
         );
+    }
+
+    /// `add_user_fields_to_presence`: presence payloads carry the profile's
+    /// `displayname` / `avatar_url`.
+    #[tokio::test]
+    async fn presence_payloads_carry_display_name_and_avatar() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        for (user, event, stream) in [
+            ("@alice:example.org", "$alice", 1i64),
+            ("@bob:example.org", "$bob", 2),
+        ] {
+            seed_membership(&db, "!room:example.org", user, event, "join", stream).await;
+        }
+        db.execute_unprepared(
+            "INSERT INTO profiles (user_id, displayname, avatar_url) \
+             VALUES ('@bob:example.org', 'Bob', 'mxc://example.org/bob')",
+        )
+        .await
+        .unwrap();
+        let ts = shitpost_data::repo::auth::now_ms();
+        let bob = shitpost_core::types::UserPresenceState {
+            user_id: "@bob:example.org".to_owned(),
+            state: "online".to_owned(),
+            last_active_ts: ts - 5_000,
+            last_user_sync_ts: ts - 5_000,
+            status_msg: None,
+            currently_active: true,
+        };
+        shitpost_data::repo::ephemeral::update_presence(&db, std::slice::from_ref(&bob))
+            .await
+            .unwrap();
+        let now_token = shitpost_data::repo::ephemeral::get_current_presence_token(&db)
+            .await
+            .unwrap();
+        let now = StreamToken {
+            presence_key: now_token,
+            ..Default::default()
+        };
+        let presence = generate_presence(
+            &ctx,
+            "@alice:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            None,
+            &now,
+            false,
+            &Rooms::new(),
+        )
+        .await
+        .expect("presence");
+        let content = presence
+            .events
+            .iter()
+            .map(|raw| {
+                serde_json::from_str::<Value>(raw.json().get())
+                    .unwrap()
+                    .get("content")
+                    .cloned()
+                    .unwrap()
+            })
+            .find(|content| content["presence"] == "online")
+            .expect("Bob's presence");
+        assert_eq!(content["displayname"], "Bob");
+        assert_eq!(content["avatar_url"], "mxc://example.org/bob");
     }
 }
