@@ -185,10 +185,7 @@ async fn check_history_visibility(
             visibility = prev_visibility;
         }
     }
-    if (visibility == "shared" && !is_peeking) || visibility == "world_readable" {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok((visibility == "shared" && !is_peeking) || visibility == "world_readable")
 }
 
 /// Synapse `_check_membership` (visibility.py:497-569).

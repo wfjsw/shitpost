@@ -142,11 +142,9 @@ fn rule_to_template(rule: &Rule) -> Option<(&'static str, Value)> {
             let condition = &rule.conditions[0];
             if let Some(pattern) = condition.get("pattern").and_then(Value::as_str) {
                 template.insert("pattern".to_owned(), json!(pattern));
-            } else if let Some(pattern_type) = condition.get("pattern_type").and_then(Value::as_str)
-            {
-                template.insert("pattern_type".to_owned(), json!(pattern_type));
             } else {
-                return None;
+                let pattern_type = condition.get("pattern_type").and_then(Value::as_str)?;
+                template.insert("pattern_type".to_owned(), json!(pattern_type));
             }
             template.insert("rule_id".to_owned(), json!(unscoped));
             template.insert("actions".to_owned(), json!(rule.actions));
