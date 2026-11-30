@@ -10,8 +10,9 @@
 - `operations/client-server/<service-group>/src/routes.rs` contains the service-group route table.
 - `operations/client-server/<service-group>/src/endpoints/<endpoint-version>/<method-and-versionless-path>.rs` contains one generated endpoint file per `(HTTP method, normalized path)`.
 - Endpoint versions come from the normalized route path. The v1.19 catalog uses `v1`, `v3`, and `unversioned`.
-- `crates` contains shared configuration, HTTP lifecycle, database, access-token, and server-state code.
+- `crates` contains shared configuration, HTTP lifecycle, database, access-token, ephemeral cache, handler, and server-state code.
 - `tools/shitpost-spec-codegen` generates the service crates and the nginx template.
+- `tools/catalog.py` regenerates `docs/design/operation-catalog.json` from the generated route tables.
 
 Generated service crates are versioned `1.19.0` and record the spec, source categories, OpenAPI document versions, operation count, and endpoint count in `[package.metadata.shitpost]`.
 

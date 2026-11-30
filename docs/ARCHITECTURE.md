@@ -85,6 +85,7 @@ there. Generated files keep to routing, triage, and operation metadata.
 | crate | Synapse |
 | --- | --- |
 | `shitpost-core` | `synapse/types`, `synapse/api/errors`, `synapse/api/filtering`, config |
+| `shitpost-access-token` | `synapse/api/auth` access-token validation |
 | `shitpost-data` | `synapse/storage` |
 | `shitpost-ephemeral` | `synapse/replication`, `synapse/util/redis.py`, typing/presence state |
 | `shitpost-handlers` | `synapse/handlers`, `synapse/push`, `synapse/rest/client` bodies |
