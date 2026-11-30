@@ -1,0 +1,8 @@
+-- 1800_sticky: placeholder for the sticky surface.
+--
+-- The sticky domain has no tables today (profile_updates / sticky_events
+-- stream slots stay 0 in StreamToken). The block number is reserved so a
+-- later sticky migration lands at 1800-1899 and never renumbers the domain
+-- files below it.
+--
+-- Nothing is created here.

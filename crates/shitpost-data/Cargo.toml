@@ -6,7 +6,14 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ruma.workspace = true
 sea-orm.workspace = true
+serde_json.workspace = true
+shitpost-core.workspace = true
+
+[dev-dependencies]
+# #[tokio::test] for the repo round-trip suites (matches shitpost-handlers).
+tokio.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,7 @@
+-- 0000-reserved: the 0000-0099 block is reserved.
+--
+-- Migration numbering: one 100-wide block per domain (see
+-- docs/design/placement.json migration_blocks). 0000 stays empty so a later
+-- baseline or extension never has to renumber the domain files.
+--
+-- Nothing is created here.

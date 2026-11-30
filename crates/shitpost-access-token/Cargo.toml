@@ -5,9 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jsonwebtoken.workspace = true
 getrandom.workspace = true
-serde.workspace = true
+sea-orm.workspace = true
+shitpost-core.workspace = true
+shitpost-data.workspace = true
+
+[dev-dependencies]
+# #[tokio::test] for the verify/issue round-trips (matches shitpost-data).
+tokio.workspace = true
 
 [lints]
 workspace = true

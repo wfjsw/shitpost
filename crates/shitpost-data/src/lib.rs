@@ -2,12 +2,29 @@
 //!
 //! SeaORM supports PostgreSQL, MySQL/MariaDB, and SQLite behind the same
 //! repository API. Select a backend by changing `SHITPOST_DATABASE_URL`.
+//!
+//! Layout (see `docs/design/placement.json`):
+//!
+//! * [`entity`] — one SeaORM module per table. Pure row shapes.
+//! * [`repo`] — one module per domain of free functions, plus [`repo::persist`]
+//!   for the multi-domain write composition. No repository structs, no
+//!   `&self`, no cached handles: a repository is a pure function of its
+//!   connection and its arguments.
+
+pub mod entity;
+pub mod repo;
+
+// Compatibility re-export: `access_tokens` used to live at the crate root.
+// The entity moved to [`entity::access_tokens`]; the old path stays valid so
+// existing `use shitpost_data::access_tokens::...` callers keep compiling.
+pub use entity::access_tokens;
 
 use anyhow::{Context, Result};
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, Database};
 use std::{env, time::Duration};
 
 pub use sea_orm;
+pub use sea_orm::DatabaseConnection;
 
 /// Connect to the configured database with conservative pool defaults.
 pub async fn connect_from_env() -> Result<DatabaseConnection> {
