@@ -1335,15 +1335,19 @@ pub async fn bind_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respons
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
-    // The client names the server it validated with; the configured one is
-    // the fallback (Synapse requires an id_server either way).
-    let configured = ctx.config.threepid.identity_server.as_deref();
+    // This deployment needs a configured identity server to bind at all; the
+    // client names the one it validated with and the configured one answers
+    // when it names none.
+    let Some(configured) = ctx.config.threepid.identity_server.as_deref() else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::BadJson,
+            "No identity server is configured",
+        ));
+    };
     let id_server = match request.identity_server_info.id_server.as_str() {
         "" => configured,
-        server => Some(server),
-    };
-    let Some(id_server) = id_server else {
-        return Err(ApiError::bad_json("No identity server is configured"));
+        server => server,
     };
     crate::threepid::bind_threepid(
         ctx,
