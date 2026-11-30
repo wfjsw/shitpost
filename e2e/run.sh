@@ -76,7 +76,9 @@ fi
 # volume would make every migration re-run against an already-applied schema
 # (psql exit 3). Start from a clean slate every time.
 echo "--- pre-clean ---"
-"${COMPOSE[@]}" --profile client down -v --remove-orphans --rmi local 2>/dev/null || true
+# Keep the image here: the build below reuses it (cache); the teardown at the
+# end removes it again.
+"${COMPOSE[@]}" --profile client down -v --remove-orphans 2>/dev/null || true
 
 export BUILDKIT_PROGRESS=plain
 build_log=$(mktemp)
