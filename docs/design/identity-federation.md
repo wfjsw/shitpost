@@ -183,6 +183,45 @@ existing 400 seam stays). `_CLIENT_ID`, `_CLIENT_SECRET`, `_SCOPES`,
 `_ALLOWED_GROUP_CLAIM`, `_DISPLAY_NAME`, `_SCIM_TOKEN`, plus the LDAP block
 already present (`SHITPOST_LDAP_*`).
 
+## 9. 100k budget
+
+Assumptions (assumed, to be replaced with production telemetry; the storage
+side is `docs/design/scale-100k.md`):
+
+| Input | Value |
+|---|---|
+| registered users | 100k |
+| logins/day (session renewals included) | 10k (0.1 per user-day) |
+| peak login QPS | 5 |
+| IdPs | 1, `kid`s rotated monthly |
+| group memberships per login | 5 (p90), 50 (p99) |
+
+Derived, per login and per steady-state hour:
+
+| Quantity | Value | Where it comes from |
+|---|---|---|
+| discovery fetches/s at peak | ≈0.08 | 1 fetch / 5 min TTL = 12/h vs 5 QPS of hits |
+| JWKS fetches/s at peak | ≈1.4e-3 | 1 fetch / 1 h TTL, plus one per unknown `kid` |
+| JWKS hit ratio | > 99.99 % | cached document + `kid` present; the refresh path is the exception |
+| SQL round trips per login | 6–9 | session consume, external-id lookup, group-sync due, (sync write ≈2), token mint |
+| group writes per login | 0 inside the TTL, ⌈groups/100⌉ statements outside | 1 at p90 inside the window, 1 catalogue + 1 membership insert per 100 groups when due |
+| per-login object count | 1 session row (delete+insert), 1–2 mapping rows, ≤2 + ⌈N/100⌉ group statements | `idp_sessions`, `user_external_ids`, `user_idp_groups` |
+
+Regression guards live in the suite: `repeated_logins_fetch_discovery_once`
+pins the discovery fetch count across two logins, and
+`second_login_within_the_sync_ttl_keeps_groups` pins that the second login does
+not rewrite `user_idp_groups`.
+
+SCIM bulk deprovision walks `user_external_ids` 1000 rows per page (keyset on
+`(auth_provider, external_id)`, the index in `0230_identity.sql`) and
+deactivates 500 accounts per statement, revoking their access tokens in the
+same batch — 100k accounts is 100 pages and 200 statements, no OFFSET.
+
+Failures: with memcached absent the discovery/JWKS path degrades to a 15 minute
+last-known window (one refetch per process per window, not per request), and
+group reconciliation still runs on the per-user TTL — cache loss costs a few
+upstream fetches, never correctness.
+
 ## Deferred sources
 
 | Source | Why deferred | What is already in place |
