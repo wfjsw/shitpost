@@ -19,7 +19,8 @@ pub mod filter;
 pub mod old_sync;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -46,6 +47,7 @@ use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use ruma::events::receipt::ReceiptThread;
 use ruma::events::room::member::MembershipState;
 use ruma::to_device::DeviceIdOrAllDevices;
+use tokio::sync::broadcast::error::RecvError;
 
 use ruma::presence::PresenceState;
 use ruma::serde::Raw;
@@ -413,6 +415,39 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
 /// Long-poll: return once the durable frontier has moved past `since`, or the
 /// timeout expires. Synapse's `Notifier.wait_for_events` is in-process and
 /// forbidden here; polling the frontier is the stateless substitute.
+/// Fallback poll when a hint channel exists: idle waits then cost ~0.2 frontier
+/// reads/s instead of 2, and a missed hint costs at most one interval of
+/// latency. Re-published hints (typing, receipts) regularly cut it short.
+const FALLBACK_POLL: Duration = Duration::from_secs(5);
+
+/// Frontier reads the wait loop performs. Relaxed: only tests read it, and only
+/// for ratios.
+static FRONTIER_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// Spread the fallback deadline by ±20 % so a process restart (or a mass
+/// reconnect) does not re-arm every waiter on the same millisecond.
+fn jittered(base: Duration) -> Duration {
+    static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut x = SEED.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    SEED.store(x, Ordering::Relaxed);
+    let base_ms = base.as_millis() as u64;
+    let span = base_ms / 5;
+    let offset = if span == 0 { 0 } else { x % (2 * span + 1) };
+    Duration::from_millis(base_ms - span + offset)
+}
+
+/// Long-poll: return once the durable frontier has moved past `since`, or the
+/// timeout expires.
+///
+/// Synapse's `Notifier.wait_for_events` is in-process and forbidden here. The
+/// substitute is a cross-process hint: writers publish the stream they committed
+/// to (`shitpost:streams`), this process fans it into a broadcast, and the wait
+/// races `recv()` against a slow fallback poll. The hint is not authoritative —
+/// `Lagged`, a closed hub, a dropped publish and a Redis restart all just fall
+/// back to reading the frontier, so correctness never depends on it.
 async fn wait_for_stream_progress(
     ctx: &Ctx,
     since: &Option<StreamToken>,
@@ -425,13 +460,34 @@ async fn wait_for_stream_progress(
     let Some(since) = since else {
         return Ok(());
     };
-    let deadline = std::time::Instant::now() + timeout.min(MAX_WAIT);
+    let deadline = Instant::now() + timeout.min(MAX_WAIT);
+
+    // Subscribe BEFORE the first frontier read: a write committing between the
+    // read and the wait would otherwise wake nobody (lost wakeup).
+    let mut hint = ctx.notify.subscribe();
+    // With no Redis the hub never fires; the interval then stays the old poll
+    // so behavior without hints is exactly the previous one.
+    let fallback = if ctx.notify.is_available() {
+        FALLBACK_POLL
+    } else {
+        POLL_INTERVAL
+    };
+
     let mut current = now.clone();
     while current == *since {
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Ok(());
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::select! {
+            biased;
+            received = hint.recv() => match received {
+                // Any hint means "maybe changed", a lagged ring most of all:
+                // re-read the frontier on the next line either way.
+                Ok(_) | Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => {}
+            },
+            _ = tokio::time::sleep(jittered(fallback)) => {}
+        }
+        FRONTIER_READS.fetch_add(1, Ordering::Relaxed);
         current = current_stream_token(ctx).await?;
     }
     Ok(())
@@ -2821,6 +2877,9 @@ pub async fn set_typing(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
                 .map_err(|error| ApiError::internal_error(format!("typing: {error}")))?;
         }
     }
+    // One hint per request, after the write landed: typing is part of the
+    // /sync token, so a waiter may now have something new to show.
+    ctx.notify.publish("typing");
     respond(create_typing_event::v3::Response::new())
 }
 
@@ -2861,6 +2920,7 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     )
     .await
     .map_err(db)?;
+    ctx.notify.publish("receipts");
     respond(create_receipt::v3::Response::new())
 }
 
@@ -2924,6 +2984,7 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         .await
         .map_err(db)?;
         txn.commit().await.map_err(db)?;
+        ctx.notify.publish("account_data");
     }
     for (receipt_type, event_id) in [
         ("m.read", parsed.read_receipt.as_ref()),
@@ -3369,6 +3430,7 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+            idp: shitpost_core::config::IdpConfig::default(),
         };
         Ctx::new(config, db).await.unwrap()
     }
@@ -8973,5 +9035,81 @@ mod tests {
             .expect("Bob's presence");
         assert_eq!(content["displayname"], "Bob");
         assert_eq!(content["avatar_url"], "mxc://example.org/bob");
+    }
+
+    /// The fallback deadline is jittered within ±20 %, so a restart does not
+    /// re-arm every waiter on the same tick.
+    #[test]
+    fn the_fallback_delay_stays_within_twenty_percent() {
+        let base = Duration::from_secs(5);
+        for _ in 0..1_000 {
+            let delay = jittered(base);
+            assert!(delay >= base * 4 / 5, "{delay:?} below the band");
+            assert!(delay <= base * 6 / 5, "{delay:?} above the band");
+        }
+    }
+
+    /// A publish must wake a waiter immediately, not at the next fallback poll.
+    #[tokio::test]
+    async fn a_publish_wakes_a_waiter_within_100ms() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        let now = current_stream_token(&ctx).await.expect("token");
+        let since = Some(now.clone());
+        let before = FRONTIER_READS.load(Ordering::Relaxed);
+
+        let wait = wait_for_stream_progress(&ctx, &since, &now, Duration::from_secs(2));
+        let wake = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let start = Instant::now();
+            ctx.notify.publish("events");
+            while FRONTIER_READS.load(Ordering::Relaxed) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            start.elapsed()
+        };
+
+        let (waited, latency) = tokio::join!(wait, wake);
+        waited.expect("wait completed");
+        assert!(
+            latency < Duration::from_millis(100),
+            "woke after {latency:?}"
+        );
+    }
+
+    /// One hint costs exactly one frontier read per waiter. Without hints the
+    /// same 200 waiters would read nothing in the 120 ms window and only wake on
+    /// the 500 ms poll.
+    #[tokio::test]
+    async fn a_hint_costs_one_frontier_read_per_waiter() {
+        const WAITERS: usize = 200;
+        let db = test_db().await;
+        let ctx = std::sync::Arc::new(test_ctx(db).await);
+        let now = current_stream_token(&ctx).await.expect("token");
+
+        let mut tasks = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            let ctx = ctx.clone();
+            let since = Some(now.clone());
+            let now = now.clone();
+            tasks.push(tokio::spawn(async move {
+                wait_for_stream_progress(&ctx, &since, &now, Duration::from_millis(250)).await
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = FRONTIER_READS.load(Ordering::Relaxed);
+        ctx.notify.publish("events");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let reads = FRONTIER_READS.load(Ordering::Relaxed) - before;
+
+        for task in tasks {
+            task.await.expect("join").expect("waiter");
+        }
+
+        assert!(
+            (WAITERS..=WAITERS + WAITERS / 10).contains(&reads),
+            "{reads} frontier reads for {WAITERS} waiters"
+        );
     }
 }

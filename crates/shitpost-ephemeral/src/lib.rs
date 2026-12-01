@@ -17,12 +17,14 @@
 mod cache;
 mod clock;
 mod memcached;
+mod notify;
 mod presence;
 mod rate_limit;
 mod temp;
 mod typing;
 
 pub use cache::Cache;
+pub use notify::Notify;
 pub use presence::PresenceLive;
 pub use rate_limit::{RateLimit, RateLimitOutcome};
 pub use temp::{Error, Result, Temp};

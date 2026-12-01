@@ -19,7 +19,7 @@ use http::Request as HttpRequest;
 use axum::response::Response;
 use shitpost_core::{ApiError, Config, GeneratedEndpoint, Result};
 use shitpost_data::DatabaseConnection;
-use shitpost_ephemeral::{Cache, Temp};
+use shitpost_ephemeral::{Cache, Notify, Temp};
 
 pub mod account;
 pub mod appservice;
@@ -54,6 +54,9 @@ pub struct Ctx {
     pub config: Config,
     pub database: DatabaseConnection,
     pub temp: Temp,
+    /// Stream wake-up hints (Redis pub/sub → process-local broadcast). A hint
+    /// is never authoritative; see `docs/design/scale-100k.md`.
+    pub notify: Notify,
     pub cache: Cache,
     /// Outbound HTTP (validation gateways, identity server). Holds the pool
     /// only; no response is cached here.
@@ -69,10 +72,15 @@ impl Ctx {
     pub async fn new(config: Config, database: DatabaseConnection) -> anyhow::Result<Self> {
         let temp = Temp::connect(config.redis_url.as_deref()).await?;
         let cache = Cache::connect(config.memcached_url.as_deref()).await?;
+        // The hint hub is optional exactly like `Temp`: no Redis gives a
+        // process-local hub that only hears its own writes, and `/sync` falls
+        // back to the plain 500 ms poll.
+        let notify = Notify::connect(config.redis_url.as_deref()).await?;
         Ok(Self {
             config,
             database,
             temp,
+            notify,
             cache,
             http: reqwest::Client::new(),
         })

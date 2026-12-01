@@ -81,6 +81,9 @@ pub async fn create_and_send_nonmember_event(
     let txn = ctx.database.begin().await.map_err(db)?;
     let result = persist_planned_client_event(&txn, plan).await?;
     txn.commit().await.map_err(db)?;
+    // One hint per committed transaction, never per event row: a replay is
+    // cheap for every waiter, and a lost hint only costs the fallback poll.
+    ctx.notify.publish("events");
     Ok(result)
 }
 
@@ -1116,6 +1119,7 @@ async fn persist_client_event(
     let result =
         persist_planned_client_event(&outer, ClientEventPlan::Persist(Box::new(prepared))).await?;
     outer.commit().await.map_err(db)?;
+    ctx.notify.publish("events");
     Ok(result)
 }
 
