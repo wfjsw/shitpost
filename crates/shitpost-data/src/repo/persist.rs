@@ -853,6 +853,7 @@ mod tests {
     use sea_orm::{ConnectOptions, Database, DatabaseConnection, TransactionTrait};
     use serde_json::json;
     use shitpost_core::types::StateMap;
+    use std::time::Instant;
 
     /// Strip `--` line comments and split on `;` (same helper as the other
     /// domain suites).
@@ -2446,5 +2447,99 @@ mod tests {
             .await,
             5
         );
+    }
+}
+
+    /// Index cost/benefit on the two hottest tables.
+    ///
+    /// SQLite, one connection, synthetic rows: not a benchmark harness, but enough
+    /// to show the write price of every secondary index and the read win for the
+    /// two queries that dominate `/sync` and `/notifications`. Run with
+    /// `cargo test -p shitpost-data scale_bench -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    async fn scale_bench_index_cost_and_benefit() {
+        const ROWS: i64 = 10_000;
+        const READS: u32 = 200;
+
+        /// The persistence DDL with every `CREATE ... INDEX` kept or dropped.
+        async fn bench_db(with_indexes: bool) -> DatabaseConnection {
+            let mut options = ConnectOptions::new("sqlite::memory:");
+            options.max_connections(1).sqlx_logging(false);
+            let db = Database::connect(options).await.expect("connect");
+            for file in [
+                include_str!("../migrations/0500_events.sql"),
+                include_str!("../migrations/1300_push.sql"),
+            ] {
+                for statement in split_sql(file) {
+                    let head = statement.trim_start().to_ascii_uppercase();
+                    if !with_indexes && head.starts_with("CREATE") && head.contains("INDEX") {
+                        continue;
+                    }
+                    db.execute_unprepared(&statement).await.expect("migration");
+                }
+            }
+            db
+        }
+
+        for with_indexes in [false, true] {
+            let db = bench_db(with_indexes).await;
+            let write = Instant::now();
+            let txn = db.begin().await.expect("txn");
+            for n in 0..ROWS {
+                let room = n % 50;
+                txn.execute_unprepared(&format!(
+                    "INSERT INTO events (topological_ordering, event_id, type, room_id, \
+                 origin_server_ts, received_ts, sender, contains_url, instance_name, \
+                 stream_ordering) VALUES ({n}, '$e{n}', 'm.room.message', '!r{room}:t', \
+                 {n}, {n}, '@u: t', false, 'main', {n})"
+                ))
+                .await
+                .expect("event");
+                txn.execute_unprepared(&format!(
+                    "INSERT INTO event_push_actions (room_id, event_id, user_id, actions, \
+                 topological_ordering, stream_ordering, notif, highlight, unread) \
+                 VALUES ('!r{room}:t', '$e{n}', '@u{n}:t', '[]', {n}, {n}, 0, 0, 0)"
+                ))
+                .await
+                .expect("push");
+            }
+            txn.commit().await.expect("commit");
+            let write = write.elapsed();
+
+            let read = Instant::now();
+            for n in 0..READS {
+                let stream = i64::from(n) * (ROWS / i64::from(READS));
+                let _ = db
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT event_id FROM events WHERE room_id = ? AND stream_ordering > ? \
+                     ORDER BY stream_ordering LIMIT 50",
+                        [format!("!r{}:t", n % 50).into(), stream.into()],
+                    ))
+                    .await
+                    .expect("room page");
+                let _ = db
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT COUNT(*) FROM event_push_actions WHERE user_id = ? \
+                     AND stream_ordering > ?",
+                        [format!("@u{}:t", n % 50).into(), stream.into()],
+                    ))
+                    .await
+                    .expect("push count");
+            }
+            let read = read.elapsed();
+
+            println!(
+                "indexes={with_indexes}: {} inserts in {:?} ({:.1} µs/row), {} reads in {:?} ({:.1} µs/read)",
+                ROWS,
+                write,
+                write.as_secs_f64() * 1e6 / ROWS as f64,
+                READS * 2,
+                read,
+                read.as_secs_f64() * 1e6 / (f64::from(READS) * 2.0),
+            );
+        }
     }
 }

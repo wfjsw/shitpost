@@ -26,6 +26,47 @@ use std::{env, time::Duration};
 pub use sea_orm;
 pub use sea_orm::DatabaseConnection;
 
+/// Upper bound on one process's pool.
+///
+/// 16 service processes (the deployment split in `docs/ARCHITECTURE.md`) × 8
+/// connections = 128 backend connections, under PostgreSQL's default
+/// `max_connections` of 100 with headroom for migrations and psql. Busy
+/// processes (`room-events`, `sync`) can be raised individually through
+/// `SHITPOST_DB_MAX_CONNECTIONS`.
+const DEFAULT_MAX_CONNECTIONS: u32 = 8;
+
+/// Floor, so an idle process keeps a warm connection instead of paying a
+/// handshake on the next request.
+const DEFAULT_MIN_CONNECTIONS: u32 = 1;
+
+/// A connection is retired after this long, so pool members follow a
+/// failover/restart of the database instead of pinning a dead node.
+const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// Idle members above the floor are dropped after this long; long-lived
+/// connections pin snapshots and bloat the backend.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+fn connection_count(variable: &str, default: u32, max: u32) -> u32 {
+    match env::var(variable) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map(|value| value.clamp(1, max))
+            .unwrap_or_else(|_| {
+                tracing_default(variable, default);
+                default
+            }),
+        Err(_) => default,
+    }
+}
+
+/// `shitpost-data` has no tracing dependency; keep the malformed-value note
+/// cheap rather than adding one for a single warning.
+fn tracing_default(variable: &str, default: u32) {
+    eprintln!("{variable} is not a number; using {default}");
+}
+
 /// Connect to the configured database with conservative pool defaults.
 pub async fn connect_from_env() -> Result<DatabaseConnection> {
     let url = env::var("SHITPOST_DATABASE_URL")
@@ -35,12 +76,19 @@ pub async fn connect_from_env() -> Result<DatabaseConnection> {
 
 /// Create a SeaORM connection from a backend-neutral URL.
 pub async fn connect(url: &str) -> Result<DatabaseConnection> {
+    let max_connections =
+        connection_count("SHITPOST_DB_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS, 64);
+    let min_connections =
+        connection_count("SHITPOST_DB_MIN_CONNECTIONS", DEFAULT_MIN_CONNECTIONS, 64)
+            .min(max_connections);
     let mut options = ConnectOptions::new(url);
     options
-        .max_connections(16)
-        .min_connections(1)
+        .max_connections(max_connections)
+        .min_connections(min_connections)
         .connect_timeout(Duration::from_secs(10))
         .acquire_timeout(Duration::from_secs(10))
+        .max_lifetime(Some(MAX_LIFETIME))
+        .idle_timeout(Some(IDLE_TIMEOUT))
         .sqlx_logging(false);
     Database::connect(options)
         .await
