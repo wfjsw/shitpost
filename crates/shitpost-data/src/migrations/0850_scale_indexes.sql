@@ -14,8 +14,9 @@
 --   account_data(user_id, account_data_type) UNIQUE
 --   room_account_data(user_id, room_id, account_data_type) UNIQUE
 --
--- Added below: the ones no earlier migration covers. `device_inbox` is the
--- `to_device` table; the per-device read path is (device_id, stream_id).
+-- Added below: the ones no earlier migration covers. The per-device `to_device`
+-- read path is `device_inbox(device_id, stream_id)`, but that table is created
+-- later (1000), so its index rides 1050_scale_indexes_inbox.sql.
 --
 -- `IF NOT EXISTS` keeps re-runs (e2e, local resets) idempotent; MySQL ignores
 -- severity the same way the newer migrations assume.
@@ -29,6 +30,3 @@ CREATE INDEX IF NOT EXISTS idx_scale_room_memberships_user_id_membership
 CREATE INDEX IF NOT EXISTS idx_scale_device_lists_stream_user_id_stream_id
     ON device_lists_stream (user_id, stream_id);
 
--- Per-device to-device delivery reads one device's inbox forward.
-CREATE INDEX IF NOT EXISTS idx_scale_device_inbox_device_id_stream_id
-    ON device_inbox (device_id, stream_id);

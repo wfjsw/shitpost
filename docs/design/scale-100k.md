@@ -98,10 +98,11 @@ Growth control:
 * **Media**: at 20 % of messages carrying a 200 KB image, media grows ~80 GB/day
   in `media`; object storage is the exit, not more rows in Postgres.
 
-Indexes: `0850_scale_indexes.sql` adds `room_memberships(user_id, membership)`,
-`device_lists_stream(user_id, stream_id)` and
-`device_inbox(device_id, stream_id)`. Everything else listed in the migration
-header already existed under a Synapse name. Bench
+Indexes: `0850_scale_indexes.sql` adds `room_memberships(user_id, membership)`
+and `device_lists_stream(user_id, stream_id)`; `device_inbox(device_id,
+stream_id)` rides `1050_scale_indexes_inbox.sql` because that table is created
+later. Everything else listed in the migration headers already existed under a
+Synapse name. Bench
 (`scale_bench_index_cost_and_benefit`) measures the write cost and read win on
 the two hottest tables; measured numbers go below.
 
