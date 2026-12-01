@@ -12,6 +12,7 @@ anyhow = "1.0"
 axum = "0.8.9"
 bytes = "1"
 http = "1"
+ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
 http-body-util = "0.1"
 getrandom = "0.3"
 ruma = { version = "0.17.0", features = ["client-api-s", "federation-api-s", "state-res"] }

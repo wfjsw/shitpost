@@ -85,6 +85,22 @@ impl Client {
         }
     }
 
+    /// `add`: store only if absent. Returns whether this call won the key —
+    /// the single-flight lease primitive.
+    pub(crate) async fn add(&self, key: &str, value: &[u8], exptime: u64) -> io::Result<bool> {
+        let mut stream = self.stream.lock().await;
+        stream
+            .write_all(format!("add {key} 0 {exptime} {}\r\n", value.len()).as_bytes())
+            .await?;
+        stream.write_all(value).await?;
+        stream.write_all(b"\r\n").await?;
+        let response = read_line(&mut stream).await?;
+        match response.as_str() {
+            "STORED" => Ok(true),
+            "NOT_STORED" => Ok(false),
+            other => Err(unexpected(other)),
+        }
+    }
     pub(crate) async fn delete(&self, key: &str) -> io::Result<()> {
         let mut stream = self.stream.lock().await;
         stream

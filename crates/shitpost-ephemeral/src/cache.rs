@@ -102,3 +102,32 @@ impl Cache {
 fn namespaced(cache: &str, key: &str) -> String {
     format!("cache_v1:{cache}:{key}")
 }
+
+impl Cache {
+    /// Take a single-flight lease on `key`. `true` means this caller owns the
+    /// recomputation; `false` means another process already holds it (or the
+    /// cache is absent, in which case every caller recomputes — the documented
+    /// degraded mode, rate-limited by the caller).
+    pub async fn lease(&self, cache: &str, key: &str, ttl: Duration) -> bool {
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        client
+            .add(&namespaced(cache, key), b"1", ttl.as_secs().max(1))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Publish `value` and give the lease up.
+    pub async fn publish<T: Serialize>(
+        &self,
+        cache: &str,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+    ) -> Result<()> {
+        let result = self.set(cache, key, value, Some(ttl)).await;
+        let _ = self.delete(cache, &format!("lease:{key}")).await;
+        result
+    }
+}
