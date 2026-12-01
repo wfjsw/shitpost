@@ -1,7 +1,7 @@
 # Identity federation — trust model and flows
 
-Status: OIDC **implemented**; SAML SP, LDAP bind and the SCIM 2.0 server are
-**specified here and deferred** (see [Deferred sources](#deferred-sources)).
+Status: OIDC and LDAP bind **implemented**; the SAML SP and the SCIM 2.0
+server are **specified here and deferred** (see [Deferred sources](#deferred-sources)).
 This file is the contract: the code follows it, and the deferred sections fix
 the shape their implementation must take.
 
@@ -60,7 +60,7 @@ discovery cache is forbidden process-local), consumed exactly once, and expire.
 - **SCIM token scope.** One bearer token, checked by prefix and compared in
   constant time. It can only touch provisioned accounts; it cannot mint
   sessions. Rotate by replacing the env value.
-- **LDAP injection** (deferred source, fixed shape): `{user}` in
+- **LDAP injection** (fixed shape): `{user}` in
   `user_filter` and `{dn}` in `group_filter` are substituted with an RFC
   4515/4514-escaped value, never with the raw input.
 - **Deactivation ≠ deletion.** An IdP-side removal stops future logins (the
@@ -122,7 +122,7 @@ never collide.
   group attribute becomes the group claim. `auth_provider = "saml:<entityID>"`.
 - Unsolicited responses are refused (no `InResponseTo` match).
 
-## 4. LDAP bind (deferred)
+## 4. LDAP bind (implemented)
 
 Password login against a directory, not a redirect. Service-account bind →
 user search with the escaped filter → user bind with the presented password →
@@ -130,6 +130,14 @@ group search with the user DN → local account via the same
 `user_external_ids` mapping (`auth_provider = "ldap:<uri>"`,
 `external_id = DN`). Reuses `roles`/groups → `group_permissions` exactly like
 OIDC. TLS is mandatory: `ldaps://` or `start_tls`, never plaintext.
+
+Implementation notes: the service bind draws from a small pooled set and is
+retried once on a fresh connection when a pooled one turns out to be dead; a
+group-search over-limit result is bounded by the configured limit and never
+widens the permission set silently. `authenticate` is the whole login path —
+`m.login.password` with a configured directory tries the bind before the local
+hash (an unknown-DN or wrong-password bind collapses to the same
+`M_FORBIDDEN "Invalid username or password"`).
 
 ## 5. SCIM 2.0 provisioning server (deferred)
 
@@ -227,8 +235,7 @@ upstream fetches, never correctness.
 | Source | Why deferred | What is already in place |
 |---|---|---|
 | SAML SP | needs XML-DSig + a metadata parser and no dependency is vendored | session store, account mapping, group/ACL path |
-| LDAP bind | needs an LDAP client crate | `LdapConfig` already exists in `shitpost-core`; mapping/ACL path shared with OIDC |
-| SCIM server | provisioning surface, not a login path; OIDC has to land first | permission model, deactivation rules, mapping table |
+| SCIM server | provisioning surface, not a login path; OIDC has to land first | permission model, deactivation rules, mapping table, bulk helpers in `repo::identity` |
 
-None of the three changes the schema below: they all fill the same
+Neither changes the schema below: they fill the same
 `user_external_ids` / group / ACL rows.
