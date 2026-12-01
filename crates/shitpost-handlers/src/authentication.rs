@@ -29,7 +29,7 @@ use ruma::api::client::session::{
 use ruma::api::{OutgoingResponseExt, error::ErrorKind};
 use ruma::authentication::TokenType;
 use serde_json::Value as JsonValue;
-use shitpost_core::{ApiError, Result};
+use shitpost_core::{ApiError, Permission, Result};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::TransactionTrait;
 use shitpost_ephemeral::RateLimit;
@@ -283,16 +283,20 @@ fn is_invalid_credentials(error: &ApiError) -> bool {
 /// `GET /_matrix/client/v1/auth_metadata` — getAuthMetadata
 ///
 /// Synapse: synapse/rest/client/auth_metadata.py. The servlet only registers
-/// when an OAuth issuer (MAS) is configured, and answers with that issuer's
-/// RFC 8414 metadata — never with an IdP network call at request time. This
-/// build carries no issuer, so the endpoint is the servlet's own graceful
-/// fallback: 404 `M_NOT_FOUND`.
-#[allow(unused_variables)]
+/// when an OAuth issuer is configured and answers with that issuer's RFC 8414
+/// metadata; with no issuer the endpoint is the servlet's own graceful
+/// fallback, a `404 M_NOT_FOUND`. The document is fetched per request — a
+/// process-local discovery cache is forbidden by the stateless contract.
 pub async fn get_auth_metadata(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_authorization_server_metadata::v1::Request>(request, &[])?;
-    Err(ApiError::not_found(
-        "OIDC discovery has not been configured on this homeserver",
-    ))
+    let document = crate::idp::oidc::metadata_document(ctx).await?;
+    let body = serde_json::to_vec(&document)
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    http::Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -417,15 +421,27 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 ///
 /// Synapse: synapse/rest/client/login.py:LoginRestServlet.on_GET. Password,
 /// token (with `get_login_token` because `generateLoginToken` is served), and
-/// application-service are the flows with no SSO/JWT configured. Clients that
-/// pick the first flow get the token entry, which is what Synapse produces
-/// when `login_via_existing` is enabled.
-#[allow(unused_variables)]
+/// application-service are the always-present flows. `m.login.sso` is
+/// prepended with the configured provider when one exists, which is what
+/// Synapse does for each registered SSO module.
 pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_login_types::v3::Request>(request, &[])?;
+    let mut flows = credentials::login_flows();
+    if ctx.config.idp.is_enabled() {
+        flows.insert(
+            0,
+            serde_json::json!({
+                "type": "m.login.sso",
+                "identity_providers": [{
+                    "id": crate::idp::oidc::IDP_ID,
+                    "name": ctx.config.idp.display_name,
+                }],
+            }),
+        );
+    }
     // One source of truth for the flow list: the JSON `login_flows` builds is
     // what ruma's `LoginType` deserialises back into its typed variants.
-    let flows = credentials::login_flows()
+    let flows = flows
         .into_iter()
         .map(|flow| {
             let login_type = flow
@@ -442,30 +458,56 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 }
 
 // ---------------------------------------------------------------------------
-// redirectToSSO / redirectToIdP
+// redirectToSSO / redirectToIdP / callback
 // ---------------------------------------------------------------------------
 
 /// `GET /_matrix/client/v3/login/sso/redirect` — redirectToSSO
 ///
-/// Synapse: synapse/rest/client/login.py:BaseSSORedirectServlet. The whole
-/// CAS/SAML/OAuth stage family is out of scope (`docs/design/RESOLVED.md`,
-/// "network-seams"): with no IdP configured the redirect is refused with the
-/// pinned error rather than a half-built flow.
-#[allow(unused_variables)]
+/// Synapse: synapse/rest/client/login.py:BaseSSORedirectServlet. With no IdP
+/// configured the redirect is refused with the pinned seam error rather than a
+/// half-built flow; otherwise the request is a 302 into the IdP.
 pub async fn redirect_to_sso(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let _request = parse::<sso_login::v3::Request>(request, &[])?;
-    Err(bad_request("No SSO provider configured"))
+    if !ctx.config.idp.is_enabled() {
+        let _request = parse::<sso_login::v3::Request>(request, &[])?;
+        return Err(bad_request("No SSO provider configured"));
+    }
+    let request = parse::<sso_login::v3::Request>(request, &[])?;
+    let location =
+        crate::idp::oidc::begin(ctx, crate::idp::oidc::IDP_ID, &request.redirect_url).await?;
+    crate::idp::oidc::found(&location)
 }
 
 /// `GET /_matrix/client/v3/login/sso/redirect/{idpId}` — redirectToIdP
 ///
-/// Synapse: synapse/rest/client/login.py:IdPRedirectionServlet. Seam as
-/// [`redirect_to_sso`] — the `{idpId}` selects among providers we do not have.
-#[allow(unused_variables)]
+/// Synapse: synapse/rest/client/login.py:IdPRedirectionServlet. The `{idpId}`
+/// selects among providers; only the OIDC provider exists in this build.
 pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let idp_id = path_arg(request.uri().path(), "/sso/redirect/")?;
-    let _request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
-    Err(bad_request("No SSO provider configured"))
+    if !ctx.config.idp.is_enabled() {
+        let _request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
+        return Err(bad_request("No SSO provider configured"));
+    }
+    let request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
+    let location = crate::idp::oidc::begin(ctx, &idp_id, &request.redirect_url).await?;
+    crate::idp::oidc::found(&location)
+}
+
+/// `GET /_matrix/client/v3/login/sso/callback/{idpId}` — the IdP return leg.
+///
+/// Not in the generated catalog: it is mounted by the authentication binary
+/// (see `operations/client-server/authentication/src/main.rs`) and dispatches
+/// here directly. A success redirects to the client with `loginToken`; every
+/// failure is the `M_*` shape [`crate::idp::oidc::complete`] produced.
+pub async fn sso_callback(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let idp_id = path_arg(request.uri().path(), "/sso/callback/")?;
+    if !ctx.config.idp.is_enabled() {
+        return Err(bad_request("No SSO provider configured"));
+    }
+    if idp_id != crate::idp::oidc::IDP_ID {
+        return Err(ApiError::not_found("Unknown SSO provider"));
+    }
+    let location = crate::idp::oidc::complete(ctx, &crate::idp::oidc::query_of(&request)).await?;
+    crate::idp::oidc::found(&location)
 }
 
 // ---------------------------------------------------------------------------
@@ -907,11 +949,6 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         ));
     }
 
-    // == Normal User Registration ==
-    if !ctx.config.registration.enable_registration {
-        return Err(ApiError::forbidden("Registration has been disabled"));
-    }
-
     // Same lazy pass as `registrationTokenValidity`: a registration-token
     // stage's `pending` claim must be released when its session expires.
     crate::auth::reaper::reap_if_due(ctx).await;
@@ -960,6 +997,14 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         && username.len() > 512
     {
         return Err(bad_request("Invalid username"));
+    }
+    // == Normal User Registration ==
+    // `registration_bypass` lets an IdP-provisioned account finish registering
+    // while the server is otherwise closed.
+    if !ctx.config.registration.enable_registration
+        && !bypasses_closed_registration(ctx, desired_username.as_deref()).await?
+    {
+        return Err(ApiError::forbidden("Registration has been disabled"));
     }
     let password = request.password.as_deref();
     if let Some(password) = password
@@ -1232,6 +1277,21 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
 /// report's gap list).
 fn allow_guest_access() -> bool {
     false
+}
+/// Whether a closed registration still lets this localpart through because the
+/// (already provisioned) account holds `registration_bypass`.
+async fn bypasses_closed_registration(ctx: &Ctx, username: Option<&str>) -> Result<bool> {
+    let Some(username) = username else {
+        return Ok(false);
+    };
+    let user_id = format!("@{}:{}", username, ctx.config.server_name);
+    if repo::accounts::get_user_by_id(&ctx.database, &user_id)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    crate::idp::permissions::has(ctx, &user_id, Permission::RegistrationBypass).await
 }
 
 /// Synapse `_do_guest_registration` (register.py:862-891). Synapse gates the
@@ -1751,7 +1811,7 @@ mod tests {
 
     use serde_json::json;
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
@@ -1808,6 +1868,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

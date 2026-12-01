@@ -611,7 +611,7 @@ mod tests {
 
     use ruma::api::error::UnknownTokenErrorData;
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_core::{Config, GeneratedEndpoint};
     use shitpost_data::entity::application_services;
@@ -671,6 +671,7 @@ mod tests {
 
     fn config(turn: TurnConfig) -> Config {
         Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

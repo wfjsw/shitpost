@@ -1976,7 +1976,7 @@ mod tests {
 
     use super::*;
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::DatabaseConnection;
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
@@ -2020,6 +2020,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection, enable_3pid_changes: bool) -> Ctx {
         let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

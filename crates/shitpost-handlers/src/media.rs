@@ -36,7 +36,7 @@ use ruma::http_headers::{ContentDisposition, ContentDispositionType};
 use ruma::{MilliSecondsSinceUnixEpoch, OwnedMxcUri, UInt};
 use serde_json::json;
 use shitpost_core::types::Session;
-use shitpost_core::{ApiError, Result};
+use shitpost_core::{ApiError, Permission, Result};
 use shitpost_data::repo::{auth::now_ms, media as media_repo, streams};
 use shitpost_data::sea_orm::{ConnectionTrait, DbErr, TransactionTrait};
 use shitpost_ephemeral::RateLimit;
@@ -309,6 +309,8 @@ pub async fn get_content_thumbnail(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 /// `MediaRepository.create_or_update_content`.
 pub async fn upload_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_session(ctx, &request).await?;
+    crate::idp::permissions::require(ctx, session.user_id.as_str(), Permission::MediaUpload)
+        .await?;
     let request = parse_request::<create_content::v3::Request>(request, 0)?;
     let content_type = request.content_type.as_deref();
     let media_id = store_content(

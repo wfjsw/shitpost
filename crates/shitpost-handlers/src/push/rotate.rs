@@ -144,7 +144,7 @@ mod tests {
     use std::time::Duration;
 
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, TransactionTrait};
 
@@ -194,6 +194,7 @@ mod tests {
             }
         }
         let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

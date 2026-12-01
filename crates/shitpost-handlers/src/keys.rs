@@ -2259,7 +2259,7 @@ mod tests {
 
     use ruma::signatures::{Ed25519KeyPair, sign_json};
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::prelude::*;
     use shitpost_data::sea_orm::{ConnectOptions, Database, DatabaseConnection};
@@ -2346,6 +2346,7 @@ mod tests {
     async fn test_server() -> TestServer {
         let db = test_db().await;
         let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

@@ -19,7 +19,7 @@ use ruma::api::IncomingRequestExt;
 use ruma::api::OutgoingResponseExt;
 use serde_json::{Value, json};
 use shitpost_core::types::{Session, StateMap};
-use shitpost_core::{ApiError, Result};
+use shitpost_core::{ApiError, Permission, Result};
 use shitpost_data::sea_orm::TransactionTrait;
 
 use crate::Ctx;
@@ -589,6 +589,8 @@ pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
 /// v6+ rule sets only (docs/design/algo-event-persist.json).
 pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
+    crate::idp::permissions::require(ctx, session.user_id.as_str(), Permission::CreateRooms)
+        .await?;
     let request = parse_request::<ruma::api::client::room::create_room::v3::Request>(
         request,
         "/_matrix/client/v3/createRoom",
@@ -1541,6 +1543,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
+            idp: shitpost_core::config::IdpConfig::default(),
             threepid: shitpost_core::config::ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

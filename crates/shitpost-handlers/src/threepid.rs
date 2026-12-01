@@ -559,7 +559,7 @@ mod tests {
     use axum::routing::post;
     use http::Method;
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::DatabaseConnection;
     use shitpost_data::entity::{
@@ -678,6 +678,7 @@ mod tests {
                 typing_timeout: Duration::from_secs(120),
                 presence_timeout: Duration::from_secs(60),
             },
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig {
                 email_gateway_url: Some(format!("{}/email", gateway.base)),
                 email_from: "Matrix <matrix@example.org>".to_owned(),

@@ -1,6 +1,6 @@
 //! Generated from Matrix OpenAPI service `authentication`.
 
-use shitpost_client_server_authentication::{SERVICE, routes};
+use shitpost_client_server_authentication::{SERVICE, callback, routes};
 use shitpost_core::Config;
 use shitpost_server::{Ctx, OperationServer, ServiceState};
 
@@ -11,5 +11,7 @@ async fn main() -> anyhow::Result<()> {
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
-    OperationServer::new(SERVICE).serve(state, routes()).await
+    OperationServer::new(SERVICE)
+        .serve(state, routes().merge(callback::routes()))
+        .await
 }

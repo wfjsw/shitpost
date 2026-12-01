@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use ruma::OwnedServerName;
 
+use crate::types::Permission;
+
 /// The error type from [`Config::from_env`].
 pub type ConfigError = anyhow::Error;
 
@@ -38,6 +40,7 @@ pub struct Config {
     pub turn: TurnConfig,
     pub ephemeral: EphemeralConfig,
     pub threepid: ThreepidConfig,
+    pub idp: IdpConfig,
 }
 
 impl Config {
@@ -61,6 +64,7 @@ impl Config {
             turn: TurnConfig::from_env()?,
             ephemeral: EphemeralConfig::from_env()?,
             threepid: ThreepidConfig::from_env()?,
+            idp: IdpConfig::from_env()?,
         })
     }
 }
@@ -475,6 +479,148 @@ impl ThreepidConfig {
 }
 
 /// Read a required variable, failing with the name rather than `None`.
+/// Identity-federation settings (`docs/design/identity-federation.md`).
+///
+/// Disabled while `SHITPOST_IDP_OIDC_ISSUER` is unset; the SSO endpoints keep
+/// their `No SSO provider configured` seam in that state. `allowed_group_claim`
+/// names the ID-token claim carrying groups, so an IdP with a non-standard
+/// claim works without code changes.
+#[derive(Clone, Debug)]
+pub struct IdpConfig {
+    /// OIDC issuer URL. Discovery is fetched under it (cached in `Cache`).
+    pub oidc_issuer: Option<String>,
+    /// OIDC client id.
+    pub client_id: String,
+    /// OIDC client secret (client_secret_basic at the token endpoint).
+    pub client_secret: String,
+    /// Scopes requested at the authorization endpoint.
+    pub scopes: Vec<String>,
+    /// Origin the callback lives under; also the redirect allowlist root.
+    pub redirect_base: String,
+    /// Create local accounts on first successful login.
+    pub auto_provision: bool,
+    /// Permissions granted to every auto-provisioned account.
+    pub default_permissions: Vec<Permission>,
+    /// ID-token claim that carries group names.
+    pub allowed_group_claim: String,
+    /// Provider label shown in `getLoginTypes`.
+    pub display_name: String,
+    /// Bearer token guarding the SCIM endpoints (disabled while unset).
+    pub scim_token: Option<String>,
+    /// How long an in-flight authorization may take.
+    pub session_ttl: Duration,
+    /// Minimum interval between group reconciliations for one account. Logins
+    /// inside the window reuse the stored memberships.
+    pub group_sync_ttl: Duration,
+}
+
+impl Default for IdpConfig {
+    fn default() -> Self {
+        Self {
+            oidc_issuer: None,
+            client_id: String::new(),
+            client_secret: String::new(),
+            scopes: vec![
+                "openid".to_owned(),
+                "profile".to_owned(),
+                "email".to_owned(),
+            ],
+            redirect_base: "http://localhost".to_owned(),
+            auto_provision: false,
+            default_permissions: vec![Permission::CreateRooms, Permission::MediaUpload],
+            allowed_group_claim: "groups".to_owned(),
+            display_name: "SSO".to_owned(),
+            scim_token: None,
+            session_ttl: Duration::from_secs(15 * 60),
+            group_sync_ttl: Duration::from_secs(60 * 60),
+        }
+    }
+}
+
+impl IdpConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        let config = Self {
+            oidc_issuer: optional("SHITPOST_IDP_OIDC_ISSUER")?,
+            client_id: optional("SHITPOST_IDP_OIDC_CLIENT_ID")?.unwrap_or_default(),
+            client_secret: optional("SHITPOST_IDP_OIDC_CLIENT_SECRET")?.unwrap_or_default(),
+            scopes: optional_with("SHITPOST_IDP_OIDC_SCOPES", &default.scopes.join(" "))?
+                .split([' ', ','])
+                .filter(|scope| !scope.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            redirect_base: optional_with("SHITPOST_IDP_REDIRECT_BASE", &default.redirect_base)?,
+            auto_provision: optional_t("SHITPOST_IDP_AUTO_PROVISION")?.unwrap_or(false),
+            default_permissions: parse_permissions(optional_with(
+                "SHITPOST_IDP_DEFAULT_PERMISSIONS",
+                "create_rooms,media_upload",
+            )?)?,
+            allowed_group_claim: optional_with(
+                "SHITPOST_IDP_ALLOWED_GROUP_CLAIM",
+                &default.allowed_group_claim,
+            )?,
+            display_name: optional_with("SHITPOST_IDP_DISPLAY_NAME", &default.display_name)?,
+            scim_token: optional("SHITPOST_IDP_SCIM_TOKEN")?,
+            session_ttl: optional_t("SHITPOST_IDP_SESSION_TTL_SECS")?
+                .map(Duration::from_secs)
+                .unwrap_or(default.session_ttl),
+            group_sync_ttl: optional_t("SHITPOST_IDP_GROUP_SYNC_TTL_SECS")?
+                .map(Duration::from_secs)
+                .unwrap_or(default.group_sync_ttl),
+        };
+        if config.oidc_issuer.is_some() {
+            config.validate()?;
+        }
+        Ok(config)
+    }
+
+    /// Whether OIDC login is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.oidc_issuer.is_some()
+    }
+
+    /// The provider namespace stored in `user_external_ids.auth_provider` and
+    /// on every group/ACL row.
+    pub fn provider_id(&self) -> Option<String> {
+        self.oidc_issuer
+            .as_deref()
+            .map(|issuer| format!("oidc:{issuer}"))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let issuer = self.oidc_issuer.as_deref().unwrap_or_default();
+        if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
+            anyhow::bail!("SHITPOST_IDP_OIDC_ISSUER must start with https:// or http://");
+        }
+        if self.client_id.is_empty() {
+            anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_ID is required when the issuer is set");
+        }
+        if self.client_secret.is_empty() {
+            anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_SECRET is required when the issuer is set");
+        }
+        let redirect = self.redirect_base.as_str();
+        if !(redirect.starts_with("https://") || redirect.starts_with("http://")) {
+            anyhow::bail!("SHITPOST_IDP_REDIRECT_BASE must start with https:// or http://");
+        }
+        if self.allowed_group_claim.is_empty() {
+            anyhow::bail!("SHITPOST_IDP_ALLOWED_GROUP_CLAIM cannot be empty");
+        }
+        Ok(())
+    }
+}
+
+/// Parse a comma/space-separated permission list, rejecting unknown names.
+fn parse_permissions(spec: String) -> anyhow::Result<Vec<Permission>> {
+    spec.split([',', ' '])
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            Permission::parse(entry).ok_or_else(|| {
+                anyhow::anyhow!("SHITPOST_IDP_DEFAULT_PERMISSIONS: unknown permission {entry:?}")
+            })
+        })
+        .collect()
+}
+
 fn required(name: &str) -> anyhow::Result<String> {
     env::var(name).map_err(|_| anyhow::anyhow!("environment variable {name} is not set"))
 }

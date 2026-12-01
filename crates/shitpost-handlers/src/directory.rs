@@ -363,7 +363,7 @@ async fn user_can_delete_alias(
     if creator.as_deref() == Some(user_id.as_str()) {
         return Ok(true);
     }
-    if accounts::is_server_admin(&ctx.database, user_id.as_str()).await? {
+    if crate::idp::permissions::is_server_admin(ctx, user_id.as_str()).await? {
         return Ok(true);
     }
     let mapping = rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
@@ -379,7 +379,7 @@ async fn user_can_delete_alias(
 /// may `user_id` send `m.room.canonical_alias` in this room? Server admins
 /// always may. Non-members get `403` (Synapse `check_user_in_room` raises).
 async fn user_can_send_canonical_alias(ctx: &Ctx, room_id: &str, user_id: &UserId) -> Result<bool> {
-    if accounts::is_server_admin(&ctx.database, user_id.as_str()).await? {
+    if crate::idp::permissions::is_server_admin(ctx, user_id.as_str()).await? {
         return Ok(true);
     }
     check_user_joined(ctx, room_id, user_id).await?;
@@ -1839,7 +1839,7 @@ pub async fn get_local_aliases(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     // Server admins bypass the membership check (Synapse
     // `DirectoryHandler.get_aliases_for_room`: `is_server_admin` short-circuits
     // before `check_user_in_room_or_world_readable`).
-    let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
+    let is_admin = crate::idp::permissions::is_server_admin(ctx, session.user_id.as_str()).await?;
     if !is_admin {
         // Members may read; so may everyone when the room is world readable.
         check_user_in_room_or_world_readable(ctx, request.room_id.as_str(), &session.user_id)
@@ -2773,7 +2773,8 @@ pub async fn set_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     } else {
         // Synapse `require_membership_for_aliases` (default true): non-admins
         // must be in the room. Server admins are exempt.
-        let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
+        let is_admin =
+            crate::idp::permissions::is_server_admin(ctx, session.user_id.as_str()).await?;
         if !is_admin {
             let rooms = rooms_repo::get_rooms_for_user(&ctx.database, session.user_id.as_str())
                 .await
@@ -2842,7 +2843,7 @@ mod tests {
     use super::*;
     use ruma::user_id;
     use shitpost_core::config::{
-        EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
 
@@ -2890,6 +2891,7 @@ mod tests {
         }
 
         let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

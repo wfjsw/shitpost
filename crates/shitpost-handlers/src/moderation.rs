@@ -238,7 +238,7 @@ async fn require_session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Sess
 /// ("servers MUST ensure that authorisation is checked prior to trying to do
 /// account lookups"), so a non-admin cannot probe for account existence.
 async fn require_admin(ctx: &Ctx, session: &Session) -> Result<()> {
-    if !accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await? {
+    if !crate::idp::permissions::is_server_admin(ctx, session.user_id.as_str()).await? {
         return Err(ApiError::forbidden(
             "Requesting user is not a server administrator.",
         ));
@@ -327,7 +327,7 @@ async fn admin_target(ctx: &Ctx, target: &OwnedUserId) -> Result<UserInfo> {
 /// administrator". A user may read their own status, so `target == caller`
 /// is not "another" administrator.
 async fn reject_admin_target(ctx: &Ctx, target: &OwnedUserId, caller: &OwnedUserId) -> Result<()> {
-    if target != caller && accounts::is_server_admin(&ctx.database, target.as_str()).await? {
+    if target != caller && crate::idp::permissions::is_server_admin(ctx, target.as_str()).await? {
         return Err(ApiError::forbidden(
             "Target user is a server administrator.",
         ));
@@ -443,7 +443,7 @@ pub async fn get_who_is(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     let request =
         parse::<get_user_info::v3::Request>(request, "/_matrix/client/v3/admin/whois/{userId}")?;
     if request.user_id != session.user_id
-        && !accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?
+        && !crate::idp::permissions::is_server_admin(ctx, session.user_id.as_str()).await?
     {
         // Synapse `assert_user_is_admin`: `403 M_FORBIDDEN`.
         return Err(ApiError::forbidden("You are not a server admin"));

@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use ruma::api::error::ErrorCode;
 use shitpost_core::Config;
 use shitpost_core::config::{
-    EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, ThumbnailMethod, TurnConfig,
+    EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, ThumbnailMethod,
+    TurnConfig,
 };
 use shitpost_data::DatabaseConnection;
 use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
@@ -49,6 +50,7 @@ async fn test_db() -> DatabaseConnection {
 
 fn test_config(root: PathBuf) -> Config {
     Config {
+        idp: IdpConfig::default(),
         threepid: ThreepidConfig::default(),
         server_name: "example.org".try_into().unwrap(),
         listen_addr: ([127, 0, 0, 1], 0).into(),

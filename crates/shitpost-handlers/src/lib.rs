@@ -28,6 +28,7 @@ pub mod authentication;
 pub mod directory;
 pub mod discovery;
 pub mod event_auth;
+pub mod idp;
 pub mod keys;
 pub mod media;
 pub mod message;

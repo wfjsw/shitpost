@@ -11,7 +11,7 @@ use crate::room_membership::{
 };
 use serde_json::json;
 use shitpost_core::config::{
-    EphemeralConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
 };
 use shitpost_data::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait,
@@ -60,6 +60,7 @@ async fn test_db() -> DatabaseConnection {
 
 async fn test_ctx() -> Ctx {
     let config = shitpost_core::Config {
+        idp: IdpConfig::default(),
         threepid: ThreepidConfig::default(),
         server_name: "example.org".try_into().unwrap(),
         listen_addr: ([127, 0, 0, 1], 0).into(),
