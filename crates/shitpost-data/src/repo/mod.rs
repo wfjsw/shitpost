@@ -21,6 +21,7 @@ pub mod devices;
 pub mod directory;
 pub mod ephemeral;
 pub mod events;
+pub mod identity;
 pub mod keys;
 pub mod media;
 pub mod moderation;

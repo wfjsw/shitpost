@@ -699,3 +699,63 @@ pub struct PublicRoomsFilter {
     pub room_types: Option<Vec<String>>,
     pub not_room_types: Option<Vec<String>>,
 }
+
+/// A permission an IdP group can grant (see `docs/design/identity-federation.md`).
+///
+/// Stored as its [`Permission::as_str`] spelling in `group_permissions`;
+/// [`Permission::parse`] is the reverse and returns `None` for unknown strings
+/// so an operator can add rows by hand without breaking a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Permission {
+    /// Server-admin operations (the union with `users.admin`).
+    ServerAdmin,
+    /// `createRoom`.
+    CreateRooms,
+    /// Media upload.
+    MediaUpload,
+    /// Register while registration is closed.
+    RegistrationBypass,
+    /// Raised login rate limit.
+    RateLimitLogin,
+    /// Raised registration rate limit.
+    RateLimitRegister,
+    /// Raised media rate limit.
+    RateLimitMedia,
+}
+
+impl Permission {
+    /// The wire/storage spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerAdmin => "server_admin",
+            Self::CreateRooms => "create_rooms",
+            Self::MediaUpload => "media_upload",
+            Self::RegistrationBypass => "registration_bypass",
+            Self::RateLimitLogin => "rate_limit_login",
+            Self::RateLimitRegister => "rate_limit_register",
+            Self::RateLimitMedia => "rate_limit_media",
+        }
+    }
+
+    /// Parse the storage spelling; unknown values are `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "server_admin" => Self::ServerAdmin,
+            "create_rooms" => Self::CreateRooms,
+            "media_upload" => Self::MediaUpload,
+            "registration_bypass" => Self::RegistrationBypass,
+            "rate_limit_login" => Self::RateLimitLogin,
+            "rate_limit_register" => Self::RateLimitRegister,
+            "rate_limit_media" => Self::RateLimitMedia,
+            _ => return None,
+        })
+    }
+}
+
+impl std::str::FromStr for Permission {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or(())
+    }
+}

@@ -19,6 +19,6 @@ pub use error::{ApiError, Result};
 pub use token::{
     MultiWriterStreamToken, RoomStreamToken, StreamInstances, StreamToken, TokenError,
 };
-pub use types::{GeneratedEndpoint, Session};
+pub use types::{GeneratedEndpoint, Permission, Session};
 
 pub use ruma;
