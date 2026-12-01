@@ -758,13 +758,23 @@ mod tests {
                     };
                     let filter = String::from_utf8_lossy(filter).into_owned();
                     directory.filters.lock().unwrap().push(filter.clone());
-                    let is_group_search = filter.contains("member=");
-                    let entries = if is_group_search {
-                        &directory.groups
+                    // The filter is BER: `(uid=alice)` is `04 03 uid 04 05 alice`,
+                    // so there is no literal `=` to look for. The group search is
+                    // the one selecting a `member` attribute, and an entry matches
+                    // when the escaped value of its key attribute is in the filter.
+                    let is_group_search = filter.contains("member");
+                    let (entries, key) = if is_group_search {
+                        (&directory.groups, "member")
                     } else {
-                        &directory.users
+                        (&directory.users, "uid")
                     };
                     for (dn, attributes) in entries {
+                        let matches = attributes
+                            .iter()
+                            .any(|(name, value)| name == key && filter.contains(value.as_str()));
+                        if !matches {
+                            continue;
+                        }
                         let attributes: Vec<(&str, &str)> = attributes
                             .iter()
                             .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -875,7 +885,10 @@ mod tests {
                 (USER_DN.to_owned(), USER_PASSWORD.to_owned()),
             ]
         );
-        assert!(mock.filters()[0].contains("(uid=alice)"));
+        // The captured filter is raw BER: the attribute name and value are
+        // separate TLVs, so there is no literal `uid=`.
+        assert!(mock.filters()[0].contains("uid"));
+        assert!(mock.filters()[0].contains("alice"));
     }
 
     #[tokio::test]
@@ -949,7 +962,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(user.uid, "ali*ce");
-        assert_eq!(mock.filters()[0], "(uid=ali\\2ace)");
+        // ldap3 re-encodes the escaped filter text into BER, so the captured
+        // filter carries the literal `*`; the escape itself is pinned by
+        // `filter_escaping_covers_every_special_byte`.
+        assert!(mock.filters()[0].contains("ali*ce"));
     }
 
     #[tokio::test]
