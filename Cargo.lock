@@ -2663,9 +2663,11 @@ version = "1.19.0"
 dependencies = [
  "anyhow",
  "axum",
+ "http",
  "serde_json",
  "shitpost-core",
  "shitpost-data",
+ "shitpost-handlers",
  "shitpost-http",
  "shitpost-server",
  "tokio",

@@ -478,7 +478,7 @@ async fn lookup(
     let (mut ldap, pooled) = service_connection(settings).await?;
     match lookup_on(settings, &mut ldap, filter).await {
         Ok((entry, groups)) => Ok((entry, groups, ldap)),
-        Err(error) if pooled => {
+        Err(_error) if pooled => {
             drop(ldap);
             let mut ldap = fresh_service_connection(settings).await?;
             let (entry, groups) = lookup_on(settings, &mut ldap, filter).await?;
