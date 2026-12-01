@@ -2448,7 +2448,6 @@ mod tests {
             5
         );
     }
-}
 
     /// Index cost/benefit on the two hottest tables.
     ///
