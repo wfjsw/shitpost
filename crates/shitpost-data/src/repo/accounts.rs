@@ -37,9 +37,10 @@ use crate::entity::{
     user_threepids, users, users_pending_deactivation,
 };
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
-    DatabaseTransaction, DbBackend, ExprTrait, IntoActiveModel, QueryOrder, Set, Statement,
+    DatabaseTransaction, DbBackend, ExprTrait, IntoActiveModel, QueryOrder, QuerySelect, Set,
+    Statement,
 };
 use serde_json::{Map, Value};
 use shitpost_core::types::{
@@ -282,6 +283,35 @@ pub async fn get_user_by_id(db: &impl ConnectionTrait, user_id: &str) -> Result<
         .await
         .map_err(db_err)?;
     Ok(row.as_ref().map(to_user_info))
+}
+
+/// One page of the admin user list, filtered by a case-insensitive MXID
+/// substring. Ordered by MXID so consecutive pages walk a stable order.
+/// Returns the page and the unpaged total.
+///
+/// The admin UI paginates 50 at a time (`webui/app.js`); the handlers add the
+/// admin/suspended/locked flags from the model and the user's groups from
+/// [`super::identity`].
+pub async fn admin_user_page(
+    db: &impl ConnectionTrait,
+    query: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<(Vec<users::Model>, u64)> {
+    let pattern = format!("%{}%", query.to_lowercase());
+    let matching = || {
+        users::Entity::find()
+            .filter(Expr::expr(Func::lower(Expr::col(users::Column::Name))).like(pattern.clone()))
+    };
+    let total = matching().count(db).await.map_err(db_err)?;
+    let rows = matching()
+        .order_by_asc(users::Column::Name)
+        .offset(offset)
+        .limit(limit)
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    Ok((rows, total))
 }
 
 /// Case-insensitive MXID lookup. Synapse

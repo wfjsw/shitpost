@@ -2663,6 +2663,7 @@ version = "1.19.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "http",
  "serde_json",
  "shitpost-core",

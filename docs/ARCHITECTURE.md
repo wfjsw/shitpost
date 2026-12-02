@@ -205,6 +205,12 @@ Request bodies and query strings are parsed with ruma's `IncomingRequest` types
 ruma rather than being hand-rolled. Media and redirect endpoints return `http::Response<Bytes>`
 directly.
 
+Two router tables live outside the generated catalog and are merged into their
+binary's generated router: the SSO callback (`authentication/src/callback.rs`)
+and the console admin routes (`authentication/src/admin.rs`,
+`/_shitpost/admin/…`). Regeneration leaves both alone; the admin routes are
+documented in `webui/README.md`.
+
 ## Errors
 
 `ApiError` is `ruma::api::client::error::Error`, whose `ErrorKind` is the full Matrix errcode set

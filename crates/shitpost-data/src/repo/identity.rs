@@ -10,6 +10,8 @@
 //! ConnectionTrait` or `&DatabaseTransaction`), per the stateless contract. The
 //! login path runs its multi-statement writes inside one caller transaction.
 
+use std::collections::{BTreeSet, HashMap};
+
 use sea_orm::sea_query::OnConflict;
 use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
@@ -331,6 +333,159 @@ pub async fn revoke_permission(
         .filter(group_permissions::Column::Provider.eq(provider))
         .filter(group_permissions::Column::GroupId.eq(group_id))
         .filter(group_permissions::Column::Permission.eq(permission.as_str()))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    Ok(result.rows_affected)
+}
+
+/// Drop every permission row of `group` (the admin editor replaces the set
+/// wholesale inside one transaction).
+pub async fn clear_group_permissions(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+) -> Result<u64> {
+    let result = group_permissions::Entity::delete_many()
+        .filter(group_permissions::Column::Provider.eq(provider))
+        .filter(group_permissions::Column::GroupId.eq(group_id))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    Ok(result.rows_affected)
+}
+
+/// The permission spellings `group` holds, ordered. Unknown strings stored by
+/// hand are returned as-is so the editor can show them.
+pub async fn group_permission_entries(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+) -> Result<Vec<String>> {
+    let rows = group_permissions::Entity::find()
+        .filter(group_permissions::Column::Provider.eq(provider))
+        .filter(group_permissions::Column::GroupId.eq(group_id))
+        .order_by_asc(group_permissions::Column::Permission)
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(|row| row.permission).collect())
+}
+
+/// Every known group as `(provider, group_id, display_name)`, sorted. Groups
+/// referenced only by a membership or permission row (created before the
+/// catalogue upsert, or provisioned straight into `user_idp_groups`) are
+/// included so the admin list is complete.
+pub async fn list_groups(db: &impl ConnectionTrait) -> Result<Vec<(String, String, String)>> {
+    let catalogue = idp_groups::Entity::find()
+        .order_by_asc(idp_groups::Column::Provider)
+        .order_by_asc(idp_groups::Column::GroupId)
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    let mut groups: Vec<(String, String, String)> = catalogue
+        .into_iter()
+        .map(|row| (row.provider, row.group_id, row.display_name))
+        .collect();
+    let mut seen: BTreeSet<(String, String)> = groups
+        .iter()
+        .map(|(provider, group, _)| (provider.clone(), group.clone()))
+        .collect();
+
+    let members = user_idp_groups::Entity::find()
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    let rows = group_permissions::Entity::find()
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    let referenced = members
+        .into_iter()
+        .map(|row| (row.provider, row.group_id))
+        .chain(rows.into_iter().map(|row| (row.provider, row.group_id)));
+    for (provider, group) in referenced {
+        if seen.insert((provider.clone(), group.clone())) {
+            groups.push((provider, group.clone(), group));
+        }
+    }
+    groups.sort();
+    Ok(groups)
+}
+
+/// Members of `group`, ordered by MXID.
+pub async fn group_members(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+) -> Result<Vec<String>> {
+    let rows = user_idp_groups::Entity::find()
+        .filter(user_idp_groups::Column::Provider.eq(provider))
+        .filter(user_idp_groups::Column::GroupId.eq(group_id))
+        .order_by_asc(user_idp_groups::Column::UserId)
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(|row| row.user_id).collect())
+}
+
+/// The groups of every user in `user_ids`, one map entry per user that has
+/// any. One indexed query for the whole page.
+pub async fn groups_for_users(
+    db: &impl ConnectionTrait,
+    user_ids: &[String],
+) -> Result<HashMap<String, Vec<String>>> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = user_idp_groups::Entity::find()
+        .filter(user_idp_groups::Column::UserId.is_in(user_ids.iter().cloned()))
+        .order_by_asc(user_idp_groups::Column::GroupId)
+        .all(db)
+        .await
+        .map_err(db_err)?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        map.entry(row.user_id).or_default().push(row.group_id);
+    }
+    Ok(map)
+}
+
+/// Idempotently put `user_id` into `group`.
+pub async fn add_group_member(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+    user_id: &str,
+) -> Result<()> {
+    user_idp_groups::Entity::insert(user_idp_groups::ActiveModel {
+        user_id: sea_orm::Set(user_id.to_owned()),
+        provider: sea_orm::Set(provider.to_owned()),
+        group_id: sea_orm::Set(group_id.to_owned()),
+        granted_ts: sea_orm::Set(now_ms()),
+    })
+    .on_conflict_do_nothing_on([
+        user_idp_groups::Column::UserId,
+        user_idp_groups::Column::Provider,
+        user_idp_groups::Column::GroupId,
+    ])
+    .exec_without_returning(db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Remove `user_id` from `group`; `0` when it was not a member.
+pub async fn remove_group_member(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+    user_id: &str,
+) -> Result<u64> {
+    let result = user_idp_groups::Entity::delete_many()
+        .filter(user_idp_groups::Column::UserId.eq(user_id))
+        .filter(user_idp_groups::Column::Provider.eq(provider))
+        .filter(user_idp_groups::Column::GroupId.eq(group_id))
         .exec(db)
         .await
         .map_err(db_err)?;
