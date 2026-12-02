@@ -11,6 +11,7 @@ Plain ES modules, no build step: edit a file, reload the page.
   (emitted by `tools/shitpost-spec-codegen/src/main.rs`, so a regeneration
   keeps it). The e2e compose mounts this directory read-only at `/srv/webui`.
 * Local non-compose run: point the alias at this directory.
+* `/ui/dev/frame.html` — 390 px iframe harness for narrow-width checks.
 
 ## Routes the console calls
 
