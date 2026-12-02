@@ -18,41 +18,59 @@ COPY operations ./operations
 # crates come along as path dependencies.
 #
 # Sixteen concurrent release links are what pushes the Docker Desktop VM over
-# its memory limit, so the build runs in four sequential batches of four.
-# Each batch reuses the shared target dir, so 2-4 are mostly incremental; peak
-# concurrent links stays at four. Overrides apply to this build only.
-ENV CARGO_BUILD_JOBS=2
+# its memory limit; on a 99%-full volume the same pressure now kills the engine
+# outright (0xc000013a), so the build runs in eight sequential batches of two
+# with a single rustc per crate. Each batch reuses the shared target dir, so 2-8
+# are mostly incremental; peak concurrent links stays at two. Overrides apply
+# to this build only.
+ENV CARGO_BUILD_JOBS=1
 ENV CARGO_INCREMENTAL=0
-RUN cargo build --release --jobs 2 \
+RUN cargo build --release --jobs 1 \
     --config profile.release.lto=false \
     --config profile.release.codegen-units=16 \
     --config profile.release.strip=true \
     -p shitpost-client-server-account \
-    -p shitpost-client-server-appservice \
+    -p shitpost-client-server-appservice
+RUN cargo build --release --jobs 1 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-authentication \
     -p shitpost-client-server-directory
-RUN cargo build --release --jobs 2 \
+RUN cargo build --release --jobs 1 \
     --config profile.release.lto=false \
     --config profile.release.codegen-units=16 \
     --config profile.release.strip=true \
     -p shitpost-client-server-discovery \
-    -p shitpost-client-server-keys \
+    -p shitpost-client-server-keys
+RUN cargo build --release --jobs 1 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-media \
     -p shitpost-client-server-moderation
-RUN cargo build --release --jobs 2 \
+RUN cargo build --release --jobs 1 \
     --config profile.release.lto=false \
     --config profile.release.codegen-units=16 \
     --config profile.release.strip=true \
     -p shitpost-client-server-profile \
-    -p shitpost-client-server-push \
+    -p shitpost-client-server-push
+RUN cargo build --release --jobs 1 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-room-events \
     -p shitpost-client-server-room-membership
-RUN cargo build --release --jobs 2 \
+RUN cargo build --release --jobs 1 \
     --config profile.release.lto=false \
     --config profile.release.codegen-units=16 \
     --config profile.release.strip=true \
     -p shitpost-client-server-rooms \
-    -p shitpost-client-server-sync \
+    -p shitpost-client-server-sync
+RUN cargo build --release --jobs 1 \
+    --config profile.release.lto=false \
+    --config profile.release.codegen-units=16 \
+    --config profile.release.strip=true \
     -p shitpost-client-server-third-party \
     -p shitpost-client-server-voip
 
