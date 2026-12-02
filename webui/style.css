@@ -239,3 +239,17 @@ tr:last-child td { border-bottom: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .btn, .nav a, .group-item { transition: border-color 120ms ease, background 120ms ease, color 120ms ease; }
 }
+
+@media (max-width: 400px) {
+  .bar { gap: 8px; padding: 10px 10px; }
+  .nav { order: 3; width: 100%; overflow-x: auto; flex-wrap: nowrap; }
+  .view { padding: 14px 10px 36px; }
+  .row, .member-add { flex-direction: column; align-items: stretch; }
+  .row .btn, .member-add .btn { width: 100%; }
+  .actions { flex-direction: column; align-items: stretch; }
+  .actions .btn { width: 100%; }
+  input[type="text"], input[type="password"], input[type="search"] { width: 100%; }
+  .group-list { grid-template-columns: 1fr; }
+  .chips { gap: 3px; }
+  table.min { min-width: 520px; }
+}

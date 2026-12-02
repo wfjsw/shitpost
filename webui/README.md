@@ -33,7 +33,7 @@ they are documented here and nowhere in `specs/`):
 
 | Route | Body / query | Answer |
 |---|---|---|
-| `GET /_shitpost/admin/users?q=&page=` | `q` substring, `page` 0-based | `{"users":[…],"page":0,"page_size":50,"total":n,"has_more":bool}`; each user: `user_id, admin, locked, suspended, deactivated, created_ts, groups` |
+| `GET /_shitpost/admin/users?q=&page=` | `q` substring (capped at 128 chars), `page` 1-based `1..=10000` | `{"users":[…],"page":1,"page_size":50,"total":n,"has_more":bool}`; each user: `user_id, admin, locked, suspended, deactivated, created_ts, groups` |
 | `GET /_shitpost/admin/groups` | — | `{"groups":[…],"permissions":[known spellings]}`; each group: `group_id, provider, display_name, permissions, members` |
 | `PUT /_shitpost/admin/groups` | `{"group","provider"?,"permissions":[spelling]}` | replaced group document |
 | `PUT /_shitpost/admin/groups/{group}/members/{userId}?provider=` | — | `{"group_id","provider","user_id","member":true}` |
@@ -81,3 +81,8 @@ the account to `#/rooms`.
 * The permission set is fixed to the seven `Permission` variants; there is no
   free-text permission entry.
 * Group membership is per provider; the console only edits `manual` groups.
+
+## Reference dumps
+
+`reference/*.vue` are the account-app layout dumps this console's look was
+mirrored from (tokens, spacing, dark surfaces). They are not served.

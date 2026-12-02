@@ -209,7 +209,7 @@ window.addEventListener("hashchange", render);
 async function usersView(match) {
   const params = new URLSearchParams(match[1] || "");
   const q = params.get("q") || "";
-  const page = Math.max(0, Number.parseInt(params.get("page") || "0", 10) || 0);
+  const page = Math.max(1, Number.parseInt(params.get("page") || "1", 10) || 1);
   const error = notice();
   error.hidden = true;
 
@@ -369,7 +369,7 @@ async function usersView(match) {
       }),
     );
   }
-  pager.append(el("span", { text: `Page ${page + 1}` }));
+  pager.append(el("span", { text: `Page ${page}` }));
   if (data.has_more) {
     pager.append(
       el("a", {
