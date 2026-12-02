@@ -37,7 +37,7 @@ use crate::entity::{
     user_threepids, users, users_pending_deactivation,
 };
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{Expr, Func, OnConflict};
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     DatabaseTransaction, DbBackend, ExprTrait, IntoActiveModel, QueryOrder, QuerySelect, Set,
     Statement,
@@ -285,6 +285,19 @@ pub async fn get_user_by_id(db: &impl ConnectionTrait, user_id: &str) -> Result<
     Ok(row.as_ref().map(to_user_info))
 }
 
+/// Escape the LIKE metacharacters (`%`, `_`, `\`) so a search term matches
+/// literally under `ESCAPE '\'`.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 /// One page of the admin user list, filtered by a case-insensitive MXID
 /// substring. Ordered by MXID so consecutive pages walk a stable order.
 /// Returns the page and the unpaged total.
@@ -298,10 +311,12 @@ pub async fn admin_user_page(
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<users::Model>, u64)> {
-    let pattern = format!("%{}%", query.to_lowercase());
+    let pattern = format!("%{}%", escape_like(&query.to_lowercase()));
     let matching = || {
-        users::Entity::find()
-            .filter(Expr::expr(Func::lower(Expr::col(users::Column::Name))).like(pattern.clone()))
+        users::Entity::find().filter(Expr::cust_with_values(
+            "lower(name) LIKE ? ESCAPE '\\'",
+            [pattern.clone()],
+        ))
     };
     let total = matching().count(db).await.map_err(db_err)?;
     let rows = matching()

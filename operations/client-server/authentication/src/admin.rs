@@ -39,6 +39,10 @@ use shitpost_server::{Ctx, ServiceState};
 const MAX_BODY: usize = 64 * 1024;
 /// Users per page (the UI's page size).
 const PAGE: u64 = 50;
+/// Longest accepted search term; longer terms are truncated.
+const MAX_QUERY: usize = 128;
+/// Highest accepted 1-based page.
+const MAX_PAGE: u64 = 10_000;
 /// Provider for groups created from the console.
 const DEFAULT_PROVIDER: &str = "manual";
 /// Every grantable permission, in display order.
@@ -72,10 +76,15 @@ async fn users(State(state): State<ServiceState>, request: Request) -> Response 
         Err(error) => return error_response(error),
     };
     let query = query_pairs(request.uri().query());
-    let page = query
-        .get("page")
-        .and_then(|page| page.parse::<u64>().ok())
-        .unwrap_or(0);
+    let page = match query.get("page") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(page) => page,
+            Err(_) => {
+                return error_response(ApiError::invalid_param("`page` must be an integer"));
+            }
+        },
+        None => 1,
+    };
     let q = query.get("q").cloned().unwrap_or_default();
     match users_page(state.ctx(), &request, &q, page).await {
         Ok(body) => json_response(StatusCode::OK, &body),
@@ -215,8 +224,14 @@ async fn users_page(
     page: u64,
 ) -> shitpost_core::Result<JsonValue> {
     admin(ctx, request).await?;
-    let offset = page.saturating_mul(PAGE);
-    let (rows, total) = repo::accounts::admin_user_page(&ctx.database, q, offset, PAGE).await?;
+    let q: String = q.chars().take(MAX_QUERY).collect();
+    if !(1..=MAX_PAGE).contains(&page) {
+        return Err(ApiError::invalid_param(format!(
+            "`page` must be between 1 and {MAX_PAGE}"
+        )));
+    }
+    let offset = (page - 1).saturating_mul(PAGE);
+    let (rows, total) = repo::accounts::admin_user_page(&ctx.database, &q, offset, PAGE).await?;
     let ids: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
     let groups = repo::identity::groups_for_users(&ctx.database, &ids).await?;
     let users: Vec<JsonValue> = rows
@@ -503,7 +518,7 @@ mod tests {
 
         let tokenless = http_req(http::Method::GET, "/_shitpost/admin/users", None, None);
         assert_eq!(
-            status(users_page(&ctx, &tokenless, "", 0).await),
+            status(users_page(&ctx, &tokenless, "", 1).await),
             StatusCode::UNAUTHORIZED
         );
 
@@ -514,7 +529,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            status(users_page(&ctx, &member, "", 0).await),
+            status(users_page(&ctx, &member, "", 1).await),
             StatusCode::FORBIDDEN
         );
     }
@@ -538,12 +553,12 @@ mod tests {
             None,
         );
 
-        let first = users_page(&ctx, &request, "", 0).await.unwrap();
+        let first = users_page(&ctx, &request, "", 1).await.unwrap();
         assert_eq!(first["users"].as_array().unwrap().len(), 50);
         assert_eq!(first["has_more"], true);
         assert_eq!(first["total"], 61);
 
-        let second = users_page(&ctx, &request, "", 1).await.unwrap();
+        let second = users_page(&ctx, &request, "", 2).await.unwrap();
         assert_eq!(second["users"].as_array().unwrap().len(), 11);
         assert_eq!(second["has_more"], false);
         let ids: Vec<&str> = second["users"]
@@ -554,8 +569,42 @@ mod tests {
             .collect();
         assert!(ids.contains(&"@user059:example.org"));
 
-        let filtered = users_page(&ctx, &request, "user00", 0).await.unwrap();
+        let filtered = users_page(&ctx, &request, "user00", 1).await.unwrap();
         assert_eq!(filtered["total"], 10);
+    }
+
+    #[tokio::test]
+    async fn users_page_bounds_the_page_and_escapes_like_metacharacters() {
+        let ctx = test_ctx().await;
+        seed_admin(&ctx, "@alice:example.org", "alice-token").await;
+        seed_user(&ctx, "@a%b:example.org", "t1").await;
+        seed_user(&ctx, "@ab:example.org", "t2").await;
+        let request = http_req(
+            http::Method::GET,
+            "/_shitpost/admin/users",
+            Some("alice-token"),
+            None,
+        );
+
+        // `%` is a literal, not a wildcard: only the MXID containing it matches.
+        let escaped = users_page(&ctx, &request, "a%b", 1).await.unwrap();
+        assert_eq!(escaped["total"], 1);
+        assert_eq!(escaped["users"][0]["user_id"], "@a%b:example.org");
+
+        for page in [0, MAX_PAGE + 1] {
+            let error = users_page(&ctx, &request, "", page).await.unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        }
+
+        // A term past MAX_QUERY is truncated to its first MAX_QUERY chars: a
+        // 300-char term behaves exactly like its 128-char prefix, and a match
+        // that only starts after the cap is lost.
+        let long = format!("{}alice", "x".repeat(300));
+        let prefix: String = long.chars().take(MAX_QUERY).collect();
+        let via_long = users_page(&ctx, &request, &long, 1).await.unwrap();
+        let via_prefix = users_page(&ctx, &request, &prefix, 1).await.unwrap();
+        assert_eq!(via_long["total"], via_prefix["total"]);
+        assert_eq!(via_long["total"], 0);
     }
 
     #[tokio::test]
