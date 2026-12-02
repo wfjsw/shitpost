@@ -887,15 +887,29 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
         "style-src 'self'; img-src 'self' data:; connect-src 'self'; ",
         "base-uri 'none'; form-action 'self'\" always;\n",
     );
+    // The console index itself embeds the 390 px dev harness in an iframe.
+    const UI_HEADERS_FRAME: &str = concat!(
+        "        add_header X-Content-Type-Options nosniff always;\n",
+        "        add_header Referrer-Policy same-origin always;\n",
+        "        add_header Content-Security-Policy \"default-src 'none'; script-src 'self'; ",
+        "style-src 'self'; img-src 'self' data:; connect-src 'self'; ",
+        "frame-src 'self'; base-uri 'none'; form-action 'self'\" always;\n",
+    );
     config.push_str("    location = /ui {\n        return 301 /ui/;\n    }\n\n");
     config.push_str("    location = /ui/index.html {\n        alias /srv/webui/index.html;\n");
     config.push_str(UI_HEADERS);
     config.push_str("        add_header Cache-Control \"no-cache\" always;\n    }\n\n");
     config.push_str("    location ~* ^/ui/(.+\\.(?:js|css))$ {\n        alias /srv/webui/$1;\n");
+    config.push_str("        types { application/javascript js; text/css css; }\n");
     config.push_str(UI_HEADERS);
     config.push_str("        expires 1h;\n    }\n\n");
+    config.push_str("    location /_shitpost/ {\n        proxy_pass http://shitpost_client_server_authentication;\n");
+    config.push_str("        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n");
+    config.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
+    config.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
+    config.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 60s;\n    }\n\n");
     config.push_str("    location /ui/ {\n        alias /srv/webui/;\n        index index.html;\n");
-    config.push_str(UI_HEADERS);
+    config.push_str(UI_HEADERS_FRAME);
     config.push_str("    }\n\n");
     config.push_str("    location / {\n        return 404;\n    }\n}\n}\n");
 

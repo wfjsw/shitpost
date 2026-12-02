@@ -1,7 +1,5 @@
 //! Generated from Matrix OpenAPI service `authentication`.
 
-pub mod admin;
-pub mod callback;
 pub mod endpoints;
 mod routes;
 
