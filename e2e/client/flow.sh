@@ -165,6 +165,21 @@ else
     no "bad token is 401 M_UNKNOWN_TOKEN (status $status: $(cat /tmp/whoami.json 2>/dev/null))"
 fi
 
+# --- 7. UI static assets ---------------------------------------------------
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ui.html -w '%{http_code}' "$BASE/ui/")
+if [ "$status" = "200" ] && grep -q '<title>' /tmp/ui.html; then
+    ok "ui index served"
+else
+    no "ui index served (status $status)"
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ui-app.js -w '%{http_code}' "$BASE/ui/app.js")
+if [ "$status" = "200" ] && grep -q 'hashchange' /tmp/ui-app.js; then
+    ok "ui app.js served"
+else
+    no "ui app.js served (status $status)"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
     echo "FLOW: PASS"
 else
