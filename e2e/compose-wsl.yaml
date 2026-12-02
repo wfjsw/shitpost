@@ -1,0 +1,48 @@
+# Override for a daemon running inside the docker-desktop WSL distro:
+# 1) host binds re-pointed at /mnt/host/d (no Windows paths to a Linux daemon);
+# 2) image WORKDIR /data does not exist -> working_dir /;
+# 3) healthcheck exec is unreliable on this daemon -> trivial healthcheck,
+#    real readiness is verified from the host via HTTP.
+x-base: &base
+  working_dir: /
+  healthcheck:
+    test: ["CMD", "true"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+services:
+  postgres:
+    <<: *base
+    working_dir: /data
+  redis:
+    <<: *base
+    working_dir: /data
+  migrate:
+    working_dir: /data
+    <<: *base
+    volumes:
+      - /mnt/host/d/shitpost/crates/shitpost-data/src/migrations:/migrations:ro
+      - /mnt/host/d/shitpost/e2e/migrate.sh:/migrate.sh:ro
+  account: {<<: *base}
+  appservice: {<<: *base}
+  authentication: {<<: *base}
+  directory: {<<: *base}
+  discovery: {<<: *base}
+  keys: {<<: *base}
+  media: {<<: *base}
+  moderation: {<<: *base}
+  profile: {<<: *base}
+  push: {<<: *base}
+  room-events: {<<: *base}
+  room-membership: {<<: *base}
+  rooms: {<<: *base}
+  sync: {<<: *base}
+  third-party: {<<: *base}
+  voip: {<<: *base}
+  nginx:
+    <<: *base
+    volumes:
+      - /mnt/host/d/shitpost/operations/client-server/nginx.conf:/etc/nginx/template.conf:ro
+      - /mnt/host/d/shitpost/e2e/nginx/entrypoint.sh:/entrypoint.sh:ro
+      - /mnt/host/d/shitpost/webui:/srv/webui:ro

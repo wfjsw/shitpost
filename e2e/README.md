@@ -72,3 +72,21 @@ Migrations are mounted read-only from
 
 None: the Postgres password (`shitpost`) is a throwaway compose literal.
 `e2e/.env` is optional and git-ignored if created.
+
+## WSL daemon
+
+When Docker Desktop's engine is wedged but `dockerd` still runs inside the
+`docker-desktop` distro, drive that daemon directly instead of the Desktop
+engine:
+
+```bash
+export DOCKER_HOST=tcp://127.0.0.1:2375
+```
+
+Add `-f compose.yaml -f compose-wsl.yaml` to every compose call (`run.sh`
+included), so the overlay merges on top of the base file. The overlay only
+re-points the host binds at `/mnt/host/...` (a Linux daemon cannot see `D:`
+paths), sets `working_dir: /` because the image `WORKDIR /data` does not
+exist on that daemon, and swaps in a trivial healthcheck: its exec probe is
+unreliable there, so real readiness is still verified from the host over
+HTTP.
