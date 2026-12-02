@@ -997,6 +997,14 @@ fn binary_source(category: &Category, port: u16) -> String {
         category.category.to_uppercase().replace('-', "_")
     );
     let default_bind = format!("127.0.0.1:{port}");
+    // The console's admin and SSO-callback routers live outside the catalog
+    // (in `shitpost_server::console`) and are merged into the authentication
+    // service only.
+    let routes = if category.name == "authentication" {
+        "routes().merge(shitpost_server::console::routes())"
+    } else {
+        "routes()"
+    };
     format!(
         r#"//! Generated from Matrix OpenAPI service `{}`.
 
@@ -1012,11 +1020,11 @@ async fn main() -> anyhow::Result<()> {{
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
     OperationServer::new(SERVICE)
-        .serve(state, routes())
+        .serve(state, {})
         .await
 }}
 "#,
-        category.name, category.crate_name, bind_variable, default_bind,
+        category.name, category.crate_name, bind_variable, default_bind, routes,
     )
 }
 

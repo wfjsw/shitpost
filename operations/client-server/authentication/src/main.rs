@@ -11,5 +11,7 @@ async fn main() -> anyhow::Result<()> {
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
-    OperationServer::new(SERVICE).serve(state, routes()).await
+    OperationServer::new(SERVICE)
+        .serve(state, routes().merge(shitpost_server::console::routes()))
+        .await
 }

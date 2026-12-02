@@ -17,6 +17,8 @@ use shitpost_http::error_response;
 pub use shitpost_core::GeneratedEndpoint;
 pub use shitpost_handlers::Ctx;
 
+pub mod console;
+
 /// Synapse `api/constants.py` `MAX_REQUEST_SIZE` (`200 * MAX_PDU_SIZE`): the
 /// request-body ceiling Synapse gives listeners whose config asks for nothing
 /// larger.
