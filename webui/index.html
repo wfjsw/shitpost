@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shitpost · administration</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#view">Skip to content</a>
+<header class="bar">
+  <a class="brand" href="#/admin/users">shitpost</a>
+  <nav id="nav" class="nav" aria-label="Sections" hidden>
+    <a href="#/admin/users" data-nav="admin">Users</a>
+    <a href="#/admin/groups" data-nav="admin">Groups</a>
+    <a href="#/rooms" data-nav="rooms">Rooms</a>
+    <a href="#/devices" data-nav="devices">Devices</a>
+  </nav>
+  <div class="bar-end">
+    <span id="identity" class="identity" hidden></span>
+    <button id="logout" class="btn ghost" type="button" hidden>Log out</button>
+  </div>
+</header>
+<main id="view" class="view" tabindex="-1"></main>
+<footer class="foot"><span>Client-server UI · same-origin</span></footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

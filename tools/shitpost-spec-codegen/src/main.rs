@@ -877,6 +877,11 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
     }
 
     config.push_str(&server);
+    // The admin console: static files, outside the API catalog. Kept after the
+    // proxied routes so a catalog path can never be shadowed by it.
+    config.push_str(
+        "    location /ui/ {\n        alias /srv/webui/;\n        index index.html;\n    }\n\n",
+    );
     config.push_str("    location / {\n        return 404;\n    }\n}\n}\n");
 
     let nginx_path = realm_dir.join("nginx.conf");
