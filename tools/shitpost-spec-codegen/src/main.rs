@@ -878,10 +878,25 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
 
     config.push_str(&server);
     // The admin console: static files, outside the API catalog. Kept after the
-    // proxied routes so a catalog path can never be shadowed by it.
-    config.push_str(
-        "    location /ui/ {\n        alias /srv/webui/;\n        index index.html;\n    }\n\n",
+    // proxied routes so a catalog path can never be shadowed by it. The
+    // console embeds no third-party origin, so the CSP can stay closed.
+    const UI_HEADERS: &str = concat!(
+        "        add_header X-Content-Type-Options nosniff always;\n",
+        "        add_header Referrer-Policy same-origin always;\n",
+        "        add_header Content-Security-Policy \"default-src 'none'; script-src 'self'; ",
+        "style-src 'self'; img-src 'self' data:; connect-src 'self'; ",
+        "base-uri 'none'; form-action 'self'\" always;\n",
     );
+    config.push_str("    location = /ui {\n        return 301 /ui/;\n    }\n\n");
+    config.push_str("    location = /ui/index.html {\n        alias /srv/webui/index.html;\n");
+    config.push_str(UI_HEADERS);
+    config.push_str("        add_header Cache-Control \"no-cache\" always;\n    }\n\n");
+    config.push_str("    location ~* ^/ui/(.+\\.(?:js|css))$ {\n        alias /srv/webui/$1;\n");
+    config.push_str(UI_HEADERS);
+    config.push_str("        expires 1h;\n    }\n\n");
+    config.push_str("    location /ui/ {\n        alias /srv/webui/;\n        index index.html;\n");
+    config.push_str(UI_HEADERS);
+    config.push_str("    }\n\n");
     config.push_str("    location / {\n        return 404;\n    }\n}\n}\n");
 
     let nginx_path = realm_dir.join("nginx.conf");
