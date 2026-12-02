@@ -6,6 +6,15 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
+# Nested `docker build` metadata steps call the Docker Desktop credential helper
+# (`credsStore: desktop` in ~/.docker/config.json); when the helper is wedged the
+# flow dies with "error getting credentials - err: exit status 1" while build, up
+# and /versions all pass. An empty per-run config drops the helper entirely;
+# unauthenticated registry pulls still work, so the gate no longer depends on it.
+DOCKER_CFG=$(mktemp -d)
+printf '{}' > "$DOCKER_CFG/config.json"
+export DOCKER_CONFIG="$DOCKER_CFG"
+
 PROJECT=shitpost-e2e
 COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml)
 FAIL=0
@@ -47,6 +56,7 @@ teardown() {
     if docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | grep -q .; then
         no "project containers remain"
     fi
+    rm -rf "$DOCKER_CFG"
 }
 trap teardown EXIT INT TERM
 
@@ -71,6 +81,12 @@ if [ "$avail_kb" -lt $((5 * 1024 * 1024)) ]; then
     df -h "$HERE"
     exit 1
 fi
+
+# Pulls work unauthenticated now that the helper is out of the path; warming the
+# base image keeps the nested build's metadata step off the network. Non-fatal.
+echo "--- pre-pull ---"
+timeout 60 docker pull alpine:3.20 >/dev/null 2>&1 \
+    && echo "alpine:3.20 present" || echo "(pre-pull skipped)"
 
 # A previous aborted run leaves the same compose project behind; its pgdata
 # volume would make every migration re-run against an already-applied schema
