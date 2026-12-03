@@ -28,7 +28,9 @@ ENV CARGO_BUILD_JOBS=1
 ENV CARGO_INCREMENTAL=0
 RUN cargo build --release --jobs 1 \
     --config profile.release.lto=false \
-    --config profile.release.codegen-units=16 \
+# codegen-units=8, not 16: rustc spawns one LLVM codegen thread per unit, and at
+# 16 the biggest service crates were SIGKILLed (signal 9, OOM) on two runs.
+    --config profile.release.codegen-units=8 \
     --config profile.release.strip=true \
     -p shitpost-client-server-account \
     -p shitpost-client-server-appservice \
