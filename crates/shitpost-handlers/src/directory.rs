@@ -2875,6 +2875,7 @@ mod tests {
         for migration in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0230_identity.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
