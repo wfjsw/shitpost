@@ -110,15 +110,20 @@ export BUILDKIT_PROGRESS=plain
 build_log=$(mktemp)
 
 echo "--- build ---"
-"${COMPOSE[@]}" --profile client build 2>&1 | tee "$build_log"
-build_rc=${PIPESTATUS[0]}
-if [ "$build_rc" -eq 0 ]; then
-    ok "image build"
+if [ "${SHITPOST_E2E_NO_BUILD:-0}" = "1" ]; then
+    # A pre-tagged image at the same Rust source is used as-is; nothing compiles.
+    ok "image present ($(docker image inspect --format '{{.Id}}' shitpost-e2e:local | cut -c8-19))"
 else
-    no "image build (exit $build_rc)"
-    echo "--- last 40 build lines ---"
-    tail -40 "$build_log"
-    exit 1
+    "${COMPOSE[@]}" --profile client build 2>&1 | tee "$build_log"
+    build_rc=${PIPESTATUS[0]}
+    if [ "$build_rc" -eq 0 ]; then
+        ok "image build"
+    else
+        no "image build (exit $build_rc)"
+        echo "--- last 40 build lines ---"
+        tail -40 "$build_log"
+        exit 1
+    fi
 fi
 
 echo "--- up ---"
