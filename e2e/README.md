@@ -40,6 +40,7 @@ project images survive.
 |---|---|---|
 | `COMPOSE_PROJECT_NAME` | `shitpost-e2e` | overridden by `-p` in run.sh |
 | `SHITPOST_E2E_CLIENT_IMAGE` | `shitpost-e2e-client:local` | client image name |
+| `SHITPOST_E2E_KEEP` | `0` | `1` skips teardown and leaves the stack running (screenshots) |
 
 Everything else is fixed in `compose.yaml`: `SHITPOST_SERVER_NAME=example.org`,
 registration without verification, short healthcheck timeouts, and

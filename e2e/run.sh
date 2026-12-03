@@ -24,6 +24,11 @@ no() { echo "FAIL: $1"; FAIL=1; }
 
 teardown() {
     trap - EXIT INT TERM
+    if [ "${SHITPOST_E2E_KEEP:-0}" = "1" ]; then
+        echo "--- teardown: KEEP=1, stack left running ---"
+        "${COMPOSE[@]}" --profile client ps
+        return 0
+    fi
     echo "--- teardown: down -v --remove-orphans --rmi local ---"
     "${COMPOSE[@]}" --profile client down -v --remove-orphans --rmi local || true
 
