@@ -15,6 +15,11 @@ DOCKER_CFG=$(mktemp -d)
 printf '{}' > "$DOCKER_CFG/config.json"
 export DOCKER_CONFIG="$DOCKER_CFG"
 
+# Classic builder, not BuildKit: BuildKit's own resolver dies while the daemon DNS
+# points at a dead 1.1.1.1, and the classic cache from the prior build is what keeps
+# the gate quick (BuildKit keeps a separate cache).
+export DOCKER_BUILDKIT=0
+
 PROJECT=shitpost-e2e
 COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml)
 FAIL=0
