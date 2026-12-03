@@ -16,6 +16,7 @@ x-service: &service
   build:
     context: ..
     dockerfile: e2e/Dockerfile
+    network: host
   image: shitpost-e2e:local
   restart: "no"
   environment: *service-env
@@ -313,6 +314,7 @@ services:
   client:
     build:
       context: client
+      network: host
     image: shitpost-e2e-client:local
     profiles: ["client"]
     restart: "no"
