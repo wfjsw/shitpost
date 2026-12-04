@@ -826,4 +826,24 @@ mod tests {
         let deactivated: i64 = count(&db, "SELECT COUNT(*) FROM users WHERE deactivated = 1").await;
         assert_eq!(deactivated, 2);
     }
+
+    #[tokio::test]
+    async fn group_holds_more_than_one_member() {
+        let db = test_db().await;
+        for name in ["@b:example.org", "@a:example.org"] {
+            user_idp_groups::Entity::insert(user_idp_groups::ActiveModel {
+                user_id: sea_orm::Set(name.to_owned()),
+                provider: sea_orm::Set("oidc:x".to_owned()),
+                group_id: sea_orm::Set("staff".to_owned()),
+                granted_ts: sea_orm::Set(1),
+            })
+            .exec_without_returning(&db)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            group_members(&db, "oidc:x", "staff").await.unwrap(),
+            ["@a:example.org".to_owned(), "@b:example.org".to_owned()]
+        );
+    }
 }

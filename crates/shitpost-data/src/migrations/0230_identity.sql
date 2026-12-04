@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS user_idp_groups (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS user_idp_groups_provider_group_idx
-    ON user_idp_groups (provider, group_id);
+    ON user_idp_groups (user_id, provider, group_id);
 
 CREATE TABLE IF NOT EXISTS group_permissions (
     provider TEXT NOT NULL,

@@ -33,8 +33,7 @@
 
 use super::sql_stmt;
 use crate::entity::{
-    Ts,
-    account_validity, erased_users, profiles, registration_tokens, threepid_validation_session,
+    Ts, account_validity, erased_users, profiles, registration_tokens, threepid_validation_session,
     threepid_validation_token, user_external_ids, user_id_seq, user_ips, user_threepid_id_server,
     user_threepids, users, users_pending_deactivation,
 };
