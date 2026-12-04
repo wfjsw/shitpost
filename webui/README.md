@@ -22,7 +22,7 @@ Matrix Client-Server v3 (same-origin, `Authorization: Bearer <token>`):
 | Login | `POST /_matrix/client/v3/login` (`m.login.password`) |
 | Identity | `GET /_matrix/client/v3/account/whoami` |
 | Logout | `POST /_matrix/client/v3/logout` |
-| Joined rooms | `GET /_matrix/client/v3/sync?since=&timeout=0&filter=` |
+| Joined rooms | `GET /_matrix/client/v3/sync?timeout=0` |
 | Create room | `POST /_matrix/client/v3/createRoom` (`preset: private_chat`) |
 | Join | `POST /_matrix/client/v3/join/{roomIdOrAlias}` |
 | Devices | `GET /_matrix/client/v3/devices`, `DELETE /_matrix/client/v3/devices/{deviceId}` |

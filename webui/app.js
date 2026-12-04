@@ -163,7 +163,7 @@ async function establish(fallbackId) {
   const who = fallbackId ? { user_id: fallbackId } : await api.whoami();
   state.userId = who.user_id;
   try {
-    await api.users("", 0);
+    await api.users("", 1);
     state.admin = true;
   } catch (error) {
     if (!(error instanceof ApiError) || (error.status !== 403 && error.status !== 404)) throw error;
@@ -220,7 +220,7 @@ async function usersView(match) {
       class: "row",
       onsubmit: (event) => {
         event.preventDefault();
-        navigate(`#/admin/users?q=${encodeURIComponent(search.value.trim())}&page=0`);
+        navigate(`#/admin/users?q=${encodeURIComponent(search.value.trim())}&page=1`);
       },
     },
     el("div", { class: "grow" }, search),
@@ -275,7 +275,7 @@ async function usersView(match) {
 
   summary.textContent = `${data.total} account${data.total === 1 ? "" : "s"}${
     q ? ` matching “${q}”` : ""
-  } · page ${page + 1}`;
+  } · page ${page}`;
 
   if (!data.users.length) {
     body.append(el("tr", {}, el("td", { colspan: "5", class: "empty", text: "No accounts." })));
@@ -360,7 +360,7 @@ async function usersView(match) {
     );
   }
 
-  if (page > 0) {
+  if (page > 1) {
     pager.append(
       el("a", {
         class: "btn small",
@@ -614,7 +614,7 @@ async function roomsView() {
 
   let sync;
   try {
-    sync = await api.sync("since=&timeout=0&filter=");
+    sync = await api.sync("timeout=0");
   } catch (failure) {
     showError(error, failure);
     view.append(list);

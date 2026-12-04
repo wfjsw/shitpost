@@ -31,7 +31,9 @@
 
 #![allow(clippy::too_many_arguments)] // signatures match the design
 
+use super::sql_stmt;
 use crate::entity::{
+    Ts,
     account_validity, erased_users, profiles, registration_tokens, threepid_validation_session,
     threepid_validation_token, user_external_ids, user_id_seq, user_ips, user_threepid_id_server,
     user_threepids, users, users_pending_deactivation,
@@ -39,8 +41,7 @@ use crate::entity::{
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    DatabaseTransaction, DbBackend, ExprTrait, IntoActiveModel, QueryOrder, QuerySelect, Set,
-    Statement,
+    DatabaseTransaction, DbBackend, ExprTrait, IntoActiveModel, QueryOrder, Set, Statement,
 };
 use serde_json::{Map, Value};
 use shitpost_core::types::{
@@ -305,28 +306,78 @@ fn escape_like(value: &str) -> String {
 /// The admin UI paginates 50 at a time (`webui/app.js`); the handlers add the
 /// admin/suspended/locked flags from the model and the user's groups from
 /// [`super::identity`].
+///
+/// Raw statements rather than the entity query builder, so `ESCAPE '\'`
+/// survives: PostgreSQL rewrites the `?` placeholders through
+/// [`super::sql_stmt`].
+#[derive(Debug, Clone)]
+pub struct AdminUserRow {
+    pub name: String,
+    pub admin: i16,
+    pub locked: bool,
+    pub suspended: bool,
+    pub deactivated: i16,
+    pub creation_ts: Option<Ts>,
+}
+
 pub async fn admin_user_page(
     db: &impl ConnectionTrait,
     query: &str,
     offset: u64,
     limit: u64,
-) -> Result<(Vec<users::Model>, u64)> {
+) -> Result<(Vec<AdminUserRow>, u64)> {
+    let backend = db.get_database_backend();
     let pattern = format!("%{}%", escape_like(&query.to_lowercase()));
-    let matching = || {
-        users::Entity::find().filter(Expr::cust_with_values(
-            "lower(name) LIKE ? ESCAPE '\\'",
-            [pattern.clone()],
+    const WHERE: &str = "FROM users WHERE lower(name) LIKE ? ESCAPE '\\'";
+
+    let count = db
+        .query_one_raw(sql_stmt(
+            backend,
+            format!("SELECT COUNT(*) AS total {WHERE}"),
+            [pattern.clone().into()],
         ))
-    };
-    let total = matching().count(db).await.map_err(db_err)?;
-    let rows = matching()
-        .order_by_asc(users::Column::Name)
-        .offset(offset)
-        .limit(limit)
-        .all(db)
         .await
         .map_err(db_err)?;
+    let total = count
+        .ok_or_else(|| ApiError::internal_error("COUNT(*) returned no row"))?
+        .try_get::<i64>("", "total")
+        .map_err(|error| ApiError::internal_error(format!("column `total`: {error}")))?
+        as u64;
+
+    let rows = db
+        .query_all_raw(sql_stmt(
+            backend,
+            format!(
+                "SELECT name, admin, locked, suspended, deactivated, creation_ts {WHERE} \
+                 ORDER BY name LIMIT ? OFFSET ?"
+            ),
+            [
+                pattern.into(),
+                (limit as i64).into(),
+                (offset as i64).into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let rows = rows
+        .into_iter()
+        .map(|row| -> Result<AdminUserRow> {
+            Ok(AdminUserRow {
+                name: get(&row, "name")?,
+                admin: get(&row, "admin")?,
+                locked: get(&row, "locked")?,
+                suspended: get(&row, "suspended")?,
+                deactivated: get(&row, "deactivated")?,
+                creation_ts: get(&row, "creation_ts")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok((rows, total))
+}
+
+fn get<T: sea_orm::TryGetable>(row: &sea_orm::QueryResult, column: &str) -> Result<T> {
+    row.try_get("", column)
+        .map_err(|error| ApiError::internal_error(format!("column `{column}`: {error}")))
 }
 
 /// Case-insensitive MXID lookup. Synapse
@@ -3576,6 +3627,57 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_user_page_likes_literally_on_postgres() {
+        let Ok(url) = std::env::var("SHITPOST_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let mut opt = ConnectOptions::new(url);
+        opt.sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect postgres");
+        apply_sql(&db, include_str!("../migrations/0100_accounts.sql")).await;
+        for name in [
+            "@a%b:example.org",
+            "@a_b:example.org",
+            "@ab:example.org",
+            "@A%B:example.org",
+            "@zz:example.org",
+        ] {
+            db.execute_unprepared(&format!("INSERT INTO users (name) VALUES ('{name}')"))
+                .await
+                .unwrap_or_else(|err| panic!("insert {name}: {err}"));
+        }
+
+        // `_` matches one character unless escaped; only the literal one matches.
+        let (rows, total) = admin_user_page(&db, "a_b", 0, 50).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["@a_b:example.org"]
+        );
+
+        // `%` matches only the literal percent sign, case-insensitively.
+        let (rows, total) = admin_user_page(&db, "%", 0, 50).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2);
+
+        // Offset walks the same MXID order as a full page.
+        let (all, total) = admin_user_page(&db, "", 0, 50).await.unwrap();
+        assert_eq!(total, 5);
+        let expected: Vec<String> = all
+            .iter()
+            .skip(2)
+            .take(2)
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let (page, _) = admin_user_page(&db, "", 2, 2).await.unwrap();
+        assert_eq!(
+            page.into_iter().map(|row| row.name).collect::<Vec<_>>(),
+            expected
         );
     }
 }

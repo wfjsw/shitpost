@@ -83,7 +83,7 @@ export const api = {
   whoami: () => get(`${mx}/account/whoami`),
   logout: () => post(`${mx}/logout`, {}),
 
-  sync: (query = "since=&timeout=0&filter=") => get(`${mx}/sync?${query}`),
+  sync: (query = "timeout=0") => get(`${mx}/sync?${query}`),
   createRoom: (body) => post(`${mx}/createRoom`, body),
   join: (id) => post(`${mx}/join/${encodeURIComponent(id)}`, {}),
 
