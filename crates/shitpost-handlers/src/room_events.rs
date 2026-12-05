@@ -205,14 +205,7 @@ fn token_error(error: TokenError) -> ApiError {
 /// The writer-instance map tokens encode against. Read every time — the set
 /// of writers is durable state (`stream_positions`), never process memory.
 async fn stream_instances(ctx: &Ctx) -> Result<StreamInstances> {
-    let rows = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
-        .await
-        .map_err(db)?;
-    let mut instances = StreamInstances::default();
-    for (id, name) in rows {
-        instances.insert(name, id);
-    }
-    Ok(instances)
+    crate::stream_instances(ctx).await
 }
 
 /// Decode a `/messages`-style pagination token as a full Synapse

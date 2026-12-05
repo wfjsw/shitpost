@@ -55,6 +55,7 @@ pub struct ReapStats {
 /// statements.
 pub async fn reap_expired(
     database: &DatabaseConnection,
+    cluster: Option<&std::sync::Arc<shitpost_cluster::Cluster>>,
 ) -> Result<ReapStats, shitpost_core::ApiError> {
     let now = login::now_ms();
     let mut stats = ReapStats::default();
@@ -63,13 +64,24 @@ pub async fn reap_expired(
         .begin()
         .await
         .map_err(|error| shitpost_core::ApiError::internal_error(error.to_string()))?;
-    stats.ui_auth_sessions =
+    let (deleted, claims) =
         repo::auth::delete_old_ui_auth_sessions(&txn, now - UI_AUTH_SESSION_EXPIRE_MS)
             .await
             .map_err(login::db_err)?;
+    stats.ui_auth_sessions = deleted;
     txn.commit()
         .await
         .map_err(|error| shitpost_core::ApiError::internal_error(error.to_string()))?;
+    if let Some(cluster) = cluster {
+        for (token, count) in claims {
+            if let Err(error) = cluster
+                .release_registration_token(&shitpost_cluster::token::hash(&token), count)
+                .await
+            {
+                tracing::warn!(%error, "release registration token claims");
+            }
+        }
+    }
 
     stats.login_tokens = repo::auth::delete_expired_login_tokens(database, now)
         .await
@@ -87,13 +99,16 @@ pub async fn reap_expired(
 /// `main()` after `ServiceState` init (RESOLVED.md "background-workers");
 /// every other binary is free to do the same — the pass is idempotent and
 /// cheap enough that two processes reaping concurrently is harmless.
-pub fn spawn(database: DatabaseConnection) -> tokio::task::JoinHandle<()> {
+pub fn spawn(
+    database: DatabaseConnection,
+    cluster: Option<std::sync::Arc<shitpost_cluster::Cluster>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(REAP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            match reap_expired(&database).await {
+            match reap_expired(&database, cluster.as_ref()).await {
                 Ok(stats) => {
                     if stats != ReapStats::default() {
                         tracing::debug!(?stats, "authentication reaper pass");
@@ -114,7 +129,7 @@ pub fn spawn(database: DatabaseConnection) -> tokio::task::JoinHandle<()> {
 /// that read `registration_tokens.pending` so an abandoned claim is released
 /// even before a binary wires [`spawn`] into its `main()`.
 pub async fn reap_if_due(ctx: &crate::Ctx) {
-    if let Err(error) = reap_expired(&ctx.database).await {
+    if let Err(error) = reap_expired(&ctx.database, ctx.cluster.as_ref()).await {
         tracing::debug!(%error, "lazy authentication reaper pass failed");
     }
 }

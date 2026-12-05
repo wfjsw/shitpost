@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use shitpost_core::cluster::ClusterConfig;
@@ -150,6 +151,129 @@ impl Cluster {
     ) -> Result<Placement> {
         self.directory
             .update_placement(PlacementKind::User, user_id, expected_fence, region, state)
+            .await
+    }
+
+    pub async fn resolve_alias(&self, alias: &str) -> Result<Option<String>> {
+        self.directory.get_alias(alias).await
+    }
+
+    /// Returns the room already holding the alias.
+    pub async fn reserve_alias(&self, alias: &str, room_id: &str) -> Result<Option<String>> {
+        self.directory.create_alias(alias, room_id).await
+    }
+
+    pub async fn release_alias(&self, alias: &str, room_id: &str) -> Result<bool> {
+        self.directory.delete_alias(alias, room_id).await
+    }
+
+    pub async fn stream_instance(&self, name: &str) -> Result<u64> {
+        self.directory.next_stream_instance(name).await
+    }
+
+    pub async fn ensure_stream_instance(&self, name: &str, id: u64) -> Result<u64> {
+        self.directory.ensure_stream_instance(name, id).await
+    }
+
+    pub async fn media_placement(&self, media_id: &str) -> Result<Option<Placement>> {
+        self.directory.get_media(media_id).await
+    }
+
+    pub async fn place_media(&self, media_id: &str, region: &str) -> Result<Placement> {
+        self.directory.create_media(media_id, region).await
+    }
+
+    pub async fn update_media(
+        &self,
+        media_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        self.directory
+            .update_media(media_id, expected_fence, region, state)
+            .await
+    }
+
+    pub async fn delete_media(&self, media_id: &str, expected_fence: i64) -> Result<bool> {
+        self.directory.delete_media(media_id, expected_fence).await
+    }
+
+    pub async fn registration_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        self.directory.get_registration_token(token_hash).await
+    }
+
+    pub async fn delete_registration_token(&self, token_hash: &str) -> Result<()> {
+        self.directory.delete_registration_token(token_hash).await
+    }
+
+    pub async fn put_registration_token(&self, token_hash: &str, value: Value) -> Result<()> {
+        self.directory
+            .put_registration_token(token_hash, value)
+            .await
+    }
+
+    pub async fn create_registration_token(&self, token_hash: &str, value: Value) -> Result<Value> {
+        self.directory
+            .create_registration_token(token_hash, value)
+            .await
+    }
+
+    pub async fn reserve_registration_token(&self, token_hash: &str) -> Result<bool> {
+        self.directory.reserve_registration_token(token_hash).await
+    }
+
+    pub async fn complete_registration_token(&self, token_hash: &str) -> Result<bool> {
+        self.directory.complete_registration_token(token_hash).await
+    }
+
+    pub async fn release_registration_token(&self, token_hash: &str, count: u64) -> Result<()> {
+        self.directory
+            .release_registration_token(token_hash, count)
+            .await
+    }
+
+    pub async fn put_appservice(&self, as_id: &str, config: Value) -> Result<()> {
+        self.directory.put_appservice(as_id, config).await
+    }
+
+    pub async fn delete_appservice(&self, as_id: &str) -> Result<()> {
+        self.directory.delete_appservice(as_id).await
+    }
+
+    pub async fn set_appservice_token(&self, token_hash: &str, as_id: &str) -> Result<()> {
+        self.directory.set_appservice_token(token_hash, as_id).await
+    }
+
+    pub async fn replace_appservice_token(&self, as_id: &str, token_hash: &str) -> Result<()> {
+        self.directory
+            .replace_appservice_token(as_id, token_hash)
+            .await
+    }
+
+    pub async fn delete_appservice_token(&self, token_hash: &str) -> Result<()> {
+        self.directory.delete_appservice_token(token_hash).await
+    }
+
+    pub async fn appservice_for_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        self.directory.appservice_for_token(token_hash).await
+    }
+
+    pub async fn has_alias_for_room(&self, room_id: &str) -> Result<bool> {
+        self.directory.has_alias_for_room(room_id).await
+    }
+
+    pub async fn room_placements(&self) -> Result<Vec<(String, Placement)>> {
+        self.directory.list_room_placements().await
+    }
+
+    pub async fn media_placements(&self) -> Result<Vec<(String, Placement)>> {
+        self.directory.list_media_placements().await
+    }
+
+    pub async fn delete_room_placement(&self, room_id: &str, expected_fence: i64) -> Result<bool> {
+        self.directory
+            .delete_placement(PlacementKind::Room, room_id, expected_fence)
             .await
     }
 

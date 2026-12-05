@@ -25,6 +25,7 @@ pub mod account;
 pub mod appservice;
 pub mod auth;
 pub mod authentication;
+pub mod cluster_gc;
 pub mod directory;
 pub mod discovery;
 pub mod event_auth;
@@ -86,6 +87,50 @@ fn internal_client(
         builder = builder.identity(reqwest::Identity::from_pem(&pem)?);
     }
     Ok(builder.build()?)
+}
+
+/// The stream-writer map tokens encode against. Local names are allocated in
+/// the directory first, so every region agrees on one id per writer.
+pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamInstances> {
+    let mut instances = shitpost_core::StreamInstances::default();
+    let Some(cluster) = &ctx.cluster else {
+        let rows = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        for (id, name) in rows {
+            instances.insert(name, id);
+        }
+        return Ok(instances);
+    };
+    let legacy = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    for (id, name) in legacy {
+        let id = cluster
+            .ensure_stream_instance(&name, id as u64)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?;
+        instances.insert(name, id as i64);
+    }
+    let names = shitpost_data::repo::streams::stream_positions::get_instance_names(&ctx.database)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    for name in names {
+        let id = cluster
+            .stream_instance(&name)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?;
+        instances.insert(name, id as i64);
+    }
+    for (id, name) in cluster
+        .directory()
+        .list_stream_instances()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?
+    {
+        instances.insert(name, id as i64);
+    }
+    Ok(instances)
 }
 
 impl Ctx {

@@ -349,7 +349,7 @@ async fn check_registration_token(
 
     // Claim a use now so a concurrent registration cannot spend it first;
     // `use_registration_token` converts the claim when the account is created.
-    repo::accounts::set_registration_token_pending(&ctx.database, token).await?;
+    crate::authentication::reserve_registration_token(ctx, token).await?;
     repo::auth::set_ui_auth_session_data_key(
         &ctx.database,
         session_id,

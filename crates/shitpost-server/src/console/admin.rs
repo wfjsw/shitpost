@@ -33,6 +33,7 @@ use shitpost_core::{ApiError, Permission, Session};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::TransactionTrait;
 use shitpost_handlers::auth::login;
+use shitpost_handlers::authentication;
 use shitpost_http::error_response;
 
 /// Small admin requests; a group document is the largest body.
@@ -750,6 +751,22 @@ async fn media_change_inner(
     if !changed {
         return Err(ApiError::not_found("Media not found."));
     }
+    if let Some(cluster) = &ctx.cluster
+        && let Some(placement) = cluster
+            .media_placement(media_id)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?
+        && let Err(error) = cluster
+            .update_media(
+                media_id,
+                placement.fence,
+                &placement.region,
+                placement.state,
+            )
+            .await
+    {
+        tracing::warn!(%error, %media_id, "media directory quarantine fence");
+    }
     Ok(json!({ "media_id": media_id, "quarantined": quarantined, "safe": safe }))
 }
 
@@ -858,6 +875,8 @@ async fn create_token_inner(
     if !created {
         return Err(ApiError::invalid_param("Token already exists."));
     }
+    authentication::put_registration_token(ctx, &token, uses_allowed.map(i64::from), expiry_ts)
+        .await?;
     Ok(json!({
         "token": token,
         "uses_allowed": uses_allowed,
@@ -893,8 +912,12 @@ async fn update_token_inner(
         .and_then(JsonValue::as_i64)
         .map(|value| value as i32);
     let expiry_ts = body.get("expiry_ts").and_then(JsonValue::as_i64);
-    repo::accounts::update_registration_token(&ctx.database, token, 0, uses_allowed, expiry_ts)
-        .await
+    let body =
+        repo::accounts::update_registration_token(&ctx.database, token, 0, uses_allowed, expiry_ts)
+            .await?;
+    authentication::update_registration_token(ctx, token, uses_allowed.map(i64::from), expiry_ts)
+        .await?;
+    Ok(body)
 }
 
 async fn delete_token(
@@ -919,6 +942,7 @@ async fn delete_token_inner(
 ) -> shitpost_core::Result<JsonValue> {
     admin(ctx, request).await?;
     let token = path_value(path, "token")?;
+    authentication::delete_registration_token(ctx, token).await?;
     if !repo::accounts::delete_registration_token(&ctx.database, token).await? {
         return Err(ApiError::not_found("Token not found."));
     }

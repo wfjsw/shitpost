@@ -516,10 +516,27 @@ pub async fn get_appservice_user(
     request: &HttpRequest<Bytes>,
     token: &str,
 ) -> Result<Option<Session>> {
-    let Some(service) = repo::appservice::get_app_service_by_token(&ctx.database, token)
-        .await
-        .map_err(db_err)?
-    else {
+    let service = if let Some(cluster) = &ctx.cluster {
+        match cluster
+            .appservice_for_token(&shitpost_cluster::token::hash(token))
+            .await
+            .map_err(|error| ApiError::internal_error(format!("appservice directory: {error}")))?
+        {
+            Some(value) => repo::appservice::service_from_value(&value).ok().or(
+                repo::appservice::get_app_service_by_token(&ctx.database, token)
+                    .await
+                    .map_err(db_err)?,
+            ),
+            None => repo::appservice::get_app_service_by_token(&ctx.database, token)
+                .await
+                .map_err(db_err)?,
+        }
+    } else {
+        repo::appservice::get_app_service_by_token(&ctx.database, token)
+            .await
+            .map_err(db_err)?
+    };
+    let Some(service) = service else {
         return Ok(None);
     };
 

@@ -592,6 +592,33 @@ mod ns_regex {
 // Registry — application_services
 // ---------------------------------------------------------------------------
 
+/// Directory JSON (the same shape as a registration object) to the service
+/// value. Missing optional fields keep Synapse's defaults.
+pub fn service_from_value(value: &JsonValue) -> Result<ApplicationService, DbErr> {
+    let id = value["id"]
+        .as_str()
+        .ok_or_else(|| DbErr::Json("appservice directory: id".to_owned()))?;
+    let token = value["as_token"]
+        .as_str()
+        .or_else(|| value["token"].as_str())
+        .ok_or_else(|| DbErr::Json("appservice directory: as_token".to_owned()))?;
+    let sender = value["sender"]
+        .as_str()
+        .ok_or_else(|| DbErr::Json("appservice directory: sender".to_owned()))?;
+    Ok(ApplicationService {
+        id: id.to_owned(),
+        token: token.to_owned(),
+        sender: sender.to_owned(),
+        url: value["url"].as_str().map(str::to_owned),
+        hs_token: value["hs_token"].as_str().map(str::to_owned),
+        namespaces: value.get("namespaces").cloned(),
+        protocols: value.get("protocols").cloned(),
+        rate_limited: value["rate_limited"].as_bool().unwrap_or(true),
+        supports_ephemeral: value["supports_ephemeral"].as_bool().unwrap_or(false),
+        ip_range_whitelist: value["ip_range_whitelist"].as_str().map(str::to_owned),
+    })
+}
+
 /// Resolve an AS by id. Synapse `get_app_service_by_id`.
 pub async fn get_app_service_by_id(
     db: &impl ConnectionTrait,

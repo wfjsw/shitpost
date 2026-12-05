@@ -300,6 +300,161 @@ pub async fn get_auth_metadata(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
         .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
+fn registration_hash(token: &str) -> String {
+    shitpost_cluster::token::hash(token)
+}
+
+fn registration_value(uses_allowed: Option<i64>, expiry: Option<i64>) -> JsonValue {
+    serde_json::json!({
+        "created_by": null,
+        "expiry": expiry,
+        "uses_allowed": uses_allowed,
+        "pending": 0,
+        "completed": 0,
+    })
+}
+
+fn registration_value_valid(value: &JsonValue) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    if value["expiry"]
+        .as_i64()
+        .is_some_and(|expiry| expiry < credentials::now_ms())
+    {
+        return false;
+    }
+    value["uses_allowed"].as_u64().is_none_or(|allowed| {
+        value["pending"].as_u64().unwrap_or(0) + value["completed"].as_u64().unwrap_or(0) < allowed
+    })
+}
+
+pub async fn put_registration_token(
+    ctx: &Ctx,
+    token: &str,
+    uses_allowed: Option<i64>,
+    expiry: Option<i64>,
+) -> Result<()> {
+    if let Some(cluster) = &ctx.cluster {
+        cluster
+            .put_registration_token(
+                &registration_hash(token),
+                registration_value(uses_allowed, expiry),
+            )
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+pub async fn update_registration_token(
+    ctx: &Ctx,
+    token: &str,
+    uses_allowed: Option<i64>,
+    expiry: Option<i64>,
+) -> Result<()> {
+    if let Some(cluster) = &ctx.cluster {
+        let hash = registration_hash(token);
+        let mut value =
+            match cluster.registration_token(&hash).await.map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })? {
+                Some(value) => value,
+                None => repo::accounts::get_registration_token_json(&ctx.database, token)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found("No row found"))?,
+            };
+        value["uses_allowed"] = serde_json::json!(uses_allowed);
+        value["expiry"] = serde_json::json!(expiry);
+        cluster
+            .put_registration_token(&hash, value)
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+pub async fn delete_registration_token(ctx: &Ctx, token: &str) -> Result<()> {
+    if let Some(cluster) = &ctx.cluster {
+        cluster
+            .delete_registration_token(&registration_hash(token))
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+pub async fn reserve_registration_token(ctx: &Ctx, token: &str) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return repo::accounts::set_registration_token_pending(&ctx.database, token).await;
+    };
+    let hash = registration_hash(token);
+    let row = repo::accounts::get_registration_token_json(&ctx.database, token).await?;
+    let directory = cluster
+        .registration_token(&hash)
+        .await
+        .map_err(|error| ApiError::internal_error(format!("registration directory: {error}")))?;
+    if row.is_none() {
+        if directory.is_some() {
+            let _ = cluster.delete_registration_token(&hash).await;
+        }
+        return Err(ApiError::not_found("No row found"));
+    }
+    if directory.is_none() {
+        let row = row.expect("checked");
+        if !registration_value_valid(&row) {
+            return Err(ApiError::forbidden("Registration token has been used up"));
+        }
+        cluster
+            .create_registration_token(&hash, row)
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })?;
+    }
+    if cluster
+        .reserve_registration_token(&hash)
+        .await
+        .map_err(|error| ApiError::internal_error(format!("registration directory: {error}")))?
+    {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("Registration token has been used up"))
+}
+
+pub async fn complete_registration_token(ctx: &Ctx, token: &str) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return repo::accounts::use_registration_token(&ctx.database, token).await;
+    };
+    if cluster
+        .complete_registration_token(&registration_hash(token))
+        .await
+        .map_err(|error| ApiError::internal_error(format!("registration directory: {error}")))?
+    {
+        return Ok(());
+    }
+    Err(ApiError::not_found("No row found"))
+}
+
+pub async fn release_registration_token(ctx: &Ctx, token: &str, count: u64) -> Result<()> {
+    if let Some(cluster) = &ctx.cluster {
+        cluster
+            .release_registration_token(&registration_hash(token), count)
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("registration directory: {error}"))
+            })?;
+        return Ok(());
+    }
+    repo::accounts::release_registration_token_pending(&ctx.database, token, count as i64).await
+}
+
 // ---------------------------------------------------------------------------
 // registrationTokenValidity
 // ---------------------------------------------------------------------------
@@ -323,7 +478,25 @@ pub async fn registration_token_validity(
     // (Synapse `_expire_old_sessions`); this read is one of the two places
     // that claim's liveness is observed, so it takes a lazy reaper pass first.
     crate::auth::reaper::reap_if_due(ctx).await;
-    let valid = repo::accounts::registration_token_is_valid(&ctx.database, &request.token).await?;
+    let valid = if let Some(cluster) = &ctx.cluster {
+        match cluster
+            .registration_token(&registration_hash(&request.token))
+            .await
+            .map_err(|error| ApiError::internal_error(format!("registration directory: {error}")))?
+        {
+            Some(value) => {
+                registration_value_valid(&value)
+                    && repo::accounts::get_registration_token_json(&ctx.database, &request.token)
+                        .await?
+                        .is_some()
+            }
+            None => {
+                repo::accounts::registration_token_is_valid(&ctx.database, &request.token).await?
+            }
+        }
+    } else {
+        repo::accounts::registration_token_is_valid(&ctx.database, &request.token).await?
+    };
     respond(check_registration_token_validity::v1::Response::new(valid))
 }
 
@@ -1278,7 +1451,9 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
             .begin()
             .await
             .map_err(|error| ApiError::internal_error(error.to_string()))?;
-        repo::accounts::use_registration_token(&txn, token).await?;
+        if ctx.cluster.is_none() {
+            repo::accounts::use_registration_token(&txn, token).await?;
+        }
         repo::auth::mark_ui_auth_stage_complete(
             &txn,
             &outcome.session_id,
@@ -1290,6 +1465,11 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         txn.commit()
             .await
             .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if ctx.cluster.is_some()
+            && let Err(error) = complete_registration_token(ctx, token).await
+        {
+            tracing::warn!(%error, "complete registration token claim");
+        }
     }
 
     let mut response = register::v3::Response::new(

@@ -758,6 +758,12 @@ async fn store_content_in(
         Some(id) => id.to_owned(),
         None => random_media_id(),
     };
+    if let Some(cluster) = &ctx.cluster {
+        cluster
+            .place_media(&media_id, cluster.self_region())
+            .await
+            .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?;
+    }
 
     // Bytes first: a crash between file and row leaves an orphan file the
     // next upload replaces, not a row without bytes.

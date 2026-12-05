@@ -101,9 +101,34 @@ pub async fn import_registry(ctx: &Ctx) -> std::result::Result<usize, ApiError> 
                 return Err(bad_config("registration has no id"));
             }
         };
+        let token = match &model.token {
+            Set(token) | shitpost_data::sea_orm::ActiveValue::Unchanged(token) => token.clone(),
+            NotSet => return Err(bad_config(format!("appservice {id}: as_token is required"))),
+        };
         repo::appservice::upsert_app_service(&ctx.database, &model)
             .await
             .map_err(|error| bad_config(format!("application_services {id}: {error}")))?;
+        if let Some(cluster) = &ctx.cluster {
+            let mut directory = registration.clone();
+            directory["id"] = json!(id);
+            directory["as_token"] = json!(token);
+            directory["sender"] = json!(model.sender.as_ref());
+            cluster
+                .put_appservice(&id, directory)
+                .await
+                .map_err(|error| bad_config(format!("appservice directory: {error}")))?;
+            let token_hash = shitpost_cluster::token::hash(&token);
+            cluster
+                .set_appservice_token(&token_hash, &id)
+                .await
+                .map_err(|error| bad_config(format!("appservice directory: {error}")))?;
+            // Drop every stale hash for this AS, including one left by a
+            // rotation that failed before this point.
+            cluster
+                .replace_appservice_token(&id, &token_hash)
+                .await
+                .map_err(|error| bad_config(format!("appservice directory: {error}")))?;
+        }
         seen.push(id);
     }
     // Deregister whatever the configuration no longer names.
@@ -112,6 +137,17 @@ pub async fn import_registry(ctx: &Ctx) -> std::result::Result<usize, ApiError> 
         .map_err(db)?;
     for service in existing {
         if !seen.contains(&service.id) {
+            // Directory first: a failure leaves the SQL row for the next run.
+            if let Some(cluster) = &ctx.cluster {
+                cluster
+                    .delete_appservice(&service.id)
+                    .await
+                    .map_err(|error| bad_config(format!("appservice directory: {error}")))?;
+                cluster
+                    .delete_appservice_token(&shitpost_cluster::token::hash(&service.token))
+                    .await
+                    .map_err(|error| bad_config(format!("appservice directory: {error}")))?;
+            }
             repo::appservice::delete_app_service(&ctx.database, &service.id)
                 .await
                 .map_err(db)?;
@@ -295,7 +331,7 @@ pub async fn interested_appservices_for_event(
 /// Run forever: import nothing, just drain. Started from the appservice
 /// binary's `main()` with `tokio::spawn`; the loop itself is pure `async` and
 /// keeps no state between iterations.
-pub async fn run(ctx: Ctx) {
+pub async fn run(ctx: std::sync::Arc<Ctx>) {
     loop {
         if let Err(error) = drain_once(&ctx).await {
             tracing::warn!(%error, "appservice txn drain failed");

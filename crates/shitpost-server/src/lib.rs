@@ -94,6 +94,11 @@ impl ServiceState {
         &self.ctx
     }
 
+    /// Shared handle for background workers that outlive one request.
+    pub fn shared(&self) -> Arc<Ctx> {
+        Arc::clone(&self.ctx)
+    }
+
     /// The one door into [`dispatch`].
     ///
     /// `path_parameters` is what axum's `Path` extractor already pulled apart;

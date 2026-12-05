@@ -1034,7 +1034,7 @@ pub async fn get_user_agents_ips_to_ui_auth_session(
 pub async fn delete_old_ui_auth_sessions(
     db: &impl ConnectionTrait,
     expiration_time: i64,
-) -> Result<u64, DbErr> {
+) -> Result<(u64, std::collections::HashMap<String, u64>), DbErr> {
     let expired: Vec<String> = ui_auth_sessions::Entity::find()
         .filter(ui_auth_sessions::Column::CreationTime.lte(expiration_time))
         .all(db)
@@ -1043,49 +1043,64 @@ pub async fn delete_old_ui_auth_sessions(
         .map(|row| row.session_id)
         .collect();
     if expired.is_empty() {
-        return Ok(0);
+        return Ok((0, Default::default()));
     }
-    let list = placeholders(expired.len());
-    let values: Vec<Value> = expired.iter().map(|id| id.into()).collect();
-
     // Release pending registration-token claims first (Synapse ui_auth.py:353).
     let token_rows = ui_auth_sessions_credentials::Entity::find()
         .filter(ui_auth_sessions_credentials::Column::SessionId.is_in(expired.iter().cloned()))
         .filter(ui_auth_sessions_credentials::Column::StageType.eq("m.login.registration_token"))
         .all(db)
         .await?;
-    let mut token_counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut per_session: std::collections::HashMap<String, Vec<String>> = HashMap::new();
     for row in token_rows {
         let result = decode_json(&row.result)?;
         if let Some(token) = result.as_str() {
-            *token_counts.entry(token.to_owned()).or_insert(0) += 1;
+            per_session
+                .entry(row.session_id)
+                .or_default()
+                .push(token.to_owned());
         }
     }
-    for (token, count) in token_counts {
-        super::accounts::release_registration_token_pending(db, &token, count)
+
+    // Delete each session individually and count only the one that won the
+    // row, so overlapping reapers do not release the same claim twice.
+    let mut deleted = 0u64;
+    let mut claims: HashMap<String, u64> = HashMap::new();
+    for id in expired {
+        let res = db
+            .execute_raw(stmt(
+                db,
+                "DELETE FROM ui_auth_sessions WHERE session_id = ?",
+                vec![id.as_str().into()],
+            ))
+            .await?;
+        if res.rows_affected() == 0 {
+            continue;
+        }
+        deleted += 1;
+        db.execute_raw(stmt(
+            db,
+            "DELETE FROM ui_auth_sessions_ips WHERE session_id = ?",
+            vec![id.as_str().into()],
+        ))
+        .await?;
+        db.execute_raw(stmt(
+            db,
+            "DELETE FROM ui_auth_sessions_credentials WHERE session_id = ?",
+            vec![id.as_str().into()],
+        ))
+        .await?;
+        for token in per_session.get(&id).into_iter().flatten() {
+            *claims.entry(token.clone()).or_insert(0) += 1;
+        }
+    }
+    for (token, count) in &claims {
+        super::accounts::release_registration_token_pending(db, token, *count as i64)
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
 
-    db.execute_raw(stmt(
-        db,
-        &format!("DELETE FROM ui_auth_sessions_ips WHERE session_id IN ({list})"),
-        values.clone(),
-    ))
-    .await?;
-    db.execute_raw(stmt(
-        db,
-        &format!("DELETE FROM ui_auth_sessions_credentials WHERE session_id IN ({list})"),
-        values.clone(),
-    ))
-    .await?;
-    db.execute_raw(stmt(
-        db,
-        &format!("DELETE FROM ui_auth_sessions WHERE session_id IN ({list})"),
-        values,
-    ))
-    .await?;
-    Ok(expired.len() as u64)
+    Ok((deleted, claims))
 }
 
 // ---------------------------------------------------------------------------
@@ -2053,7 +2068,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert_eq!(delete_old_ui_auth_sessions(&db, cutoff).await.unwrap(), 2);
+        assert_eq!(delete_old_ui_auth_sessions(&db, cutoff).await.unwrap().0, 2);
         assert!(
             get_ui_auth_session(&db, "future-sess")
                 .await
@@ -2363,7 +2378,8 @@ mod tests {
         assert_eq!(
             delete_old_ui_auth_sessions(&db, abandoned.creation_time)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             1
         );
         assert!(
@@ -2404,7 +2420,8 @@ mod tests {
         assert_eq!(
             delete_old_ui_auth_sessions(&db, completed.creation_time)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             1
         );
         assert!(

@@ -305,6 +305,31 @@ fn bearer(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     None
 }
 
+fn query_param(uri: &Uri, name: &str) -> Option<String> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode_str(value).decode_utf8_lossy().into_owned())
+    })
+}
+
+async fn appservice_puppet(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let token = bearer(headers, uri)?;
+    let service = edge
+        .cluster
+        .directory()
+        .appservice_for_token(&token::hash(&token))
+        .await
+        .ok()??;
+    let user =
+        query_param(uri, "user_id").or_else(|| service["sender"].as_str().map(str::to_owned))?;
+    edge.cluster
+        .directory()
+        .get_user(&user)
+        .await
+        .ok()?
+        .map(|placement| placement.region)
+}
+
 async fn token_region(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let token = bearer(headers, uri)?;
     let known = |region: &str| edge.cluster.config().region_urls.contains_key(region);
@@ -337,6 +362,35 @@ fn room_from_path(uri: &Uri) -> Option<String> {
     None
 }
 
+fn media_from_path(uri: &Uri) -> Option<String> {
+    let mut segments = uri.path().split('/');
+    while let Some(segment) = segments.next() {
+        if matches!(segment, "download" | "thumbnail") {
+            segments.next()?;
+            return Some(
+                percent_decode_str(segments.next()?)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    None
+}
+
+fn alias_from_path(uri: &Uri) -> Option<String> {
+    let mut segments = uri.path().split('/');
+    while let Some(segment) = segments.next() {
+        if segment == "join" {
+            let raw = segments.next()?;
+            let target = percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            if target.starts_with('#') {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
 fn room_from_send(body: &[u8]) -> Option<String> {
     let body: serde_json::Value = serde_json::from_slice(body).ok()?;
     body["pdus"]
@@ -351,10 +405,28 @@ async fn route(
     uri: &Uri,
     body: Option<&[u8]>,
 ) -> (String, Option<i64>) {
-    let room_id = if uri.path().starts_with("/_matrix/federation/") {
+    let target = if uri.path().starts_with("/_matrix/federation/") {
         room_from_path(uri).or_else(|| body.and_then(room_from_send))
     } else {
-        room_from_path(uri)
+        room_from_path(uri).or_else(|| alias_from_path(uri))
+    };
+    let media_id = media_from_path(uri);
+    if let Some(media_id) = &media_id
+        && let Ok(Some(placement)) = edge.cluster.directory().get_media(media_id).await
+    {
+        return (placement.region, Some(placement.fence));
+    }
+    let room_id = match target {
+        Some(target) if target.starts_with('#') => {
+            match edge.cluster.directory().get_alias(&target).await {
+                Ok(room_id) => room_id,
+                Err(error) => {
+                    tracing::warn!(%error, %target, "alias lookup");
+                    None
+                }
+            }
+        }
+        other => other,
     };
     let incoming_hop = headers
         .get("x-shitpost-hop")
@@ -377,6 +449,9 @@ async fn route(
         && incoming_hop.is_some()
     {
         return (placement.region.clone(), Some(placement.fence));
+    }
+    if let Some(region) = appservice_puppet(edge, headers, uri).await {
+        return (region, placement.map(|placement| placement.fence));
     }
     if let Some(region) = token_region(edge, headers, uri).await {
         return (region, placement.map(|placement| placement.fence));
@@ -763,6 +838,86 @@ mod tests {
         let bytes: AxBody = body_collect(response).await;
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["region"], "b");
+    }
+
+    #[tokio::test]
+    async fn appservice_puppet_routes_by_user_home() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_user("@puppet:example.org", "b")
+            .await
+            .unwrap();
+        edge.cluster
+            .directory()
+            .put_appservice("as1", serde_json::json!({"sender": "@sender:example.org"}))
+            .await
+            .unwrap();
+        edge.cluster
+            .directory()
+            .set_appservice_token(&token::hash("as_secret"), "as1")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(
+                AxRequest::builder()
+                    .uri("/_matrix/client/v3/joined_rooms?user_id=%40puppet%3Aexample.org")
+                    .header("authorization", "Bearer as_secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "b");
+    }
+
+    #[tokio::test]
+    async fn media_download_routes_by_media_placement() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_media("mid", "b")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(request("/_matrix/media/v3/download/example.org/mid"))
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "b");
+        assert_eq!(json["fence"], "1");
+    }
+
+    #[tokio::test]
+    async fn join_alias_routes_by_room_placement() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_alias("#room:example.org", "!r:example.org")
+            .await
+            .unwrap();
+        edge.cluster
+            .directory()
+            .create_room("!r:example.org", "b")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(request("/_matrix/client/v3/join/%23room%3Aexample.org"))
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "b");
+        assert_eq!(json["fence"], "1");
     }
 
     #[tokio::test]

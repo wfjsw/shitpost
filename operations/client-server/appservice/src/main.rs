@@ -17,6 +17,12 @@ async fn run() -> anyhow::Result<()> {
     let config = Config::from_env("SHITPOST_APPSERVICE_BIND", "127.0.0.1:18001")?;
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
+    if let Err(error) = shitpost_handlers::appservice::background::import_registry(&ctx).await {
+        tracing::warn!(%error, "appservice registry import");
+    }
     let state = ServiceState::new(SERVICE, ctx);
+    tokio::spawn(shitpost_handlers::appservice::background::run(
+        state.shared(),
+    ));
     OperationServer::new(SERVICE).serve(state, routes()).await
 }

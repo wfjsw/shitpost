@@ -443,14 +443,7 @@ fn is_local(ctx: &Ctx, user_id: &UserId) -> bool {
 /// The instance map every stream token encodes against, read fresh (it is
 /// never cached in process memory).
 async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamInstances> {
-    let rows = streams::stream_positions::get_all_instances(&ctx.database)
-        .await
-        .map_err(db_error)?;
-    let mut instances = shitpost_core::StreamInstances::default();
-    for (id, name) in rows {
-        instances.insert(name, id);
-    }
-    Ok(instances)
+    crate::stream_instances(ctx).await
 }
 
 // ---------------------------------------------------------------------------

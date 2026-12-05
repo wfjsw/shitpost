@@ -66,6 +66,9 @@ pub struct ClusterConfig {
     pub node_key: Option<PathBuf>,
     pub client_base_url_template: String,
     pub federation_host_template: String,
+    /// How long a settled room placement with no members and no alias stays
+    /// before GC.
+    pub room_gc_retention: std::time::Duration,
     pub signer: SignerConfig,
 }
 
@@ -105,6 +108,17 @@ impl ClusterConfig {
                 "SHITPOST_CLUSTER_FEDERATION_HOST_TEMPLATE",
                 &format!("{{region}}.fed.{server_name}:8448"),
             )?,
+            room_gc_retention: optional("SHITPOST_CLUSTER_ROOM_GC_RETENTION_HOURS")?
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map(|hours| std::time::Duration::from_secs(hours.saturating_mul(3600)))
+                        .map_err(|_| {
+                            anyhow::anyhow!("SHITPOST_CLUSTER_ROOM_GC_RETENTION_HOURS: {value}")
+                        })
+                })
+                .transpose()?
+                .unwrap_or(std::time::Duration::from_secs(7 * 24 * 3600)),
             signer: SignerConfig {
                 kind: optional("SHITPOST_FEDERATION_SIGNER")?
                     .map(|value| SignerKind::parse(&value))

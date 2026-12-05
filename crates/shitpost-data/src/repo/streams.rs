@@ -341,6 +341,23 @@ pub mod stream_positions {
         row.try_get_by_index(0)
     }
 
+    /// Every writer name that has a `stream_positions` row, including names
+    /// not yet present in `instance_map`.
+    pub async fn get_instance_names(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> {
+        let rows = db
+            .query_all_raw(stmt(
+                db,
+                "SELECT DISTINCT instance_name FROM stream_positions ORDER BY instance_name",
+                vec![],
+            ))
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(row.try_get("", "instance_name")?);
+        }
+        Ok(out)
+    }
+
     /// Load the full `instance_map` as `StreamInstances` input, ordered by id.
     /// Token encode/decode is a pure function of (token, instances); the map
     /// is never cached in process memory.

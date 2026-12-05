@@ -1759,6 +1759,27 @@ pub async fn registration_token_is_valid(db: &impl ConnectionTrait, token: &str)
     Ok(true)
 }
 
+/// Raw JSON view of one registration token (the admin list shape), used to
+/// seed the cluster directory for pre-cluster rows.
+pub async fn get_registration_token_json(
+    db: &impl ConnectionTrait,
+    token: &str,
+) -> Result<Option<Value>> {
+    let row = registration_tokens::Entity::find_by_id(token.to_owned())
+        .one(db)
+        .await
+        .map_err(db_err)?;
+    Ok(row.as_ref().map(|row| {
+        serde_json::json!({
+            "created_by": null,
+            "expiry": row.expiry_time,
+            "uses_allowed": row.uses_allowed,
+            "pending": row.pending,
+            "completed": row.completed,
+        })
+    }))
+}
+
 /// Increment `pending` at the start of a registration using the token.
 ///
 /// Synapse's read-then-write (registration.py:1679) is replaced by one
@@ -1915,7 +1936,15 @@ pub async fn get_one_registration_token(
         .one(db)
         .await
         .map_err(db_err)?;
-    Ok(row.as_ref().map(registration_token_json))
+    Ok(row.as_ref().map(|row| {
+        serde_json::json!({
+            "created_by": null,
+            "expiry": row.expiry_time,
+            "uses_allowed": row.uses_allowed,
+            "pending": row.pending,
+            "completed": row.completed,
+        })
+    }))
 }
 
 /// Admin create. Synapse `create_registration_token` (registration.py:1869):

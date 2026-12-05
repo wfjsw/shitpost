@@ -1487,14 +1487,7 @@ async fn wire_json_for(ctx: &Ctx, event_id: &str) -> Result<Option<Value>> {
 /// Decode an `?at=` / pagination token as a Synapse [`StreamToken`]. A bare
 /// room token still decodes: the missing trailing keys read as zero.
 async fn decode_stream_token(ctx: &Ctx, token: &str) -> Result<shitpost_core::StreamToken> {
-    let rows = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
-        .await
-        .map_err(db)?;
-    let mut instances = shitpost_core::StreamInstances::default();
-    for (id, name) in rows {
-        instances.insert(name, id);
-    }
-    shitpost_core::StreamToken::decode(token, &instances)
+    shitpost_core::StreamToken::decode(token, &crate::stream_instances(ctx).await?)
         .map_err(|error| ApiError::invalid_param(format!("Invalid stream token: {error}")))
 }
 

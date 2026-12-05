@@ -1579,6 +1579,17 @@ pub async fn delete_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
                 "This application service has not reserved this kind of alias",
             ));
         }
+        let mapping =
+            rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+                .await
+                .map_err(db)?
+                .ok_or_else(|| ApiError::not_found("Unknown room alias"))?;
+        if let Some(cluster) = &ctx.cluster {
+            cluster
+                .release_alias(room_alias.as_str(), &mapping.room_id)
+                .await
+                .map_err(|error| ApiError::internal_error(format!("alias directory: {error}")))?;
+        }
         rooms_repo::delete_room_alias(&ctx.database, room_alias.as_str())
             .await
             .map_err(db)?
@@ -1610,6 +1621,16 @@ pub async fn delete_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
         ));
     }
 
+    let mapping = rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::not_found("Unknown room alias"))?;
+    if let Some(cluster) = &ctx.cluster {
+        cluster
+            .release_alias(room_alias.as_str(), &mapping.room_id)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("alias directory: {error}")))?;
+    }
     let room_id = rooms_repo::delete_room_alias(&ctx.database, room_alias.as_str())
         .await
         .map_err(db)?
@@ -1757,28 +1778,35 @@ pub async fn get_room_id_by_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
         ));
     }
 
-    let mapping =
-        match rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
-            .await
-            .map_err(db)?
-        {
-            Some(mapping) => mapping,
-            None => {
-                // Synapse `get_association_from_room_alias` falls back to
-                // `ApplicationServiceHandler.query_room_alias_exists` on a store
-                // miss. The outbound AS HTTP query is a network seam this port does
-                // not implement: when some appservice claims the alias, say so
-                // rather than inventing a miss. Unclaimed aliases are a plain 404.
-                if alias_claimed_by_appservice(ctx, room_alias.as_str()).await? {
-                    return Err(ApiError::not_implemented(&["queryRoomAliasExists"]));
+    let mapping = match lookup_alias(ctx, room_alias.as_str())
+        .await?
+        .map(|room_id| (room_id, ()))
+    {
+        Some((room_id, _)) => (room_id, ()),
+        None => {
+            match rooms_repo::get_association_from_room_alias(&ctx.database, room_alias.as_str())
+                .await
+                .map_err(db)?
+            {
+                Some(mapping) => (mapping.room_id, ()),
+                None => {
+                    // Synapse `get_association_from_room_alias` falls back to
+                    // `ApplicationServiceHandler.query_room_alias_exists` on a store
+                    // miss. The outbound AS HTTP query is a network seam this port does
+                    // not implement: when some appservice claims the alias, say so
+                    // rather than inventing a miss. Unclaimed aliases are a plain 404.
+                    if alias_claimed_by_appservice(ctx, room_alias.as_str()).await? {
+                        return Err(ApiError::not_implemented(&["queryRoomAliasExists"]));
+                    }
+                    return Err(ApiError::not_found(format!(
+                        "Room alias {room_alias} not found"
+                    )));
                 }
-                return Err(ApiError::not_found(format!(
-                    "Room alias {room_alias} not found"
-                )));
             }
-        };
+        }
+    };
     let room_id: OwnedRoomId = mapping
-        .room_id
+        .0
         .parse()
         .map_err(|_| ApiError::internal_error("room_aliases.room_id does not parse"))?;
     let servers = hosts_in_room(ctx, room_id.as_str()).await?;
@@ -2800,6 +2828,7 @@ pub async fn set_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         }
     }
 
+    reserve_alias(ctx, room_alias.as_str(), room_id).await?;
     match rooms_repo::create_room_alias_association(
         &ctx.database,
         room_alias.as_str(),
@@ -2811,19 +2840,58 @@ pub async fn set_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         Ok(()) => {}
         Err(error) if is_unique_violation(&error) => {
             // Synapse `create_room_alias_association`'s IntegrityError path.
+            release_alias(ctx, room_alias.as_str(), room_id).await;
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 ErrorKind::RoomInUse,
                 format!("Room alias {room_alias} already exists"),
             ));
         }
-        Err(error) => return Err(db(error)),
+        Err(error) => {
+            release_alias(ctx, room_alias.as_str(), room_id).await;
+            return Err(db(error));
+        }
     }
 
     let response = create_alias::v3::Response::new();
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
         .map(axum::body::Body::from))
+}
+
+async fn reserve_alias(ctx: &Ctx, alias: &str, room_id: &str) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(());
+    };
+    match cluster.reserve_alias(alias, room_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorKind::RoomInUse,
+            format!("Room alias {alias} already exists"),
+        )),
+        Err(error) => Err(ApiError::internal_error(format!(
+            "alias directory: {error}"
+        ))),
+    }
+}
+
+async fn release_alias(ctx: &Ctx, alias: &str, room_id: &str) {
+    if let Some(cluster) = &ctx.cluster
+        && let Err(error) = cluster.release_alias(alias, room_id).await
+    {
+        tracing::warn!(%error, %alias, %room_id, "release alias");
+    }
+}
+
+async fn lookup_alias(ctx: &Ctx, alias: &str) -> Result<Option<String>> {
+    if let Some(cluster) = &ctx.cluster {
+        return cluster
+            .resolve_alias(alias)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("alias directory: {error}")));
+    }
+    Ok(None)
 }
 
 /// Both backends report a duplicate-key insert as a DB error whose message

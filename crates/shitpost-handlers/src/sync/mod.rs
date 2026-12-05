@@ -195,14 +195,7 @@ pub(crate) fn token_error(error: TokenError) -> ApiError {
 /// The stream-writer name <-> id mapping from `stream_positions`. Passed in to
 /// every token encode/decode; never cached in process memory.
 pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<StreamInstances> {
-    let rows = shitpost_data::repo::streams::stream_positions::get_all_instances(&ctx.database)
-        .await
-        .map_err(db)?;
-    let mut instances = StreamInstances::default();
-    for (id, name) in rows {
-        instances.insert(name, id);
-    }
-    Ok(instances)
+    crate::stream_instances(ctx).await
 }
 
 /// The current position of every stream that feeds a [`StreamToken`]

@@ -15,6 +15,12 @@ const USER_PREFIX: &str = "/placements/user/";
 const ROOM_PREFIX: &str = "/placements/room/";
 const TOKEN_PREFIX: &str = "/tokens/";
 const HEALTH_PREFIX: &str = "/health/region/";
+const ALIAS_PREFIX: &str = "/aliases/";
+const STREAM_PREFIX: &str = "/stream-instances/";
+const MEDIA_PREFIX: &str = "/media/";
+const REGISTRATION_PREFIX: &str = "/registrations/";
+const APPSERVICE_PREFIX: &str = "/appservices/";
+const APPSERVICE_TOKEN_PREFIX: &str = "/appservice-tokens/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
@@ -45,6 +51,10 @@ pub struct Placement {
     pub region: String,
     pub fence: i64,
     pub state: PlacementState,
+    /// Unix ms of the last placement write; `0` on rows written before the
+    /// field existed.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 impl Placement {
@@ -53,6 +63,7 @@ impl Placement {
             region: region.to_owned(),
             fence: 1,
             state: PlacementState::Settled,
+            updated_at: now_ms(),
         }
     }
 }
@@ -73,10 +84,81 @@ pub trait Directory: Send + Sync {
         region: &str,
         state: PlacementState,
     ) -> Result<Placement>;
+    async fn get_alias(&self, alias: &str) -> Result<Option<String>>;
+    /// Returns the existing room on conflict.
+    async fn create_alias(&self, alias: &str, room_id: &str) -> Result<Option<String>>;
+    async fn delete_alias(&self, alias: &str, room_id: &str) -> Result<bool>;
+
+    async fn next_stream_instance(&self, name: &str) -> Result<u64>;
+    /// Seed a name with an id already embedded in issued tokens (create-only).
+    async fn ensure_stream_instance(&self, name: &str, id: u64) -> Result<u64>;
+    async fn list_stream_instances(&self) -> Result<Vec<(u64, String)>>;
+
+    async fn get_media(&self, media_id: &str) -> Result<Option<Placement>>;
+    async fn create_media(&self, media_id: &str, region: &str) -> Result<Placement>;
+    async fn update_media(
+        &self,
+        media_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement>;
+    async fn delete_media(&self, media_id: &str, expected_fence: i64) -> Result<bool>;
+
+    async fn put_registration_token(&self, token_hash: &str, value: Value) -> Result<()>;
+    /// Create-only seed; returns the row already present on conflict.
+    async fn create_registration_token(&self, token_hash: &str, value: Value) -> Result<Value>;
+    async fn get_registration_token(&self, token_hash: &str) -> Result<Option<Value>>;
+    async fn delete_registration_token(&self, token_hash: &str) -> Result<()>;
+    /// Claim one pending use with CAS. `false` means gone/exhausted.
+    async fn reserve_registration_token(&self, token_hash: &str) -> Result<bool>;
+    /// Move one pending claim to completed.
+    async fn complete_registration_token(&self, token_hash: &str) -> Result<bool>;
+    async fn release_registration_token(&self, token_hash: &str, count: u64) -> Result<()>;
+
+    async fn put_appservice(&self, as_id: &str, config: Value) -> Result<()>;
+    async fn delete_appservice(&self, as_id: &str) -> Result<()>;
+    async fn set_appservice_token(&self, token_hash: &str, as_id: &str) -> Result<()>;
+    /// Keep only `new_hash` pointing at `as_id`.
+    async fn replace_appservice_token(&self, as_id: &str, new_hash: &str) -> Result<()>;
+    async fn delete_appservice_token(&self, token_hash: &str) -> Result<()>;
+    async fn appservice_for_token(&self, token_hash: &str) -> Result<Option<Value>>;
+
+    async fn delete_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+    ) -> Result<bool>;
+    async fn has_alias_for_room(&self, room_id: &str) -> Result<bool>;
+    async fn list_room_placements(&self) -> Result<Vec<(String, Placement)>>;
+    async fn list_media_placements(&self) -> Result<Vec<(String, Placement)>>;
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()>;
     async fn token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn healthy_regions(&self) -> Result<Vec<String>>;
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()>;
+}
+
+fn registration_valid(value: &Value) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    if value["expiry"]
+        .as_i64()
+        .is_some_and(|expiry| expiry < now_ms())
+    {
+        return false;
+    }
+    value["uses_allowed"].as_u64().is_none_or(|allowed| {
+        value["pending"].as_u64().unwrap_or(0) + value["completed"].as_u64().unwrap_or(0) < allowed
+    })
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 fn key_b64(value: &str) -> String {
@@ -102,6 +184,7 @@ pub struct EtcdDirectory {
     user: Option<String>,
     password: Option<String>,
     next: std::sync::atomic::AtomicUsize,
+    streams: Mutex<BTreeMap<String, u64>>,
 }
 
 impl EtcdDirectory {
@@ -127,6 +210,7 @@ impl EtcdDirectory {
             user: config.user.clone(),
             password: config.password.clone(),
             next: Default::default(),
+            streams: Mutex::new(BTreeMap::new()),
         });
         if directory.user.is_some() {
             directory.authenticate().await?;
@@ -204,7 +288,7 @@ impl EtcdDirectory {
         Ok(out)
     }
 
-    async fn create(&self, key: &str, value: &[u8]) -> Result<Option<Placement>> {
+    async fn create_raw(&self, key: &str, value: &[u8]) -> Result<Option<Vec<u8>>> {
         let response = self
             .post(
                 "/v3/kv/txn",
@@ -227,17 +311,51 @@ impl EtcdDirectory {
         if response["succeeded"].as_bool() == Some(true) {
             return Ok(None);
         }
-        let existing = response["responses"]
+        response["responses"]
             .as_array()
             .and_then(|items| items.first())
             .and_then(|item| item["response_range"]["kvs"].as_array())
             .and_then(|items| items.first())
             .and_then(|kv| kv["value"].as_str())
             .map(decode_b64)
-            .transpose()?;
-        Ok(existing
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice(bytes).ok()))
+            .transpose()
+    }
+
+    async fn create(&self, key: &str, value: &[u8]) -> Result<Option<Placement>> {
+        Ok(self
+            .create_raw(key, value)
+            .await?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+    }
+
+    async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.post(
+            "/v3/kv/put",
+            json!({"key": key_b64(key), "value": value_b64(value)}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_raw(&self, key: &str, expected: &[u8]) -> Result<bool> {
+        let response = self
+            .post(
+                "/v3/kv/txn",
+                json!({
+                    "compare": [{
+                        "key": key_b64(key),
+                        "target": "VALUE",
+                        "result": "EQUAL",
+                        "value": value_b64(expected)
+                    }],
+                    "success": [{"request_delete_range": {"key": key_b64(key)}}],
+                    "failure": []
+                }),
+                true,
+            )
+            .await?;
+        Ok(response["succeeded"].as_bool() == Some(true))
     }
 
     async fn compare_put(&self, key: &str, old: &[u8], new: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -333,6 +451,7 @@ impl Directory for EtcdDirectory {
             region: region.to_owned(),
             fence: current.fence + 1,
             state,
+            updated_at: now_ms(),
         };
         let value = serde_json::to_vec(&next)?;
         if let Some(stale) = self.compare_put(&key, &old, &value).await? {
@@ -396,6 +515,364 @@ impl Directory for EtcdDirectory {
         .await?;
         Ok(())
     }
+
+    async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
+        Ok(self
+            .get(&format!("{ALIAS_PREFIX}{alias}"))
+            .await?
+            .and_then(|value| String::from_utf8(value).ok()))
+    }
+
+    async fn create_alias(&self, alias: &str, room_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .create_raw(&format!("{ALIAS_PREFIX}{alias}"), room_id.as_bytes())
+            .await?
+            .and_then(|value| String::from_utf8(value).ok()))
+    }
+
+    async fn delete_alias(&self, alias: &str, room_id: &str) -> Result<bool> {
+        self.delete_raw(&format!("{ALIAS_PREFIX}{alias}"), room_id.as_bytes())
+            .await
+    }
+
+    async fn next_stream_instance(&self, name: &str) -> Result<u64> {
+        if let Some(id) = self.streams.lock().unwrap().get(name).copied() {
+            return Ok(id);
+        }
+        let key = format!("{STREAM_PREFIX}{name}");
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("getrandom: {error}"))?;
+        let id = u64::from_be_bytes(bytes) & i64::MAX as u64;
+        bytes = id.to_be_bytes();
+        let id = match self.create_raw(&key, &bytes).await? {
+            Some(existing) => u64::from_be_bytes(
+                existing
+                    .get(..8)
+                    .context("stream instance id")?
+                    .try_into()
+                    .unwrap(),
+            ),
+            None => id,
+        };
+        self.streams.lock().unwrap().insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    async fn ensure_stream_instance(&self, name: &str, id: u64) -> Result<u64> {
+        if let Some(id) = self.streams.lock().unwrap().get(name).copied() {
+            return Ok(id);
+        }
+        let bytes = id.to_be_bytes();
+        let id = match self
+            .create_raw(&format!("{STREAM_PREFIX}{name}"), &bytes)
+            .await?
+        {
+            Some(existing) => u64::from_be_bytes(
+                existing
+                    .get(..8)
+                    .context("stream instance id")?
+                    .try_into()
+                    .unwrap(),
+            ),
+            None => id,
+        };
+        self.streams.lock().unwrap().insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    async fn list_stream_instances(&self) -> Result<Vec<(u64, String)>> {
+        let mut rows = Vec::new();
+        for (key, value) in self.range(STREAM_PREFIX, true).await? {
+            let Ok(name) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some(name) = name.strip_prefix(STREAM_PREFIX) else {
+                continue;
+            };
+            let id = u64::from_be_bytes(
+                value
+                    .get(..8)
+                    .context("stream instance id")?
+                    .try_into()
+                    .unwrap(),
+            );
+            self.streams.lock().unwrap().insert(name.to_owned(), id);
+            rows.push((id, name.to_owned()));
+        }
+        Ok(rows)
+    }
+
+    async fn get_media(&self, media_id: &str) -> Result<Option<Placement>> {
+        placement(self.get(&format!("{MEDIA_PREFIX}{media_id}")).await?)
+    }
+
+    async fn create_media(&self, media_id: &str, region: &str) -> Result<Placement> {
+        create_placement(self, &format!("{MEDIA_PREFIX}{media_id}"), region).await
+    }
+
+    async fn update_media(
+        &self,
+        media_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        let key = format!("{MEDIA_PREFIX}{media_id}");
+        let Some(old) = self.get(&key).await? else {
+            anyhow::bail!("no media {media_id}");
+        };
+        let current: Placement = serde_json::from_slice(&old).context("media JSON")?;
+        if current.fence != expected_fence {
+            return Ok(current);
+        }
+        let next = Placement {
+            region: region.to_owned(),
+            fence: current.fence + 1,
+            state,
+            updated_at: now_ms(),
+        };
+        if let Some(stale) = self
+            .compare_put(&key, &old, &serde_json::to_vec(&next)?)
+            .await?
+        {
+            return placement(Some(stale))?.context("stale media JSON");
+        }
+        Ok(next)
+    }
+
+    async fn delete_media(&self, media_id: &str, expected_fence: i64) -> Result<bool> {
+        let key = format!("{MEDIA_PREFIX}{media_id}");
+        let Some(old) = self.get(&key).await? else {
+            return Ok(false);
+        };
+        let current: Placement = serde_json::from_slice(&old).context("media JSON")?;
+        if current.fence != expected_fence {
+            return Ok(false);
+        }
+        self.delete_raw(&key, &old).await
+    }
+
+    async fn put_registration_token(&self, token_hash: &str, value: Value) -> Result<()> {
+        self.put(
+            &format!("{REGISTRATION_PREFIX}{token_hash}"),
+            &serde_json::to_vec(&value)?,
+        )
+        .await
+    }
+
+    async fn create_registration_token(&self, token_hash: &str, value: Value) -> Result<Value> {
+        let bytes = serde_json::to_vec(&value)?;
+        match self
+            .create_raw(&format!("{REGISTRATION_PREFIX}{token_hash}"), &bytes)
+            .await?
+        {
+            Some(existing) => Ok(serde_json::from_slice(&existing)?),
+            None => Ok(value),
+        }
+    }
+
+    async fn get_registration_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        Ok(self
+            .get(&format!("{REGISTRATION_PREFIX}{token_hash}"))
+            .await?
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?)
+    }
+
+    async fn delete_registration_token(&self, token_hash: &str) -> Result<()> {
+        self.post(
+            "/v3/kv/delete",
+            json!({"key": key_b64(&format!("{REGISTRATION_PREFIX}{token_hash}"))}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn reserve_registration_token(&self, token_hash: &str) -> Result<bool> {
+        let key = format!("{REGISTRATION_PREFIX}{token_hash}");
+        for _ in 0..4 {
+            let Some(old) = self.get(&key).await? else {
+                return Ok(false);
+            };
+            let mut value: Value = serde_json::from_slice(&old)?;
+            if !registration_valid(&value) {
+                return Ok(false);
+            }
+            value["pending"] = json!(value["pending"].as_u64().unwrap_or(0) + 1);
+            if self
+                .compare_put(&key, &old, &serde_json::to_vec(&value)?)
+                .await?
+                .is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn complete_registration_token(&self, token_hash: &str) -> Result<bool> {
+        let key = format!("{REGISTRATION_PREFIX}{token_hash}");
+        for _ in 0..4 {
+            let Some(old) = self.get(&key).await? else {
+                return Ok(false);
+            };
+            let mut value: Value = serde_json::from_slice(&old)?;
+            let pending = value["pending"].as_u64().unwrap_or(0).saturating_sub(1);
+            value["pending"] = json!(pending);
+            value["completed"] = json!(value["completed"].as_u64().unwrap_or(0) + 1);
+            if self
+                .compare_put(&key, &old, &serde_json::to_vec(&value)?)
+                .await?
+                .is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn release_registration_token(&self, token_hash: &str, count: u64) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let key = format!("{REGISTRATION_PREFIX}{token_hash}");
+        for _ in 0..4 {
+            let Some(old) = self.get(&key).await? else {
+                return Ok(());
+            };
+            let mut value: Value = serde_json::from_slice(&old)?;
+            value["pending"] = json!(value["pending"].as_u64().unwrap_or(0).saturating_sub(count));
+            if self
+                .compare_put(&key, &old, &serde_json::to_vec(&value)?)
+                .await?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn put_appservice(&self, as_id: &str, config: Value) -> Result<()> {
+        self.put(
+            &format!("{APPSERVICE_PREFIX}{as_id}"),
+            &serde_json::to_vec(&config)?,
+        )
+        .await
+    }
+
+    async fn delete_appservice(&self, as_id: &str) -> Result<()> {
+        self.post(
+            "/v3/kv/delete",
+            json!({"key": key_b64(&format!("{APPSERVICE_PREFIX}{as_id}"))}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn set_appservice_token(&self, token_hash: &str, as_id: &str) -> Result<()> {
+        self.put(
+            &format!("{APPSERVICE_TOKEN_PREFIX}{token_hash}"),
+            as_id.as_bytes(),
+        )
+        .await
+    }
+
+    async fn replace_appservice_token(&self, as_id: &str, new_hash: &str) -> Result<()> {
+        let keep = format!("{APPSERVICE_TOKEN_PREFIX}{new_hash}");
+        for (key, value) in self.range(APPSERVICE_TOKEN_PREFIX, true).await? {
+            if value == as_id.as_bytes() && key != keep.as_bytes() {
+                let key = String::from_utf8(key).context("appservice token key")?;
+                self.post("/v3/kv/delete", json!({"key": key_b64(&key)}), true)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_appservice_token(&self, token_hash: &str) -> Result<()> {
+        self.post(
+            "/v3/kv/delete",
+            json!({"key": key_b64(&format!("{APPSERVICE_TOKEN_PREFIX}{token_hash}"))}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn appservice_for_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        let Some(as_id) = self
+            .get(&format!("{APPSERVICE_TOKEN_PREFIX}{token_hash}"))
+            .await?
+            .and_then(|value| String::from_utf8(value).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .get(&format!("{APPSERVICE_PREFIX}{as_id}"))
+            .await?
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?)
+    }
+
+    async fn has_alias_for_room(&self, room_id: &str) -> Result<bool> {
+        Ok(self
+            .range(ALIAS_PREFIX, true)
+            .await?
+            .iter()
+            .any(|(_, value)| value == room_id.as_bytes()))
+    }
+
+    async fn list_room_placements(&self) -> Result<Vec<(String, Placement)>> {
+        let mut out = Vec::new();
+        for (key, value) in self.range(ROOM_PREFIX, true).await? {
+            let Ok(key) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some(room_id) = key.strip_prefix(ROOM_PREFIX) else {
+                continue;
+            };
+            if let Ok(placement) = serde_json::from_slice(&value) {
+                out.push((room_id.to_owned(), placement));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_media_placements(&self) -> Result<Vec<(String, Placement)>> {
+        let mut out = Vec::new();
+        for (key, value) in self.range(MEDIA_PREFIX, true).await? {
+            let Ok(key) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some(media_id) = key.strip_prefix(MEDIA_PREFIX) else {
+                continue;
+            };
+            if let Ok(placement) = serde_json::from_slice(&value) {
+                out.push((media_id.to_owned(), placement));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+    ) -> Result<bool> {
+        let key = format!("{}{id}", kind.prefix());
+        let Some(old) = self.get(&key).await? else {
+            return Ok(false);
+        };
+        let current: Placement = serde_json::from_slice(&old)?;
+        if current.fence != expected_fence {
+            return Ok(false);
+        }
+        self.delete_raw(&key, &old).await
+    }
 }
 
 fn placement(bytes: Option<Vec<u8>>) -> Result<Option<Placement>> {
@@ -423,10 +900,25 @@ pub struct MemoryDirectory {
     rooms: Mutex<BTreeMap<String, Placement>>,
     tokens: Mutex<BTreeMap<String, String>>,
     health: Mutex<BTreeMap<String, String>>,
+    aliases: Mutex<BTreeMap<String, String>>,
+    streams: Mutex<BTreeMap<String, u64>>,
+    media: Mutex<BTreeMap<String, Placement>>,
+    registrations: Mutex<BTreeMap<String, Value>>,
+    appservices: Mutex<BTreeMap<String, Value>>,
+    appservice_tokens: Mutex<BTreeMap<String, String>>,
 }
 
 #[async_trait]
 impl Directory for MemoryDirectory {
+    async fn ensure_stream_instance(&self, name: &str, id: u64) -> Result<u64> {
+        Ok(*self
+            .streams
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_insert(id))
+    }
+
     async fn get_user(&self, user_id: &str) -> Result<Option<Placement>> {
         Ok(self.users.lock().unwrap().get(user_id).cloned())
     }
@@ -476,6 +968,253 @@ impl Directory for MemoryDirectory {
         current.fence += 1;
         current.state = state;
         Ok(current.clone())
+    }
+
+    async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
+        Ok(self.aliases.lock().unwrap().get(alias).cloned())
+    }
+
+    async fn create_alias(&self, alias: &str, room_id: &str) -> Result<Option<String>> {
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(existing) = aliases.get(alias) {
+            return Ok(Some(existing.clone()));
+        }
+        aliases.insert(alias.to_owned(), room_id.to_owned());
+        Ok(None)
+    }
+
+    async fn delete_alias(&self, alias: &str, room_id: &str) -> Result<bool> {
+        let mut aliases = self.aliases.lock().unwrap();
+        if aliases
+            .get(alias)
+            .is_some_and(|existing| existing == room_id)
+        {
+            aliases.remove(alias);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn next_stream_instance(&self, name: &str) -> Result<u64> {
+        let mut streams = self.streams.lock().unwrap();
+        if let Some(id) = streams.get(name) {
+            return Ok(*id);
+        }
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("getrandom: {error}"))?;
+        let id = u64::from_be_bytes(bytes) & i64::MAX as u64;
+        streams.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    async fn list_stream_instances(&self) -> Result<Vec<(u64, String)>> {
+        Ok(self
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, id)| (*id, name.clone()))
+            .collect())
+    }
+
+    async fn get_media(&self, media_id: &str) -> Result<Option<Placement>> {
+        Ok(self.media.lock().unwrap().get(media_id).cloned())
+    }
+
+    async fn create_media(&self, media_id: &str, region: &str) -> Result<Placement> {
+        Ok(self
+            .media
+            .lock()
+            .unwrap()
+            .entry(media_id.to_owned())
+            .or_insert_with(|| Placement::new(region))
+            .clone())
+    }
+
+    async fn update_media(
+        &self,
+        media_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        let mut media = self.media.lock().unwrap();
+        let current = media.get_mut(media_id).context("no media")?;
+        if current.fence != expected_fence {
+            return Ok(current.clone());
+        }
+        current.region = region.to_owned();
+        current.fence += 1;
+        current.state = state;
+        current.updated_at = now_ms();
+        Ok(current.clone())
+    }
+
+    async fn delete_media(&self, media_id: &str, expected_fence: i64) -> Result<bool> {
+        let mut media = self.media.lock().unwrap();
+        if media
+            .get(media_id)
+            .is_some_and(|row| row.fence == expected_fence)
+        {
+            media.remove(media_id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn put_registration_token(&self, token_hash: &str, value: Value) -> Result<()> {
+        self.registrations
+            .lock()
+            .unwrap()
+            .insert(token_hash.to_owned(), value);
+        Ok(())
+    }
+
+    async fn create_registration_token(&self, token_hash: &str, value: Value) -> Result<Value> {
+        Ok(self
+            .registrations
+            .lock()
+            .unwrap()
+            .entry(token_hash.to_owned())
+            .or_insert(value)
+            .clone())
+    }
+
+    async fn get_registration_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        Ok(self.registrations.lock().unwrap().get(token_hash).cloned())
+    }
+
+    async fn delete_registration_token(&self, token_hash: &str) -> Result<()> {
+        self.registrations.lock().unwrap().remove(token_hash);
+        Ok(())
+    }
+
+    async fn reserve_registration_token(&self, token_hash: &str) -> Result<bool> {
+        let mut registrations = self.registrations.lock().unwrap();
+        let Some(value) = registrations.get_mut(token_hash) else {
+            return Ok(false);
+        };
+        if !registration_valid(value) {
+            return Ok(false);
+        }
+        value["pending"] = json!(value["pending"].as_u64().unwrap_or(0) + 1);
+        Ok(true)
+    }
+
+    async fn complete_registration_token(&self, token_hash: &str) -> Result<bool> {
+        let mut registrations = self.registrations.lock().unwrap();
+        let Some(value) = registrations.get_mut(token_hash) else {
+            return Ok(false);
+        };
+        let pending = value["pending"].as_u64().unwrap_or(0).saturating_sub(1);
+        value["pending"] = json!(pending);
+        value["completed"] = json!(value["completed"].as_u64().unwrap_or(0) + 1);
+        Ok(true)
+    }
+
+    async fn release_registration_token(&self, token_hash: &str, count: u64) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut registrations = self.registrations.lock().unwrap();
+        if let Some(value) = registrations.get_mut(token_hash) {
+            value["pending"] = json!(value["pending"].as_u64().unwrap_or(0).saturating_sub(count));
+        }
+        Ok(())
+    }
+
+    async fn put_appservice(&self, as_id: &str, config: Value) -> Result<()> {
+        self.appservices
+            .lock()
+            .unwrap()
+            .insert(as_id.to_owned(), config);
+        Ok(())
+    }
+
+    async fn delete_appservice(&self, as_id: &str) -> Result<()> {
+        self.appservices.lock().unwrap().remove(as_id);
+        Ok(())
+    }
+
+    async fn set_appservice_token(&self, token_hash: &str, as_id: &str) -> Result<()> {
+        self.appservice_tokens
+            .lock()
+            .unwrap()
+            .insert(token_hash.to_owned(), as_id.to_owned());
+        Ok(())
+    }
+
+    async fn replace_appservice_token(&self, as_id: &str, new_hash: &str) -> Result<()> {
+        self.appservice_tokens
+            .lock()
+            .unwrap()
+            .retain(|hash, mapped| mapped != as_id || hash == new_hash);
+        Ok(())
+    }
+
+    async fn delete_appservice_token(&self, token_hash: &str) -> Result<()> {
+        self.appservice_tokens.lock().unwrap().remove(token_hash);
+        Ok(())
+    }
+
+    async fn appservice_for_token(&self, token_hash: &str) -> Result<Option<Value>> {
+        let Some(as_id) = self
+            .appservice_tokens
+            .lock()
+            .unwrap()
+            .get(token_hash)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(self.appservices.lock().unwrap().get(&as_id).cloned())
+    }
+
+    async fn has_alias_for_room(&self, room_id: &str) -> Result<bool> {
+        Ok(self
+            .aliases
+            .lock()
+            .unwrap()
+            .values()
+            .any(|value| value == room_id))
+    }
+
+    async fn list_room_placements(&self) -> Result<Vec<(String, Placement)>> {
+        Ok(self
+            .rooms
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(room, placement)| (room.clone(), placement.clone()))
+            .collect())
+    }
+
+    async fn list_media_placements(&self) -> Result<Vec<(String, Placement)>> {
+        Ok(self
+            .media
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, placement)| (id.clone(), placement.clone()))
+            .collect())
+    }
+
+    async fn delete_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+    ) -> Result<bool> {
+        let map = match kind {
+            PlacementKind::User => &self.users,
+            PlacementKind::Room => &self.rooms,
+        };
+        let mut map = map.lock().unwrap();
+        if map.get(id).is_some_and(|row| row.fence == expected_fence) {
+            map.remove(id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()> {
@@ -554,5 +1293,148 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((stale.region.as_str(), stale.fence), ("iad1", 2));
+    }
+
+    #[tokio::test]
+    async fn aliases_are_create_only_and_value_checked() {
+        let directory = MemoryDirectory::default();
+        assert_eq!(directory.create_alias("#a:x", "!r1:x").await.unwrap(), None);
+        assert_eq!(
+            directory.create_alias("#a:x", "!r2:x").await.unwrap(),
+            Some("!r1:x".to_owned())
+        );
+        assert!(!directory.delete_alias("#a:x", "!r2:x").await.unwrap());
+        assert!(directory.delete_alias("#a:x", "!r1:x").await.unwrap());
+        assert_eq!(directory.get_alias("#a:x").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stream_instances_are_stable_per_name() {
+        let directory = MemoryDirectory::default();
+        let first = directory.next_stream_instance("events").await.unwrap();
+        assert_eq!(
+            directory.next_stream_instance("events").await.unwrap(),
+            first
+        );
+        assert_ne!(
+            directory.next_stream_instance("other").await.unwrap(),
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_id_wins_over_a_new_one() {
+        let directory = MemoryDirectory::default();
+        assert_eq!(
+            directory.ensure_stream_instance("events", 7).await.unwrap(),
+            7
+        );
+        assert_eq!(directory.next_stream_instance("events").await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn media_index_is_fenced() {
+        let directory = MemoryDirectory::default();
+        let row = directory.create_media("m1", "fra1").await.unwrap();
+        let row = directory
+            .update_media("m1", row.fence, "iad1", PlacementState::Moving)
+            .await
+            .unwrap();
+        assert_eq!((row.region.as_str(), row.fence), ("iad1", 2));
+        assert!(!directory.delete_media("m1", 1).await.unwrap());
+        assert!(directory.delete_media("m1", 2).await.unwrap());
+        assert!(directory.get_media("m1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn registration_uses_are_consumed() {
+        let directory = MemoryDirectory::default();
+        directory
+            .put_registration_token(
+                "h",
+                json!({"uses_allowed": 1, "pending": 0, "completed": 0, "expiry": 9999999999999i64}),
+            )
+            .await
+            .unwrap();
+        assert!(directory.reserve_registration_token("h").await.unwrap());
+        assert!(!directory.reserve_registration_token("h").await.unwrap());
+        assert!(directory.complete_registration_token("h").await.unwrap());
+        assert_eq!(
+            directory
+                .get_registration_token("h")
+                .await
+                .unwrap()
+                .unwrap()["completed"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_seed_is_create_only() {
+        let directory = MemoryDirectory::default();
+        let first =
+            json!({"uses_allowed": 1, "pending": 0, "completed": 0, "expiry": 9999999999999i64});
+        let second = json!({"uses_allowed": 5, "pending": 0, "completed": 0, "expiry": 99});
+        assert_eq!(
+            directory
+                .create_registration_token("h", first.clone())
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            directory
+                .create_registration_token("h", second)
+                .await
+                .unwrap(),
+            first
+        );
+        assert!(directory.reserve_registration_token("h").await.unwrap());
+        assert!(!directory.reserve_registration_token("h").await.unwrap());
+        directory
+            .put_registration_token("h", Value::Null)
+            .await
+            .unwrap();
+        assert!(!directory.reserve_registration_token("h").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn appservice_tokens_resolve_to_namespaces() {
+        let directory = MemoryDirectory::default();
+        directory
+            .put_appservice("as1", json!({"namespaces": {"users": ["@bot_.*"]}}))
+            .await
+            .unwrap();
+        directory.set_appservice_token("th", "as1").await.unwrap();
+        assert_eq!(
+            directory.appservice_for_token("th").await.unwrap().unwrap()["namespaces"]["users"][0],
+            "@bot_.*"
+        );
+        directory.delete_appservice_token("th").await.unwrap();
+        assert!(
+            directory
+                .appservice_for_token("th")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn placement_delete_is_fenced() {
+        let directory = MemoryDirectory::default();
+        directory.create_room("!r:x", "fra1").await.unwrap();
+        assert!(
+            !directory
+                .delete_placement(PlacementKind::Room, "!r:x", 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            directory
+                .delete_placement(PlacementKind::Room, "!r:x", 1)
+                .await
+                .unwrap()
+        );
     }
 }
