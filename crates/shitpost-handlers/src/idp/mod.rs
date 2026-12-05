@@ -264,6 +264,7 @@ pub async fn resolve_account(
     )
     .await?;
     tx.commit().await.map_err(credentials::db_err)?;
+    ctx.place_user(&user_id).await?;
     Ok(user_id)
 }
 

@@ -679,6 +679,7 @@ mod tests {
                 presence_timeout: Duration::from_secs(60),
             },
             ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
             threepid: ThreepidConfig {
                 email_gateway_url: Some(format!("{}/email", gateway.base)),

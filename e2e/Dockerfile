@@ -47,7 +47,8 @@ RUN cargo build --release --jobs 1 \
     -p shitpost-client-server-rooms \
     -p shitpost-client-server-sync \
     -p shitpost-client-server-third-party \
-    -p shitpost-client-server-voip
+    -p shitpost-client-server-voip \
+    -p shitpost-edge
 
 FROM debian:bookworm-slim AS runtime
 
@@ -59,8 +60,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/shitpost-client-server-* /usr/local/bin/
+COPY --from=builder /src/target/release/shitpost-edge /usr/local/bin/
 
 WORKDIR /app
-EXPOSE 18000-18015
+EXPOSE 18000-18016
 
 CMD ["/usr/local/bin/shitpost-client-server-account"]

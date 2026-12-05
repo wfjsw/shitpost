@@ -564,6 +564,7 @@ async fn create_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response>
         repo::identity::deactivate_users(&tx, std::slice::from_ref(&user_id)).await?;
     }
     tx.commit().await.map_err(crate::auth::login::db_err)?;
+    ctx.place_user(&user_id).await?;
 
     let document = user_resource(ctx, &user_id).await?;
     let mut response = scim_json(StatusCode::CREATED, &document);
@@ -991,6 +992,7 @@ mod tests {
                 ..IdpConfig::default()
             },
             ldap: LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

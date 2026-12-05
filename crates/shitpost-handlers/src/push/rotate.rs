@@ -195,6 +195,7 @@ mod tests {
         }
         let config = shitpost_core::Config {
             ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),

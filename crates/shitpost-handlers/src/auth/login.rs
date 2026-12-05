@@ -16,6 +16,7 @@ use bytes::Bytes;
 use http::Request as HttpRequest;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
 use serde_json::{Value as JsonValue, json};
+use shitpost_cluster::token::TokenKind;
 use shitpost_core::{ApiError, Result, Session};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::{ConnectionTrait, DbErr, TransactionTrait};
@@ -30,6 +31,40 @@ pub const GUEST_DEVICE_ID: &str = "guest_device";
 /// for "no such user" and "wrong password" so the endpoint is not a user
 /// enumeration oracle.
 pub const INVALID_CREDENTIALS: &str = "Invalid username or password";
+
+/// Mint a bearer through `random_token`, prefixed with this region when the
+/// cluster is on. The prefix is a routing hint; the row stays authoritative.
+async fn mint_bearer(
+    ctx: &Ctx,
+    db: &impl ConnectionTrait,
+    user_id: &UserId,
+    kind: TokenKind,
+    len: usize,
+) -> Result<String> {
+    let body = random_token(db, len).await.map_err(db_err)?;
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(body);
+    };
+    // A travelling client mints at whichever edge it reached; the token still
+    // belongs to the user's home, so every edge routes it there.
+    let region = match cluster.user_home(user_id.as_str()).await {
+        Ok(Some(placement)) => placement.region,
+        Ok(None) => cluster.self_region().to_owned(),
+        Err(error) => {
+            tracing::warn!(%error, "token home lookup");
+            cluster.self_region().to_owned()
+        }
+    };
+    let token = cluster.token_prefix_for(&region, kind, &body);
+    if let Err(error) = cluster
+        .directory()
+        .set_token_region(&shitpost_cluster::token::hash(&token), &region)
+        .await
+    {
+        tracing::warn!(%error, "record token region");
+    }
+    Ok(token)
+}
 
 // ---------------------------------------------------------------------------
 // Password hashing
@@ -1006,11 +1041,14 @@ pub async fn create_login_token_for_user_id(
     auth_provider_id: Option<&str>,
     auth_provider_session_id: Option<&str>,
 ) -> Result<String> {
-    let token = random_token(&ctx.database, 24).await.map_err(db_err)?;
+    let user_id: OwnedUserId = user_id
+        .parse()
+        .map_err(|error| ApiError::internal_error(format!("user id: {error}")))?;
+    let token = mint_bearer(ctx, &ctx.database, &user_id, TokenKind::Login, 24).await?;
     let expiry_ts = now_ms() + duration.as_millis() as i64;
     repo::auth::add_login_token_to_user(
         &ctx.database,
-        user_id,
+        user_id.as_str(),
         &token,
         expiry_ts,
         auth_provider_id,
@@ -1094,7 +1132,7 @@ pub async fn issue_session(
     // access-token gap). The token string is opaque random either way, and
     // the row is what gives it power.
     if !should_issue_refresh_token {
-        let access_token = random_token(&ctx.database, 24).await.map_err(db_err)?;
+        let access_token = mint_bearer(ctx, &ctx.database, user_id, TokenKind::Access, 24).await?;
         repo::auth::add_access_token_to_user(
             &ctx.database,
             user_id.as_str(),
@@ -1121,7 +1159,7 @@ pub async fn issue_session(
         .begin()
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let refresh_token = random_token(&txn, 24).await.map_err(db_err)?;
+    let refresh_token = mint_bearer(ctx, &txn, user_id, TokenKind::Refresh, 24).await?;
     let refresh_token_id = repo::auth::add_refresh_token_to_user(
         &txn,
         user_id.as_str(),
@@ -1132,7 +1170,7 @@ pub async fn issue_session(
     )
     .await
     .map_err(db_err)?;
-    let access_token = random_token(&txn, 24).await.map_err(db_err)?;
+    let access_token = mint_bearer(ctx, &txn, user_id, TokenKind::Access, 24).await?;
     repo::auth::add_access_token_to_user(
         &txn,
         user_id.as_str(),
@@ -1326,6 +1364,7 @@ mod tests {
             }
         }
         let config = shitpost_core::Config {
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
             ldap: LdapConfig {
                 uri: Some("ldap://127.0.0.1:1".to_owned()),

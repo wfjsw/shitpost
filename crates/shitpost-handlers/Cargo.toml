@@ -28,6 +28,7 @@ sha2 = { version = "0.10", features = ["oid"] }
 shitpost-core.workspace = true
 shitpost-data.workspace = true
 shitpost-ephemeral.workspace = true
+shitpost-cluster.workspace = true
 shitpost-http.workspace = true
 tokio = { workspace = true, features = ["time", "fs"] }
 tracing.workspace = true

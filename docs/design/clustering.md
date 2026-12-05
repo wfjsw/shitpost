@@ -1,8 +1,18 @@
 # Clustering foundation
 
-Status: **proposed**, not implemented. Federation is built on top of this, not
-before it. `docs/ARCHITECTURE.md` describes the single-region contract; this
-file describes the multi-region one and where it bends that contract.
+Status: **foundation implemented**. With no cluster region the build behaves
+exactly as the single-region contract in `docs/ARCHITECTURE.md`; when enabled,
+`shitpost-cluster` holds the etcd placements, signer backends and health map,
+and `shitpost-edge` serves discovery, the key document and the verbatim mTLS
+proxy. Token minting prefixes the user's home region, and registration, guest,
+appservice, SCIM, IdP and admin-created accounts are homed locally; room
+creation, invite, join and upgrade record a placement.
+
+Still open before calling multi-region complete: sync fan-out and the
+membership projection, global registration/appservice tables, media object
+storage, the outbound federation queue, migration, and room copy/import. The
+edge routes federation paths it receives, but the app's federation table is a
+later phase.
 
 ## Decision summary
 
@@ -564,14 +574,15 @@ shape already allow it.
 
 ## Phases
 
-0. **Seams, one region**: node_id/region config, etcd schema, signer trait and
-   file backend, token prefixing, public base URL. Still one shard.
-1. **Two regions, C/S only**: placement, edge proxy, health map, user homes and
-   room placements, sync fan-out, membership projection, object store. No
-   federation yet.
+0. **Seams, one region** — done: node_id/region config, etcd schema, signer
+   trait and file backend, token prefixing, public base URL. Still one shard.
+1. **Two regions, C/S only** — placement, edge proxy, health map, user homes
+   and room placements are in the tree; sync fan-out, membership projection and
+   object store remain.
 2. **User migration**: state machine, queue/replay, fences, operator tool.
-3. **Federation**: inbound routing/verbatim forward, outbound queue, KMS/remote
-   signer backends, key document, allowlists and remote rate limits.
+3. **Federation** — inbound edge routing/verbatim forward, KMS/remote signer
+   backends and the key document are in the tree; the outbound queue,
+   allowlists and remote rate limits remain.
 4. **Room placement migration**: internal export/import, state verification,
    S2S repair, operator tool.
 5. **Failure hardening**: etcd quorum drills, v2 region failover,

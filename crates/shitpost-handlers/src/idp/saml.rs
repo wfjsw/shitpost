@@ -1623,6 +1623,7 @@ mod tests {
                 ..IdpConfig::default()
             },
             ldap: LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

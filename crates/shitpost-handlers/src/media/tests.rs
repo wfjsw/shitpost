@@ -51,6 +51,7 @@ async fn test_db() -> DatabaseConnection {
 fn test_config(root: PathBuf) -> Config {
     Config {
         ldap: shitpost_core::config::LdapConfig::default(),
+        cluster: shitpost_core::config::ClusterConfig::default(),
         idp: IdpConfig::default(),
         threepid: ThreepidConfig::default(),
         server_name: "example.org".try_into().unwrap(),

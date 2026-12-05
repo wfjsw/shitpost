@@ -254,6 +254,9 @@ impl MembershipRequest {
 /// `_local_membership_update` (the local-only cut).
 pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result<(String, i64)> {
     let membership = request.effective_membership()?;
+    if !request.new_room {
+        ctx.ensure_room(&request.room_id).await?;
+    }
 
     // --- rate limits (Synapse ratelimit_*; Redis buckets, not dicts) --------
     if request.ratelimit {

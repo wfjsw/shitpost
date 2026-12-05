@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1.0"
 axum = "0.8.9"
+percent-encoding = "2"
 bytes = "1"
 http = "1"
 ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
@@ -33,6 +34,7 @@ shitpost-data = { path = "crates/shitpost-data" }
 shitpost-ephemeral = { path = "crates/shitpost-ephemeral" }
 shitpost-handlers = { path = "crates/shitpost-handlers" }
 shitpost-server = { path = "crates/shitpost-server" }
+shitpost-cluster = { path = "crates/shitpost-cluster" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

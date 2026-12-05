@@ -12,6 +12,13 @@ x-service-env: &service-env
   SHITPOST_ENABLE_REGISTRATION_WITHOUT_VERIFICATION: "true"
   SHITPOST_MEDIA_STORE_PATH: /media
   SHITPOST_IDP_SCIM_TOKEN: scim-e2e
+  SHITPOST_CLUSTER_REGION: local
+  SHITPOST_CLUSTER_NODE_ID: local-node
+  SHITPOST_CLUSTER_ETCD_ENDPOINTS: http://etcd:2379
+  SHITPOST_CLUSTER_REGION_URLS: local=http://ingress:8080
+  SHITPOST_FEDERATION_SIGNER: file
+  SHITPOST_FEDERATION_SIGNER_FILE: /key.pem
+  SHITPOST_FEDERATION_SIGNER_KEY_ID: "1"
 
 x-service: &service
   build:
@@ -21,7 +28,11 @@ x-service: &service
   image: shitpost-e2e:local
   restart: "no"
   environment: *service-env
+  volumes:
+    - ./federation-key.pem:/key.pem:ro
   depends_on:
+    etcd:
+      condition: service_healthy
     migrate:
       condition: service_completed_successfully
     redis:
@@ -48,6 +59,25 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  etcd:
+    image: gcr.io/etcd-development/etcd:v3.5.17
+    restart: "no"
+    command:
+      - etcd
+      - --name
+      - e2e
+      - --data-dir
+      - /etcd-data
+      - --advertise-client-urls
+      - http://etcd:2379
+      - --listen-client-urls
+      - http://0.0.0.0:2379
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
       interval: 2s
       timeout: 2s
       retries: 30
@@ -177,6 +207,7 @@ services:
     ports: ["0.0.0.0:18006:18006"]
     volumes:
       - media:/media
+      - ./federation-key.pem:/key.pem:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18006/"]
       interval: 2s
@@ -300,7 +331,8 @@ services:
       timeout: 3s
       retries: 30
 
-  nginx:
+  # Internal region ingress: the generated per-operation table.
+  ingress:
     image: nginx:alpine
     restart: "no"
     depends_on:
@@ -320,12 +352,44 @@ services:
       sync: {condition: service_healthy}
       third-party: {condition: service_healthy}
       voip: {condition: service_healthy}
-    ports: ["127.0.0.1:18080:8080"]
     volumes:
       - ../operations/client-server/nginx.conf:/etc/nginx/template.conf:ro
       - ./nginx/entrypoint.sh:/entrypoint.sh:ro
       - ../webui:/srv/webui:ro
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_matrix/client/versions"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The only cluster-facing process in this single-region harness.
+  edge:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-edge"]
+    environment:
+      <<: *service-env
+      SHITPOST_BIND: 0.0.0.0:18016
+    depends_on:
+      etcd: {condition: service_healthy}
+      ingress: {condition: service_healthy}
+      seed: {condition: service_completed_successfully}
+    ports: ["0.0.0.0:18016:18016"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18016/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # External front: discovery, key document and every request enter here.
+  nginx:
+    image: nginx:alpine
+    restart: "no"
+    depends_on:
+      edge: {condition: service_healthy}
+    ports: ["127.0.0.1:18080:8080"]
+    volumes:
+      - ./nginx/front.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_matrix/client/versions"]
       interval: 2s

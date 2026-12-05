@@ -9,6 +9,7 @@
 //! or memcached, which is what keeps `Ctx` (in `shitpost-handlers`) honest
 //! about what "state" an operation is allowed to see.
 
+pub mod cluster;
 pub mod config;
 pub mod error;
 pub mod token;

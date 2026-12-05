@@ -1259,6 +1259,8 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         }
     };
 
+    ctx.place_user(&registered_user_id).await?;
+
     // A registration token, if one was presented, converts its `pending`
     // claim into `completed` exactly once (Synapse's post-registration step).
     let registration_token = outcome
@@ -1403,6 +1405,7 @@ async fn register_guest(ctx: &Ctx, request: &register::v3::Request) -> Result<Re
     }
     let user_id = issued_user
         .ok_or_else(|| ApiError::internal_error("Unable to find a suitable guest user ID"))?;
+    ctx.place_user(&user_id).await?;
     let owned = user_id
         .parse::<ruma::OwnedUserId>()
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
@@ -1484,6 +1487,7 @@ async fn register_appservice(
     txn.commit()
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    ctx.place_user(&user_id).await?;
 
     let owned = user_id
         .parse::<ruma::OwnedUserId>()
@@ -1875,11 +1879,15 @@ mod tests {
     //! Each operation against SQLite in-memory, through the handler: request
     //! shape, response shape, and the error codes in one place.
 
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use serde_json::json;
+    use shitpost_cluster::{Cluster, Directory, MemoryDirectory};
     use shitpost_core::config::{
-        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        ClusterConfig, EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig,
+        TurnConfig,
     };
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
@@ -1937,6 +1945,7 @@ mod tests {
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
             ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),
@@ -1961,6 +1970,42 @@ mod tests {
             },
         };
         Ctx::new(config, test_db().await).await.unwrap()
+    }
+
+    /// A travelling client mints at whichever edge it reaches. The prefix is
+    /// the user's home, not the edge, so another edge routes the token back.
+    #[tokio::test]
+    async fn tokens_are_prefixed_by_the_users_home_region() {
+        let mut ctx = test_ctx().await;
+        let directory = Arc::new(MemoryDirectory::default());
+        directory
+            .create_user("@alice:example.org", "iad1")
+            .await
+            .unwrap();
+        ctx.cluster = Some(Cluster::from_directory(
+            ClusterConfig {
+                region: Some("fra1".into()),
+                node_id: Some("n1".into()),
+                region_urls: BTreeMap::from([
+                    ("fra1".into(), "http://fra1.invalid".into()),
+                    ("iad1".into(), "http://iad1.invalid".into()),
+                ]),
+                ..Default::default()
+            },
+            directory.clone(),
+        ));
+
+        let (token, user_id) = register_user(&ctx, "alice", "s3cret!").await;
+        assert_eq!(user_id, "@alice:example.org");
+        assert!(token.starts_with("syt_iad1_"), "{token}");
+        assert_eq!(
+            directory
+                .token_region(&shitpost_cluster::token::hash(&token))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("iad1")
+        );
     }
 
     fn post(path: &str, body: &JsonValue) -> HttpRequest<Bytes> {

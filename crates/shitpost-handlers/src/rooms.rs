@@ -598,6 +598,7 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 
     let config = RoomCreationConfig::from_request(&request)?;
     let room_id = generate_room_id(ctx.config.server_name.as_ref());
+    ctx.place_room(&room_id).await?;
 
     // The rooms row must exist before the first event (the persist txn's
     // per-room lock reads it).
@@ -1046,6 +1047,7 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     // The replacement room id is generated up front: the tombstone in the old
     // room points at it.
     let new_room_id = generate_room_id(ctx.config.server_name.as_ref());
+    ctx.place_room(&new_room_id).await?;
 
     // Synapse `upgrade_room` *builds* the `m.room.tombstone` first
     // (`create_event`, handlers/room.py:283-300 — its event id is known before
@@ -1544,6 +1546,7 @@ mod tests {
     async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
             ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),
             threepid: shitpost_core::config::ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),

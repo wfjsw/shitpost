@@ -3431,6 +3431,7 @@ mod tests {
                 presence_timeout: std::time::Duration::from_secs(60),
             },
             ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),
         };
         Ctx::new(config, db).await.unwrap()

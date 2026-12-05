@@ -62,6 +62,8 @@ pub struct Ctx {
     /// Outbound HTTP (validation gateways, identity server). Holds the pool
     /// only; no response is cached here.
     pub http: reqwest::Client,
+    /// Placement directory; `None` on a single-region deployment.
+    pub cluster: Option<std::sync::Arc<shitpost_cluster::Cluster>>,
 }
 
 impl Ctx {
@@ -77,6 +79,7 @@ impl Ctx {
         // process-local hub that only hears its own writes, and `/sync` falls
         // back to the plain 500 ms poll.
         let notify = Notify::connect(config.redis_url.as_deref()).await?;
+        let cluster = shitpost_cluster::connect_optional(&config.cluster).await?;
         Ok(Self {
             config,
             database,
@@ -84,7 +87,42 @@ impl Ctx {
             notify,
             cache,
             http: reqwest::Client::new(),
+            cluster,
         })
+    }
+
+    /// Bind a user to this region. No-op without a cluster.
+    pub async fn place_user(&self, user_id: &str) -> Result<()> {
+        if let Some(cluster) = &self.cluster {
+            cluster
+                .place_user(user_id)
+                .await
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Record a room's placement before it is exposed. No-op without a
+    /// cluster.
+    pub async fn place_room(&self, room_id: &str) -> Result<()> {
+        if let Some(cluster) = &self.cluster {
+            cluster
+                .place_room_created(room_id)
+                .await
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Existing placement, or the fallback for a room first seen remotely.
+    pub async fn ensure_room(&self, room_id: &str) -> Result<()> {
+        if let Some(cluster) = &self.cluster {
+            cluster
+                .ensure_room(room_id)
+                .await
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        }
+        Ok(())
     }
 }
 

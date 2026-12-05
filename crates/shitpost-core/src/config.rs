@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use ruma::OwnedServerName;
 
+pub use crate::cluster::ClusterConfig;
 use crate::types::Permission;
 
 /// The error type from [`Config::from_env`].
@@ -42,6 +43,7 @@ pub struct Config {
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
     pub ldap: LdapConfig,
+    pub cluster: ClusterConfig,
 }
 
 impl Config {
@@ -55,7 +57,7 @@ impl Config {
             .parse()
             .map_err(|error| anyhow::anyhow!("{bind_variable}: {error}"))?;
         Ok(Self {
-            server_name,
+            server_name: server_name.clone(),
             listen_addr,
             database_url: required("SHITPOST_DATABASE_URL")?,
             redis_url: optional("SHITPOST_REDIS_URL")?,
@@ -67,6 +69,7 @@ impl Config {
             threepid: ThreepidConfig::from_env()?,
             idp: IdpConfig::from_env()?,
             ldap: LdapConfig::from_env()?,
+            cluster: crate::cluster::ClusterConfig::from_env(&server_name)?,
         })
     }
 }

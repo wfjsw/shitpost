@@ -1,0 +1,32 @@
+[package]
+name = "shitpost-edge"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shitpost-edge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+percent-encoding.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+ruma.workspace = true
+serde_json.workspace = true
+shitpost-cluster.workspace = true
+shitpost-core.workspace = true
+tokio = { workspace = true, features = ["time", "signal", "net", "sync"] }
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["pkcs8", "alloc"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[lints]
+workspace = true
