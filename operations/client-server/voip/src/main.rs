@@ -4,8 +4,15 @@ use shitpost_client_server_voip::{SERVICE, routes};
 use shitpost_core::Config;
 use shitpost_server::{Ctx, OperationServer, ServiceState};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_VOIP_BIND", "127.0.0.1:18015")?;
     let database = shitpost_data::connect_from_env().await?;

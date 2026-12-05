@@ -1,8 +1,14 @@
 # syntax=docker/dockerfile:1
 #
-# One image, sixteen binaries. compose.yaml selects the binary per service
+# One image, every service binary plus the edge. compose.yaml selects the binary per service
 # with `command:`; the runtime never builds anything.
 FROM rust:1-slim-bookworm AS builder
+
+# aws-lc-sys (rustls via aws-config) needs cmake and make; the slim image only
+# carries the compiler.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake make \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 

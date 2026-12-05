@@ -1,13 +1,14 @@
 # e2e
 
-Hermetic end-to-end harness for the Matrix client-server flow: real release
-binaries, real Postgres, real Redis, real nginx, one compose project.
+Hermetic end-to-end harness for the Matrix client-server flow through the
+cluster edge: real release binaries, real Postgres, real Redis, etcd, real
+nginx, one compose project.
 
 ## Prerequisites
 
 - Docker engine + Docker Compose v2 (`docker version`, `docker compose version`).
 - ~2 GB free disk for the image and the cargo build layer cache.
-- Ports `18000-18015` (services) and `127.0.0.1:18080` (nginx) free.
+- Ports `18000-18016` (services and edge) and `127.0.0.1:18080` (front) free.
 - Windows: run from git-bash (`bash e2e/run.sh`), not cmd/PowerShell.
 
 ## Run
@@ -17,7 +18,8 @@ bash e2e/run.sh
 ```
 
 The runner builds the image, starts the stack, waits for
-`GET /_matrix/client/versions` through nginx, executes `e2e/client/flow.sh`
+`GET /_matrix/client/versions` through the front, asserts the edge
+well-known/key documents, executes `e2e/client/flow.sh`
 (register → login → createRoom → invite + join → send → sync → media
 upload/download → bad-token 401), prints `PASS`/`FAIL` per step, and exits
 non-zero if any step fails.
@@ -50,11 +52,13 @@ registration without verification, short healthcheck timeouts, and
 ## Layout
 
 - `Dockerfile` — `rust:1-slim-bookworm` builder → `debian:bookworm-slim`
-  runtime, one image with all sixteen service binaries.
-- `compose.yaml` — postgres:16, redis:7, one-shot `migrate`, sixteen service
-  containers, nginx, and an on-demand `client`.
+  runtime, one image with the service binaries and the edge.
+- `compose.yaml` — postgres:16, redis:7, etcd, one-shot `migrate`, the service
+  containers behind an internal ingress, the edge, an external front, and an
+  on-demand `client`.
 - `nginx/entrypoint.sh` — rewrites every `127.0.0.1:180NN` upstream in the
   generated config to the owning compose service name.
+- `nginx/front.conf` — sends every external request to the edge.
 - `client/flow.sh` — curl + jq assertions.
 - `run.sh` — gate + cleanup.
 
@@ -68,7 +72,8 @@ Migrations are mounted read-only from
 - Federation (no remote servers; invites must be local).
 - TLS termination (plain HTTP through nginx).
 - Email/SMS gateways, TURN, push gateways.
-- Multi-node scheduling: one container per service group, fixed ports.
+- Multi-node scheduling: one container per service group, one region, fixed
+  ports; the edge remains the only external hop.
 
 ## Secrets
 

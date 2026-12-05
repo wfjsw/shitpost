@@ -291,7 +291,6 @@ fn hop_header(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "host"
-            | "content-length"
     )
 }
 

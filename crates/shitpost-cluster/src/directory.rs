@@ -186,7 +186,7 @@ impl EtcdDirectory {
                 json!({
                     "compare": [{
                         "key": key_b64(key),
-                        "target": "CREATE_REVISION",
+                        "target": "CREATE",
                         "result": "EQUAL",
                         "create_revision": "0"
                     }],

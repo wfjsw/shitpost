@@ -29,10 +29,48 @@ login() { # login <localpart> <outfile>
         -d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"$1\"},\"password\":\"$1-pass\"}"
 }
 
+# --- 0. edge discovery before any auth ------------------------------------
+status=$(curl -sS --max-time "$TIMEOUT" -D /tmp/wk.headers -o /tmp/wk.json -w '%{http_code}' \
+    "$BASE/.well-known/matrix/client")
+if [ "$status" = "200" ] \
+    && [ "$(json /tmp/wk.json '.["m.homeserver"].base_url')" = "https://local.example.org" ] \
+    && grep -qi '^access-control-allow-origin: \*' /tmp/wk.headers \
+    && grep -qi '^cache-control: public, max-age=300' /tmp/wk.headers; then
+    ok "client well-known from edge"
+else
+    no "client well-known (status $status: $(cat /tmp/wk.json 2>/dev/null))"
+    exit 1
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/wks.json -w '%{http_code}' \
+    "$BASE/.well-known/matrix/server")
+if [ "$status" = "200" ] \
+    && [ "$(json /tmp/wks.json '.["m.server"]')" = "local.fed.example.org:8448" ]; then
+    ok "server well-known from edge"
+else
+    no "server well-known (status $status: $(cat /tmp/wks.json 2>/dev/null))"
+    exit 1
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/key.json -w '%{http_code}' \
+    "$BASE/_matrix/key/v2/server")
+if [ "$status" = "200" ] \
+    && [ "$(json /tmp/key.json .server_name)" = "$SERVER" ] \
+    && json /tmp/key.json '.["signatures"]["example.org"]["ed25519:1"]' >/dev/null; then
+    ok "edge key document is signed"
+else
+    no "edge key document (status $status: $(cat /tmp/key.json 2>/dev/null))"
+    exit 1
+fi
+
 # --- 1. register both users (verification is disabled server-side) ----------
 status=$(register alice /tmp/alice.reg.json)
 if [ "$status" = "200" ] && ALICE=$(json /tmp/alice.reg.json .access_token); then
     ok "register alice"
+    case "$ALICE" in
+        syt_local_*) ok "access token is region-prefixed" ;;
+        *) no "access token prefix ($ALICE)"; exit 1 ;;
+    esac
 else
     no "register alice (status $status: $(cat /tmp/alice.reg.json 2>/dev/null))"
     exit 1
