@@ -17,24 +17,37 @@ file describes the multi-region one and where it bends that contract.
   present it only names the allocating server to reduce namespace collisions,
   not availability. Both placements live in a strongly consistent directory
   with fencing versions.
-- Each region has its own durable SQL shard. A small global directory holds
-  only placements (`user → home`, `room → placement`, `alias → room`, fence)
-  and the cluster-wide instance-id allocator. Media bytes live in a shared object
-  store; nothing else is global.
+- Each region has its own durable SQL shard. An **etcd** cluster holds only
+  placements (`user → home`, `room → placement`, `alias → room`, fence),
+  health leases and the cluster-wide instance-id allocator. Media bytes live
+  in a shared object store; nothing else is global.
 - Any edge node accepts C/S and S2S. It authenticates, resolves placement,
   and forwards the request **verbatim** over mTLS to the home region's ingress.
   The home or placement is the only writer for its rows.
 - The logical server has one federation key set, one external certificate and
-  one key document. Every edge serves the same `/_matrix/key/v2/server`.
+  one key document. Signing goes through an async `FederationSigner`; the
+  implementations are a local pre-shared key, KMS/HSM, and a remote signer
+  service. Every edge serves the same `/_matrix/key/v2/server`.
 - Inbound S2S is routed to the room placement (room-scoped) or user home
   (user-scoped); it is not broadcast. Outbound S2S is signed by the room
-  placement with the shared key.
+  placement through the domain signer.
 - `/sync` fans in from the user home (private streams) and each room placement
   (room streams). Stream tokens are cluster tokens: a map of home-allocated
   writer positions. The existing multi-writer token shape is the seam.
 - Moving a user copies private state and the membership projection, bumps the
   fence and switches the directory pointer. Rooms stay where they are; a moved
   user reaches them through the normal proxy path.
+- Room placements move only by an explicit copy operation, never as a side
+  effect of user migration. A room copy is authoritative local state: the
+  spec has no complete-room export, so the old placement is copied internally
+  and S2S snapshots are verification/repair only.
+- **v1 has no region failover.** A dead home/placement region stays down until
+  it returns; synchronous standby and promotion are a v2 hardening step.
+- `/well-known` steers to the nearest **healthy** region with hysteresis; if
+  none is healthy it returns the nearest and lets recovery catch up.
+- Clients keep their base URL; the old region proxies forever after a move.
+  There is no client re-discovery protocol in v1.
+- Residency is closest-only: no hard pinning, and migration is always allowed.
 
 ## Why not internal domains and rewriting (#6)
 
@@ -87,7 +100,9 @@ Consequences for this design:
   invite/join for a remote room (`!domainless` IDs therefore work identically).
 - The “creator server” is just whichever server minted the create event; in a
   cluster that happens to be our domain, on whichever node. It gets no special
-  read/write/state-resolution role.
+  read/write/state-resolution role. Two nuances remain spec rules: a v11
+  create's `room_id` domain must equal the sender's domain (all our nodes use
+  `example.org`), and v12 gives the creator *user* infinite power level.
 - Room IDs keep using `server_name` only where the selected room version
   requires it. The front door must not mint a v11-style ID for a v12 room.
 
@@ -126,7 +141,9 @@ remapped inside the region without migration.
 
 New `Config` fields: `node_id`, `region`, `cluster_directory_url`,
 `cluster_peer_ca`, `public_base_url` (this node's regional base URL),
-`federation_key_path`. `server_name` stays the external name in every process.
+`federation_signer`, `federation_signer_file`, `federation_signer_kms_key_id`,
+`federation_signer_remote_url`, `federation_signer_remote_ca`.
+`server_name` stays the external name in every process.
 `public_base_url` is also the missing knob in `discovery.rs::public_baseurl`.
 
 TLS: an external certificate for `example.org` on every edge, plus regional
@@ -142,21 +159,59 @@ appservice tokens are registered in the directory when the appservice is
 configured. Legacy unprefixed tokens resolve through the directory's
 token-hash index.
 
+## Federation signing
+
+Signing is an async backend interface, not a mandatory key file:
+
+```rust
+trait FederationSigner {
+    async fn sign(&self, bytes: &[u8]) -> Result<Signature>; // key id + signature
+    async fn key_document(&self) -> Result<KeyDocument>;      // signed verify/old keys
+    async fn rotate(&self) -> Result<Rotation>;
+}
+```
+
+- `file`: local pre-shared ed25519 key from a secret mount; signs in-process.
+- `kms`: asymmetric Sign call against KMS/HSM; the private key never enters a
+  node.
+- `remote`: internal mTLS signer service with the same trait; the key lives in
+  one process.
+
+`SHITPOST_FEDERATION_SIGNER=file|kms|remote` selects the backend; the backend
+owns the key id.
+Every node points at the same identity and key set. Edges cache the signed
+`/_matrix/key/v2/server` document for 5 minutes; the body is identical
+everywhere, carries the external `server_name`, and uses a `valid_until_ts` no
+more than 7 days out. Rotation adds the new verify key, waits at least a cache
+window, switches signing, then keeps the old key only as `old_verify_keys`
+(events only) until it expires. A signing failure fails inline federation
+responses, but local event creation does not wait: queued PDUs are signed at
+send time. Edges keep the last-known key document (up to its `valid_until_ts`)
+so a signer outage does not also break remote key fetches. There is no
+per-node fallback key.
+
 ## Placement, fencing and the directory
 
-The directory is a small SQL database with a synchronous quorum (the same
-Postgres/Patroni stack, separate database) or etcd. Rows:
+The directory is an etcd cluster: 3 or 5 members, client-certificate auth,
+no application data, separate blast radius. Writes are CAS on the fence. Keys:
 
-- `user_home(user_id, region, node_hint, fence, state)`
-- `room_placement(room_id, region, fence, state)`
-- `alias_room(alias, room_id)`
-- `token_home(token_hash, region)` for legacy tokens
-- `stream_instance(name, id)` cluster-wide allocator
+- `/placements/user/<user_id>` → `{region, node_hint, fence, state}`
+- `/placements/room/<room_id>` → `{region, fence, state}`
+- `/aliases/<alias>` → room ID
+- `/tokens/<token_hash>` → region for legacy tokens
+- `/stream-instances/<name>` → id (CAS allocation)
+- `/media/<media_id>` → `{region, fence}` (download routing/quarantine)
+- `/health/region/<region>`, `/health/node/<node>` → leases, TTL 10 s
 
-Every write request carries the fence it observed. The home rejects a write
-whose fence is below its row (stale edge) and returns `409 M_CLUSTER_STALE`
-with the current home; the edge refreshes and retries once. Fence increments
-only on a home move or region failover.
+Edges and region ingress watch health keys and keep an active-probe opinion.
+A region is demoted only after three failed probes in 30 s and promoted after
+15 s of success; the current region is preferred while healthy (hysteresis).
+
+Every write request carries the fence it observed. The target rejects a write
+whose fence is below its row (stale edge) with a cluster-private namespaced
+`409` errcode and the current placement; the edge refreshes and retries once.
+The code never reaches clients in the normal path; if the retry fails, the
+client gets the generic `502 M_UNKNOWN` and relies on the HTTP status. Fence increments only on a home/placement move and, from v2, on failover.
 
 Room placement on create is allocated by load-aware jump consistent hash over
 the healthy regions before the create event is minted; it does not depend on
@@ -229,17 +284,20 @@ edge retries are therefore safe.
 A transaction spanning homes is forwarded **unchanged** (same `txn_id`, same
 body, same origin signature) to every distinct home in its room set. Each home
 persists only its own rooms and acknowledges; the edge returns `200` only when
-all acknowledge and fails the whole otherwise. Duplicate PDU delivery across
-retries is idempotent; EDUs are best-effort. A multi-user key query is fanned
-out the same way and the response objects merged before relay. An incoming
-`invite` to a local user is handled by the user home first, which assigns the
-placement and forwards; `make_join` for an unknown room goes straight to the
-hash fallback because the joining user may be remote.
+all acknowledge and fails the whole otherwise. The spec's 200 carries per-PDU
+errors even when some PDUs fail, and those are relayed; only transport/5xx
+failures fail the fan-out. Our PDU insert is idempotent by event ID and EDUs
+are best-effort — cluster-local guarantees, not spec ones. A multi-user key
+query is fanned out the same way and the response objects merged before relay.
+An incoming `invite` is first checked to have a `state_key` on this server,
+then handled by the user home, which assigns the placement and forwards;
+`make_join` for an unknown room goes straight to the hash fallback because the
+joining user may be remote.
 
 ### S2S outbound
 
 Queued in the placement shard with destination, PDU/EDU set and next-attempt
-time. The sender signs with the shared key, sets `origin` to `example.org`, signs
+time. The sender asks the domain signer, sets `origin` to `example.org`, signs
 `destination` as the remote server name, and resolves the destination with
 ordinary server discovery/SRV (the delegated host is only the transport
 target, as on inbound). Retry/backoff is
@@ -262,7 +320,7 @@ that room's queue.
 | registration tokens, appservice registry and tokens | global directory |
 | registration UIA, SSO/IdP login sessions | global ephemeral store (TTL) |
 | registration/logout queues, federation outbox | room/user shard respectively |
-| server signing keys | secret manager / KMS, loaded by every node |
+| federation signing identity | signer backend (file, KMS or remote service), not a shard |
 
 Membership is both: the placement shard stores the `m.room.member` events;
 the user shard holds a projection so `/sync` and visibility need only
@@ -313,20 +371,25 @@ authentication:
 `GET https://example.org/.well-known/matrix/client` →
 `{"m.homeserver":{"base_url":"https://<nearest>.example.org"}}`
 (`200`, `Content-Type: application/json`, `Access-Control-Allow-Origin: *`,
-`Cache-Control: public, max-age=60`).
+`Cache-Control: public, max-age=300`).
 
 `GET https://example.org/.well-known/matrix/server` →
 `{"m.server":"<nearest>.fed.example.org:8448"}` (`200`,
-`Content-Type: application/json`, `Cache-Control: public, max-age=60`).
+`Content-Type: application/json`, `Cache-Control: public, max-age=300`).
 
 The **edge makes the geo decision** from its own region; GeoDNS/anycast only
 delivers the well-known request to an edge. A static per-node document is
 wrong: any edge must answer with the nearest region. The endpoints are edge
 routes independent of the homeserver processes: they keep answering while the
-local app, directory or shard is down. Both return 404 only when clustering is
-disabled. DNS/SRV remain the fallback when `m.server` is absent. The
-`/.well-known/matrix/client` response still honours the spec's 404-IGNORE
-rule for clients.
+local app, directory or shard is down. They return the nearest **healthy**
+region from the edge's health map and hysteresis; only when no region is
+healthy do they fall back to the nearest. We return 404 when clustering is
+disabled (clients IGNORE it; federation falls through to SRV). DNS/SRV remain
+the fallback when `m.server` is absent; server-side 30x redirects are followed
+and a failed well-known is cached for at most an hour. Both documents use
+`max-age=300` (errors 60 s): the spec recommends 24 h/48 h for the federation
+document, but health steering without region failover needs faster repair.
+Client-document caching is unspecified by the spec and wholly ours.
 
 [Federation delegation](https://spec.matrix.org/latest/server-server-api/#resolving-server-names)
 semantics matter: the requester resolves and connects to the delegated host,
@@ -338,16 +401,21 @@ spec. Ingress therefore verifies the signed `destination` against the external
 transport; the shared external key and external identity still sign. Remote servers cache `m.server`; a moved
 placement or home is still reachable because the old target proxies.
 
-Clients cache `base_url` and remotes cache `m.server`, so steering is not
-per-request. That is fine — old regions proxy to the current home/placement.
-Failing over an edge is survivable for new discovery, not for a client or
-remote holding its cache until TTL.
+Auto-discovery is only required at login; clients typically keep `base_url`
+for the session and the spec mandates no TTL. Remotes cache `m.server` for the
+cache lifetime. Steering is therefore not per-request, which is fine — old
+regions proxy to the current home/placement. Failing over an edge is
+survivable for new discovery, not for a client or remote holding its cache
+until TTL.
 
 Certificates: `example.org` for client well-known and C/S, and
 `*.example.org` / `*.fed.example.org` regional certificates for base URLs and
 delegated federation ingresses.
 
 ## User migration
+
+Residency is **closest-only**: no hard pinning. A user can move even if the
+destination is farther than the current region; the operator can force it.
 
 Trigger: cross-region activity score, e.g. ≥ 7 distinct days in 14, with a
 72 h minimum and 30-day per-user cooldown. The same machinery serves an
@@ -372,10 +440,61 @@ reopen the old home; it never reuses the pre-move fence. The same token keeps
 working throughout because token rows are followed by the
 move; no re-login.
 
-Rooms do not move. A moved user's room keys are still at the placement shards; their
-`/sync` fans out to the old region. Rediscovery is optional: the old region
-keeps proxying, so only latency suffers if the client never notices. A
-`/sync` account-data extension can later tell clients the new base URL.
+Rooms do not move on a user move. A moved user's room keys are still at the
+placement shards; their `/sync` fans out to the old region. Clients keep the
+old `base_url` and the old region proxies indefinitely, so a client that never
+re-discovers only pays latency. There is no re-discovery protocol in v1.
+
+## Room placement migration
+
+The spec has **no complete-room export**. Research summary:
+
+- [`/backfill`](https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1backfillroomid)
+  is a sliding window; a resident may not have history from before it joined,
+  and the response is limited by `limit`.
+- [`/get_missing_events`](https://spec.matrix.org/latest/server-server-api/#post_matrixfederationv1get_missing_eventsroomid)
+  is a bounded breadth-first walk of `prev_events` (default limit 10) for
+  events the caller already knows it lacks.
+- [`/state/{roomId}?event_id=`](https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1stateroomid),
+  [`/state_ids/…`](https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1state_idsroomid)
+  and [`/event_auth/…`](https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1event_authroomideventid)
+  give the current state snapshot and its auth chain, but not history.
+- [`/send_join`](https://spec.matrix.org/latest/server-server-api/#put_matrixfederationv2send_joinroomideventid)
+  returns state and auth chain, but is a join handshake; for an existing server
+  the state endpoints are the equivalent.
+
+So S2S can reconstruct **current state + auth chain** and fill some gaps, but
+cannot guarantee full DAG history. The reliable operation is our own copy from
+the current placement; S2S is verification/repair, and the only bootstrap if
+the old placement is lost.
+
+State machine: `settled → moving → copying → draining → settled(new)`.
+Events are immutable and already signed by their origins, so a copy never
+re-signs an event except for local events created after the switch.
+
+1. Directory sets `moving` and bumps the fence. The old placement keeps
+   serving C/S and S2S; every write appends to a delta outbox.
+2. Export, in a repeatable-read transaction: room row/version, every event,
+   current state, extremities, auth chains, room stats, federation outbox and
+   stream positions. Internal page API, not SQL access.
+3. Import and verify: recompute event hashes/IDs, verify every origin
+   signature, take `state_ids` at the latest event from the old placement or a
+   resident and compare the state set; repair missing prev/auth events with
+   `get_missing_events`/`state`/`event_auth`/`backfill`. Record any irreparable
+   history gap in room metadata.
+4. Replay the outbox, set the directory pointer, bump the fence, state
+   `draining`. The old placement proxies C/S and forwards any S2S that still
+   arrives; remote servers never change their target because only the domain
+   is federated.
+5. Drain, then GC the old copy. The GC skips any placement in `moving` or
+   `draining`.
+
+Rollback before step 4 clears the target and bumps the fence again. If the old
+placement is lost, bootstrap from a resident via `state_ids`/`state`/
+`event_auth` plus backfill: current state and auth chain are exact where a
+resident has them, history may be partial, and the gap is recorded rather than
+claimed complete. Room placement moves are load/rebalance/operator-driven, not
+a consequence of user migration.
 
 ## Failure modes
 
@@ -383,14 +502,15 @@ keeps proxying, so only latency suffers if the client never notices. A
 | --- | --- |
 | one node down | region rendezvous remaps its users/rooms to healthy nodes; same shard |
 | directory quorum unavailable | reads use cached placements within the 5 s TTL (then serve local homes only); remote writes fail closed |
-| user home / room placement region down | requests fail `502 M_CLUSTER_UNAVAILABLE`; promote the sync standby, fence the old region, remap namespace |
-| region partition from directory | minority region goes read-only; majority may fence and continue; old region drains |
+| user home / room placement region down | requests fail `502 M_UNKNOWN` until the region returns; no standby/promotion in v1 |
+| region partition from directory | minority region serves local traffic but cannot write placements; majority continues; no fence takeover in v1 |
 | edge down | well-known/TTL and DNS shift traffic; in-flight requests and clients/remotes with a cached edge fail until retry |
 | object store unavailable | media requests fail; event traffic continues |
 
-Home/placement-region failover is a manual/automated runbook using synchronous or
-near-synchronous shard replicas with a measured RPO. Without a promoted replica
-the region's users stay down; that is explicit, not hidden behind retries.
+v1 treats a region outage as an outage: users and placements there stay down
+until the region returns, and nothing pretends otherwise. v2 adds synchronous
+standby shards, fenced promotion and a measured RPO; the directory and fence
+shape already allow it.
 
 ## Security
 
@@ -399,10 +519,13 @@ the region's users stay down; that is explicit, not hidden behind retries.
   assertion bound to that request and user. `X-Forwarded-For` never decides
   authorization.
 - Token prefix is a hint; only the token row decides identity.
-- Fences stop a partitioned old home from committing after a move/failover.
-- The federation key is one key id for the domain; `/key/v2/server` is served
-  identically by every edge. Rotation publishes the new verify key at least
-  one key-validity period before signing with it on every edge.
+- Fences stop a partitioned old home from committing after a move (and from v2,
+  a failover).
+- The federation identity is one key set for the domain behind the signer;
+  `/key/v2/server` is served identically by every edge (multiple hosts for one
+  name is permitted but not discussed by the spec). `valid_until_ts` is capped
+  at 7 days, and `old_verify_keys` cover events only. Rotation is the signer's
+  job and follows the cache window in "Federation signing".
 - The directory accepts writes only from cluster nodes; users cannot pin
   placements.
 - Federation ingress keys are cached per origin with a bounded size; a miss
@@ -416,39 +539,43 @@ the region's users stay down; that is explicit, not hidden behind retries.
 
 - `Config`: add the fields above; keep `server_name` external. Fill
   `public_baseurl` in `discovery.rs`.
-- New `shitpost-cluster` crate: directory client, placement, fence, proxy,
-  ingress extractor. `ServiceState::handle` stays the local dispatch door; the
-  edge builds a `Ctx` for its own region only and proxies instead of dispatch
-  when the home is remote.
+- New `shitpost-cluster` crate: etcd client, placement, fence, proxy, health
+  map, room export/import, ingress extractor. `ServiceState::handle` stays the
+  local dispatch door; the edge builds a `Ctx` for its own region only and
+  proxies instead of dispatch when the home is remote.
+- `FederationSigner` trait (cluster or core) with `file`, `kms` and `remote`
+  implementations; edges and the outbound sender take it from `Ctx`.
 - `auth/login.rs`: `Session` and the token row gain `home_region`/`home_node`;
   token minting prefixes the region.
 - `rooms.rs::generate_room_id` / `message.rs::build_pdu_json`: the placement
   is allocated first; the ID format follows the room version. v11 appends
-  `:domain`; v12 has no domain, omits `room_id` from the create event, and
-  uses the create event ID as the room ID. Today the helper always appends the
+  `:domain` (which must equal the create sender's domain); v12 has no domain,
+  omits `room_id` from the create event only, and uses the **reference hash of
+  the redacted create event** (URL-safe unpadded Base64) with `!` as the room
+  ID. Today the helper always appends the
   domain and the PDU builder always inserts `room_id`, so the v12 create path
   is part of this work.
 - `events`/`streams`: cluster-wide instance ids; sync token v2 with the
   membership projection position.
 - `media`: S3-compatible backend behind the existing store trait; local path
   remains the dev default.
-- Federation: new `/_matrix/federation/*` table served by every edge, shared
-  key loader, verification cache, outbound queue table.
+- Federation: new `/_matrix/federation/*` table served by every edge,
+  signer-backed key document, verification cache, outbound queue table.
 
 ## Phases
 
-0. **Seams, one region**: node_id/region config, directory schema, token
-   prefixing, public base URL, key loader. Still one shard.
-1. **Two regions, C/S only**: placement, edge proxy, user homes and room
-   placements, sync fan-out, membership projection, object store. No
+0. **Seams, one region**: node_id/region config, etcd schema, signer trait and
+   file backend, token prefixing, public base URL. Still one shard.
+1. **Two regions, C/S only**: placement, edge proxy, health map, user homes and
+   room placements, sync fan-out, membership projection, object store. No
    federation yet.
 2. **User migration**: state machine, queue/replay, fences, operator tool.
-3. **Federation**: inbound routing/verbatim forward, outbound queue, shared key
-   and key document, allowlists and remote rate limits.
-4. **Failure hardening**: directory quorum, region failover, edge health,
+3. **Federation**: inbound routing/verbatim forward, outbound queue, KMS/remote
+   signer backends, key document, allowlists and remote rate limits.
+4. **Room placement migration**: internal export/import, state verification,
+   S2S repair, operator tool.
+5. **Failure hardening**: etcd quorum drills, v2 region failover,
    media/search/push distribution.
-5. **Room migration** (separate design): DAG copy, state re-resolution, remote
-   server key cache refresh.
 
 ## Rejected alternatives
 
@@ -466,12 +593,20 @@ the region's users stay down; that is explicit, not hidden behind retries.
   there is no home to route to.
 - **Moving rooms on user move.** The room DAG, remote caches and aliases are
   shared; user-private state is the tractable unit.
+- **Rebuilding a room over remote S2S alone.** Backfill is best-effort and
+  residents may lack pre-join history; current state can be fetched, full DAG
+  history cannot. Own copy, S2S only to verify/repair.
+- **A per-region signing key on each node.** The domain has one key document;
+  a signer backend is the single holder.
 
 ## Open questions
 
 - Region set stability and rebalancing weights (jump hash vs explicit table).
-- Directory backend: Patroni Postgres vs etcd; both need an operational story.
-- KMS signing vs mounted key; latency and blast radius.
-- Data-residency constraints beyond "closest" (EU/US pinning).
-- Whether room migration is needed in year one.
-- Client re-discovery signal (extension vs push vs accepting the hop).
+- Exact `FederationSigner` API and rotation state machine across three backends.
+- Health hysteresis thresholds and probe sources beyond leases.
+- Room export page size/format, verification policy for irreparable gaps,
+  migration trigger and concurrency limits.
+- etcd member placement across regions and quorum size.
+- Key-document cache TTL versus rotation window.
+- v2 failover topology and RPO target.
+- Maximum region count and cross-region latency budget.
