@@ -71,6 +71,18 @@ fn parse_event_json(event_id: &str, json: &str) -> Result<TimelineEvent, DbErr> 
         object
             .entry("event_id")
             .or_insert_with(|| serde_json::Value::String(event_id.to_owned()));
+        // v12 stores the create PDU without `room_id`; the room ID is the
+        // create event ID with the other sigil. ruma still requires the field
+        // when deserializing, so restore it here.
+        if object.get("type").and_then(serde_json::Value::as_str) == Some("m.room.create")
+            && !object.contains_key("room_id")
+            && let Some(hash) = event_id.strip_prefix('$')
+        {
+            object.insert(
+                "room_id".to_owned(),
+                serde_json::Value::String(format!("!{hash}")),
+            );
+        }
     }
     serde_json::from_value(value).map_err(|e| {
         DbErr::Custom(format!(

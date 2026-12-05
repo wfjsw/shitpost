@@ -597,7 +597,25 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
     )?;
 
     let config = RoomCreationConfig::from_request(&request)?;
-    let room_id = generate_room_id(ctx.config.server_name.as_ref());
+    let rules = event_auth::room_version_rules(&config.room_version)?;
+    let now = now_ms();
+    let alias = config
+        .room_alias_name
+        .as_ref()
+        .map(|name| format!("#{name}:{}", ctx.config.server_name));
+    let events = config.initial_events(&session.user_id, alias.as_deref());
+
+    // v12 derives the room ID from the create event, so the event content and
+    // timestamp are fixed before the rooms row exists. Older versions keep the
+    // random, domain-bearing ID.
+    let room_id = if rules.event_format.require_room_create_room_id {
+        generate_room_id(ctx.config.server_name.as_ref())
+    } else {
+        let create = events
+            .first()
+            .ok_or_else(|| ApiError::internal_error("room create event missing"))?;
+        message::create_room_id(session.user_id.as_str(), &create.content, now, &rules)?.to_string()
+    };
     ctx.place_room(&room_id).await?;
 
     // The rooms row must exist before the first event (the persist txn's
@@ -617,16 +635,14 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             .map_err(db)?;
     }
 
-    let mut alias = None;
-    if let Some(alias_name) = &config.room_alias_name {
-        alias =
-            Some(associate_room_alias(ctx, &room_id, alias_name, session.user_id.as_str()).await?);
+    if let Some(alias) = &alias {
+        associate_room_alias(ctx, &room_id, alias, session.user_id.as_str()).await?;
     }
 
     let result = message::create_and_send_new_client_events(
         ctx,
-        &room_creation_request(&session, &room_id),
-        &config.initial_events(&session.user_id, alias.as_deref()),
+        &room_creation_request(&session, &room_id, Some(now)),
+        &events,
         true,
     )
     .await?;
@@ -638,7 +654,7 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         }
         message::create_and_send_new_client_events(
             ctx,
-            &room_creation_request(&session, &room_id),
+            &room_creation_request(&session, &room_id, Some(now)),
             &[message::NewRoomEvent {
                 event_type: "m.room.member".to_owned(),
                 state_key: Some(invitee.to_string()),
@@ -836,8 +852,16 @@ impl RoomCreationConfig {
     /// Synapse's default `power_level_content` plus the preset tweaks and the
     /// request's `power_level_content_override`.
     fn power_levels(&self, creator: &ruma::UserId) -> Value {
+        let v12 = event_auth::room_version_rules(&self.room_version)
+            .map(|rules| !rules.event_format.require_room_create_room_id)
+            .unwrap_or(false);
+        let users = if v12 {
+            json!({})
+        } else {
+            json!({ creator.to_string(): 100 })
+        };
         let mut content = json!({
-            "users": { creator.to_string(): 100 },
+            "users": users,
             "users_default": 0,
             "events": {
                 "m.room.name": 50,
@@ -925,16 +949,10 @@ fn generate_room_id(server_name: &str) -> String {
     id
 }
 
-async fn associate_room_alias(
-    ctx: &Ctx,
-    room_id: &str,
-    alias_name: &str,
-    creator: &str,
-) -> Result<String> {
-    let alias = format!("#{}:{}", alias_name, ctx.config.server_name);
+async fn associate_room_alias(ctx: &Ctx, room_id: &str, alias: &str, creator: &str) -> Result<()> {
     shitpost_data::repo::rooms::create_room_alias_association(
         &ctx.database,
-        &alias,
+        alias,
         room_id,
         creator,
     )
@@ -946,10 +964,14 @@ async fn associate_room_alias(
         }
         other => db(other),
     })?;
-    Ok(alias)
+    Ok(())
 }
 
-fn room_creation_request(session: &Session, room_id: &str) -> ClientEventRequest {
+fn room_creation_request(
+    session: &Session,
+    room_id: &str,
+    origin_server_ts: Option<i64>,
+) -> ClientEventRequest {
     ClientEventRequest {
         room_id: room_id.to_owned(),
         sender: session.user_id.to_string(),
@@ -958,7 +980,7 @@ fn room_creation_request(session: &Session, room_id: &str) -> ClientEventRequest
         state_key: None,
         content: Value::Null,
         txn_id: None,
-        origin_server_ts: None,
+        origin_server_ts,
         redacts: None,
     }
 }
@@ -1044,53 +1066,32 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         }));
     }
 
-    // The replacement room id is generated up front: the tombstone in the old
-    // room points at it.
-    let new_room_id = generate_room_id(ctx.config.server_name.as_ref());
-    ctx.place_room(&new_room_id).await?;
-
-    // Synapse `upgrade_room` *builds* the `m.room.tombstone` first
-    // (`create_event`, handlers/room.py:283-300 — its event id is known before
-    // anything is written) but only *persists* it after `clone_existing_room`
-    // has built and persisted the replacement (handlers/room.py:402-405
-    // `handle_new_client_event`; the `tombstone_unpersisted_context.persist()`
-    // at :300 stores state groups only, `events/snapshot.py:424`). A failure
-    // inside the replacement therefore leaves the old room without a tombstone
-    // and a retry proceeds cleanly, instead of pointing clients at a room that
-    // does not exist.
-    let tombstone_request = ClientEventRequest {
-        room_id: request.room_id.to_string(),
-        sender: session.user_id.to_string(),
-        device_id: session.device_id.as_ref().map(|id| id.to_string()),
-        event_type: "m.room.tombstone".to_owned(),
-        state_key: Some(String::new()),
-        content: json!({
-            "body": "This room has been replaced",
-            "replacement_room": new_room_id,
-        }),
-        txn_id: None,
-        origin_server_ts: None,
-        redacts: None,
+    let v12 = !event_auth::room_version_rules(&new_version)?
+        .event_format
+        .require_room_create_room_id;
+    let now = now_ms();
+    let mut new_room_id = if v12 {
+        None
+    } else {
+        Some(generate_room_id(ctx.config.server_name.as_ref()))
     };
-    let tombstone_plan = message::plan_client_event(ctx, &tombstone_request).await?;
-    let tombstone_event_id = match &tombstone_plan {
-        message::ClientEventPlan::Done(result) => result
-            .event_ids
-            .first()
-            .cloned()
-            .ok_or_else(|| ApiError::internal_error("tombstone plan returned no event id"))?,
-        message::ClientEventPlan::Persist(prepared) => prepared.event_id().to_owned(),
-    };
+    if let Some(new_room_id) = &new_room_id {
+        ctx.place_room(new_room_id).await?;
+    }
 
-    shitpost_data::repo::rooms::store_room(
-        &ctx.database,
-        &new_room_id,
-        session.user_id.as_str(),
-        false,
-        &new_version,
-    )
-    .await
-    .map_err(db)?;
+    // v11 needs the tombstone event ID in `predecessor.event_id`, so it plans
+    // the tombstone before building the create content. v12 omits that field
+    // (MSC4291) to break the tombstone-ID/create-ID cycle and plans the
+    // tombstone after the replacement ID is known.
+    let mut tombstone_plan = None;
+    let tombstone_event_id = if let Some(new_room_id) = &new_room_id {
+        let (event_id, plan) =
+            plan_tombstone(ctx, &session, request.room_id.as_str(), new_room_id).await?;
+        tombstone_plan = Some(plan);
+        Some(event_id)
+    } else {
+        None
+    };
 
     // Synapse `_calculate_upgraded_room_creation_content` (room.py:530-558).
     let old_create = current_state_event(
@@ -1106,13 +1107,14 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         .iter()
         .map(|u| u.to_string())
         .collect();
+    let predecessor = match &tombstone_event_id {
+        Some(event_id) => json!({"room_id": request.room_id, "event_id": event_id}),
+        None => json!({"room_id": request.room_id}),
+    };
     let creation_content = upgraded_room_creation_content(
         &old_create,
         &new_version,
-        &json!({
-            "room_id": request.room_id,
-            "event_id": tombstone_event_id,
-        }),
+        &predecessor,
         &additional_creators,
     )?;
 
@@ -1135,15 +1137,66 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             content: json!({ "membership": "join" }),
         },
     ];
+    if v12 {
+        let creators: Vec<String> = std::iter::once(session.user_id.to_string())
+            .chain(additional_creators.iter().cloned())
+            .collect();
+        for value in &mut initial_state {
+            if value.get("type").and_then(Value::as_str) != Some("m.room.power_levels") {
+                continue;
+            }
+            if let Some(users) = value
+                .get_mut("content")
+                .and_then(|content| content.get_mut("users"))
+                .and_then(Value::as_object_mut)
+            {
+                for creator in &creators {
+                    users.remove(creator);
+                }
+            }
+        }
+    }
+
     for value in initial_state {
         if let Some(event) = state_event_from_json(value) {
             events.push(event);
         }
     }
 
+    if new_room_id.is_none() {
+        let create = events
+            .first()
+            .ok_or_else(|| ApiError::internal_error("replacement create event missing"))?;
+        let id = message::create_room_id(
+            session.user_id.as_str(),
+            &create.content,
+            now,
+            &event_auth::room_version_rules(&new_version)?,
+        )?
+        .to_string();
+        ctx.place_room(&id).await?;
+        new_room_id = Some(id);
+    }
+    let new_room_id = new_room_id.expect("replacement room id");
+    if tombstone_plan.is_none() {
+        let (_, plan) =
+            plan_tombstone(ctx, &session, request.room_id.as_str(), &new_room_id).await?;
+        tombstone_plan = Some(plan);
+    }
+
+    shitpost_data::repo::rooms::store_room(
+        &ctx.database,
+        &new_room_id,
+        session.user_id.as_str(),
+        false,
+        &new_version,
+    )
+    .await
+    .map_err(db)?;
+
     message::create_and_send_new_client_events(
         ctx,
-        &room_creation_request(&session, &new_room_id),
+        &room_creation_request(&session, &new_room_id, Some(now)),
         &events,
         true,
     )
@@ -1152,13 +1205,49 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     // Now send the tombstone (Synapse handlers/room.py:402-405): the old room
     // only declares the replacement once the replacement actually exists.
     let txn = ctx.database.begin().await.map_err(db)?;
-    message::persist_planned_client_event(&txn, tombstone_plan).await?;
+    message::persist_planned_client_event(
+        &txn,
+        tombstone_plan.ok_or_else(|| ApiError::internal_error("tombstone plan missing"))?,
+    )
+    .await?;
     txn.commit().await.map_err(db)?;
 
     // Copy bans and re-join local members (Synapse's `auto_member`).
     copy_memberships(ctx, &session, request.room_id.as_str(), &new_room_id).await?;
 
     respond_json(&json!({ "replacement_room": new_room_id }))
+}
+
+async fn plan_tombstone(
+    ctx: &Ctx,
+    session: &Session,
+    old_room_id: &str,
+    new_room_id: &str,
+) -> Result<(String, message::ClientEventPlan)> {
+    let request = ClientEventRequest {
+        room_id: old_room_id.to_owned(),
+        sender: session.user_id.to_string(),
+        device_id: session.device_id.as_ref().map(|id| id.to_string()),
+        event_type: "m.room.tombstone".to_owned(),
+        state_key: Some(String::new()),
+        content: json!({
+            "body": "This room has been replaced",
+            "replacement_room": new_room_id,
+        }),
+        txn_id: None,
+        origin_server_ts: None,
+        redacts: None,
+    };
+    let plan = message::plan_client_event(ctx, &request).await?;
+    let event_id = match &plan {
+        message::ClientEventPlan::Done(result) => result
+            .event_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| ApiError::internal_error("tombstone plan returned no event id"))?,
+        message::ClientEventPlan::Persist(prepared) => prepared.event_id().to_owned(),
+    };
+    Ok((event_id, plan))
 }
 
 /// Synapse `_calculate_upgraded_room_creation_content` (handlers/room.py:530-
@@ -1239,7 +1328,7 @@ async fn copy_memberships(
         }
         message::create_and_send_new_client_events(
             ctx,
-            &room_creation_request(session, new_room_id),
+            &room_creation_request(session, new_room_id, None),
             &[message::NewRoomEvent {
                 event_type: "m.room.member".to_owned(),
                 state_key: Some(state_key),
@@ -1354,6 +1443,19 @@ async fn wire_json_for(ctx: &Ctx, event_id: &str) -> Result<Option<Value>> {
     };
     let mut value: Value = serde_json::from_str(&body)
         .map_err(|error| ApiError::internal_error(format!("event_json {event_id}: {error}")))?;
+    // v12 stores the create PDU without `room_id`; clients still receive it as
+    // the create event ID with the `!` sigil.
+    if value.get("type").and_then(Value::as_str) == Some("m.room.create")
+        && !value
+            .as_object()
+            .is_some_and(|object| object.contains_key("room_id"))
+        && let Some(hash) = event_id.strip_prefix('$')
+    {
+        value
+            .as_object_mut()
+            .expect("create PDU is an object")
+            .insert("room_id".to_owned(), json!(format!("!{hash}")));
+    }
     // The stored PDU already carries `unsigned.redacted_because` after a
     // redaction; add the `age` annotation clients expect (Synapse
     // `SerializeEvent`).
@@ -2149,6 +2251,54 @@ mod tests {
         assert_eq!(version, "11");
     }
 
+    /// v12 create IDs are the create event reference hash with `!`; storage
+    /// omits `room_id` and the client serializer restores it (MSC4291).
+    #[tokio::test]
+    async fn create_room_v12_derives_the_id_and_hides_room_id_in_storage() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_version": "12"})),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let body = body_json(response).await;
+        let room_id = body["room_id"].as_str().expect("room_id").to_owned();
+        assert!(!room_id.contains(':'), "{room_id}");
+
+        let create_id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            &room_id,
+            "m.room.create",
+            "",
+        )
+        .await
+        .unwrap()
+        .expect("create event");
+        assert_eq!(room_id, format!("!{}", &create_id.as_str()[1..]));
+
+        let raw = shitpost_data::repo::events::get_event_json(&ctx.database, create_id.as_str())
+            .await
+            .unwrap()
+            .expect("stored create");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert!(stored.get("room_id").is_none(), "{stored}");
+
+        let wire = wire_json_for(&ctx, create_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire["room_id"], json!(room_id));
+    }
+
     /// `upgradeRoom` sends the tombstone first and points the replacement's
     /// `predecessor.event_id` at it (Synapse `handlers/room.py:upgrade_room` ->
     /// `_calculate_upgraded_room_creation_content`).
@@ -2280,6 +2430,138 @@ mod tests {
             json!(tombstone_id),
             "predecessor.event_id must be the tombstone, not null"
         );
+    }
+
+    /// v12 upgrade: the replacement ID is its create hash, the stored create
+    /// omits `room_id`, predecessor.event_id is omitted (MSC4291) and creators
+    /// are stripped from the copied power levels.
+    #[tokio::test]
+    async fn upgrade_room_v12_uses_hash_id_and_omits_predecessor_event_id() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$pl",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({"users": {"@alice:example.org": 100}, "events_default": 0}),
+            103,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$pl",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.power_levels", "", "$pl"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$pl").await;
+
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "12"})),
+            ),
+        )
+        .await
+        .expect("upgrade");
+        let body = body_json(response).await;
+        let new_room_id = body["replacement_room"]
+            .as_str()
+            .expect("replacement_room")
+            .to_owned();
+        assert!(!new_room_id.contains(':'), "{new_room_id}");
+
+        let row = ctx
+            .database
+            .query_one_raw(shitpost_data::sea_orm::Statement::from_string(
+                ctx.database.get_database_backend(),
+                format!(
+                    "SELECT event_id, json FROM event_json WHERE event_id IN (
+                         SELECT event_id FROM events
+                         WHERE room_id = '{new_room_id}' AND type = 'm.room.create')"
+                ),
+            ))
+            .await
+            .unwrap()
+            .expect("create event row");
+        let create_id: String = row.try_get("", "event_id").unwrap();
+        let create: Value =
+            serde_json::from_str(row.try_get::<String>("", "json").unwrap().as_str()).unwrap();
+        assert_eq!(new_room_id, format!("!{}", &create_id[1..]));
+        assert!(create.get("room_id").is_none(), "{create}");
+        assert_eq!(
+            create["content"]["predecessor"]["room_id"],
+            json!("!old:example.org")
+        );
+        assert!(create["content"]["predecessor"].get("event_id").is_none());
+
+        let pl: Value = {
+            let row = ctx
+                .database
+                .query_one_raw(shitpost_data::sea_orm::Statement::from_string(
+                    ctx.database.get_database_backend(),
+                    format!(
+                        "SELECT json FROM event_json WHERE event_id IN (
+                             SELECT event_id FROM events
+                             WHERE room_id = '{new_room_id}' AND type = 'm.room.power_levels')"
+                    ),
+                ))
+                .await
+                .unwrap()
+                .expect("power levels row");
+            serde_json::from_str(row.try_get::<String>("", "json").unwrap().as_str()).unwrap()
+        };
+        assert!(pl["content"]["users"].get("@alice:example.org").is_none());
     }
 
     /// Synapse `_calculate_upgraded_room_creation_content` (room.py:530-558)

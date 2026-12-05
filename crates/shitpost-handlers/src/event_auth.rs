@@ -137,8 +137,29 @@ pub async fn check_auth_rules_for_event(
     redacts: Option<&str>,
 ) -> Result<()> {
     let rules = room_version_rules(&room_version_for_event(ctx, event).await?)?;
-    let store = AuthEventStore::load(ctx, auth_events).await?;
-    let incoming = AuthPdu::from_base(event, auth_events, prev_events, redacts)?;
+    let mut store = AuthEventStore::load(ctx, auth_events).await?;
+    // v12 drops the create event from `auth_events`; ruma resolves it from the
+    // room ID instead, so make that fetch available to its synchronous lookup.
+    if rules.authorization.room_create_event_id_as_room_id && !event.event_type.eq("m.room.create")
+    {
+        let room_id: OwnedRoomId = event
+            .room_id
+            .parse()
+            .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?;
+        let create_id = format!("${}", room_id.strip_sigil());
+        if !store.by_id.contains_key(&create_id)
+            && let Some(stored) = shitpost_data::repo::events::get_event(&ctx.database, &create_id)
+                .await
+                .map_err(db)?
+        {
+            let pdu = AuthPdu::from_stored(&stored)?;
+            store
+                .by_state_key
+                .insert(("m.room.create".to_owned(), String::new()), pdu.clone());
+            store.by_id.insert(create_id, pdu);
+        }
+    }
+    let incoming = AuthPdu::from_base(&rules, event, auth_events, prev_events, redacts)?;
 
     // Stage 1: the event shape and its auth_events list (Synapse
     // `check_state_independent_auth_rules`, handlers/event_auth.py:60-87).
@@ -455,6 +476,7 @@ struct AuthPdu {
 
 impl AuthPdu {
     fn from_base(
+        rules: &RoomVersionRules,
         event: &EventBase,
         auth_events: &StateMap<String>,
         prev_events: &[String],
@@ -464,10 +486,19 @@ impl AuthPdu {
             .event_id
             .parse()
             .map_err(|error| ApiError::internal_error(format!("event_id: {error}")))?;
-        let room_id: OwnedRoomId = event
-            .room_id
-            .parse()
-            .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?;
+        let is_v12_create = event.event_type == "m.room.create"
+            && event.state_key.as_deref() == Some("")
+            && !rules.event_format.require_room_create_room_id;
+        let room_id = if is_v12_create {
+            None
+        } else {
+            Some(
+                event
+                    .room_id
+                    .parse::<OwnedRoomId>()
+                    .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?,
+            )
+        };
         let sender: OwnedUserId = event
             .sender
             .parse()
@@ -507,7 +538,7 @@ impl AuthPdu {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             event_id,
-            room_id: Some(room_id),
+            room_id,
             sender,
             event_type: TimelineEventType::from(event.event_type.clone()),
             state_key: event.state_key.clone(),

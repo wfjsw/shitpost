@@ -675,7 +675,11 @@ fn build_pdu_json(
 ) -> Result<serde_json::Value> {
     let mut pdu: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     pdu.insert("type".to_owned(), json!(request.event_type));
-    pdu.insert("room_id".to_owned(), json!(request.room_id));
+    let is_create =
+        request.event_type == "m.room.create" && request.state_key.as_deref() == Some("");
+    if !is_create || rules.event_format.require_room_create_room_id {
+        pdu.insert("room_id".to_owned(), json!(request.room_id));
+    }
     pdu.insert("sender".to_owned(), json!(request.sender));
     pdu.insert("origin_server_ts".to_owned(), json!(origin_server_ts));
     pdu.insert("depth".to_owned(), json!(depth));
@@ -754,8 +758,12 @@ fn mint_event_id(
         origin_server_ts,
         rules,
     )?;
+    Ok(format!("${}", reference_hash_for_pdu(&pdu, rules)?))
+}
+
+fn reference_hash_for_pdu(pdu: &Value, rules: &RoomVersionRules) -> Result<String> {
     let mut canonical: CanonicalJsonObject =
-        match to_canonical_value(&pdu).map_err(signature_error)? {
+        match to_canonical_value(pdu).map_err(signature_error)? {
             CanonicalJsonValue::Object(object) => object,
             other => {
                 return Err(ApiError::internal_error(format!(
@@ -764,8 +772,34 @@ fn mint_event_id(
             }
         };
     ruma::signatures::add_content_hash_to_event(&mut canonical).map_err(signature_error)?;
-    let hash = ruma::signatures::reference_hash(&canonical, rules).map_err(signature_error)?;
-    Ok(format!("${hash}"))
+    ruma::signatures::reference_hash(&canonical, rules).map_err(signature_error)
+}
+
+/// Room-v12 create ID: the create event's reference hash with the `!` sigil.
+/// The create PDU omits `room_id`; the same builder mints the matching `$`
+/// event ID later.
+pub fn create_room_id(
+    sender: &str,
+    content: &Value,
+    origin_server_ts: i64,
+    rules: &RoomVersionRules,
+) -> Result<ruma::OwnedRoomId> {
+    let request = ClientEventRequest {
+        room_id: "!placeholder:example.org".to_owned(),
+        sender: sender.to_owned(),
+        device_id: None,
+        event_type: "m.room.create".to_owned(),
+        state_key: Some(String::new()),
+        content: content.clone(),
+        txn_id: None,
+        origin_server_ts: Some(origin_server_ts),
+        redacts: None,
+    };
+    let pdu = build_pdu_json(&request, &[], &[], 1, origin_server_ts, rules)?;
+    let hash = reference_hash_for_pdu(&pdu, rules)?;
+    ruma::RoomId::new_v2(&hash).map_err(|error| {
+        ApiError::internal_error(format!("v12 room id from reference hash: {error}"))
+    })
 }
 
 /// Synapse `_validate_event_relation` (message.py:1471-1519): a relation must
@@ -2579,5 +2613,31 @@ mod tests {
         let pdu = build_pdu_json(&message, &prev, &auth, 2, 1000, &legacy).unwrap();
         assert!(pdu.get("redacts").is_none());
         assert_eq!(pdu["content"]["redacts"], json!("$target"));
+    }
+    /// v12 create IDs are the create event reference hash with the `!` sigil;
+    /// the create PDU itself has no `room_id` (spec v12, MSC4291).
+    #[test]
+    fn v12_create_room_id_is_the_event_id_with_bang_sigil() {
+        let request = ClientEventRequest {
+            room_id: "!placeholder:example.org".to_owned(),
+            sender: "@alice:example.org".to_owned(),
+            device_id: None,
+            event_type: "m.room.create".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"creator": "@alice:example.org", "room_version": "12"}),
+            txn_id: None,
+            origin_server_ts: Some(1000),
+            redacts: None,
+        };
+        let rules = event_auth::room_version_rules("12").unwrap();
+        let pdu = build_pdu_json(&request, &[], &[], 1, 1000, &rules).unwrap();
+        assert!(pdu.get("room_id").is_none());
+        let room_id = create_room_id(&request.sender, &request.content, 1000, &rules).unwrap();
+        let event_id = mint_event_id(&rules, &request, &[], &[], 1, 1000).unwrap();
+        assert_eq!(format!("!{}", &event_id[1..]), room_id.as_str());
+
+        let v11 = event_auth::room_version_rules("11").unwrap();
+        let pdu = build_pdu_json(&request, &[], &[], 1, 1000, &v11).unwrap();
+        assert_eq!(pdu["room_id"], json!("!placeholder:example.org"));
     }
 }
