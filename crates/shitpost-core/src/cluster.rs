@@ -58,6 +58,10 @@ pub struct ClusterConfig {
     /// Region → internal ingress base URL. The current region's entry is self.
     pub region_urls: BTreeMap<String, String>,
     pub peer_ca: Option<PathBuf>,
+    pub edge_tls: bool,
+    pub edge_cert: Option<PathBuf>,
+    pub edge_key: Option<PathBuf>,
+    pub edge_admin_token: Option<String>,
     pub node_cert: Option<PathBuf>,
     pub node_key: Option<PathBuf>,
     pub client_base_url_template: String,
@@ -87,6 +91,10 @@ impl ClusterConfig {
                 optional("SHITPOST_CLUSTER_REGION_URLS")?.unwrap_or_default(),
             )?,
             peer_ca: optional_path("SHITPOST_CLUSTER_PEER_CA")?,
+            edge_tls: parse_bool("SHITPOST_EDGE_TLS")?,
+            edge_cert: optional_path("SHITPOST_EDGE_CERT")?,
+            edge_key: optional_path("SHITPOST_EDGE_KEY")?,
+            edge_admin_token: optional("SHITPOST_EDGE_ADMIN_TOKEN")?,
             node_cert: optional_path("SHITPOST_CLUSTER_NODE_CERT")?,
             node_key: optional_path("SHITPOST_CLUSTER_NODE_KEY")?,
             client_base_url_template: optional_with(
@@ -187,6 +195,9 @@ impl ClusterConfig {
                 anyhow::bail!("{name} must contain {{region}}");
             }
         }
+        if self.edge_tls && (self.edge_cert.is_none() || self.edge_key.is_none()) {
+            anyhow::bail!("SHITPOST_EDGE_TLS requires SHITPOST_EDGE_CERT and SHITPOST_EDGE_KEY");
+        }
         let signer = &self.signer;
         let kind = signer
             .kind
@@ -215,6 +226,15 @@ impl ClusterConfig {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn parse_bool(name: &str) -> anyhow::Result<bool> {
+    match optional(name)?.as_deref() {
+        None => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some("0" | "false" | "no") => Ok(false),
+        Some(other) => anyhow::bail!("{name}: expected true or false, got {other}"),
     }
 }
 
@@ -269,4 +289,37 @@ fn optional_with(name: &str, default: &str) -> anyhow::Result<String> {
 
 fn optional_path(name: &str) -> anyhow::Result<Option<PathBuf>> {
     Ok(optional(name)?.map(PathBuf::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> ClusterConfig {
+        ClusterConfig {
+            region: Some("fra1".into()),
+            node_id: Some("n1".into()),
+            etcd_endpoints: vec!["http://127.0.0.1:2379".into()],
+            region_urls: [("fra1".into(), "https://fra1.invalid".into())].into(),
+            client_base_url_template: "https://{region}.example.org".into(),
+            federation_host_template: "{region}.fed.example.org:8448".into(),
+            signer: SignerConfig {
+                kind: Some(SignerKind::File),
+                file: Some(PathBuf::from("/tmp/key.pem")),
+                key_id: "1".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edge_tls_requires_an_edge_certificate() {
+        let mut config = config();
+        config.edge_tls = true;
+        assert!(config.validate().is_err());
+        config.edge_cert = Some(PathBuf::from("/tmp/edge.pem"));
+        config.edge_key = Some(PathBuf::from("/tmp/edge.key"));
+        assert!(config.validate().is_ok());
+    }
 }

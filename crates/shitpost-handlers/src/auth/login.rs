@@ -1364,6 +1364,7 @@ mod tests {
             }
         }
         let config = shitpost_core::Config {
+            public_base_url: None,
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
             ldap: LdapConfig {

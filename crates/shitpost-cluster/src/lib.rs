@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use shitpost_core::cluster::ClusterConfig;
 
-pub use directory::{Directory, MemoryDirectory, Placement, PlacementState};
+pub use directory::{Directory, MemoryDirectory, Placement, PlacementKind, PlacementState};
 pub use health::HealthMap;
 pub use signer::{FederationSigner, key_document};
 
@@ -126,6 +126,30 @@ impl Cluster {
     pub async fn place_room_created(&self, room_id: &str) -> Result<Placement> {
         self.directory
             .create_room(room_id, self.self_region())
+            .await
+    }
+
+    pub async fn update_room(
+        &self,
+        room_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        self.directory
+            .update_placement(PlacementKind::Room, room_id, expected_fence, region, state)
+            .await
+    }
+
+    pub async fn update_user(
+        &self,
+        user_id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        self.directory
+            .update_placement(PlacementKind::User, user_id, expected_fence, region, state)
             .await
     }
 

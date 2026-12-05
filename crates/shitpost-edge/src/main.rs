@@ -5,8 +5,10 @@
 //! edge is the only service group that talks to another region; the app
 //! processes themselves stay local.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -15,9 +17,12 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use axum_server::tls_rustls::RustlsConfig;
 use http_body_util::BodyExt;
 use percent_encoding::percent_decode_str;
+use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
 use serde_json::json;
 use shitpost_cluster::health::HealthMap;
 use shitpost_cluster::signer::{FederationSigner, build_signer, key_document};
@@ -33,10 +38,13 @@ type EdgeState = Option<Arc<Edge>>;
 
 struct Edge {
     server_name: ruma::OwnedServerName,
+    public_base_url: Option<String>,
+    admin_token: Option<String>,
     cluster: Arc<Cluster>,
     health: Arc<HealthMap>,
     signer: Arc<dyn FederationSigner>,
     upstream: reqwest::Client,
+    key_cache: Mutex<Option<(serde_json::Value, i64)>>,
 }
 
 impl Edge {
@@ -45,6 +53,8 @@ impl Edge {
             return Ok(None);
         }
         let server_name = config.server_name.clone();
+        let public_base_url = config.public_base_url.clone();
+        let admin_token = config.cluster.edge_admin_token.clone();
         let cluster_config = config.cluster;
         let cluster = Cluster::connect(cluster_config.clone()).await?;
         let signer = build_signer(
@@ -79,10 +89,13 @@ impl Edge {
 
         Ok(Some(Arc::new(Self {
             server_name,
+            public_base_url,
+            admin_token,
             cluster,
             health,
             signer,
             upstream: builder.build()?,
+            key_cache: Mutex::new(None),
         })))
     }
 }
@@ -124,9 +137,13 @@ async fn well_known_client(State(state): State<EdgeState>) -> Response {
         );
     };
     let region = edge.health.nearest();
+    let base = edge
+        .public_base_url
+        .clone()
+        .unwrap_or_else(|| edge.cluster.client_base_url(&region));
     json_response(
         StatusCode::OK,
-        json!({"m.homeserver": {"base_url": edge.cluster.client_base_url(&region)}}),
+        json!({"m.homeserver": {"base_url": base}}),
         300,
     )
 }
@@ -172,23 +189,99 @@ async fn server_key(State(state): State<EdgeState>) -> Response {
             "Clustering is disabled",
         );
     };
-    let signer = edge.signer.as_ref();
-    let valid_until = now_ms() + 7 * 24 * 60 * 60 * 1000;
-    match key_document(
-        signer,
-        edge.server_name.as_str(),
-        &edge.cluster.config().signer.old_keys,
-        valid_until,
-    )
-    .await
+    let now = now_ms();
+    if let Some((document, expires)) = edge.key_cache.lock().unwrap().clone()
+        && expires > now
     {
-        Ok(document) => json_response(StatusCode::OK, document, 3600),
+        return json_response(StatusCode::OK, document, 300);
+    }
+    let valid_until = now + 7 * 24 * 60 * 60 * 1000;
+    match key_document(edge.signer.as_ref(), edge.server_name.as_str(), valid_until).await {
+        Ok(document) => {
+            *edge.key_cache.lock().unwrap() = Some((document.clone(), now + 300_000));
+            json_response(StatusCode::OK, document, 300)
+        }
         Err(error) => {
+            if let Some((document, _)) = edge.key_cache.lock().unwrap().clone()
+                && document["valid_until_ts"].as_i64().unwrap_or_default() > now
+            {
+                tracing::warn!(%error, "sign server key; serving cached document");
+                return json_response(StatusCode::OK, document, 60);
+            }
             tracing::error!(%error, "sign server key");
             matrix_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "M_UNKNOWN",
                 "Signing failed",
+            )
+        }
+    }
+}
+
+fn admin(edge: &Edge, headers: &HeaderMap) -> bool {
+    edge.admin_token
+        .as_deref()
+        .zip(
+            headers
+                .get("x-shitpost-admin")
+                .and_then(|value| value.to_str().ok()),
+        )
+        .is_some_and(|(expected, given)| expected == given)
+}
+
+async fn rotate_key(State(state): State<EdgeState>, headers: HeaderMap) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    if !admin(&edge, &headers) {
+        return matrix_error(StatusCode::FORBIDDEN, "M_FORBIDDEN", "Bad admin token");
+    }
+    match edge.signer.rotate().await {
+        Ok(material) => {
+            edge.key_cache.lock().unwrap().take();
+            json_response(
+                StatusCode::OK,
+                json!({"key_id": material.key_id, "rotated": true}),
+                0,
+            )
+        }
+        Err(error) => {
+            tracing::error!(%error, "rotate signer key");
+            matrix_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                "Rotation failed",
+            )
+        }
+    }
+}
+
+async fn activate_key(State(state): State<EdgeState>, headers: HeaderMap) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    if !admin(&edge, &headers) {
+        return matrix_error(StatusCode::FORBIDDEN, "M_FORBIDDEN", "Bad admin token");
+    }
+    match edge.signer.activate_rotation().await {
+        Ok(()) => {
+            edge.key_cache.lock().unwrap().take();
+            json_response(StatusCode::OK, json!({"activated": true}), 0)
+        }
+        Err(error) => {
+            tracing::error!(%error, "activate signer key");
+            matrix_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                "Activation failed",
             )
         }
     }
@@ -214,26 +307,23 @@ fn bearer(headers: &HeaderMap, uri: &Uri) -> Option<String> {
 
 async fn token_region(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let token = bearer(headers, uri)?;
-    if let Some(region) = token::parse(&token)
-        .map(|(_, region, _)| region)
-        .filter(|region| edge.cluster.config().region_urls.contains_key(*region))
-    {
-        return Some(region.to_owned());
-    }
+    let known = |region: &str| edge.cluster.config().region_urls.contains_key(region);
+    // The token row is authoritative; the prefix is only a hint when no index
+    // entry exists (legacy token or directory outage).
     match edge
         .cluster
         .directory()
         .token_region(&token::hash(&token))
         .await
     {
-        Ok(region) => {
-            region.filter(|region| edge.cluster.config().region_urls.contains_key(region))
-        }
-        Err(error) => {
-            tracing::warn!(%error, "token region lookup");
-            None
-        }
+        Ok(Some(region)) if known(&region) => return Some(region),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "token region lookup"),
     }
+    token::parse(&token)
+        .map(|(_, region, _)| region)
+        .filter(|region| known(region))
+        .map(str::to_owned)
 }
 
 fn room_from_path(uri: &Uri) -> Option<String> {
@@ -261,20 +351,38 @@ async fn route(
     uri: &Uri,
     body: Option<&[u8]>,
 ) -> (String, Option<i64>) {
-    if let Some(region) = token_region(edge, headers, uri).await {
-        return (region, None);
-    }
     let room_id = if uri.path().starts_with("/_matrix/federation/") {
         room_from_path(uri).or_else(|| body.and_then(room_from_send))
     } else {
-        None
+        room_from_path(uri)
     };
-    if let Some(room_id) = room_id {
-        match edge.cluster.directory().get_room(&room_id).await {
-            Ok(Some(placement)) => return (placement.region, Some(placement.fence)),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, %room_id, "room placement lookup"),
-        }
+    let incoming_hop = headers
+        .get("x-shitpost-hop")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u8>().ok());
+    let placement = match &room_id {
+        Some(room_id) => match edge.cluster.directory().get_room(room_id).await {
+            Ok(placement) => placement,
+            Err(error) => {
+                tracing::warn!(%error, %room_id, "room placement lookup");
+                None
+            }
+        },
+        None => None,
+    };
+    // A re-entering edge with a hop already counted goes straight to the
+    // placement; a fresh request goes to the user home, which performs the
+    // second hop and repairs a stale fence.
+    if let Some(placement) = &placement
+        && incoming_hop.is_some()
+    {
+        return (placement.region.clone(), Some(placement.fence));
+    }
+    if let Some(region) = token_region(edge, headers, uri).await {
+        return (region, placement.map(|placement| placement.fence));
+    }
+    if let Some(placement) = placement {
+        return (placement.region, Some(placement.fence));
     }
     (edge.health.nearest(), None)
 }
@@ -347,6 +455,32 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     if let Some(value) = fence.and_then(|fence| HeaderValue::from_str(&fence.to_string()).ok()) {
         headers.insert(HeaderName::from_static("x-shitpost-fence"), value);
     }
+    if !headers.contains_key("x-shitpost-hop") {
+        headers.insert(
+            HeaderName::from_static("x-shitpost-hop"),
+            HeaderValue::from_static("0"),
+        );
+    }
+    if !headers.contains_key("x-shitpost-origin-node")
+        && let Some(node) = edge.cluster.config().node_id()
+        && let Ok(value) = HeaderValue::from_str(node)
+    {
+        headers.insert(HeaderName::from_static("x-shitpost-origin-node"), value);
+    }
+    if !headers.contains_key("x-shitpost-request-id") {
+        let mut request_id = [0u8; 16];
+        getrandom::fill(&mut request_id).expect("entropy");
+        headers.insert(
+            HeaderName::from_static("x-shitpost-request-id"),
+            HeaderValue::from_str(
+                &request_id
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+            .expect("hex id"),
+        );
+    }
 
     let upstream = match edge
         .upstream
@@ -387,6 +521,8 @@ fn app(state: EdgeState) -> Router {
             get(well_known_server).options(cors_options),
         )
         .route(SERVER_KEY, get(server_key))
+        .route("/_shitpost/keys/rotate", post(rotate_key))
+        .route("/_shitpost/keys/activate", post(activate_key))
         .fallback(proxy)
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
@@ -396,16 +532,77 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn serve_tls(
+    listen_addr: SocketAddr,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    peer_ca: Option<std::path::PathBuf>,
+    state: EdgeState,
+) -> Result<()> {
+    let mut reader = BufReader::new(File::open(&cert)?);
+    let certs = rustls_pemfile::certs(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut reader = BufReader::new(File::open(&key)?);
+    let key = rustls_pemfile::private_key(&mut reader)?.context("TLS private key")?;
+
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?;
+    let server = if let Some(ca) = peer_ca {
+        let mut roots = RootCertStore::empty();
+        let mut reader = BufReader::new(File::open(ca)?);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            roots.add(cert?)?;
+        }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .allow_unauthenticated()
+            .build()?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)?
+    } else {
+        builder.with_no_client_auth().with_single_cert(certs, key)?
+    };
+
+    let config = RustlsConfig::from_config(Arc::new(server));
+    let handle = axum_server::Handle::<SocketAddr>::new();
+    let shutdown_handle = handle.clone();
+    tokio::spawn(async move {
+        shutdown().await;
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+    });
+    axum_server::bind_rustls(listen_addr, config)
+        .handle(handle)
+        .serve(app(state).into_make_service())
+        .await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::from_env("SHITPOST_BIND", "0.0.0.0:8008")?;
     let listen_addr: SocketAddr = config.listen_addr;
+    let tls = config.cluster.edge_tls;
+    let cert = config.cluster.edge_cert.clone();
+    let key = config.cluster.edge_key.clone();
+    let peer_ca = config.cluster.peer_ca.clone();
     let state = Edge::build(config).await?;
-    let listener = TcpListener::bind(listen_addr).await?;
-    tracing::info!(%listen_addr, clustered = state.is_some(), "edge listening");
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown())
+    tracing::info!(%listen_addr, tls, clustered = state.is_some(), "edge listening");
+    if tls {
+        serve_tls(
+            listen_addr,
+            cert.context("TLS certificate")?,
+            key.context("TLS private key")?,
+            peer_ca,
+            state,
+        )
         .await?;
+    } else {
+        let listener = TcpListener::bind(listen_addr).await?;
+        axum::serve(listener, app(state))
+            .with_graceful_shutdown(shutdown())
+            .await?;
+    }
     Ok(())
 }
 
@@ -435,6 +632,7 @@ mod tests {
                 "region": parts.headers.get("x-shitpost-region").and_then(|value| value.to_str().ok()),
                 "fence": parts.headers.get("x-shitpost-fence").and_then(|value| value.to_str().ok()),
                 "connection": parts.headers.get("connection").and_then(|value| value.to_str().ok()),
+                "hop": parts.headers.get("x-shitpost-hop").and_then(|value| value.to_str().ok()),
                 "body": String::from_utf8_lossy(&body),
             })
             .to_string()
@@ -467,10 +665,13 @@ mod tests {
         let signer = build_signer(&config.signer, None, None).await.unwrap();
         Arc::new(Edge {
             server_name: "example.org".try_into().unwrap(),
+            public_base_url: None,
+            admin_token: Some("admin".into()),
             cluster,
             health,
             signer,
             upstream: reqwest::Client::new(),
+            key_cache: Mutex::new(None),
         })
     }
 
@@ -540,6 +741,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_index_overrides_a_tampered_prefix() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .set_token_region(&token::hash("syt_a_abc"), "b")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(
+                AxRequest::builder()
+                    .uri("/_matrix/client/v3/joined_rooms")
+                    .header("authorization", "Bearer syt_a_abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "b");
+    }
+
+    #[tokio::test]
+    async fn client_room_path_stays_on_home_and_carries_room_fence() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_room("!r:example.org", "b")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(
+                AxRequest::builder()
+                    .uri("/_matrix/client/v3/rooms/%21r%3Aexample.org/joined_members")
+                    .header("authorization", "Bearer syt_a_abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "a");
+        assert_eq!(json["fence"], "1");
+        assert_eq!(json["hop"], "0");
+    }
+
+    #[tokio::test]
     async fn federation_room_path_routes_by_placement_with_fence() {
         let a = upstream().await;
         let b = upstream().await;
@@ -559,6 +812,114 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["region"], "b");
         assert_eq!(json["fence"], "1");
+    }
+
+    #[tokio::test]
+    async fn tls_listener_serves_health() {
+        let dir =
+            std::env::temp_dir().join(format!("edge-tls-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ed25519",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-keyout"
+                ])
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let task = tokio::spawn(serve_tls(addr, cert, key, None, None));
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let mut status = None;
+        for _ in 0..40 {
+            if let Ok(response) = client.get(format!("https://{addr}/health")).send().await {
+                status = Some(response.status());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(status, Some(StatusCode::OK));
+        task.abort();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn admin_rotation_publishes_then_activates_the_key() {
+        let a = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a)])).await;
+        let app = app(Some(edge));
+
+        let first = app.clone().oneshot(request(SERVER_KEY)).await.unwrap();
+        let first: serde_json::Value = serde_json::from_slice(&body_collect(first).await).unwrap();
+        assert!(first["old_verify_keys"].as_object().unwrap().is_empty());
+
+        let response = app
+            .clone()
+            .oneshot(
+                AxRequest::builder()
+                    .method("POST")
+                    .uri("/_shitpost/keys/rotate")
+                    .header("x-shitpost-admin", "admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let rotated = app.clone().oneshot(request(SERVER_KEY)).await.unwrap();
+        let rotated: serde_json::Value =
+            serde_json::from_slice(&body_collect(rotated).await).unwrap();
+        assert!(!rotated["old_verify_keys"].as_object().unwrap().is_empty());
+        assert_eq!(rotated["verify_keys"].as_object().unwrap().len(), 1);
+
+        let response = app
+            .clone()
+            .oneshot(
+                AxRequest::builder()
+                    .method("POST")
+                    .uri("/_shitpost/keys/activate")
+                    .header("x-shitpost-admin", "admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let denied = app
+            .oneshot(
+                AxRequest::builder()
+                    .method("POST")
+                    .uri("/_shitpost/keys/rotate")
+                    .header("x-shitpost-admin", "wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

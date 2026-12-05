@@ -1944,6 +1944,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),

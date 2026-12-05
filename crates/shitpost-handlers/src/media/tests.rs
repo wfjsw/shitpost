@@ -50,6 +50,7 @@ async fn test_db() -> DatabaseConnection {
 
 fn test_config(root: PathBuf) -> Config {
     Config {
+        public_base_url: None,
         ldap: shitpost_core::config::LdapConfig::default(),
         cluster: shitpost_core::config::ClusterConfig::default(),
         idp: IdpConfig::default(),

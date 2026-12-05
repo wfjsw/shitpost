@@ -34,6 +34,9 @@ pub mod space;
 // ---------------------------------------------------------------------------
 
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(session);
+    }
     let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
     let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
         .await
@@ -1647,6 +1650,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
+            public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),

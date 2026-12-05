@@ -28,6 +28,8 @@ pub type ConfigError = anyhow::Error;
 pub struct Config {
     /// The localpart-less name of this homeserver, e.g. `example.org`.
     pub server_name: OwnedServerName,
+    /// Public client base URL, when this process serves client well-known.
+    pub public_base_url: Option<String>,
     /// The address to bind the HTTP listener to.
     pub listen_addr: SocketAddr,
     /// Connection string for the shared durable database.
@@ -53,11 +55,19 @@ impl Config {
     /// generated service binds a address of its own and they must not collide.
     pub fn from_env(bind_variable: &str, default_bind: &str) -> anyhow::Result<Self> {
         let server_name = required_server_name("SHITPOST_SERVER_NAME")?;
+        let public_base_url = match optional("SHITPOST_PUBLIC_BASE_URL")? {
+            None => None,
+            Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                Some(url.trim_end_matches('/').to_owned())
+            }
+            Some(url) => anyhow::bail!("SHITPOST_PUBLIC_BASE_URL is not an http(s) URL: {url}"),
+        };
         let listen_addr = optional_with("SHITPOST_BIND", default_bind)?
             .parse()
             .map_err(|error| anyhow::anyhow!("{bind_variable}: {error}"))?;
         Ok(Self {
             server_name: server_name.clone(),
+            public_base_url,
             listen_addr,
             database_url: required("SHITPOST_DATABASE_URL")?,
             redis_url: optional("SHITPOST_REDIS_URL")?,

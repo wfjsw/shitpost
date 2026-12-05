@@ -60,3 +60,68 @@ create. Client serialization returns stored create PDUs verbatim.
 - CreateRoom with `room_version: "12"`: domainless response ID, stored create
   JSON omits `room_id`, serialized create JSON restores it, auth passes.
 - Existing v11 create/upgrade tests stay unchanged.
+
+## Addendum: C/S room second hop and fences
+
+- The edge still routes a C/S token to the **user home**. It additionally
+  looks up the room row for room-scoped paths and forwards the row's fence.
+- The user home validates the bearer token once, then room-scoped requests are
+  proxied to the room placement with an internal assertion.
+- Assertion claims: version, user, device, room, fence, method, path+query,
+  SHA-256 body hash, origin node, issued-at, 60 s expiry. Canonical JSON signed
+  by the `FederationSigner`; placement verifies before constructing `Session`.
+- The bearer token is not forwarded on the second hop. The assertion header
+  replaces it for handler authentication.
+- A write whose fence is below the placement row gets a private
+  `409 org.shitpost.stale_fence` with `X-Shitpost-Fence` and
+  `X-Shitpost-Region`. The home refreshes the directory and retries once;
+  another failure becomes `502 M_UNKNOWN`.
+- `X-Shitpost-Hop` is added on the second hop; a request that arrives with a
+  hop already set is not proxied again. Origin node and request id are added
+  by the edge for tracing.
+- Retries are limited to idempotent verbs and txn-ID requests; bodies already
+  collected at the service boundary are reused.
+
+**Consequences:** token rows stay on the user shard; internal calls use the
+service mTLS client. The assertion signer is the same identity key set, so a
+signer outage blocks cross-region C/S room calls (local room calls continue).
+
+## Addendum: edge transport, key cache and base URL
+
+- `SHITPOST_EDGE_TLS=true` makes the edge serve TLS from the node certificate.
+  With `peer_ca`, node client certificates are verified but unauthenticated
+  clients stay allowed, so C/S clients without certs still connect. Forwarding
+  to regional ingress keeps its mTLS identity.
+- The key document is cached 5 minutes. A signer failure serves the cached
+  document only while its `valid_until_ts` is still in the future; otherwise
+  the edge answers 500.
+- `SHITPOST_PUBLIC_BASE_URL` gates the app's `/.well-known/matrix/client`; it
+  is normalized without a trailing slash and must be http(s). Clustered edges
+  keep computing their own well-known from health, not this field.
+- `rotate` returns fresh `KeyMaterial`; old verify keys remain configured for
+  one cache window. KMS creates a new `ECC_NIST_EDWARDS25519` key; remote calls
+  `POST /rotate`; file atomically replaces the PKCS#8 file.
+
+## Review resolutions
+
+- A stale fence from the edge is repaired by the user home before the second
+  hop; only a stale assertion already at the placement returns the private
+  409 payload.
+- The assertion binds its destination region and the placement verifies it.
+- Hop and origin headers survive re-entry; a re-entering edge routes straight
+  to the placement.
+- Edge TLS uses separate `SHITPOST_EDGE_CERT/_KEY`; node certs remain internal.
+- The edge's client well-known prefers its configured `public_base_url`, then
+  falls back to the region template.
+- Key rotation has admin triggers: `POST /_shitpost/keys/rotate` publishes a
+  key and clears the document cache; `POST /_shitpost/keys/activate` switches
+  signing. Both require `X-Shitpost-Admin` matching
+  `SHITPOST_EDGE_ADMIN_TOKEN`.
+
+## Review resolutions II
+
+- Assertions carry `iat` and are canonical JSON on both sign and verify.
+- The second hop rebuilds the URI without `access_token`.
+- Assertion auth is wired into directory, moderation and room-events wrappers.
+- The edge prefers the token-hash index over the prefix, so a tampered prefix
+  redirects to the row's region.

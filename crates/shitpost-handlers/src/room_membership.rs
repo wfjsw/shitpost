@@ -43,6 +43,9 @@ use crate::message::{self, ClientEventRequest};
 /// is the authority that says *whose* — the `access_tokens` join in
 /// `repo::auth`, never process memory.
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(session);
+    }
     let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
     let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
         .await

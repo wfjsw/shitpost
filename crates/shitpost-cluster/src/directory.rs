@@ -16,6 +16,21 @@ const ROOM_PREFIX: &str = "/placements/room/";
 const TOKEN_PREFIX: &str = "/tokens/";
 const HEALTH_PREFIX: &str = "/health/region/";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementKind {
+    User,
+    Room,
+}
+
+impl PlacementKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::User => USER_PREFIX,
+            Self::Room => ROOM_PREFIX,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementState {
@@ -48,6 +63,16 @@ pub trait Directory: Send + Sync {
     async fn create_user(&self, user_id: &str, region: &str) -> Result<Placement>;
     async fn get_room(&self, room_id: &str) -> Result<Option<Placement>>;
     async fn create_room(&self, room_id: &str, region: &str) -> Result<Placement>;
+    /// Compare-and-set a placement. Returns the current row when `expected`
+    /// is stale (no write), otherwise the next fence.
+    async fn update_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement>;
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()>;
     async fn token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn healthy_regions(&self) -> Result<Vec<String>>;
@@ -215,6 +240,39 @@ impl EtcdDirectory {
             .and_then(|bytes| serde_json::from_slice(bytes).ok()))
     }
 
+    async fn compare_put(&self, key: &str, old: &[u8], new: &[u8]) -> Result<Option<Vec<u8>>> {
+        let response = self
+            .post(
+                "/v3/kv/txn",
+                json!({
+                    "compare": [{
+                        "key": key_b64(key),
+                        "target": "VALUE",
+                        "result": "EQUAL",
+                        "value": value_b64(old)
+                    }],
+                    "success": [{"request_put": {
+                        "key": key_b64(key),
+                        "value": value_b64(new)
+                    }}],
+                    "failure": [{"request_range": {"key": key_b64(key)}}]
+                }),
+                true,
+            )
+            .await?;
+        if response["succeeded"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        response["responses"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item["response_range"]["kvs"].as_array())
+            .and_then(|items| items.first())
+            .and_then(|kv| kv["value"].as_str())
+            .map(decode_b64)
+            .transpose()
+    }
+
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .range(key, false)
@@ -253,6 +311,34 @@ impl Directory for EtcdDirectory {
 
     async fn create_room(&self, room_id: &str, region: &str) -> Result<Placement> {
         create_placement(self, &format!("{ROOM_PREFIX}{room_id}"), region).await
+    }
+
+    async fn update_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        let key = format!("{}{id}", kind.prefix());
+        let Some(old) = self.get(&key).await? else {
+            anyhow::bail!("no placement for {id}");
+        };
+        let current: Placement = serde_json::from_slice(&old).context("placement JSON")?;
+        if current.fence != expected_fence {
+            return Ok(current);
+        }
+        let next = Placement {
+            region: region.to_owned(),
+            fence: current.fence + 1,
+            state,
+        };
+        let value = serde_json::to_vec(&next)?;
+        if let Some(stale) = self.compare_put(&key, &old, &value).await? {
+            return placement(Some(stale))?.context("stale placement JSON");
+        }
+        Ok(next)
     }
 
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()> {
@@ -369,6 +455,29 @@ impl Directory for MemoryDirectory {
             .clone())
     }
 
+    async fn update_placement(
+        &self,
+        kind: PlacementKind,
+        id: &str,
+        expected_fence: i64,
+        region: &str,
+        state: PlacementState,
+    ) -> Result<Placement> {
+        let map = match kind {
+            PlacementKind::User => &self.users,
+            PlacementKind::Room => &self.rooms,
+        };
+        let mut map = map.lock().unwrap();
+        let current = map.get_mut(id).context("no placement")?;
+        if current.fence != expected_fence {
+            return Ok(current.clone());
+        }
+        current.region = region.to_owned();
+        current.fence += 1;
+        current.state = state;
+        Ok(current.clone())
+    }
+
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()> {
         self.tokens
             .lock()
@@ -418,5 +527,32 @@ mod tests {
             "iad1"
         );
         assert_eq!(directory.get_room("!r:x").await.unwrap().unwrap().fence, 1);
+    }
+    #[tokio::test]
+    async fn placement_update_is_fenced() {
+        let directory = MemoryDirectory::default();
+        directory.create_room("!r:x", "fra1").await.unwrap();
+        let next = directory
+            .update_placement(
+                PlacementKind::Room,
+                "!r:x",
+                1,
+                "iad1",
+                PlacementState::Moving,
+            )
+            .await
+            .unwrap();
+        assert_eq!((next.region.as_str(), next.fence), ("iad1", 2));
+        let stale = directory
+            .update_placement(
+                PlacementKind::Room,
+                "!r:x",
+                1,
+                "fra1",
+                PlacementState::Settled,
+            )
+            .await
+            .unwrap();
+        assert_eq!((stale.region.as_str(), stale.fence), ("iad1", 2));
     }
 }

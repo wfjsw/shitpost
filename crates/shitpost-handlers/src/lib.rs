@@ -29,6 +29,7 @@ pub mod directory;
 pub mod discovery;
 pub mod event_auth;
 pub mod idp;
+pub mod internal;
 pub mod keys;
 pub mod media;
 pub mod message;
@@ -64,6 +65,27 @@ pub struct Ctx {
     pub http: reqwest::Client,
     /// Placement directory; `None` on a single-region deployment.
     pub cluster: Option<std::sync::Arc<shitpost_cluster::Cluster>>,
+    /// mTLS client for the internal second hop.
+    pub internal: reqwest::Client,
+    /// Federation signer, also used for internal session assertions.
+    pub signer: Option<std::sync::Arc<dyn shitpost_cluster::signer::FederationSigner>>,
+}
+
+fn internal_client(
+    config: &shitpost_core::config::ClusterConfig,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder =
+        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    if let Some(ca) = &config.peer_ca {
+        builder =
+            builder.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(ca)?)?);
+    }
+    if let (Some(cert), Some(key)) = (&config.node_cert, &config.node_key) {
+        let mut pem = std::fs::read(cert)?;
+        pem.extend_from_slice(&std::fs::read(key)?);
+        builder = builder.identity(reqwest::Identity::from_pem(&pem)?);
+    }
+    Ok(builder.build()?)
 }
 
 impl Ctx {
@@ -80,6 +102,19 @@ impl Ctx {
         // back to the plain 500 ms poll.
         let notify = Notify::connect(config.redis_url.as_deref()).await?;
         let cluster = shitpost_cluster::connect_optional(&config.cluster).await?;
+        let internal = internal_client(&config.cluster)?;
+        let signer = if cluster.is_some() {
+            Some(
+                shitpost_cluster::signer::build_signer(
+                    &config.cluster.signer,
+                    config.cluster.node_cert.as_deref(),
+                    config.cluster.node_key.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             config,
             database,
@@ -88,6 +123,8 @@ impl Ctx {
             cache,
             http: reqwest::Client::new(),
             cluster,
+            internal,
+            signer,
         })
     }
 
@@ -139,6 +176,9 @@ pub async fn dispatch(
     endpoint: GeneratedEndpoint,
     request: HttpRequest<Bytes>,
 ) -> Result<Response, ApiError> {
+    if let Some(response) = internal::maybe_forward(ctx, &endpoint, &request).await? {
+        return Ok(response);
+    }
     match endpoint.operation_ids {
         ["deleteDevice"] => account::delete_device(ctx, request).await,
         ["getAccount3PIDs"] => account::get_account_3pids(ctx, request).await,

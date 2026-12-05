@@ -1,6 +1,7 @@
 //! Federation signing backends.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -20,11 +21,44 @@ pub struct Signature {
     pub signature: String,
 }
 
+/// Result of a key rotation. The old verification key must remain in
+/// `old_verify_keys` until its cache window expires.
+#[derive(Clone, Debug)]
+pub struct KeyMaterial {
+    pub key_id: String,
+    pub public_key: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OldKey {
+    pub id: String,
+    pub public_key: Vec<u8>,
+    pub expired_ts: i64,
+}
+
 #[async_trait]
 pub trait FederationSigner: Send + Sync {
-    fn key_id(&self) -> &str;
+    fn key_id(&self) -> String;
     async fn sign(&self, bytes: &[u8]) -> Result<Signature>;
     async fn public_key(&self) -> Result<Vec<u8>>;
+    /// Publish a new verify key without switching signing yet.
+    async fn rotate(&self) -> Result<KeyMaterial>;
+    /// Switch signing to the published key and retire the previous one.
+    async fn activate_rotation(&self) -> Result<()>;
+    fn old_keys(&self) -> Vec<OldKey>;
+}
+
+/// Verify a raw signature with a public key returned by a signer. Internal
+/// assertions use the same key set as federation.
+pub fn verify_signature(public_key: &[u8], message: &[u8], signature_b64: &str) -> Result<()> {
+    let key: [u8; 32] = public_key
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("signer public key is not 32 bytes"))?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&key)?;
+    let signature = B64.decode(signature_b64)?;
+    let signature = ed25519_dalek::Signature::from_slice(&signature)?;
+    key.verify_strict(message, &signature)?;
+    Ok(())
 }
 
 pub async fn build_signer(
@@ -39,12 +73,14 @@ pub async fn build_signer(
         shitpost_core::cluster::SignerKind::File => Ok(Arc::new(FileSigner::load(
             config.file.as_deref().context("signer file is not set")?,
             &config.key_id,
+            &config.old_keys,
         )?)),
         shitpost_core::cluster::SignerKind::Kms => Ok(Arc::new(
             KmsSigner::new(
                 config.kms_key_id.clone().context("KMS key id is not set")?,
                 config.kms_region.clone().context("KMS region is not set")?,
                 &config.key_id,
+                &config.old_keys,
             )
             .await?,
         )),
@@ -57,96 +93,158 @@ pub async fn build_signer(
             node_cert,
             node_key,
             &config.key_id,
+            &config.old_keys,
         )?)),
     }
 }
 
+fn initial_old(old: &[(String, String)]) -> Vec<OldKey> {
+    let now = now_ms();
+    old.iter()
+        .map(|(id, public)| OldKey {
+            id: id.clone(),
+            public_key: B64.decode(public).unwrap_or_default(),
+            expired_ts: now,
+        })
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 struct FileSigner {
-    key: SigningKey,
-    key_id: String,
+    path: PathBuf,
+    signing: RwLock<SigningKey>,
+    signing_id: RwLock<String>,
+    published: RwLock<String>,
+    published_public: RwLock<Vec<u8>>,
+    previous: RwLock<Option<KeyMaterial>>,
+    pending: RwLock<Option<SigningKey>>,
+    old: Mutex<Vec<OldKey>>,
 }
 
 impl FileSigner {
-    fn load(path: &std::path::Path, key_id: &str) -> Result<Self> {
+    fn load(path: &std::path::Path, key_id: &str, old: &[(String, String)]) -> Result<Self> {
         let pem = std::fs::read_to_string(path)
             .with_context(|| format!("read signer key {}", path.display()))?;
         let key = SigningKey::from_pkcs8_pem(&pem).context("decode signer PKCS#8 key")?;
+        let public = key.verifying_key().to_bytes().to_vec();
         Ok(Self {
-            key,
-            key_id: key_id.to_owned(),
+            path: path.to_owned(),
+            signing: RwLock::new(key),
+            signing_id: RwLock::new(key_id.to_owned()),
+            published: RwLock::new(key_id.to_owned()),
+            published_public: RwLock::new(public),
+            previous: RwLock::new(None),
+            pending: RwLock::new(None),
+            old: Mutex::new(initial_old(old)),
         })
     }
 }
 
 #[async_trait]
 impl FederationSigner for FileSigner {
-    fn key_id(&self) -> &str {
-        &self.key_id
+    fn key_id(&self) -> String {
+        self.published.read().unwrap().clone()
     }
 
     async fn sign(&self, bytes: &[u8]) -> Result<Signature> {
         use ed25519_dalek::Signer as _;
         Ok(Signature {
-            key_id: format!("ed25519:{}", self.key_id),
-            signature: B64.encode(self.key.sign(bytes).to_bytes()),
+            key_id: format!("ed25519:{}", self.signing_id.read().unwrap()),
+            signature: B64.encode(self.signing.read().unwrap().sign(bytes).to_bytes()),
         })
     }
 
     async fn public_key(&self) -> Result<Vec<u8>> {
-        Ok(self.key.verifying_key().to_bytes().to_vec())
+        Ok(self.published_public.read().unwrap().clone())
+    }
+
+    async fn rotate(&self) -> Result<KeyMaterial> {
+        let key = SigningKey::generate(&mut rand_core::OsRng);
+        let id = format!("{}_{}", self.published.read().unwrap(), now_ms());
+        let public_key = key.verifying_key().to_bytes().to_vec();
+        *self.previous.write().unwrap() = Some(KeyMaterial {
+            key_id: format!("ed25519:{}", self.published.read().unwrap()),
+            public_key: self.published_public.read().unwrap().clone(),
+        });
+        *self.pending.write().unwrap() = Some(key);
+        *self.published.write().unwrap() = id.clone();
+        *self.published_public.write().unwrap() = public_key.clone();
+        Ok(KeyMaterial {
+            key_id: format!("ed25519:{id}"),
+            public_key,
+        })
+    }
+
+    async fn activate_rotation(&self) -> Result<()> {
+        use ed25519_dalek::pkcs8::EncodePrivateKey;
+        let key = self
+            .pending
+            .write()
+            .unwrap()
+            .take()
+            .context("no pending rotation")?;
+        let pem = key.to_pkcs8_pem(Default::default())?;
+        let tmp = self.path.with_extension("new");
+        std::fs::write(&tmp, pem.as_bytes())?;
+        std::fs::rename(&tmp, &self.path)?;
+        if let Some(previous) = self.previous.write().unwrap().take() {
+            self.old.lock().unwrap().push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key,
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        *self.signing.write().unwrap() = key;
+        *self.signing_id.write().unwrap() = self.published.read().unwrap().clone();
+        Ok(())
+    }
+
+    fn old_keys(&self) -> Vec<OldKey> {
+        let mut keys = self.old.lock().unwrap().clone();
+        if let Some(previous) = &*self.previous.read().unwrap() {
+            keys.push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key.clone(),
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        keys
     }
 }
 
 struct KmsSigner {
     client: aws_sdk_kms::Client,
-    key_arn: String,
-    key_id: String,
+    signing_arn: RwLock<String>,
+    signing_id: RwLock<String>,
+    published: RwLock<String>,
+    published_public: RwLock<Vec<u8>>,
+    previous: RwLock<Option<KeyMaterial>>,
+    pending: RwLock<Option<String>>,
+    old: Mutex<Vec<OldKey>>,
 }
 
 impl KmsSigner {
-    async fn new(key_arn: String, region: String, key_id: &str) -> Result<Self> {
+    async fn new(
+        key_arn: String,
+        region: String,
+        key_id: &str,
+        old: &[(String, String)],
+    ) -> Result<Self> {
         let shared = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         let region = aws_sdk_kms::config::Region::new(region);
         let config = aws_sdk_kms::config::Builder::from(&shared)
             .region(region)
             .build();
-        Ok(Self {
-            client: aws_sdk_kms::Client::from_conf(config),
-            key_arn,
-            key_id: key_id.to_owned(),
-        })
-    }
-}
-
-#[async_trait]
-impl FederationSigner for KmsSigner {
-    fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    async fn sign(&self, bytes: &[u8]) -> Result<Signature> {
-        let response = self
-            .client
-            .sign()
-            .key_id(&self.key_arn)
-            .message(aws_sdk_kms::primitives::Blob::new(bytes))
-            .message_type(aws_sdk_kms::types::MessageType::Raw)
-            .signing_algorithm(aws_sdk_kms::types::SigningAlgorithmSpec::Ed25519Sha512)
-            .send()
-            .await
-            .context("KMS sign")?;
-        let signature = response.signature().context("KMS returned no signature")?;
-        Ok(Signature {
-            key_id: format!("ed25519:{}", self.key_id),
-            signature: B64.encode(signature.as_ref()),
-        })
-    }
-
-    async fn public_key(&self) -> Result<Vec<u8>> {
-        let response = self
-            .client
+        let client = aws_sdk_kms::Client::from_conf(config);
+        let response = client
             .get_public_key()
-            .key_id(&self.key_arn)
+            .key_id(&key_arn)
             .send()
             .await
             .context("KMS get_public_key")?;
@@ -155,14 +253,130 @@ impl FederationSigner for KmsSigner {
             .context("KMS returned no public key")?;
         let key = VerifyingKey::from_public_key_der(der.as_ref())
             .context("KMS public key is not an Ed25519 SPKI")?;
-        Ok(key.to_bytes().to_vec())
+        Ok(Self {
+            client,
+            signing_arn: RwLock::new(key_arn),
+            signing_id: RwLock::new(key_id.to_owned()),
+            published: RwLock::new(key_id.to_owned()),
+            published_public: RwLock::new(key.to_bytes().to_vec()),
+            previous: RwLock::new(None),
+            pending: RwLock::new(None),
+            old: Mutex::new(initial_old(old)),
+        })
+    }
+}
+
+#[async_trait]
+impl FederationSigner for KmsSigner {
+    fn key_id(&self) -> String {
+        self.published.read().unwrap().clone()
+    }
+
+    async fn sign(&self, bytes: &[u8]) -> Result<Signature> {
+        let key_arn = self.signing_arn.read().unwrap().clone();
+        let response = self
+            .client
+            .sign()
+            .key_id(&key_arn)
+            .message(aws_sdk_kms::primitives::Blob::new(bytes))
+            .message_type(aws_sdk_kms::types::MessageType::Raw)
+            .signing_algorithm(aws_sdk_kms::types::SigningAlgorithmSpec::Ed25519Sha512)
+            .send()
+            .await
+            .context("KMS sign")?;
+        let signature = response.signature().context("KMS returned no signature")?;
+        Ok(Signature {
+            key_id: format!("ed25519:{}", self.signing_id.read().unwrap()),
+            signature: B64.encode(signature.as_ref()),
+        })
+    }
+
+    async fn public_key(&self) -> Result<Vec<u8>> {
+        Ok(self.published_public.read().unwrap().clone())
+    }
+
+    async fn rotate(&self) -> Result<KeyMaterial> {
+        let response = self
+            .client
+            .create_key()
+            .key_spec(aws_sdk_kms::types::KeySpec::EccNistEdwards25519)
+            .key_usage(aws_sdk_kms::types::KeyUsageType::SignVerify)
+            .send()
+            .await
+            .context("KMS create key")?;
+        let arn = response
+            .key_metadata()
+            .map(|meta| meta.key_id())
+            .context("KMS returned no key id")?
+            .to_owned();
+        let response = self
+            .client
+            .get_public_key()
+            .key_id(&arn)
+            .send()
+            .await
+            .context("KMS get_public_key")?;
+        let key = VerifyingKey::from_public_key_der(
+            response
+                .public_key()
+                .context("KMS returned no public key")?
+                .as_ref(),
+        )
+        .context("KMS public key is not an Ed25519 SPKI")?;
+        let public_key = key.to_bytes().to_vec();
+        let id = format!("{}_{}", self.published.read().unwrap(), now_ms());
+        *self.previous.write().unwrap() = Some(KeyMaterial {
+            key_id: format!("ed25519:{}", self.published.read().unwrap()),
+            public_key: self.published_public.read().unwrap().clone(),
+        });
+        *self.pending.write().unwrap() = Some(arn);
+        *self.published.write().unwrap() = id.clone();
+        *self.published_public.write().unwrap() = public_key.clone();
+        Ok(KeyMaterial {
+            key_id: format!("ed25519:{id}"),
+            public_key,
+        })
+    }
+
+    async fn activate_rotation(&self) -> Result<()> {
+        let arn = self
+            .pending
+            .write()
+            .unwrap()
+            .take()
+            .context("no pending rotation")?;
+        if let Some(previous) = self.previous.write().unwrap().take() {
+            self.old.lock().unwrap().push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key,
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        *self.signing_arn.write().unwrap() = arn;
+        *self.signing_id.write().unwrap() = self.published.read().unwrap().clone();
+        Ok(())
+    }
+
+    fn old_keys(&self) -> Vec<OldKey> {
+        let mut keys = self.old.lock().unwrap().clone();
+        if let Some(previous) = &*self.previous.read().unwrap() {
+            keys.push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key.clone(),
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        keys
     }
 }
 
 struct RemoteSigner {
     client: reqwest::Client,
     url: String,
-    key_id: String,
+    key_id: RwLock<String>,
+    public: RwLock<Vec<u8>>,
+    previous: RwLock<Option<KeyMaterial>>,
+    old: Mutex<Vec<OldKey>>,
 }
 
 impl RemoteSigner {
@@ -172,6 +386,7 @@ impl RemoteSigner {
         node_cert: Option<&std::path::Path>,
         node_key: Option<&std::path::Path>,
         key_id: &str,
+        old: &[(String, String)],
     ) -> Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
         if let Some(ca) = ca {
@@ -186,18 +401,28 @@ impl RemoteSigner {
             );
             builder = builder.identity(reqwest::Identity::from_pem(&pem)?);
         }
+        let mut olds = initial_old(old);
+        let mut public = Vec::new();
+        for old in &mut olds {
+            if old.public_key.is_empty() {
+                old.public_key = Vec::new();
+            }
+        }
         Ok(Self {
             client: builder.build()?,
             url: url.trim_end_matches('/').to_owned(),
-            key_id: key_id.to_owned(),
+            key_id: RwLock::new(key_id.to_owned()),
+            public: RwLock::new(std::mem::take(&mut public)),
+            previous: RwLock::new(None),
+            old: Mutex::new(olds),
         })
     }
 }
 
 #[async_trait]
 impl FederationSigner for RemoteSigner {
-    fn key_id(&self) -> &str {
-        &self.key_id
+    fn key_id(&self) -> String {
+        self.key_id.read().unwrap().clone()
     }
 
     async fn sign(&self, bytes: &[u8]) -> Result<Signature> {
@@ -225,20 +450,62 @@ impl FederationSigner for RemoteSigner {
     }
 
     async fn public_key(&self) -> Result<Vec<u8>> {
+        Ok(self.public.read().unwrap().clone())
+    }
+
+    async fn rotate(&self) -> Result<KeyMaterial> {
         let response: Value = self
             .client
-            .get(format!("{}/public-key", self.url))
+            .post(format!("{}/rotate", self.url))
             .send()
             .await
-            .context("remote signer public key request")?
+            .context("remote signer rotate")?
             .error_for_status()
-            .context("remote signer public key status")?
+            .context("remote signer rotate status")?
             .json()
             .await?;
         let key = response["key"]
             .as_str()
-            .context("remote signer returned no public key")?;
-        Ok(B64.decode(key)?)
+            .context("remote signer rotate returned no public key")?;
+        let public_key = B64.decode(key)?;
+        let key_id = response["key_id"]
+            .as_str()
+            .context("remote signer rotate returned no key_id")?
+            .trim_start_matches("ed25519:")
+            .to_owned();
+        *self.previous.write().unwrap() = Some(KeyMaterial {
+            key_id: format!("ed25519:{}", self.key_id.read().unwrap()),
+            public_key: self.public.read().unwrap().clone(),
+        });
+        *self.key_id.write().unwrap() = key_id.clone();
+        *self.public.write().unwrap() = public_key.clone();
+        Ok(KeyMaterial {
+            key_id: format!("ed25519:{key_id}"),
+            public_key,
+        })
+    }
+
+    async fn activate_rotation(&self) -> Result<()> {
+        if let Some(previous) = self.previous.write().unwrap().take() {
+            self.old.lock().unwrap().push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key,
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        Ok(())
+    }
+
+    fn old_keys(&self) -> Vec<OldKey> {
+        let mut keys = self.old.lock().unwrap().clone();
+        if let Some(previous) = &*self.previous.read().unwrap() {
+            keys.push(OldKey {
+                id: previous.key_id.trim_start_matches("ed25519:").to_owned(),
+                public_key: previous.public_key.clone(),
+                expired_ts: now_ms() + 600_000,
+            });
+        }
+        keys
     }
 }
 
@@ -270,7 +537,6 @@ pub async fn sign_json(
 pub async fn key_document(
     signer: &dyn FederationSigner,
     server_name: &str,
-    old_keys: &[(String, String)],
     valid_until_ts: i64,
 ) -> Result<Value> {
     let public = B64.encode(signer.public_key().await?);
@@ -281,14 +547,10 @@ pub async fn key_document(
         json!({ format!("ed25519:{}", signer.key_id()): { "key": public } }),
     );
     let mut old = Map::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default();
-    for (key_id, public) in old_keys {
+    for key in signer.old_keys() {
         old.insert(
-            format!("ed25519:{key_id}"),
-            json!({"key": public, "expired_ts": now}),
+            format!("ed25519:{}", key.id),
+            json!({"key": B64.encode(key.public_key), "expired_ts": key.expired_ts}),
         );
     }
     document.insert("old_verify_keys".to_owned(), Value::Object(old));
@@ -314,9 +576,9 @@ mod tests {
             key.to_pkcs8_pem(Default::default()).unwrap().as_bytes(),
         )
         .unwrap();
-        let signer = FileSigner::load(&path, "1").unwrap();
+        let signer = FileSigner::load(&path, "1", &[]).unwrap();
 
-        let document = key_document(&signer, "example.org", &[], 1).await.unwrap();
+        let document = key_document(&signer, "example.org", 1).await.unwrap();
         let canonical: ruma::canonical_json::CanonicalJsonObject =
             serde_json::from_value(document.clone()).unwrap();
         let bytes = ruma::signatures::to_canonical_json_string_for_signing(&canonical).unwrap();
@@ -331,5 +593,65 @@ mod tests {
             bytes.as_bytes(),
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn file_rotation_publishes_then_activates_the_signing_key() {
+        let dir = std::env::temp_dir().join(format!("rotate-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.pem");
+        std::fs::write(
+            &path,
+            SigningKey::generate(&mut rand_core::OsRng)
+                .to_pkcs8_pem(Default::default())
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let signer = FileSigner::load(&path, "1", &[]).unwrap();
+        let before = signer.public_key().await.unwrap();
+        let old_signature = signer.sign(b"message").await.unwrap();
+        let old_key_id = signer.key_id();
+        let material = signer.rotate().await.unwrap();
+        assert_ne!(material.key_id, old_key_id);
+        assert_ne!(material.public_key, before);
+
+        // Published, but signing still uses the old key.
+        let after = signer.public_key().await.unwrap();
+        assert_eq!(material.public_key, after);
+        let signature = signer.sign(b"message").await.unwrap();
+        assert_eq!(signature.key_id, old_signature.key_id);
+        verify_signature(&before, b"message", &signature.signature).unwrap();
+        let document = key_document(&signer, "example.org", 1).await.unwrap();
+        let new_id = material.key_id.trim_start_matches("ed25519:");
+        assert!(document["verify_keys"][format!("ed25519:{new_id}")].is_object());
+        // While staged, the still-signing old key must remain verifiable.
+        assert!(document["old_verify_keys"][format!("ed25519:{old_key_id}")].is_object());
+
+        signer.activate_rotation().await.unwrap();
+        let signature = signer.sign(b"message").await.unwrap();
+        assert_eq!(signature.key_id, material.key_id);
+        verify_signature(&after, b"message", &signature.signature).unwrap();
+        assert!(verify_signature(&after, b"message", &old_signature.signature).is_err());
+        let old = signer.old_keys();
+        assert_eq!(old.len(), 1);
+        assert!(old[0].expired_ts > now_ms());
+        let document = key_document(&signer, "example.org", 1).await.unwrap();
+        assert!(document["old_verify_keys"][format!("ed25519:{}", old[0].id)].is_object());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default()
     }
 }

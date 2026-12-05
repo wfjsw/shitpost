@@ -986,6 +986,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            public_base_url: None,
             idp: IdpConfig {
                 scim_token: Some(TOKEN.to_owned()),
                 auto_provision: true,

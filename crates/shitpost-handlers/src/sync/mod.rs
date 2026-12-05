@@ -3408,6 +3408,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
+            public_base_url: None,
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),
             database_url: "sqlite::memory:".to_owned(),

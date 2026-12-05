@@ -207,6 +207,9 @@ async fn require_session(
     request: &HttpRequest<Bytes>,
     allow_guest: bool,
 ) -> Result<Session> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(session);
+    }
     let token = match ruma::api::auth_scheme::extract_bearer_or_query_token(request) {
         Ok(Some(token)) => token,
         Ok(None) => return Err(ApiError::missing_token()),
@@ -2892,6 +2895,7 @@ mod tests {
         }
 
         let config = shitpost_core::Config {
+            public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),

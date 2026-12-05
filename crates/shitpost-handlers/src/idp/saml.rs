@@ -1615,6 +1615,7 @@ mod tests {
 
     async fn ctx_for(metadata_url: &str) -> Ctx {
         let config = shitpost_core::Config {
+            public_base_url: None,
             idp: IdpConfig {
                 saml_metadata_url: Some(metadata_url.to_owned()),
                 redirect_base: "https://client.example".to_owned(),

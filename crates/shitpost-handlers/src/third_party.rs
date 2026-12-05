@@ -1009,6 +1009,7 @@ mod tests {
             EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
         };
         shitpost_core::Config {
+            public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),

@@ -11,9 +11,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+axum-server.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+getrandom.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 ruma.workspace = true

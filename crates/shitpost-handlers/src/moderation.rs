@@ -203,6 +203,9 @@ fn is_local(ctx: &Ctx, user_id: &ruma::UserId) -> bool {
 /// logout, reject an expired account, reject guests. Session state is the
 /// `access_tokens` row — nothing is remembered between calls.
 async fn require_session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(session);
+    }
     let session = login::authenticate(ctx, request).await?;
     if accounts::get_user_locked_status(&ctx.database, session.user_id.as_str()).await? {
         // Synapse `UserLockedError`: 401 M_USER_LOCKED + soft_logout.

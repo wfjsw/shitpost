@@ -15,6 +15,7 @@ http.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jsonwebtoken = "9"
 ldap3.workspace = true
+percent-encoding = "2"
 quick-xml = "0.37"
 reqwest.workspace = true
 rsa = "0.9"
@@ -35,6 +36,8 @@ tracing.workspace = true
 x509-parser = "0.16"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", features = ["pkcs8", "alloc"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 tokio = { workspace = true, features = ["io-util", "net", "sync"] }
 
 [lints]

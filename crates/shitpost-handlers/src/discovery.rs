@@ -220,10 +220,8 @@ fn well_known_document(config: &shitpost_core::Config) -> Option<JsonValue> {
 /// `Config` does not carry either knob yet — the cross-file seam named in the
 /// findings (`shitpost-core`). With none configured this is Synapse's
 /// `serve_client_wellknown = False`, so the endpoint answers the spec's 404.
-/// When the gate lands `pub public_baseurl: Option<String>` on `Config`, this
-/// is the one function to point at it.
-fn public_baseurl(_config: &shitpost_core::Config) -> Option<String> {
-    None
+fn public_baseurl(config: &shitpost_core::Config) -> Option<String> {
+    config.public_base_url.clone()
 }
 
 /// Synapse `config.registration.default_identity_server`
@@ -464,6 +462,7 @@ mod tests {
 
     fn test_config() -> shitpost_core::Config {
         shitpost_core::Config {
+            public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: IdpConfig::default(),
@@ -634,6 +633,21 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert!(json_body(response).await["unstable_features"].is_object());
+    }
+
+    #[tokio::test]
+    async fn get_wellknown_uses_public_base_url() {
+        let mut ctx = anonymous_ctx().await;
+        ctx.config.public_base_url = Some("https://hs.example.org".to_owned());
+        let response = get_wellknown(&ctx, request("/.well-known/matrix/client", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["m.homeserver"]["base_url"],
+            json!("https://hs.example.org")
+        );
     }
 
     #[tokio::test]
