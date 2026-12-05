@@ -246,6 +246,12 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
     .await
     .map_err(db)?;
     let quarantined_media = media_quarantine_token(ctx).await?;
+    let projection = shitpost_data::repo::streams::stream_positions::get_current_token(
+        &ctx.database,
+        shitpost_data::repo::membership_projection::STREAM,
+    )
+    .await
+    .map_err(db)?;
     // The typing slot is the Redis `typing:serial` counter (Synapse
     // `EventSources.get_current_token` -> `typing.get_current_key`), NOT the
     // events stream: the two move independently, and feeding the events
@@ -272,6 +278,10 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
         sticky_events_key: 0,
         quarantined_media_key: MultiWriterStreamToken {
             stream: quarantined_media,
+            instance_map: BTreeMap::new(),
+        },
+        projection_key: MultiWriterStreamToken {
+            stream: projection,
             instance_map: BTreeMap::new(),
         },
     })
@@ -358,6 +368,8 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
     let device_id = session.device_id.as_ref().map(|d| d.to_string());
+    crate::membership_projection::consume(ctx, &user_id).await?;
+    crate::membership_projection::consume_wakeups(ctx, &user_id).await?;
 
     // The RAW `filter=` query value is what Synapse's
     // `Filtering.get_filter` parses (api/filtering.py:148-192): ruma's
@@ -504,9 +516,9 @@ async fn generate_sync_result(
     let typing = prepare_typing_window(ctx, since.map(|s| s.typing_key).unwrap_or(0)).await?;
     let mut now = now.clone();
     now.typing_key = typing.next_key;
-    let next_batch = now.encode(&instances).map_err(token_error)?;
+    let mut next_batch = now.encode(&instances).map_err(token_error)?;
 
-    let rooms = generate_rooms(
+    let (rooms, partial) = generate_rooms(
         ctx,
         user_id,
         filter,
@@ -517,6 +529,17 @@ async fn generate_sync_result(
         use_state_after,
     )
     .await?;
+    if partial {
+        next_batch = match since {
+            Some(since) => since.encode(&instances).map_err(token_error)?,
+            None => {
+                let mut retry = now.clone();
+                retry.room_key = RoomStreamToken::live(0);
+                retry.projection_key = MultiWriterStreamToken::default();
+                retry.encode(&instances).map_err(token_error)?
+            }
+        };
+    }
     let account_data =
         generate_global_account_data(ctx, user_id, filter, since, full_state).await?;
     let presence = generate_presence(ctx, user_id, filter, since, &now, full_state, &rooms).await?;
@@ -550,7 +573,7 @@ async fn generate_rooms(
     typing_reset: bool,
     full_state: bool,
     use_state_after: bool,
-) -> Result<Rooms> {
+) -> Result<(Rooms, bool)> {
     // Synapse `generate_sync_result` (handlers/sync.py:1767-1787) decides
     // whether `_generate_sync_entry_for_rooms` runs AT ALL:
     // `include_presence_data = presence_enabled and not blocks_all_presence()`
@@ -567,9 +590,10 @@ async fn generate_rooms(
     // exactly the reachable divergence.
     let include_presence_data = !presence_blocks_all(filter.presence_filter());
     if filter.blocks_all_rooms() && !include_presence_data && since.is_none() {
-        return Ok(Rooms::new());
+        return Ok((Rooms::new(), false));
     }
     let mut rooms = Rooms::new();
+    let mut partial = false;
 
     // Synapse `_get_room_changes_for_incremental_sync` (sync.py:2411-2461)
     // computes `newly_joined_rooms` once and carries the flag on each
@@ -581,10 +605,68 @@ async fn generate_rooms(
         Some(since) => newly_joined_rooms(ctx, user_id, &since.room_key).await?,
         None => Vec::new(),
     };
-    let joined = shitpost_data::repo::rooms::get_rooms_for_user(&ctx.database, user_id)
+    let mut joined =
+        shitpost_data::repo::membership_projection::joined_rooms(&ctx.database, user_id)
+            .await
+            .map_err(db)?;
+    for room_id in shitpost_data::repo::rooms::get_rooms_for_user(&ctx.database, user_id)
         .await
-        .map_err(db)?;
+        .map_err(db)?
+    {
+        if !joined.contains(&room_id) {
+            joined.push(room_id);
+        }
+    }
+    joined.sort();
     for room_id in joined {
+        let placement = match &ctx.cluster {
+            Some(cluster) => cluster
+                .directory()
+                .get_room(&room_id)
+                .await
+                .map_err(|error| ApiError::internal_error(error.to_string()))?,
+            None => None,
+        };
+        if let Some(placement) = &placement
+            && placement.region
+                != ctx
+                    .cluster
+                    .as_ref()
+                    .map(|c| c.self_region())
+                    .unwrap_or_default()
+        {
+            // Stopgap until a placement-local resume position is stored: the
+            // home token's room_key is from another shard's sequence, so
+            // passing it would skip or replay events. Full state is correct.
+            match crate::internal::call_room_sync(
+                ctx,
+                &placement.region,
+                &room_id,
+                placement.fence,
+                user_id,
+                None,
+                true,
+            )
+            .await
+            {
+                Ok(value) => match serde_json::from_value::<JoinedRoom>(value) {
+                    Ok(room) => {
+                        if let Ok(id) = room_id.parse() {
+                            rooms.join.insert(id, room);
+                        }
+                    }
+                    Err(error) => {
+                        partial = true;
+                        tracing::warn!(%error, %room_id, "remote sync room JSON");
+                    }
+                },
+                Err(error) => {
+                    partial = true;
+                    tracing::warn!(%error, %room_id, "remote sync room");
+                }
+            }
+            continue;
+        }
         let entry = generate_joined_room(
             ctx,
             user_id,
@@ -782,7 +864,110 @@ async fn generate_rooms(
             }
         }
     }
-    Ok(rooms)
+    Ok((rooms, partial))
+}
+
+/// Internal fan-in: projection stream rows for one user/room.
+pub async fn internal_projection(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    room_id: &str,
+    user_id: &str,
+    after: i64,
+) -> Result<serde_json::Value> {
+    let session = crate::internal::session(ctx, request)
+        .await?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    if session.user_id.as_str() != user_id {
+        return Err(ApiError::unknown_token(false));
+    }
+    let rows = shitpost_data::repo::membership_projection::stream_after(
+        &ctx.database,
+        room_id,
+        user_id,
+        after,
+        500,
+    )
+    .await
+    .map_err(db)?;
+    Ok(serde_json::json!({ "rows": rows }))
+}
+
+/// Internal fan-in: newest wakeup position for one user/room.
+pub async fn internal_wakeups(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    room_id: &str,
+    user_id: &str,
+    after: i64,
+) -> Result<serde_json::Value> {
+    let session = crate::internal::session(ctx, request)
+        .await?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    if session.user_id.as_str() != user_id {
+        return Err(ApiError::unknown_token(false));
+    }
+    let rows = shitpost_data::repo::wakeup::after(&ctx.database, user_id, room_id, after)
+        .await
+        .map_err(db)?;
+    let last = rows.last().map(|row| row.0).unwrap_or(0);
+    Ok(serde_json::json!({ "last": last }))
+}
+
+/// Internal fan-in: build one joined-room section for a remote home.
+pub async fn internal_sync_room(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    room_id: &str,
+    user_id: &str,
+    since: Option<&str>,
+    full_state: bool,
+) -> Result<serde_json::Value> {
+    let session = crate::internal::session(ctx, request)
+        .await?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    if session.user_id.as_str() != user_id {
+        return Err(ApiError::unknown_token(false));
+    }
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let placement = cluster
+        .directory()
+        .get_room(room_id)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Room not found"))?;
+    if let Some(fence) = request
+        .headers()
+        .get(crate::internal::FENCE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        && fence < placement.fence
+    {
+        return Err(ApiError::internal_error("stale placement fence"));
+    }
+    let instances = stream_instances(ctx).await?;
+    let since = since
+        .map(|value| StreamToken::decode(value, &instances).map_err(token_error))
+        .transpose()?;
+    let now = current_stream_token(ctx).await?;
+    let filter = FilterCollection::new(Default::default());
+    let room = generate_joined_room(
+        ctx,
+        user_id,
+        room_id,
+        &filter,
+        since.as_ref(),
+        &now,
+        false,
+        full_state,
+        false,
+        false,
+    )
+    .await?;
+    serde_json::to_value(room).map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 /// Synapse `_generate_room_entry` for a joined room.
@@ -3368,6 +3553,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
@@ -5843,7 +6029,7 @@ mod tests {
         // `since` at the default (all-zero) token: the window still covers
         // every event above, so an omitted `!quiet`/`!push` means "no
         // updates", not "window clipped".
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6176,7 +6362,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6291,7 +6477,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6342,7 +6528,7 @@ mod tests {
         let definition: FilterDefinition =
             serde_json::from_value(raw.clone()).expect("filter definition");
         let filter = FilterCollection::from_raw(definition, &raw);
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -6524,7 +6710,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6676,7 +6862,7 @@ mod tests {
             account_data_key: 100,
             ..Default::default()
         };
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -6805,7 +6991,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7027,7 +7213,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7090,7 +7276,7 @@ mod tests {
         .await;
 
         let now = current_stream_token(&ctx).await.unwrap();
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             // The default filter: `include_leave` is false.
@@ -8296,7 +8482,7 @@ mod tests {
 
         // Initial sync (no since), full_state=true so the `|| full_state`
         // joined gate would otherwise emit !r as an empty entry too.
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "room": { "rooms": [] }, "presence": { "types": [] } })),
@@ -8334,7 +8520,7 @@ mod tests {
         // (sync.py:193-196) and `invited.extend` (sync.py:2347) carries no
         // room-id filter — `_room_filter` only chains into the four event
         // sections (api/filtering.py:254-278), never into invite/knock.
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "room": { "rooms": [] } })),
@@ -8408,7 +8594,7 @@ mod tests {
             room_key: RoomStreamToken::live(30),
             ..Default::default()
         };
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -8546,7 +8732,7 @@ mod tests {
             room_key: RoomStreamToken::live(30),
             ..Default::default()
         };
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -8651,7 +8837,7 @@ mod tests {
             serde_json::from_value(filter_raw.clone()).expect("filter definition");
         let filter = FilterCollection::from_raw(definition, &filter_raw);
 
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -8676,7 +8862,7 @@ mod tests {
         // Control: without `full_state` the same empty entry is dropped
         // (ArchivedSyncResult.__bool__ is False, sync.py:170-180) — the
         // `|| full_state` clause is what flips it.
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -8927,7 +9113,7 @@ mod tests {
             room_key: RoomStreamToken::live(10),
             ..Default::default()
         };
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -8948,7 +9134,7 @@ mod tests {
             room_key: RoomStreamToken::live(70),
             ..Default::default()
         };
-        let rooms = generate_rooms(
+        let (rooms, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,

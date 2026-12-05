@@ -87,6 +87,7 @@ pub mod local_media_repository;
 pub mod local_media_repository_thumbnails;
 pub mod local_media_repository_url_cache;
 pub mod login_tokens;
+pub mod membership_projection;
 pub mod open_id_tokens;
 pub mod per_user_experimental_features;
 pub mod presence_stream;

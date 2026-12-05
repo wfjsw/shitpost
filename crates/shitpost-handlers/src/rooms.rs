@@ -1627,6 +1627,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),

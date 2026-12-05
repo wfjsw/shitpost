@@ -339,6 +339,7 @@ mod tests {
             include_str!("../migrations/0100_accounts.sql"),
             include_str!("../migrations/0500_events.sql"),
             include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/1600_moderation.sql"),
         ] {
             let body: String = file

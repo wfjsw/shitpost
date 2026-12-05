@@ -1304,7 +1304,11 @@ mod tests {
     /// Run `migrations/0700_streams.sql` on `db` (comment lines stripped so
     /// the commented-out PostgreSQL-only partial index is not executed).
     async fn apply_migration(db: &DatabaseConnection) {
-        let sql = include_str!("../migrations/0700_streams.sql");
+        let sql = concat!(
+            include_str!("../migrations/0700_streams.sql"),
+            "\n",
+            include_str!("../migrations/1900_membership_projection.sql")
+        );
         let body: String = sql
             .lines()
             .filter(|line| !line.trim_start().starts_with("--"))

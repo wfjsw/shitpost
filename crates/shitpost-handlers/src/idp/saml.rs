@@ -866,8 +866,8 @@ pub async fn begin(ctx: &Ctx, idp_id: &str, redirect_url: &str) -> Result<String
     let id = random_hex(ctx, 16).await?;
     let state = random_hex(ctx, 32).await?;
     let redirect_url = resolve_redirect(ctx, redirect_url);
-    repo::identity::create_idp_session(
-        &ctx.database,
+    crate::auth::session_store::create_idp(
+        ctx,
         &id,
         &provider,
         &state,
@@ -959,7 +959,7 @@ pub async fn complete(ctx: &Ctx, form: &str) -> Result<String> {
         .get("RelayState")
         .ok_or_else(|| bad("SAML RelayState is missing"))?;
 
-    let session = repo::identity::consume_idp_session(&ctx.database, state)
+    let session = crate::auth::session_store::consume_idp(ctx, state)
         .await?
         .ok_or_else(|| bad("Invalid or replayed SAML state"))?;
     let provider = provider(ctx)?;

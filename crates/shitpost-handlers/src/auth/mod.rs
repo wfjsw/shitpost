@@ -13,5 +13,6 @@
 
 pub mod login;
 pub mod reaper;
+pub mod session_store;
 pub mod txn;
 pub mod uia;

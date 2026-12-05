@@ -62,8 +62,11 @@ pub fn local_media_rel(media_id: &str) -> Result<PathBuf, ApiError> {
     Ok(Path::new("local_content").join(a).join(b).join(rest))
 }
 
-/// Synapse `local_media_thumbnail_rel`. `content_type` is split on `/` to form
-/// the `<w>-<h>-<top>-<sub>-<method>` file name.
+/// Synapse `local_media_thumbnail_rel`. `content_type` is split on `/` to
+/// form the `<w>-<h>-<top>-<sub>-<method>` file name. Kept for the
+/// Synapse-compatible on-disk layout; the live object store is
+/// content-addressed.
+#[allow(dead_code)]
 pub fn local_thumbnail_rel(
     media_id: &str,
     width: u32,
@@ -141,6 +144,7 @@ pub fn local_media_path(root: &Path, media_id: &str) -> Result<PathBuf, ApiError
 }
 
 /// Thumbnail bytes of local media (Synapse `local_media_thumbnail`).
+#[allow(dead_code)]
 pub fn local_thumbnail_path(
     root: &Path,
     media_id: &str,

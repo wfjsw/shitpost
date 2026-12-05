@@ -188,13 +188,13 @@ fn header_i64(headers: &HeaderMap) -> Result<Option<i64>> {
     }
 }
 
-struct AssertionTarget<'a> {
+pub(crate) struct AssertionTarget<'a> {
     room: &'a str,
     fence: i64,
     region: &'a str,
 }
 
-async fn assertion(
+pub(crate) async fn assertion(
     ctx: &Ctx,
     session: &Session,
     target: AssertionTarget<'_>,
@@ -246,6 +246,276 @@ async fn assertion(
         URL_SAFE_NO_PAD.encode(&payload),
         signature.signature
     ))
+}
+
+/// Fetch one room sync section from another placement.
+pub(crate) async fn call_room_sync(
+    ctx: &Ctx,
+    region: &str,
+    room_id: &str,
+    fence: i64,
+    user: &str,
+    since: Option<&str>,
+    full_state: bool,
+) -> Result<serde_json::Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let mut uri = format!(
+        "/_internal/sync/room/{}?user_id={}&full_state={}",
+        encode(room_id),
+        encode(user),
+        full_state
+    );
+    if let Some(since) = since {
+        uri.push_str("&since=");
+        uri.push_str(&encode(since));
+    }
+    let session = Session::user(
+        user.parse().map_err(|_| ApiError::unknown_token(false))?,
+        "".into(),
+    );
+    let assertion = assertion(
+        ctx,
+        &session,
+        AssertionTarget {
+            room: room_id,
+            fence,
+            region,
+        },
+        &Method::GET,
+        &uri,
+        &[],
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .get(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("sync fan-in: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "sync fan-in {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("sync fan-in JSON: {error}")))
+}
+
+/// Fetch a search section for one room from another placement.
+pub(crate) async fn call_search_room(
+    ctx: &Ctx,
+    region: &str,
+    room_id: &str,
+    fence: i64,
+    session: &Session,
+    body: &[u8],
+) -> Result<serde_json::Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let uri = format!("/_internal/search/room/{}", encode(room_id));
+    let assertion = assertion(
+        ctx,
+        session,
+        AssertionTarget {
+            room: room_id,
+            fence,
+            region,
+        },
+        &Method::POST,
+        &uri,
+        body,
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("search fan-in: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "search fan-in {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("search fan-in JSON: {error}")))
+}
+
+/// Fetch wakeup positions for one room from its placement. Returns the newest
+/// position, if any.
+pub(crate) async fn call_wakeups(
+    ctx: &Ctx,
+    region: &str,
+    room_id: &str,
+    fence: i64,
+    user: &str,
+    after: i64,
+) -> Result<Option<i64>> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let uri = format!(
+        "/_internal/wakeups/{}?user_id={}&after={after}",
+        encode(room_id),
+        encode(user)
+    );
+    let session = Session::user(
+        user.parse().map_err(|_| ApiError::unknown_token(false))?,
+        "".into(),
+    );
+    let assertion = assertion(
+        ctx,
+        &session,
+        AssertionTarget {
+            room: room_id,
+            fence,
+            region,
+        },
+        &Method::GET,
+        &uri,
+        &[],
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .get(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("wakeup fan-in: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "wakeup fan-in {}",
+            response.status()
+        )));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("wakeup fan-in JSON: {error}")))?;
+    Ok(value["last"].as_i64())
+}
+
+/// Fetch projection rows for one room after a position.
+pub(crate) async fn call_projection(
+    ctx: &Ctx,
+    region: &str,
+    room_id: &str,
+    fence: i64,
+    user: &str,
+    after: i64,
+) -> Result<Vec<(i64, i64, String)>> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let uri = format!(
+        "/_internal/projection/{}?user_id={}&after={after}",
+        encode(room_id),
+        encode(user)
+    );
+    let session = Session::user(
+        user.parse().map_err(|_| ApiError::unknown_token(false))?,
+        "".into(),
+    );
+    let assertion = assertion(
+        ctx,
+        &session,
+        AssertionTarget {
+            room: room_id,
+            fence,
+            region,
+        },
+        &Method::GET,
+        &uri,
+        &[],
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .get(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("projection fan-in: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "projection fan-in {}",
+            response.status()
+        )));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("projection fan-in JSON: {error}")))?;
+    let mut rows = Vec::new();
+    for row in value["rows"].as_array().into_iter().flatten() {
+        let (Some(position), Some(ordering), Some(json)) =
+            (row[0].as_i64(), row[1].as_i64(), row[2].as_str())
+        else {
+            continue;
+        };
+        rows.push((position, ordering, json.to_owned()));
+    }
+    Ok(rows)
 }
 
 /// Validate an assertion-bearing request and build its session.
@@ -563,6 +833,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
         ] {
             for statement in split_sql(file) {
@@ -631,6 +902,9 @@ mod tests {
         };
         let database = test_db().await;
         Ctx {
+            objects: std::sync::Arc::new(crate::media::store::LocalStore::new(
+                config.media.media_store_path.clone(),
+            )),
             config,
             database,
             temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),

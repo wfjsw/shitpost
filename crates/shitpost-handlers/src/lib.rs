@@ -33,6 +33,7 @@ pub mod idp;
 pub mod internal;
 pub mod keys;
 pub mod media;
+pub mod membership_projection;
 pub mod message;
 pub mod moderation;
 pub mod profile;
@@ -70,13 +71,16 @@ pub struct Ctx {
     pub internal: reqwest::Client,
     /// Federation signer, also used for internal session assertions.
     pub signer: Option<std::sync::Arc<dyn shitpost_cluster::signer::FederationSigner>>,
+    /// Content-addressed media byte store.
+    pub objects: std::sync::Arc<dyn crate::media::store::ObjectStore>,
 }
 
 fn internal_client(
     config: &shitpost_core::config::ClusterConfig,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder =
-        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(10));
     if let Some(ca) = &config.peer_ca {
         builder =
             builder.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(ca)?)?);
@@ -139,37 +143,45 @@ impl Ctx {
     /// `Temp` and `Cache` connect optionally: an unconfigured store produces a
     /// handle whose operations fail loudly (`Temp`) or miss (`Cache`) rather
     /// than keeping state in process memory.
-    pub async fn new(config: Config, database: DatabaseConnection) -> anyhow::Result<Self> {
-        let temp = Temp::connect(config.redis_url.as_deref()).await?;
-        let cache = Cache::connect(config.memcached_url.as_deref()).await?;
-        // The hint hub is optional exactly like `Temp`: no Redis gives a
-        // process-local hub that only hears its own writes, and `/sync` falls
-        // back to the plain 500 ms poll.
-        let notify = Notify::connect(config.redis_url.as_deref()).await?;
-        let cluster = shitpost_cluster::connect_optional(&config.cluster).await?;
-        let internal = internal_client(&config.cluster)?;
-        let signer = if cluster.is_some() {
-            Some(
-                shitpost_cluster::signer::build_signer(
-                    &config.cluster.signer,
-                    config.cluster.node_cert.as_deref(),
-                    config.cluster.node_key.as_deref(),
+    pub fn new(
+        config: Config,
+        database: DatabaseConnection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Self>> + Send + 'static>>
+    {
+        Box::pin(async move {
+            let temp = Temp::connect(config.redis_url.as_deref()).await?;
+            let cache = Cache::connect(config.memcached_url.as_deref()).await?;
+            let objects = crate::media::store::from_env(config.media.media_store_path.clone())?;
+            // The hint hub is optional exactly like `Temp`: no Redis gives a
+            // process-local hub that only hears its own writes, and `/sync` falls
+            // back to the plain 500 ms poll.
+            let notify = Notify::connect(config.redis_url.as_deref()).await?;
+            let cluster = shitpost_cluster::connect_optional(&config.cluster).await?;
+            let internal = internal_client(&config.cluster)?;
+            let signer = if cluster.is_some() {
+                Some(
+                    shitpost_cluster::signer::build_signer(
+                        &config.cluster.signer,
+                        config.cluster.node_cert.as_deref(),
+                        config.cluster.node_key.as_deref(),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            config,
-            database,
-            temp,
-            notify,
-            cache,
-            http: reqwest::Client::new(),
-            cluster,
-            internal,
-            signer,
+            } else {
+                None
+            };
+            Ok(Self {
+                objects,
+                config,
+                database,
+                temp,
+                notify,
+                cache,
+                http: reqwest::Client::new(),
+                cluster,
+                internal,
+                signer,
+            })
         })
     }
 

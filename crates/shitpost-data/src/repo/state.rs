@@ -1053,6 +1053,7 @@ mod tests {
             include_str!("../migrations/0500_events.sql"),
             include_str!("../migrations/0600_state.sql"),
             include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
         ] {
             let body: String = file
                 .lines()

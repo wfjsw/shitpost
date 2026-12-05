@@ -186,8 +186,8 @@ pub async fn begin(ctx: &Ctx, idp_id: &str, redirect_url: &str) -> Result<String
     let code_challenge = b64url(Sha256::digest(code_verifier.as_bytes()).as_ref());
     let redirect_url = resolve_redirect(ctx, redirect_url);
 
-    repo::identity::create_idp_session(
-        &ctx.database,
+    crate::auth::session_store::create_idp(
+        ctx,
         &id,
         &provider,
         &state,
@@ -261,7 +261,7 @@ pub async fn complete(ctx: &Ctx, query: &str) -> Result<String> {
         .get("code")
         .ok_or_else(|| bad_request("Missing code"))?;
 
-    let session = repo::identity::consume_idp_session(&ctx.database, state)
+    let session = crate::auth::session_store::consume_idp(ctx, state)
         .await?
         .ok_or_else(|| ApiError::forbidden("Invalid or replayed SSO state"))?;
     if session.provider != provider_id(ctx)? {

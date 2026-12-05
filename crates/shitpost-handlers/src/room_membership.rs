@@ -712,13 +712,7 @@ pub async fn get_joined_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     let session = authenticate(ctx, &request).await?;
     let _ = parse_request::<joined_rooms::v3::Request>(request, "/_matrix/client/v3/joined_rooms")?;
 
-    let mut rooms =
-        shitpost_data::repo::rooms::get_rooms_for_user(&ctx.database, session.user_id.as_str())
-            .await
-            .map_err(db)?
-            .into_iter()
-            .collect::<Vec<_>>();
-    rooms.sort();
+    let rooms = crate::membership_projection::joined_rooms(ctx, session.user_id.as_str()).await?;
     let joined_rooms = rooms
         .iter()
         .map(|room| {

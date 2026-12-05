@@ -534,8 +534,14 @@ mod tests {
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await.expect("connect");
 
-        for statement in split_sql(include_str!("../migrations/1700_threads.sql")) {
-            db.execute_unprepared(&statement).await.expect("migration");
+        for file in [
+            include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1700_threads.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
         }
         // Cross-domain fixtures (events domain owns the real shapes; only the
         // columns the redaction-repair JOIN needs are declared here).

@@ -1406,6 +1406,16 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
                         txn.commit()
                             .await
                             .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                        if let Err(error) = crate::auth::session_store::set_data_key(
+                            ctx,
+                            &outcome.session_id,
+                            uia::SESSION_KEY_REGISTERED_USER_ID,
+                            &JsonValue::String(created.clone()),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "session store registered_user_id");
+                        }
                         user_id = Some(created);
                         break;
                     }
@@ -1465,6 +1475,16 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         txn.commit()
             .await
             .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if let Err(error) = crate::auth::session_store::mark_complete(
+            ctx,
+            &outcome.session_id,
+            uia::SESSION_KEY_REGISTRATION_TOKEN,
+            &JsonValue::Bool(true),
+        )
+        .await
+        {
+            tracing::warn!(%error, "session store registration completion");
+        }
         if ctx.cluster.is_some()
             && let Err(error) = complete_registration_token(ctx, token).await
         {

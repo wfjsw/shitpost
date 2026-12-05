@@ -24,6 +24,7 @@ pub mod events;
 pub mod identity;
 pub mod keys;
 pub mod media;
+pub mod membership_projection;
 pub mod moderation;
 pub mod persist;
 pub mod push;
@@ -33,6 +34,7 @@ pub mod state;
 pub mod streams;
 pub mod threads;
 pub mod to_device;
+pub mod wakeup;
 
 pub use events::plain_text_topic;
 pub use shitpost_core::types::{

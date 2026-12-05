@@ -155,22 +155,13 @@ pub async fn check_ui_auth(
 
     let session_id = match session_hint {
         None => {
-            let session = repo::auth::create_ui_auth_session(
-                &ctx.database,
-                &clientdict,
-                &uri,
-                &method,
-                description,
-            )
-            .await
-            .map_err(login::db_err)?;
+            let session =
+                crate::auth::session_store::create(ctx, &clientdict, &uri, &method, description)
+                    .await?;
             session.session_id
         }
         Some(sid) => {
-            let Some(session) = repo::auth::get_ui_auth_session(&ctx.database, &sid)
-                .await
-                .map_err(login::db_err)?
-            else {
+            let Some(session) = crate::auth::session_store::get(ctx, &sid).await? else {
                 // Synapse `SynapseError(400, "Unknown session ID: ...")`.
                 return Err(ApiError::new(
                     http::StatusCode::BAD_REQUEST,
@@ -192,9 +183,7 @@ pub async fn check_ui_auth(
                 // Parameters may be refined between stages; the operation
                 // itself must not change (Synapse checks uri+method strictly
                 // and only warns about the client dict).
-                repo::auth::set_ui_auth_clientdict(&ctx.database, &sid, &clientdict)
-                    .await
-                    .map_err(login::db_err)?;
+                crate::auth::session_store::set_clientdict(ctx, &sid, &clientdict).await?;
             } else {
                 // A stage-only request (the usual second call) reuses the
                 // parameters the session started with.
@@ -217,9 +206,7 @@ pub async fn check_ui_auth(
         .get(http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    repo::auth::add_user_agent_ip_to_ui_auth_session(&ctx.database, &session_id, "", user_agent)
-        .await
-        .map_err(login::db_err)?;
+    crate::auth::session_store::add_user_agent(ctx, &session_id, user_agent).await?;
 
     if authdict.is_empty() {
         return Ok(Checked::More {
@@ -235,9 +222,7 @@ pub async fn check_ui_auth(
     if let Some(stage) = authdict.get("type").and_then(JsonValue::as_str) {
         match check_stage(ctx, &session_id, stage, &authdict).await {
             Ok(result) => {
-                repo::auth::mark_ui_auth_stage_complete(&ctx.database, &session_id, stage, &result)
-                    .await
-                    .map_err(login::db_err)?;
+                crate::auth::session_store::mark_complete(ctx, &session_id, stage, &result).await?;
             }
             Err(error) => {
                 auth_error = Some(stage_failure(error));
@@ -245,9 +230,7 @@ pub async fn check_ui_auth(
         }
     }
 
-    let creds = repo::auth::get_completed_ui_auth_stages(&ctx.database, &session_id)
-        .await
-        .map_err(login::db_err)?;
+    let creds = crate::auth::session_store::completed(ctx, &session_id).await?;
 
     for flow in flows {
         if flow.iter().all(|stage| creds.contains_key(stage)) {
@@ -324,13 +307,9 @@ async fn check_registration_token(
         .and_then(JsonValue::as_str)
         .ok_or_else(|| ApiError::missing_param("Missing registration token"))?;
 
-    if let Some(stored) = repo::auth::get_ui_auth_session_data_key(
-        &ctx.database,
-        session_id,
-        SESSION_KEY_REGISTRATION_TOKEN,
-    )
-    .await
-    .map_err(login::db_err)?
+    if let Some(stored) =
+        crate::auth::session_store::data_key(ctx, session_id, SESSION_KEY_REGISTRATION_TOKEN)
+            .await?
     {
         let stored = stored.as_str().unwrap_or_default();
         if stored != token {
@@ -350,22 +329,19 @@ async fn check_registration_token(
     // Claim a use now so a concurrent registration cannot spend it first;
     // `use_registration_token` converts the claim when the account is created.
     crate::authentication::reserve_registration_token(ctx, token).await?;
-    repo::auth::set_ui_auth_session_data_key(
-        &ctx.database,
+    crate::auth::session_store::set_data_key(
+        ctx,
         session_id,
         SESSION_KEY_REGISTRATION_TOKEN,
         &JsonValue::String(token.to_owned()),
     )
-    .await
-    .map_err(login::db_err)?;
+    .await?;
     Ok(JsonValue::String(token.to_owned()))
 }
 
 /// Read one server-side session key (Synapse `get_session_data`).
 pub async fn get_session_data(ctx: &Ctx, session_id: &str, key: &str) -> Result<Option<JsonValue>> {
-    repo::auth::get_ui_auth_session_data_key(&ctx.database, session_id, key)
-        .await
-        .map_err(login::db_err)
+    crate::auth::session_store::data_key(ctx, session_id, key).await
 }
 
 /// Write one server-side session key (Synapse `set_session_data`).
@@ -375,9 +351,7 @@ pub async fn set_session_data(
     key: &str,
     value: &JsonValue,
 ) -> Result<()> {
-    repo::auth::set_ui_auth_session_data_key(&ctx.database, session_id, key, value)
-        .await
-        .map_err(login::db_err)?;
+    crate::auth::session_store::set_data_key(ctx, session_id, key, value).await?;
     Ok(())
 }
 

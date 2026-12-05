@@ -102,7 +102,7 @@ pub enum ConsumeLoginTokenStatus {
 
 /// A UIAA session (`ui_auth_sessions`). Session store is SQL, never process
 /// memory — two processes must see the same session.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UIAuthSessionData {
     pub session_id: String,
     pub creation_time: i64,

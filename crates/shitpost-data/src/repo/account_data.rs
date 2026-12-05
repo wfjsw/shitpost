@@ -916,6 +916,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/0900_account_data.sql"),
             include_str!("../migrations/1300_push.sql"),
         ] {

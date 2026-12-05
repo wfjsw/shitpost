@@ -361,6 +361,7 @@ mod tests {
         for file in [
             include_str!("../migrations/0300_devices.sql"),
             include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/1000_to_device.sql"),
         ] {
             let body: String = file

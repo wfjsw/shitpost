@@ -51,6 +51,11 @@ user home merges local private streams with:
 - the room event stream read from each room placement over the internal mTLS
   hop, with the room fence in the header.
 
+v1 remote room sections deliberately use `since=None, full_state=true`: the
+home room token comes from another shard's event sequence, so carrying it would
+skip or replay events. Placement-local resume positions are the next
+optimisation, not a correctness requirement.
+
 Fan-in is by vector clock: a token element is satisfied only when every writer
 in it reaches that position. The home never rewrites room events. A placement
 failure leaves that room section omitted and the token behind; the next sync

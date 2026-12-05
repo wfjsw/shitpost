@@ -99,6 +99,7 @@ pub struct PreparedClientEvent {
     interested_appservices: Vec<String>,
     txn_pair: Option<(String, String)>,
     request: ClientEventRequest,
+    projection_region: Option<String>,
 }
 
 /// The outcome of planning one client event: either there is nothing to
@@ -1022,6 +1023,10 @@ async fn prepare_client_event(
         interested_appservices,
         txn_pair,
         request: request.clone(),
+        projection_region: ctx
+            .cluster
+            .as_ref()
+            .map(|cluster| cluster.self_region().to_owned()),
     })
 }
 
@@ -1048,13 +1053,17 @@ pub async fn persist_planned_client_event(
         interested_appservices,
         txn_pair,
         request,
+        projection_region,
     } = *prepared;
     let event = &input.event;
 
     let db_txn = outer.begin().await.map_err(db)?;
-    let write =
-        shitpost_data::repo::persist::persist_events_txn(&db_txn, std::slice::from_ref(&input))
-            .await;
+    let write = shitpost_data::repo::persist::persist_events_txn_region(
+        &db_txn,
+        std::slice::from_ref(&input),
+        projection_region.as_deref(),
+    )
+    .await;
     let stream_ordering = match write {
         Ok(streams) => streams.first().copied().unwrap_or(0),
         Err(error) => {
@@ -1129,6 +1138,15 @@ pub async fn persist_planned_client_event(
 
     // Release the savepoint into `outer`; `outer`'s owner commits.
     db_txn.commit().await.map_err(db)?;
+    if projection_region.is_some()
+        && let Ok(users) =
+            shitpost_data::repo::membership_projection::joined_users(outer, &event.room_id).await
+        && let Ok(json) = serde_json::to_string(&input.pdu_json)
+    {
+        shitpost_data::repo::wakeup::enqueue(outer, &event.room_id, &users, &json)
+            .await
+            .map_err(db)?;
+    }
 
     Ok(PersistResult {
         event_ids: vec![event.event_id.clone()],

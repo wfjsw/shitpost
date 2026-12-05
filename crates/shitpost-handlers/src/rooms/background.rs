@@ -532,10 +532,13 @@ mod tests {
         )) {
             db.execute_unprepared(&statement).await.expect("migration");
         }
-        for statement in split_sql(include_str!(
-            "../../../shitpost-data/src/migrations/0700_streams.sql"
-        )) {
-            db.execute_unprepared(&statement).await.expect("migration");
+        for file in [
+            include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
         }
         db
     }

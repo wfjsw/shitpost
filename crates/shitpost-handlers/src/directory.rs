@@ -394,15 +394,10 @@ async fn user_can_send_canonical_alias(ctx: &Ctx, room_id: &str, user_id: &UserI
 
 /// Synapse `Auth.check_user_in_room` for the non-departed case.
 async fn check_user_joined(ctx: &Ctx, room_id: &str, user_id: &UserId) -> Result<()> {
-    let membership = rooms_repo::get_local_current_membership_for_user_in_room(
-        &ctx.database,
-        user_id.as_str(),
-        room_id,
-    )
-    .await
-    .map_err(db)?;
+    let membership =
+        crate::membership_projection::membership(ctx, user_id.as_str(), room_id).await?;
     match membership {
-        Some((_, membership)) if membership == MembershipState::Join.as_str() => Ok(()),
+        Some(membership) if membership == MembershipState::Join.as_str() => Ok(()),
         _ => Err(ApiError::forbidden(format!(
             "User {} not in room {}",
             user_id, room_id
@@ -2036,14 +2031,8 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
 
     // Only joined rooms are searched (Synapse's TODO about left rooms is
     // still a TODO there too).
-    let joined = rooms_repo::get_rooms_for_local_user_where_membership_is(
-        &ctx.database,
-        session.user_id.as_str(),
-        &[MembershipState::Join],
-    )
-    .await
-    .map_err(db)?;
-    let mut room_ids: HashSet<String> = joined.into_iter().map(|(room_id, _, _)| room_id).collect();
+    let joined = crate::membership_projection::joined_rooms(ctx, session.user_id.as_str()).await?;
+    let mut room_ids: HashSet<String> = joined.into_iter().collect();
     if let Some(wanted) = &criteria.filter.rooms
         && !wanted.is_empty()
     {
@@ -2066,35 +2055,99 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
             .map(axum::body::Body::from));
     }
 
-    let room_list: Vec<String> = room_ids.iter().cloned().collect();
-    let mut room_events = if order_by == "rank" {
-        search_by_rank(
+    let mut local_rooms = Vec::new();
+    let mut remote_rooms = Vec::new();
+    for room_id in room_ids {
+        let placement = match &ctx.cluster {
+            Some(cluster) => cluster
+                .directory()
+                .get_room(&room_id)
+                .await
+                .map_err(|error| ApiError::internal_error(error.to_string()))?,
+            None => None,
+        };
+        match placement {
+            Some(placement)
+                if ctx
+                    .cluster
+                    .as_ref()
+                    .is_some_and(|cluster| placement.region != cluster.self_region()) =>
+            {
+                remote_rooms.push((room_id, placement));
+            }
+            _ => local_rooms.push(room_id),
+        }
+    }
+    let mut room_events = search_events::v3::ResultRoomEvents::new();
+    let criteria_json = serde_json::to_vec(&criteria)
+        .map_err(|error| ApiError::internal_error(format!("search criteria: {error}")))?;
+    for (room_id, placement) in remote_rooms {
+        match crate::internal::call_search_room(
             ctx,
+            &placement.region,
+            &room_id,
+            placement.fence,
             &session,
-            &room_list,
-            &criteria.search_term,
-            &keys,
-            &criteria.filter,
-            limit,
-            group_keys,
+            &criteria_json,
         )
-        .await?
-    } else {
-        search_by_recent(
-            ctx,
-            &session,
-            &room_list,
-            &criteria.search_term,
-            &keys,
-            &criteria.filter,
-            limit,
-            &batch_group,
-            &batch_group_key,
-            &batch_token,
-            group_keys,
-        )
-        .await?
-    };
+        .await
+        {
+            Ok(value) => match serde_json::from_value::<search_events::v3::ResultRoomEvents>(value)
+            {
+                Ok(mut remote) => {
+                    room_events.results.append(&mut remote.results);
+                    room_events.highlights.append(&mut remote.highlights);
+                    let count = room_events
+                        .count
+                        .map(u64::from)
+                        .unwrap_or(0)
+                        .saturating_add(remote.count.map(u64::from).unwrap_or(0));
+                    room_events.count = Some((count as u32).into());
+                }
+                Err(error) => tracing::warn!(%error, %room_id, "remote search JSON"),
+            },
+            Err(error) => tracing::warn!(%error, %room_id, "remote search"),
+        }
+    }
+    if !local_rooms.is_empty() {
+        let mut local = if order_by == "rank" {
+            search_by_rank(
+                ctx,
+                &session,
+                &local_rooms,
+                &criteria.search_term,
+                &keys,
+                &criteria.filter,
+                limit,
+                group_keys.clone(),
+            )
+            .await?
+        } else {
+            search_by_recent(
+                ctx,
+                &session,
+                &local_rooms,
+                &criteria.search_term,
+                &keys,
+                &criteria.filter,
+                limit,
+                &batch_group,
+                &batch_group_key,
+                &batch_token,
+                group_keys.clone(),
+            )
+            .await?
+        };
+        let count = room_events
+            .count
+            .map(u64::from)
+            .unwrap_or(0)
+            .saturating_add(local.count.map(u64::from).unwrap_or(0));
+        room_events.count = Some((count as u32).into());
+        room_events.results.append(&mut local.results);
+        room_events.highlights.append(&mut local.highlights);
+        room_events.groups = local.groups;
+    }
 
     // Optional per-result context and room state (Synapse
     // `_calculate_event_contexts` + `include_state`).
@@ -2187,6 +2240,82 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
         .map(axum::body::Body::from))
+}
+
+/// Internal fan-in: run one room search on this placement.
+pub async fn internal_search_room(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    room_id: &str,
+) -> Result<serde_json::Value> {
+    let session = crate::internal::session(ctx, request)
+        .await?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let placement = cluster
+        .directory()
+        .get_room(room_id)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Room not found"))?;
+    if let Some(fence) = request
+        .headers()
+        .get(crate::internal::FENCE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        && fence < placement.fence
+    {
+        return Err(ApiError::internal_error("stale placement fence"));
+    }
+    let body: JsonValue = serde_json::from_slice(request.body())
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let term = body["search_term"].as_str().unwrap_or_default().to_owned();
+    let keys: Vec<String> = body["keys"]
+        .as_array()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|key| key.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["content.body".to_owned()]);
+    let filter: ruma::api::client::filter::RoomEventFilter =
+        serde_json::from_value(body.get("filter").cloned().unwrap_or(JsonValue::Null))
+            .unwrap_or_default();
+    let limit = body["limit"].as_u64().unwrap_or(10) as usize;
+    let order_recent = body["order_by"].as_str() == Some("recent");
+    let room = vec![room_id.to_owned()];
+    let result = if order_recent {
+        search_by_recent(
+            ctx,
+            &session,
+            &room,
+            &term,
+            &keys,
+            &filter,
+            limit,
+            "",
+            "",
+            "",
+            Vec::new(),
+        )
+        .await?
+    } else {
+        search_by_rank(
+            ctx,
+            &session,
+            &room,
+            &term,
+            &keys,
+            &filter,
+            limit,
+            Vec::new(),
+        )
+        .await?
+    };
+    serde_json::to_value(result).map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 /// Synapse `_search_by_rank`: one `search_msgs` call, filter + visibility gate,
@@ -2950,6 +3079,8 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),

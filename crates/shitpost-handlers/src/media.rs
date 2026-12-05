@@ -46,6 +46,7 @@ use crate::Ctx;
 pub mod background;
 mod preview;
 mod storage;
+pub mod store;
 #[cfg(test)]
 mod tests;
 mod thumbnail;
@@ -440,11 +441,22 @@ async fn serve_local_media(
         .map(str::to_owned)
         .or_else(|| media_info.upload_name.clone());
 
-    let path = storage::local_media_path(&ctx.config.media.media_store_path, media_id)?;
-    let file = storage::read_file(&path)
-        .map_err(|error| ApiError::internal_error(error.to_string()))?
-        .ok_or_else(media_missing)?;
-    respond_with_media(file, &media_type, upload_name.as_deref())
+    let object = match media_info.sha256.as_deref() {
+        Some(sha) => ctx.objects.get(&store::content_key(sha)).await?,
+        None => None,
+    };
+    let file = match object {
+        Some(bytes) => bytes,
+        None => {
+            let path = storage::local_media_path(&ctx.config.media.media_store_path, media_id)?;
+            bytes::Bytes::from(
+                storage::read_file(&path)
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?
+                    .ok_or_else(media_missing)?,
+            )
+        }
+    };
+    respond_with_media(file.to_vec(), &media_type, upload_name.as_deref())
 }
 
 /// Serve a stored or on-demand thumbnail (`getContentThumbnail*`).
@@ -501,6 +513,10 @@ async fn serve_thumbnail(
     .cloned();
 
     if let Some(info) = picked {
+        let key = store::thumbnail_key(media_id, info.width, info.height, &info.method);
+        if let Some(bytes) = ctx.objects.get(&key).await? {
+            return respond_with_media(bytes.to_vec(), &info.thumbnail_type, None);
+        }
         let path = storage::local_thumbnail_path(
             &ctx.config.media.media_store_path,
             media_id,
@@ -520,11 +536,20 @@ async fn serve_thumbnail(
 
     // On-demand generation (Synapse `generate_local_exact_thumbnail`). The
     // source is the stored content; pixels in, pixels out.
-    let source_path = storage::local_media_path(&ctx.config.media.media_store_path, media_id)?;
-    let Some(source) = storage::read_file(&source_path)
-        .map_err(|error| ApiError::internal_error(error.to_string()))?
-    else {
+    let info = local_media_info(ctx, server_name, media_id, Duration::ZERO).await?;
+    let Some(sha) = info.sha256.as_deref() else {
         return Err(media_missing());
+    };
+    let source = match ctx.objects.get(&store::content_key(sha)).await? {
+        Some(source) => source,
+        None => {
+            let path = storage::local_media_path(&ctx.config.media.media_store_path, media_id)?;
+            bytes::Bytes::from(
+                storage::read_file(&path)
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?
+                    .ok_or_else(media_missing)?,
+            )
+        }
     };
     let Some(generated) = thumbnail::generate(
         &source,
@@ -537,16 +562,8 @@ async fn serve_thumbnail(
     };
 
     let length = i32::try_from(generated.len()).unwrap_or(i32::MAX);
-    let thumb_path = storage::local_thumbnail_path(
-        &ctx.config.media.media_store_path,
-        media_id,
-        desired_width,
-        desired_height,
-        &desired_type,
-        &desired_method,
-    )?;
-    storage::write_file(&thumb_path, &generated)
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let key = store::thumbnail_key(media_id, desired_width, desired_height, &desired_method);
+    ctx.objects.put(&key, &generated).await?;
     media_repo::store_local_thumbnail(
         &ctx.database,
         media_id,
@@ -765,11 +782,9 @@ async fn store_content_in(
             .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?;
     }
 
-    // Bytes first: a crash between file and row leaves an orphan file the
-    // next upload replaces, not a row without bytes.
-    let path = storage::local_media_path(&media.media_store_path, &media_id)?;
-    storage::write_file(&path, file)
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    // Bytes first: a crash between object and row leaves an orphan the next
+    // upload or GC replaces, not a row without bytes.
+    ctx.objects.put(&store::content_key(&sha256), file).await?;
 
     let quarantined_by = should_quarantine.then_some("system");
     if row_exists {
@@ -836,16 +851,8 @@ async fn generate_upload_thumbnails(
             continue;
         };
         let length = i32::try_from(generated.len()).unwrap_or(i32::MAX);
-        let path = storage::local_thumbnail_path(
-            &ctx.config.media.media_store_path,
-            media_id,
-            size.width,
-            size.height,
-            "image/png",
-            size.method.as_str(),
-        )?;
-        storage::write_file(&path, &generated)
-            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let key = store::thumbnail_key(media_id, size.width, size.height, size.method.as_str());
+        ctx.objects.put(&key, &generated).await?;
         media_repo::store_local_thumbnail(
             txn,
             media_id,

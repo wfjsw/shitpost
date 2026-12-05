@@ -165,6 +165,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/1200_media.sql"),
         ] {
             for statement in split_sql(file) {
@@ -204,6 +205,9 @@ mod tests {
         };
         let dir = Arc::new(MemoryDirectory::default());
         Ctx {
+            objects: std::sync::Arc::new(crate::media::store::LocalStore::new(
+                config.media.media_store_path.clone(),
+            )),
             config,
             database,
             temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),

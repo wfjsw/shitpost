@@ -144,6 +144,16 @@ pub async fn persist_events_txn(
     txn: &DatabaseTransaction,
     events_and_contexts: &[EventToPersist],
 ) -> Result<Vec<i64>, DbErr> {
+    persist_events_txn_region(txn, events_and_contexts, None).await
+}
+
+/// Persist with a projection-region stamp. A clustered placement passes its
+/// region so member events also enter the projection stream in this txn.
+pub async fn persist_events_txn_region(
+    txn: &DatabaseTransaction,
+    events_and_contexts: &[EventToPersist],
+    projection_region: Option<&str>,
+) -> Result<Vec<i64>, DbErr> {
     if events_and_contexts.is_empty() {
         return Ok(Vec::new());
     }
@@ -178,7 +188,7 @@ pub async fn persist_events_txn(
 
     // 3..8. One pass per event.
     for (item, stream_ordering) in events_and_contexts.iter().zip(&stream_orderings) {
-        persist_one(txn, item, *stream_ordering, received_ts).await?;
+        persist_one(txn, item, *stream_ordering, received_ts, projection_region).await?;
     }
 
     // Chain cover is calculated per room over the whole batch so links
@@ -259,6 +269,7 @@ async fn persist_one(
     item: &EventToPersist,
     stream_ordering: i64,
     received_ts: i64,
+    projection_region: Option<&str>,
 ) -> Result<(), DbErr> {
     let event = &item.event;
     let is_state = event.state_key.is_some();
@@ -421,6 +432,21 @@ async fn persist_one(
                 Some(stream_ordering),
             )
             .await?;
+            if let Some(region) = projection_region {
+                let json = serde_json::to_string(&item.pdu_json)
+                    .map_err(|error| DbErr::Json(error.to_string()))?;
+                crate::repo::membership_projection::record(
+                    txn,
+                    &event.event_id,
+                    &event.room_id,
+                    state_key,
+                    membership,
+                    stream_ordering,
+                    &json,
+                    region,
+                )
+                .await?;
+            }
         }
     }
 
@@ -886,6 +912,7 @@ mod tests {
             include_str!("../migrations/0500_events.sql"),
             include_str!("../migrations/0600_state.sql"),
             include_str!("../migrations/0700_streams.sql"),
+            include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/1300_push.sql"),
             include_str!("../migrations/1700_threads.sql"),
         ] {

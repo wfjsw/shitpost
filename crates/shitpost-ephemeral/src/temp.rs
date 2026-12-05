@@ -5,8 +5,12 @@
 //! which is the point, since a handler is not allowed to hold anything else.
 
 use std::fmt;
+use std::time::Duration;
 
+use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// The error type from [`Temp`].
 ///
@@ -67,6 +71,49 @@ impl Temp {
     /// Whether the handle can reach Redis.
     pub fn is_available(&self) -> bool {
         self.redis.is_some()
+    }
+
+    /// Read one JSON session value.
+    pub async fn session_get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let mut redis = self.redis("session")?.clone();
+        let raw: Option<String> = redis.get(key).await?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| Error::Store(format!("session JSON: {error}")))
+        })
+        .transpose()
+    }
+
+    /// Write one JSON session value with an absolute TTL from now.
+    pub async fn session_set<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+    ) -> Result<()> {
+        let mut redis = self.redis("session")?.clone();
+        let raw = serde_json::to_string(value)
+            .map_err(|error| Error::Store(format!("session JSON: {error}")))?;
+        let millis = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        let _: () = redis.set_ex(key, raw, millis as u64 / 1000 + 1).await?;
+        Ok(())
+    }
+
+    pub async fn session_delete(&self, key: &str) -> Result<()> {
+        let mut redis = self.redis("session")?.clone();
+        let _: () = redis.del(key).await?;
+        Ok(())
+    }
+
+    /// Atomically read and delete one JSON session value.
+    pub async fn session_take<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let mut redis = self.redis("session")?.clone();
+        let raw: Option<String> = redis.get_del(key).await?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| Error::Store(format!("session JSON: {error}")))
+        })
+        .transpose()
     }
 
     /// The connection, or [`Error::Unavailable`] naming the feature that needs

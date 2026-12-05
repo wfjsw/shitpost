@@ -46,6 +46,7 @@ async fn test_db() -> DatabaseConnection {
         include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
         include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
         include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
+        include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
         include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
         include_str!("../../../shitpost-data/src/migrations/1400_directory.sql"),
         include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
