@@ -17,6 +17,12 @@ nginx, one compose project.
 bash e2e/run.sh
 ```
 
+To skip the release build, tag an existing image at this source as
+`shitpost-e2e:local` and run `SHITPOST_E2E_NO_BUILD=1 bash e2e/run.sh`. A host
+debug image works if its glibc matches the runtime: stage
+`target/debug/shitpost-client-server-*` and `target/debug/shitpost-edge` into a
+`debian:trixie-slim` image that installs `ca-certificates curl`.
+
 The runner builds the image, starts the stack, waits for
 `GET /_matrix/client/versions` through the front, asserts the edge
 well-known/key documents, executes `e2e/client/flow.sh`
