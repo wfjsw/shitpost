@@ -47,7 +47,10 @@ What that means concretely:
 
 - **A binary may not call another binary.** There is no service-to-service RPC, no in-process "call the
   sync handler from the send handler". If an operation needs something another group knows, it reads
-  the shared database. Anything else is a hidden shared-memory dependency wearing a socket.
+  the shared database. Anything else is a hidden shared-memory dependency wearing a socket. The one
+  exception is the cluster ingress of `docs/design/clustering.md`: a request whose home is another
+  region is forwarded verbatim over mTLS, because a shared database cannot span regions at useful
+  latency.
 - **The three stores are the whole interconnect.** SQL is durable, Redis is temporary, memcached is a
   cache. All three are shared across every process, which is exactly why nothing in process memory is
   allowed to be load-bearing — see [The stateless contract](#the-stateless-contract).
