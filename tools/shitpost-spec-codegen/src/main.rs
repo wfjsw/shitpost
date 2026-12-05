@@ -908,6 +908,13 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
     config.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
     config.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
     config.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 60s;\n    }\n\n");
+    // SCIM provisioning lives on the authentication service too (it writes
+    // accounts and groups); same proxy shape, a slightly larger body limit.
+    config.push_str("    location /scim/ {\n        client_max_body_size 1m;\n        proxy_pass http://shitpost_client_server_authentication;\n");
+    config.push_str("        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n");
+    config.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
+    config.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
+    config.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 60s;\n    }\n\n");
     config.push_str("    location /ui/ {\n        alias /srv/webui/;\n        index index.html;\n");
     config.push_str(UI_HEADERS_FRAME);
     config.push_str("    }\n\n");

@@ -1328,6 +1328,106 @@ pub async fn get_local_media_ids(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Admin media browser / quarantine
+// ---------------------------------------------------------------------------
+
+/// One page of local media for the console, newest first. `q` matches media
+/// id, uploader or filename; `quarantined` restricts to one state.
+pub async fn admin_media_page(
+    db: &impl ConnectionTrait,
+    q: &str,
+    quarantined: Option<bool>,
+    offset: u64,
+    limit: u64,
+) -> Result<(Vec<serde_json::Value>, u64), DbErr> {
+    let pattern = format!("%{}%", q.to_lowercase());
+    let state = match quarantined {
+        Some(true) => "AND quarantined_by IS NOT NULL",
+        Some(false) => "AND quarantined_by IS NULL",
+        None => "",
+    };
+    let count_sql = format!(
+        "SELECT COUNT(*) AS total FROM local_media_repository \
+         WHERE (lower(media_id) LIKE ? OR lower(COALESCE(user_id, '')) LIKE ? OR \
+                lower(COALESCE(upload_name, '')) LIKE ?) {state}"
+    );
+    let sql = format!(
+        "SELECT media_id, media_type, media_length, created_ts, upload_name, user_id, \
+                quarantined_by, safe_from_quarantine \
+         FROM local_media_repository \
+         WHERE (lower(media_id) LIKE ? OR lower(COALESCE(user_id, '')) LIKE ? OR \
+                lower(COALESCE(upload_name, '')) LIKE ?) {state} \
+         ORDER BY created_ts DESC, media_id DESC LIMIT ? OFFSET ?"
+    );
+    let values = vec![
+        Value::from(pattern.clone()),
+        Value::from(pattern.clone()),
+        Value::from(pattern),
+    ];
+    let backend = db.get_database_backend();
+    let count = db
+        .query_one_raw(crate::repo::sql_stmt(backend, count_sql, values.clone()))
+        .await?
+        .and_then(|row| row.try_get::<i64>("", "total").ok())
+        .unwrap_or(0) as u64;
+    let mut values = values;
+    values.push(Value::from(limit as i64));
+    values.push(Value::from(offset as i64));
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(backend, sql, values))
+        .await?;
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let media_id: String = row.try_get("", "media_id")?;
+            let media_type: Option<String> = row.try_get("", "media_type")?;
+            let media_length: Option<i32> = row.try_get("", "media_length")?;
+            let created_ts: Option<i64> = row.try_get("", "created_ts")?;
+            let upload_name: Option<String> = row.try_get("", "upload_name")?;
+            let user_id: Option<String> = row.try_get("", "user_id")?;
+            let quarantined_by: Option<String> = row.try_get("", "quarantined_by")?;
+            let safe_from_quarantine: bool = row.try_get("", "safe_from_quarantine")?;
+            Ok(serde_json::json!({
+                "media_id": media_id,
+                "media_type": media_type,
+                "media_length": media_length,
+                "created_ts": created_ts,
+                "upload_name": upload_name,
+                "user_id": user_id,
+                "quarantined": quarantined_by.is_some(),
+                "quarantined_by": quarantined_by,
+                "safe_from_quarantine": safe_from_quarantine,
+            }))
+        })
+        .collect::<std::result::Result<Vec<_>, DbErr>>()?;
+    Ok((items, count))
+}
+
+/// Quarantine or release one local media item, optionally toggling the
+/// "safe from quarantine" flag, in one transaction that also advances the
+/// quarantined-media stream.
+pub async fn admin_set_quarantine(
+    db: &sea_orm::DatabaseConnection,
+    media_id: &str,
+    by: &str,
+    quarantined: bool,
+    safe: Option<bool>,
+) -> Result<bool, DbErr> {
+    use sea_orm::TransactionTrait;
+    let tx = db.begin().await?;
+    let affected =
+        quarantine_local_media_txn(&tx, &[media_id.to_owned()], &[], quarantined.then_some(by))
+            .await?;
+    if let Some(safe) = safe
+        && get_local_media_row(&tx, media_id).await?.is_some()
+    {
+        mark_local_media_as_safe(&tx, media_id, safe).await?;
+    }
+    tx.commit().await?;
+    Ok(affected > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

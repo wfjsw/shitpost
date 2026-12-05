@@ -35,6 +35,7 @@ use ldap3::{
     Ldap, LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry, SearchOptions,
     SearchResult,
 };
+use shitpost_core::config::LdapConfig as LdapSettings;
 use shitpost_core::{ApiError, Result};
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -50,139 +51,6 @@ const USER_SIZE_LIMIT: i32 = 2;
 
 /// A user may be a member of many groups; keep a page-sized cap.
 const GROUP_SIZE_LIMIT: i32 = 512;
-
-/// LDAP settings, named like Synapse's `ldap_*` options.
-#[derive(Clone, Debug)]
-pub struct LdapSettings {
-    /// `ldap://host:port` or `ldaps://host:port`.
-    pub uri: Option<String>,
-    /// Upgrade a plaintext connection with StartTLS.
-    pub start_tls: bool,
-    /// Search base for both the user and the group lookup.
-    pub base_dn: String,
-    /// DN used to search when the directory does not allow anonymous reads.
-    pub bind_dn: Option<String>,
-    /// Password for `bind_dn`.
-    pub bind_password: Option<String>,
-    /// User filter template; `{user}` is the escaped login name.
-    pub user_filter: String,
-    /// Group filter template; `{dn}` is the escaped user DN.
-    pub group_filter: String,
-    /// Attribute read from a matching group entry.
-    pub group_attribute: String,
-    /// Attribute read from the user entry for the localpart.
-    pub attribute_uid: String,
-    /// Attribute read from the user entry for the mail address.
-    pub attribute_mail: String,
-    /// Attribute read from the user entry for the display name.
-    pub attribute_name: String,
-    /// PEM bundle trusted instead of the system store for LDAPS / StartTLS.
-    pub tls_ca: Option<String>,
-    /// Idle service connections kept in the process pool.
-    pub pool_size: usize,
-}
-
-impl Default for LdapSettings {
-    fn default() -> Self {
-        Self {
-            uri: None,
-            start_tls: false,
-            base_dn: String::new(),
-            bind_dn: None,
-            bind_password: None,
-            user_filter: "(uid={user})".to_owned(),
-            group_filter: "(&(objectClass=group)(member={dn}))".to_owned(),
-            group_attribute: "cn".to_owned(),
-            attribute_uid: "uid".to_owned(),
-            attribute_mail: "mail".to_owned(),
-            attribute_name: "displayName".to_owned(),
-            tls_ca: None,
-            pool_size: 8,
-        }
-    }
-}
-
-impl LdapSettings {
-    /// Build the settings from `SHITPOST_LDAP_*`; disabled while the URI is
-    /// unset, and validated only when it is set.
-    pub fn from_env() -> anyhow::Result<Self> {
-        let settings = Self {
-            uri: optional("SHITPOST_LDAP_URI")?,
-            start_tls: optional_t("SHITPOST_LDAP_START_TLS")?.unwrap_or(false),
-            base_dn: optional("SHITPOST_LDAP_BASE_DN")?.unwrap_or_default(),
-            bind_dn: optional("SHITPOST_LDAP_BIND_DN")?,
-            bind_password: optional("SHITPOST_LDAP_BIND_PASSWORD")?,
-            user_filter: optional_with("SHITPOST_LDAP_USER_FILTER", "(uid={user})")?,
-            group_filter: optional_with(
-                "SHITPOST_LDAP_GROUP_FILTER",
-                "(&(objectClass=group)(member={dn}))",
-            )?,
-            group_attribute: optional_with("SHITPOST_LDAP_GROUP_ATTRIBUTE", "cn")?,
-            attribute_uid: optional_with("SHITPOST_LDAP_ATTR_UID", "uid")?,
-            attribute_mail: optional_with("SHITPOST_LDAP_ATTR_MAIL", "mail")?,
-            attribute_name: optional_with("SHITPOST_LDAP_ATTR_NAME", "displayName")?,
-            tls_ca: optional("SHITPOST_LDAP_TLS_CA")?,
-            pool_size: optional_t("SHITPOST_LDAP_POOL_SIZE")?.unwrap_or(8),
-        };
-        if settings.uri.is_some() {
-            settings.validate()?;
-        }
-        Ok(settings)
-    }
-
-    /// Whether a directory is configured at all.
-    pub fn is_enabled(&self) -> bool {
-        self.uri.is_some()
-    }
-
-    fn validate(&self) -> anyhow::Result<()> {
-        let uri = self.uri.as_deref().unwrap_or_default();
-        if !(uri.starts_with("ldap://") || uri.starts_with("ldaps://")) {
-            anyhow::bail!("SHITPOST_LDAP_URI must start with ldap:// or ldaps://");
-        }
-        if self.start_tls && uri.starts_with("ldaps://") {
-            anyhow::bail!("ldaps:// cannot be combined with SHITPOST_LDAP_START_TLS");
-        }
-        if self.base_dn.is_empty() {
-            anyhow::bail!("SHITPOST_LDAP_BASE_DN is required when LDAP is enabled");
-        }
-        if !self.user_filter.contains("{user}") {
-            anyhow::bail!("SHITPOST_LDAP_USER_FILTER must contain {{user}}");
-        }
-        if !self.group_filter.contains("{dn}") {
-            anyhow::bail!("SHITPOST_LDAP_GROUP_FILTER must contain {{dn}}");
-        }
-        if self.bind_password.is_some() && self.bind_dn.is_none() {
-            anyhow::bail!("SHITPOST_LDAP_BIND_PASSWORD requires SHITPOST_LDAP_BIND_DN");
-        }
-        Ok(())
-    }
-}
-
-fn optional(name: &str) -> anyhow::Result<Option<String>> {
-    Ok(match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Some(value),
-        _ => None,
-    })
-}
-
-fn optional_with(name: &str, default: &str) -> anyhow::Result<String> {
-    Ok(optional(name)?.unwrap_or_else(|| default.to_owned()))
-}
-
-fn optional_t<T>(name: &str) -> anyhow::Result<Option<T>>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    optional(name)?
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|error| anyhow::anyhow!("{name}: {error}"))
-        })
-        .transpose()
-}
 
 /// A directory account that passed the password check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -488,6 +356,120 @@ async fn lookup(
     }
 }
 
+/// Map one entry + its group entries to the shared shape.
+fn user_from(entry: SearchEntry, groups: Vec<SearchEntry>, settings: &LdapSettings) -> LdapUser {
+    let uid = attribute(&entry, &settings.attribute_uid);
+    let mail = attribute(&entry, &settings.attribute_mail);
+    let display_name = attribute(&entry, &settings.attribute_name);
+    let groups = groups
+        .into_iter()
+        .filter_map(|group| {
+            group
+                .attrs
+                .get(&settings.group_attribute)
+                .and_then(|values| values.first())
+                .cloned()
+        })
+        .collect();
+    LdapUser {
+        dn: entry.dn,
+        uid,
+        mail,
+        display_name,
+        groups,
+    }
+}
+
+fn missing(error: &ApiError) -> bool {
+    error.errcode().as_str() == "M_FORBIDDEN"
+}
+
+/// Find one directory account by the configured user filter, without a
+/// password bind. `None` when the filter matches nothing.
+pub async fn find_user(settings: &LdapSettings, value: &str) -> Result<Option<LdapUser>> {
+    if !settings.is_enabled() {
+        return Ok(None);
+    }
+    let filter = render_filter(&settings.user_filter, "{user}", &escape_filter_value(value));
+    match lookup(settings, &filter).await {
+        Ok((entry, groups, service)) => {
+            release_pooled(settings, service).await;
+            Ok(Some(user_from(entry, groups, settings)))
+        }
+        Err(error) if missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Find one directory account by its mail attribute. Used to join a SAML
+/// assertion to the directory account and local login when both providers
+/// are configured.
+pub async fn find_user_by_mail(settings: &LdapSettings, mail: &str) -> Result<Option<LdapUser>> {
+    if !settings.is_enabled() || mail.is_empty() {
+        return Ok(None);
+    }
+    let filter = format!(
+        "({}={})",
+        settings.attribute_mail,
+        escape_filter_value(mail)
+    );
+    match lookup(settings, &filter).await {
+        Ok((entry, groups, service)) => {
+            release_pooled(settings, service).await;
+            Ok(Some(user_from(entry, groups, settings)))
+        }
+        Err(error) if missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A DN's groups (no user search). Used when SAML produced the identity and
+/// only the directory group lookup remains.
+pub async fn groups_for_dn(settings: &LdapSettings, dn: &str) -> Result<Vec<String>> {
+    if !settings.is_enabled() || dn.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = render_filter(&settings.group_filter, "{dn}", &escape_filter_value(dn));
+    let attributes = [settings.group_attribute.as_str()];
+    let (mut ldap, pooled) = service_connection(settings).await?;
+    let result = search(
+        &mut ldap,
+        &settings.base_dn,
+        &filter,
+        GROUP_SIZE_LIMIT,
+        &attributes,
+    )
+    .await;
+    let groups = match result {
+        Ok(groups) => groups,
+        Err(_error) if pooled => {
+            drop(ldap);
+            let mut ldap = fresh_service_connection(settings).await?;
+            let groups = search(
+                &mut ldap,
+                &settings.base_dn,
+                &filter,
+                GROUP_SIZE_LIMIT,
+                &attributes,
+            )
+            .await?;
+            release_pooled(settings, ldap).await;
+            groups
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(groups
+        .into_iter()
+        .filter_map(|group| {
+            group
+                .attrs
+                .get(&settings.group_attribute)
+                .and_then(|values| values.first())
+                .cloned()
+        })
+        .collect())
+}
+
 /// Authenticate `user` with `password` against the configured directory.
 pub async fn authenticate(settings: &LdapSettings, user: &str, password: &str) -> Result<LdapUser> {
     if !settings.is_enabled() {
@@ -517,28 +499,7 @@ pub async fn authenticate(settings: &LdapSettings, user: &str, password: &str) -
     let _ = user_ldap.unbind().await;
 
     release_pooled(settings, service).await;
-
-    let uid = attribute(&entry, &settings.attribute_uid);
-    let mail = attribute(&entry, &settings.attribute_mail);
-    let display_name = attribute(&entry, &settings.attribute_name);
-    let groups = groups
-        .into_iter()
-        .filter_map(|group| {
-            group
-                .attrs
-                .get(&settings.group_attribute)
-                .and_then(|values| values.first())
-                .cloned()
-        })
-        .collect();
-
-    Ok(LdapUser {
-        dn: entry.dn,
-        uid,
-        mail,
-        display_name,
-        groups,
-    })
+    Ok(user_from(entry, groups, settings))
 }
 
 #[cfg(test)]
@@ -1018,5 +979,54 @@ mod tests {
             .unwrap();
 
         assert_eq!(mock.accepts.load(Ordering::SeqCst), 4);
+    }
+    #[tokio::test]
+    async fn find_user_reads_attributes_and_groups_without_a_user_bind() {
+        let mut fixture = directory();
+        fixture.service = Some((SERVICE_DN.to_owned(), SERVICE_PASSWORD.to_owned()));
+        let mock = Mock::start(fixture).await;
+        let mut settings = settings(&mock.base);
+        settings.bind_dn = Some(SERVICE_DN.to_owned());
+        settings.bind_password = Some(SERVICE_PASSWORD.to_owned());
+
+        let user = find_user(&settings, "alice").await.unwrap().unwrap();
+        assert_eq!(user.dn, USER_DN);
+        assert_eq!(user.uid, "alice");
+        assert_eq!(user.mail, "alice@example.org");
+        assert_eq!(user.groups, vec!["staff".to_owned()]);
+        // Only the service bind happened.
+        assert_eq!(
+            mock.binds(),
+            vec![(SERVICE_DN.to_owned(), SERVICE_PASSWORD.to_owned())]
+        );
+
+        assert!(find_user(&settings, "nobody").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn find_user_by_mail_and_groups_for_dn_work() {
+        let mock = Mock::start(directory()).await;
+        let settings = settings(&mock.base);
+
+        let user = find_user_by_mail(&settings, "alice@example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.dn, USER_DN);
+        assert!(
+            find_user_by_mail(&settings, "nobody@example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let groups = groups_for_dn(&settings, USER_DN).await.unwrap();
+        assert_eq!(groups, vec!["staff".to_owned()]);
+        assert!(
+            groups_for_dn(&settings, "uid=nobody,dc=example,dc=org")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

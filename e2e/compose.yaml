@@ -11,6 +11,7 @@ x-service-env: &service-env
   SHITPOST_REDIS_URL: redis://redis:6379/0
   SHITPOST_ENABLE_REGISTRATION_WITHOUT_VERIFICATION: "true"
   SHITPOST_MEDIA_STORE_PATH: /media
+  SHITPOST_IDP_SCIM_TOKEN: scim-e2e
 
 x-service: &service
   build:
@@ -68,6 +69,26 @@ services:
       - ../crates/shitpost-data/src/migrations:/migrations:ro
       - ./migrate.sh:/migrate.sh:ro
     entrypoint: ["/bin/sh", "/migrate.sh"]
+
+  # One known server admin for the console/SCIM assertions. The password hash
+  # is pbkdf2-sha256 for "admin-pass" and never changes between runs.
+  seed:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGUSER: shitpost
+      PGPASSWORD: shitpost
+      PGDATABASE: shitpost
+    entrypoint:
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -c
+      - "INSERT INTO users (name, password_hash, creation_ts, admin) VALUES ('@admin:example.org', 'pbkdf2-sha256$29000$38a35638e4c070afe910f6be5772a4e1$904982ce76cd3283e02f7020c8037def9de093651ff17246b31138e96735bddd', 1, 1) ON CONFLICT (name) DO UPDATE SET admin = 1"
 
   account:
     <<: *service
@@ -320,6 +341,7 @@ services:
     restart: "no"
     depends_on:
       nginx: {condition: service_healthy}
+      seed: {condition: service_completed_successfully}
     environment:
       BASE_URL: http://nginx:8080
       SERVER_NAME: example.org

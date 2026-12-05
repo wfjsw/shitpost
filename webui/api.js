@@ -97,6 +97,35 @@ export const api = {
   unsuspendUser: (id) => put(`${mx}/../v1/admin/suspend/${encodeURIComponent(id)}`, { suspended: false }),
 
   // Console routes, outside the OpenAPI catalog (see README).
+  user: (id) => get(`${admin}/users/${encodeURIComponent(id)}`),
+  setAdmin: (id, admin) =>
+    put(`${admin}/users/${encodeURIComponent(id)}/admin`, { admin }),
+  setDeactivated: (id, deactivated) =>
+    put(`${admin}/users/${encodeURIComponent(id)}/deactivated`, { deactivated }),
+  reports: (kind, page) => get(`${admin}/reports?kind=${encodeURIComponent(kind)}&page=${page}`),
+  media: (q, page, quarantined) =>
+    get(`${admin}/media?q=${encodeURIComponent(q)}&page=${page}${quarantined === null ? "" : `&quarantined=${quarantined}`}`),
+  quarantineMedia: (mediaId, quarantined, safe) =>
+    put(`${admin}/media/${encodeURIComponent(mediaId)}`, { quarantined, safe }),
+  tokens: () => get(`${admin}/registration-tokens`),
+  createToken: (body) => post(`${admin}/registration-tokens`, body),
+  updateToken: (token, body) =>
+    put(`${admin}/registration-tokens/${encodeURIComponent(token)}`, body),
+  deleteToken: (token) => del(`${admin}/registration-tokens/${encodeURIComponent(token)}`),
+  deleteGroup: (group, provider) =>
+    del(`${admin}/groups/${encodeURIComponent(group)}?provider=${encodeURIComponent(provider)}`),
+  room: (id) => get(`${admin}/rooms/${encodeURIComponent(id)}`),
+  roomMessages: (id, page) =>
+    get(`${admin}/rooms/${encodeURIComponent(id)}/messages?page=${page}`),
+  sendMessage: (id, content) =>
+    post(`${admin}/rooms/${encodeURIComponent(id)}/send`, { content }),
+  setState: (id, type, key, content) =>
+    put(
+      `${admin}/rooms/${encodeURIComponent(id)}/state/${encodeURIComponent(type)}/${encodeURIComponent(key)}`,
+      { content },
+    ),
+  setRoomVisibility: (id, isPublic) =>
+    put(`${admin}/rooms/${encodeURIComponent(id)}/visibility`, { public: isPublic }),
   users: (q, page) =>
     get(`${admin}/users?q=${encodeURIComponent(q)}&page=${page}`),
   groups: () => get(`${admin}/groups`),

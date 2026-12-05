@@ -15,7 +15,7 @@ for dirpath, dirnames, filenames in os.walk(root):
         for _, body in ops:
             ids += re.findall(r'"([^"]+)"', body)
         method = re.search(r'METHOD: &str = "([^"]+)"', txt)
-        route = re.search(r'ROUTE_PATH: &str = "([^"]+)"', txt)
+        route = re.search(r'ROUTE_PATH: &str\s*=\s*"([^"]+)"', txt)
         auth = re.search(r'AUTH_REQUIRED: bool = (true|false)', txt)
         rel = os.path.relpath(p, root).replace(os.sep, '/')
         g = rel.split('/')[0]
@@ -23,6 +23,8 @@ for dirpath, dirnames, filenames in os.walk(root):
                             route=route.group(1) if route else '?',
                             auth=auth.group(1) if auth else '?',
                             ops=ids, file=rel))
+
+entries.sort(key=lambda e: (e['group'], e['method'], e['route']))
 
 by = collections.defaultdict(list)
 for e in entries:

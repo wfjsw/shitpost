@@ -78,6 +78,28 @@ cargo run -p shitpost-client-server-profile
 
 Each service group uses `SHITPOST_<GROUP>_BIND`. For example, `shitpost-client-server-profile` uses `SHITPOST_PROFILE_BIND` and defaults to `127.0.0.1:18008`. Every generated binary also exposes `GET /health`.
 
+## Identity providers
+
+Human login can be delegated. All providers share the same account mapping
+(`user_external_ids`) and group ACL (`idp_groups` / `group_permissions`), and
+all are opt-in:
+
+- **LDAP** (`SHITPOST_LDAP_URI`): directory bind for `m.login.password`, with
+  the DN as the stable subject. `ldaps://` or StartTLS is required.
+- **OIDC** (`SHITPOST_IDP_OIDC_ISSUER`): authorization-code + PKCE, ID-token
+  signature and claim checks.
+- **SAML 2.0** (`SHITPOST_IDP_SAML_METADATA_URL`): SP-initiated, signed
+  assertion verification.
+
+LDAP can run alongside either SSO provider: the SAML assertion's NameID is
+also resolved in the directory, so both paths reach one account and one group
+set. SCIM 2.0 provisioning is enabled by `SHITPOST_IDP_SCIM_TOKEN` and served
+at `/scim/v2` with `Authorization: Bearer <token>`; it creates/updates
+accounts and groups and deactivates with `active=false`.
+
+The design and threat model are in `docs/design/identity-federation.md`. The
+admin console is served at `/ui/` and documented in `webui/README.md`.
+
 ## Checks
 
 ```powershell

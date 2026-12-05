@@ -261,16 +261,6 @@
  },
  {
   "group": "authentication",
-  "method": "POST",
-  "route": "/_matrix/client/v1/login/get_token",
-  "auth": "true",
-  "ops": [
-   "generateLoginToken"
-  ],
-  "file": "authentication/src/endpoints/v1/post_matrix_client_login_get_token.rs"
- },
- {
-  "group": "authentication",
   "method": "GET",
   "route": "/_matrix/client/v3/login",
   "auth": "false",
@@ -308,6 +298,16 @@
    "checkUsernameAvailability"
   ],
   "file": "authentication/src/endpoints/v3/get_matrix_client_register_available.rs"
+ },
+ {
+  "group": "authentication",
+  "method": "POST",
+  "route": "/_matrix/client/v1/login/get_token",
+  "auth": "true",
+  "ops": [
+   "generateLoginToken"
+  ],
+  "file": "authentication/src/endpoints/v1/post_matrix_client_login_get_token.rs"
  },
  {
   "group": "authentication",
@@ -391,16 +391,6 @@
  },
  {
   "group": "directory",
-  "method": "GET",
-  "route": "/_matrix/client/v1/rooms/{roomId}/hierarchy",
-  "auth": "true",
-  "ops": [
-   "getSpaceHierarchy"
-  ],
-  "file": "directory/src/endpoints/v1/get_matrix_client_rooms_room_id_hierarchy.rs"
- },
- {
-  "group": "directory",
   "method": "DELETE",
   "route": "/_matrix/client/v3/directory/room/{roomAlias}",
   "auth": "true",
@@ -408,6 +398,16 @@
    "deleteRoomAlias"
   ],
   "file": "directory/src/endpoints/v3/delete_matrix_client_directory_room_room_alias.rs"
+ },
+ {
+  "group": "directory",
+  "method": "GET",
+  "route": "/_matrix/client/v1/rooms/{roomId}/hierarchy",
+  "auth": "true",
+  "ops": [
+   "getSpaceHierarchy"
+  ],
+  "file": "directory/src/endpoints/v1/get_matrix_client_rooms_room_id_hierarchy.rs"
  },
  {
   "group": "directory",
@@ -502,16 +502,6 @@
  {
   "group": "discovery",
   "method": "GET",
-  "route": "/_matrix/client/versions",
-  "auth": "false",
-  "ops": [
-   "getVersions"
-  ],
-  "file": "discovery/src/endpoints/unversioned/get_matrix_client_versions.rs"
- },
- {
-  "group": "discovery",
-  "method": "GET",
   "route": "/.well-known/matrix/client",
   "auth": "false",
   "ops": [
@@ -538,6 +528,16 @@
    "getCapabilities"
   ],
   "file": "discovery/src/endpoints/v3/get_matrix_client_capabilities.rs"
+ },
+ {
+  "group": "discovery",
+  "method": "GET",
+  "route": "/_matrix/client/versions",
+  "auth": "false",
+  "ops": [
+   "getVersions"
+  ],
+  "file": "discovery/src/endpoints/unversioned/get_matrix_client_versions.rs"
  },
  {
   "group": "keys",
@@ -791,16 +791,6 @@
  },
  {
   "group": "media",
-  "method": "POST",
-  "route": "/_matrix/media/v1/create",
-  "auth": "true",
-  "ops": [
-   "createContent"
-  ],
-  "file": "media/src/endpoints/v1/post_matrix_media_create.rs"
- },
- {
-  "group": "media",
   "method": "GET",
   "route": "/_matrix/media/v3/config",
   "auth": "true",
@@ -848,6 +838,16 @@
    "getContentThumbnail"
   ],
   "file": "media/src/endpoints/v3/get_matrix_media_thumbnail_server_name_media_id.rs"
+ },
+ {
+  "group": "media",
+  "method": "POST",
+  "route": "/_matrix/media/v1/create",
+  "auth": "true",
+  "ops": [
+   "createContent"
+  ],
+  "file": "media/src/endpoints/v1/post_matrix_media_create.rs"
  },
  {
   "group": "media",
@@ -901,26 +901,6 @@
  },
  {
   "group": "moderation",
-  "method": "PUT",
-  "route": "/_matrix/client/v1/admin/lock/{userId}",
-  "auth": "true",
-  "ops": [
-   "setAdminLockUser"
-  ],
-  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_lock_user_id.rs"
- },
- {
-  "group": "moderation",
-  "method": "PUT",
-  "route": "/_matrix/client/v1/admin/suspend/{userId}",
-  "auth": "true",
-  "ops": [
-   "setAdminSuspendUser"
-  ],
-  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_suspend_user_id.rs"
- },
- {
-  "group": "moderation",
   "method": "GET",
   "route": "/_matrix/client/v3/admin/whois/{userId}",
   "auth": "true",
@@ -958,6 +938,26 @@
    "reportUser"
   ],
   "file": "moderation/src/endpoints/v3/post_matrix_client_users_user_id_report.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "PUT",
+  "route": "/_matrix/client/v1/admin/lock/{userId}",
+  "auth": "true",
+  "ops": [
+   "setAdminLockUser"
+  ],
+  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_lock_user_id.rs"
+ },
+ {
+  "group": "moderation",
+  "method": "PUT",
+  "route": "/_matrix/client/v1/admin/suspend/{userId}",
+  "auth": "true",
+  "ops": [
+   "setAdminSuspendUser"
+  ],
+  "file": "moderation/src/endpoints/v1/put_matrix_client_admin_suspend_user_id.rs"
  },
  {
   "group": "profile",
@@ -1111,6 +1111,16 @@
  },
  {
   "group": "room-events",
+  "method": "DELETE",
+  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}",
+  "auth": "true",
+  "ops": [
+   "deleteRoomTag"
+  ],
+  "file": "room-events/src/endpoints/v3/delete_matrix_client_user_user_id_rooms_room_id_tags_tag.rs"
+ },
+ {
+  "group": "room-events",
   "method": "GET",
   "route": "/_matrix/client/v1/rooms/{roomId}/relations/{eventId}",
   "auth": "true",
@@ -1132,7 +1142,7 @@
  {
   "group": "room-events",
   "method": "GET",
-  "route": "?",
+  "route": "/_matrix/client/v1/rooms/{roomId}/relations/{eventId}/{relType}/{eventType}",
   "auth": "true",
   "ops": [
    "getRelatingEventsWithRelTypeAndEventType"
@@ -1158,16 +1168,6 @@
    "getEventByTimestamp"
   ],
   "file": "room-events/src/endpoints/v1/get_matrix_client_rooms_room_id_timestamp_to_event.rs"
- },
- {
-  "group": "room-events",
-  "method": "DELETE",
-  "route": "/_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}",
-  "auth": "true",
-  "ops": [
-   "deleteRoomTag"
-  ],
-  "file": "room-events/src/endpoints/v3/delete_matrix_client_user_user_id_rooms_room_id_tags_tag.rs"
  },
  {
   "group": "room-events",
@@ -1594,22 +1594,22 @@
  {
   "group": "third-party",
   "method": "GET",
-  "route": "/_matrix/client/v3/thirdparty/protocols",
-  "auth": "true",
-  "ops": [
-   "getProtocols"
-  ],
-  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_protocols.rs"
- },
- {
-  "group": "third-party",
-  "method": "GET",
   "route": "/_matrix/client/v3/thirdparty/protocol/{protocol}",
   "auth": "true",
   "ops": [
    "getProtocolMetadata"
   ],
   "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_protocol_protocol.rs"
+ },
+ {
+  "group": "third-party",
+  "method": "GET",
+  "route": "/_matrix/client/v3/thirdparty/protocols",
+  "auth": "true",
+  "ops": [
+   "getProtocols"
+  ],
+  "file": "third-party/src/endpoints/v3/get_matrix_client_thirdparty_protocols.rs"
  },
  {
   "group": "third-party",

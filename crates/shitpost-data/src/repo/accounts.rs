@@ -2255,6 +2255,33 @@ pub async fn is_feature_enabled(
 // tests
 // ---------------------------------------------------------------------------
 
+/// One user's console row (flags + creation time) for the admin detail view.
+pub async fn admin_user_row(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+) -> Result<Option<AdminUserRow>> {
+    let row = db
+        .query_one_raw(sql_stmt(
+            db.get_database_backend(),
+            "SELECT name, admin, locked, suspended, deactivated, creation_ts \
+             FROM users WHERE name = ?",
+            [user_id.into()],
+        ))
+        .await
+        .map_err(db_err)?;
+    row.map(|row| {
+        Ok(AdminUserRow {
+            name: get(&row, "name")?,
+            admin: get(&row, "admin")?,
+            locked: get(&row, "locked")?,
+            suspended: get(&row, "suspended")?,
+            deactivated: get(&row, "deactivated")?,
+            creation_ts: get(&row, "creation_ts")?,
+        })
+    })
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

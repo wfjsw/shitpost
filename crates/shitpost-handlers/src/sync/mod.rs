@@ -3430,6 +3430,7 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+            ldap: shitpost_core::config::LdapConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),
         };
         Ctx::new(config, db).await.unwrap()

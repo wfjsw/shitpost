@@ -205,11 +205,12 @@ Request bodies and query strings are parsed with ruma's `IncomingRequest` types
 ruma rather than being hand-rolled. Media and redirect endpoints return `http::Response<Bytes>`
 directly.
 
-Two router tables live outside the generated catalog and are merged into their
-binary's generated router: the SSO callback (`authentication/src/callback.rs`)
-and the console admin routes (`authentication/src/admin.rs`,
-`/_shitpost/admin/…`). Regeneration leaves both alone; the admin routes are
-documented in `webui/README.md`.
+Three router tables live outside the generated catalog and are merged into
+their binary's generated router: the SSO callback
+(`authentication/src/callback.rs`, GET for OIDC and POST for SAML), the console
+admin routes (`authentication/src/admin.rs`, `/_shitpost/admin/…`) and the SCIM
+v2 provisioning server (`authentication/src/scim.rs`, `/scim/v2`). Regeneration
+leaves all three alone; the admin routes are documented in `webui/README.md`.
 
 ## Errors
 
@@ -226,6 +227,24 @@ is the authority — a token is valid iff its row exists and is not past its cut
 `logout/all`, device deletion, and password change all revoke through that table.
 
 `shitpost-access-token` owns issuance and verification. It must not invent a second token format.
+
+Human login beyond a local password is provider work, never a second session
+type:
+
+- `m.login.password` first tries the configured LDAP directory
+  (`idp/ldap.rs`) and otherwise checks the local hash. A successful bind maps
+  the directory DN onto the account through `user_external_ids(ldap:<uri>, DN)`.
+- OIDC (`idp/oidc.rs`) and SAML (`idp/saml.rs`) both end in the shared
+  `resolve_account` / `reconcile_groups` / `finish_login`; they differ only in
+  the protocol. With both LDAP and SAML configured the assertion's NameID is
+  also looked up in the directory, so the SAML identity and password login
+  share one account and one group set.
+- SCIM (`idp/scim.rs`) is provisioning only: a dedicated bearer token, no
+  session minting. `active=false` and `DELETE` deactivate and revoke tokens.
+
+All of it is stateless: in-flight authorizations are `idp_sessions` rows,
+metadata/discovery goes through the shared cache, and no provider holds state
+in one process.
 
 ## Stream tokens
 

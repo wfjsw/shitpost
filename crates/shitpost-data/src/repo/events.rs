@@ -1227,6 +1227,31 @@ pub async fn search_rooms(
     })
 }
 
+/// Newest-first event ids in a room, for the console timeline. Offset paging
+/// is enough at console scale; `/messages` keeps its stream tokens.
+pub async fn admin_room_events(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(
+            db.get_database_backend(),
+            "SELECT event_id FROM events WHERE room_id = ? AND NOT outlier \
+             AND rejection_reason IS NULL ORDER BY stream_ordering DESC LIMIT ? OFFSET ?",
+            vec![
+                room_id.into(),
+                (limit as i64).into(),
+                (offset as i64).into(),
+            ],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get::<String>("", "event_id"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     //! Round-trip coverage against SQLite in-memory running the real

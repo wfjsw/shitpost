@@ -180,6 +180,52 @@ else
     no "ui app.js served (status $status)"
 fi
 
+# --- 8. admin console + SCIM provisioning ---------------------------------
+status=$(login admin /tmp/admin.login.json)
+if [ "$status" = "200" ] && ADMIN=$(json /tmp/admin.login.json .access_token); then
+    ok "admin login"
+else
+    no "admin login (status $status: $(cat /tmp/admin.login.json 2>/dev/null))"
+    ADMIN=""
+fi
+
+if [ -n "$ADMIN" ]; then
+    status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/admin-users.json -w '%{http_code}' \
+        "$BASE/_shitpost/admin/users?q=alice" -H "Authorization: Bearer $ADMIN")
+    if [ "$status" = "200" ] && [ "$(json /tmp/admin-users.json '.total')" -ge 1 ]; then
+        ok "admin user list"
+    else
+        no "admin user list (status $status: $(cat /tmp/admin-users.json 2>/dev/null))"
+    fi
+
+    status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/admin-reports.json -w '%{http_code}' \
+        "$BASE/_shitpost/admin/reports?kind=event" -H "Authorization: Bearer $ADMIN")
+    if [ "$status" = "200" ]; then
+        ok "admin report queue"
+    else
+        no "admin report queue (status $status)"
+    fi
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/scim-unauth.json -w '%{http_code}' \
+    "$BASE/scim/v2/Users")
+if [ "$status" = "401" ]; then
+    ok "scim needs a token"
+else
+    no "scim needs a token (status $status)"
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/scim-user.json -w '%{http_code}' \
+    -X POST "$BASE/scim/v2/Users" \
+    -H "Authorization: Bearer scim-e2e" \
+    -H 'Content-Type: application/scim+json' \
+    -d '{"userName":"carol","externalId":"carol-ext","password":"carol-pass"}')
+if [ "$status" = "201" ] && [ "$(json /tmp/scim-user.json .userName)" = "carol" ]; then
+    ok "scim create user"
+else
+    no "scim create user (status $status: $(cat /tmp/scim-user.json 2>/dev/null))"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
     echo "FLOW: PASS"
 else

@@ -1,10 +1,13 @@
-//! The SSO callback leg.
+//! The SSO callback legs.
 //!
-//! `GET /_matrix/client/v3/login/sso/callback/{idpId}` is not in the generated
+//! `/_matrix/client/v3/login/sso/callback/{idpId}` is not in the generated
 //! catalog (the spec stop-point is the redirect), so it is mounted here by
 //! merging a router into the generated one. The generated `routes()` and the
 //! regeneration workflow are untouched: this is an extra route table next to
 //! it, not an edit of it.
+//!
+//! OIDC returns on GET with a query string; SAML returns on a POSTed form
+//! carrying a (signed, base64) assertion.
 
 use std::collections::HashMap;
 
@@ -18,13 +21,14 @@ use axum::{
 use shitpost_core::ApiError;
 use shitpost_http::error_response;
 
-/// Requests here are browser redirects with a query string, never large.
-const MAX_BODY: usize = 64 * 1024;
+/// Assertions and their certificate chains are larger than a redirect query;
+/// still bounded so an unauthenticated POST cannot exhaust memory.
+const MAX_BODY: usize = 512 * 1024;
 
 pub fn routes() -> Router<ServiceState> {
     Router::new().route(
         "/_matrix/client/v3/login/sso/callback/{idpId}",
-        get(callback),
+        get(callback).post(callback),
     )
 }
 

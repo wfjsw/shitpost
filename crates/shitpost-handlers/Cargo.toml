@@ -7,26 +7,31 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
 bytes.workspace = true
+flate2 = "1"
 getrandom.workspace = true
 http.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jsonwebtoken = "9"
 ldap3.workspace = true
+quick-xml = "0.37"
+reqwest.workspace = true
+rsa = "0.9"
+ruma.workspace = true
 rustls = "0.21"
 rustls-pemfile = "1"
-reqwest.workspace = true
-ruma.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
-jsonwebtoken = "9"
-sha2 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
 shitpost-core.workspace = true
 shitpost-data.workspace = true
 shitpost-ephemeral.workspace = true
 shitpost-http.workspace = true
 tokio = { workspace = true, features = ["time", "fs"] }
 tracing.workspace = true
+x509-parser = "0.16"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "sync"] }

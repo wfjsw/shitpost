@@ -257,6 +257,71 @@ pub async fn get_user_locked_status(
     Ok(row.map(|m| m.locked))
 }
 
+// ---------------------------------------------------------------------------
+// Admin report queue
+// ---------------------------------------------------------------------------
+
+/// One page of the abuse-report queue, newest first. `kind` is `event`,
+/// `user` or `room`; the admin console lists all three.
+pub async fn admin_reports(
+    db: &impl ConnectionTrait,
+    kind: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<(Vec<serde_json::Value>, u64), DbErr> {
+    let (count_sql, sql) = match kind {
+        "user" => (
+            "SELECT COUNT(*) AS total FROM user_reports",
+            "SELECT id, received_ts, target_user_id AS subject, user_id, reason, NULL AS content \
+             FROM user_reports ORDER BY id DESC LIMIT ? OFFSET ?",
+        ),
+        "room" => (
+            "SELECT COUNT(*) AS total FROM room_reports",
+            "SELECT id, received_ts, room_id AS subject, user_id, reason, NULL AS content \
+             FROM room_reports ORDER BY id DESC LIMIT ? OFFSET ?",
+        ),
+        _ => (
+            "SELECT COUNT(*) AS total FROM event_reports",
+            "SELECT id, received_ts, event_id AS subject, user_id, reason, content \
+             FROM event_reports ORDER BY id DESC LIMIT ? OFFSET ?",
+        ),
+    };
+    let backend = db.get_database_backend();
+    let count = db
+        .query_one_raw(crate::repo::sql_stmt(backend, count_sql, Vec::new()))
+        .await?
+        .and_then(|row| row.try_get::<i64>("", "total").ok())
+        .unwrap_or(0) as u64;
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(
+            backend,
+            sql,
+            vec![(limit as i64).into(), (offset as i64).into()],
+        ))
+        .await?;
+    let reports = rows
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.try_get("", "id")?;
+            let received_ts: i64 = row.try_get("", "received_ts")?;
+            let subject: String = row.try_get("", "subject")?;
+            let user_id: String = row.try_get("", "user_id")?;
+            let reason: Option<String> = row.try_get("", "reason")?;
+            let content: Option<String> = row.try_get("", "content")?;
+            Ok(serde_json::json!({
+                "kind": kind,
+                "id": id,
+                "received_ts": received_ts,
+                "subject": subject,
+                "user_id": user_id,
+                "reason": reason,
+                "content": content.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()),
+            }))
+        })
+        .collect::<std::result::Result<Vec<_>, DbErr>>()?;
+    Ok((reports, count))
+}
+
 #[cfg(test)]
 mod tests {
     //! Round-trip coverage against SQLite in-memory running the real

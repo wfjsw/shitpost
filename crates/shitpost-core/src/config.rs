@@ -41,6 +41,7 @@ pub struct Config {
     pub ephemeral: EphemeralConfig,
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
+    pub ldap: LdapConfig,
 }
 
 impl Config {
@@ -65,6 +66,7 @@ impl Config {
             ephemeral: EphemeralConfig::from_env()?,
             threepid: ThreepidConfig::from_env()?,
             idp: IdpConfig::from_env()?,
+            ldap: LdapConfig::from_env()?,
         })
     }
 }
@@ -478,7 +480,121 @@ impl ThreepidConfig {
     }
 }
 
-/// Read a required variable, failing with the name rather than `None`.
+/// LDAP directory settings, named like Synapse's `ldap_*` options.
+///
+/// Used for `m.login.password` when the directory answers; the SSO providers
+/// also fall back to it for group and account linking when both are enabled.
+/// Disabled while `SHITPOST_LDAP_URI` is unset.
+#[derive(Clone, Debug)]
+pub struct LdapConfig {
+    /// `ldap://host:port` or `ldaps://host:port`.
+    pub uri: Option<String>,
+    /// Upgrade a plaintext connection with StartTLS.
+    pub start_tls: bool,
+    /// Search base for both the user and the group lookup.
+    pub base_dn: String,
+    /// DN used to search when the directory does not allow anonymous reads.
+    pub bind_dn: Option<String>,
+    /// Password for `bind_dn`.
+    pub bind_password: Option<String>,
+    /// User filter template; `{user}` is the escaped login name.
+    pub user_filter: String,
+    /// Group filter template; `{dn}` is the escaped user DN.
+    pub group_filter: String,
+    /// Attribute read from a matching group entry.
+    pub group_attribute: String,
+    /// Attribute read from the user entry for the localpart.
+    pub attribute_uid: String,
+    /// Attribute read from the user entry for the mail address.
+    pub attribute_mail: String,
+    /// Attribute read from the user entry for the display name.
+    pub attribute_name: String,
+    /// PEM bundle trusted instead of the system store for LDAPS / StartTLS.
+    pub tls_ca: Option<String>,
+    /// Idle service connections kept in the process pool.
+    pub pool_size: usize,
+}
+
+impl Default for LdapConfig {
+    fn default() -> Self {
+        Self {
+            uri: None,
+            start_tls: false,
+            base_dn: String::new(),
+            bind_dn: None,
+            bind_password: None,
+            user_filter: "(uid={user})".to_owned(),
+            group_filter: "(&(objectClass=group)(member={dn}))".to_owned(),
+            group_attribute: "cn".to_owned(),
+            attribute_uid: "uid".to_owned(),
+            attribute_mail: "mail".to_owned(),
+            attribute_name: "displayName".to_owned(),
+            tls_ca: None,
+            pool_size: 8,
+        }
+    }
+}
+
+impl LdapConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let settings = Self {
+            uri: optional("SHITPOST_LDAP_URI")?,
+            start_tls: optional_t("SHITPOST_LDAP_START_TLS")?.unwrap_or(false),
+            base_dn: optional("SHITPOST_LDAP_BASE_DN")?.unwrap_or_default(),
+            bind_dn: optional("SHITPOST_LDAP_BIND_DN")?,
+            bind_password: optional("SHITPOST_LDAP_BIND_PASSWORD")?,
+            user_filter: optional_with("SHITPOST_LDAP_USER_FILTER", "(uid={user})")?,
+            group_filter: optional_with(
+                "SHITPOST_LDAP_GROUP_FILTER",
+                "(&(objectClass=group)(member={dn}))",
+            )?,
+            group_attribute: optional_with("SHITPOST_LDAP_GROUP_ATTRIBUTE", "cn")?,
+            attribute_uid: optional_with("SHITPOST_LDAP_ATTR_UID", "uid")?,
+            attribute_mail: optional_with("SHITPOST_LDAP_ATTR_MAIL", "mail")?,
+            attribute_name: optional_with("SHITPOST_LDAP_ATTR_NAME", "displayName")?,
+            tls_ca: optional("SHITPOST_LDAP_TLS_CA")?,
+            pool_size: optional_t("SHITPOST_LDAP_POOL_SIZE")?.unwrap_or(8),
+        };
+        if settings.uri.is_some() {
+            settings.validate()?;
+        }
+        Ok(settings)
+    }
+
+    /// Whether a directory is configured at all.
+    pub fn is_enabled(&self) -> bool {
+        self.uri.is_some()
+    }
+
+    /// Provider namespace for `user_external_ids` / groups.
+    pub fn provider_id(&self) -> Option<String> {
+        self.uri.as_deref().map(|uri| format!("ldap:{uri}"))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let uri = self.uri.as_deref().unwrap_or_default();
+        if !(uri.starts_with("ldap://") || uri.starts_with("ldaps://")) {
+            anyhow::bail!("SHITPOST_LDAP_URI must start with ldap:// or ldaps://");
+        }
+        if self.start_tls && uri.starts_with("ldaps://") {
+            anyhow::bail!("ldaps:// cannot be combined with SHITPOST_LDAP_START_TLS");
+        }
+        if self.base_dn.is_empty() {
+            anyhow::bail!("SHITPOST_LDAP_BASE_DN is required when LDAP is enabled");
+        }
+        if !self.user_filter.contains("{user}") {
+            anyhow::bail!("SHITPOST_LDAP_USER_FILTER must contain {{user}}");
+        }
+        if !self.group_filter.contains("{dn}") {
+            anyhow::bail!("SHITPOST_LDAP_GROUP_FILTER must contain {{dn}}");
+        }
+        if self.bind_password.is_some() && self.bind_dn.is_none() {
+            anyhow::bail!("SHITPOST_LDAP_BIND_PASSWORD requires SHITPOST_LDAP_BIND_DN");
+        }
+        Ok(())
+    }
+}
+
 /// Identity-federation settings (`docs/design/identity-federation.md`).
 ///
 /// Disabled while `SHITPOST_IDP_OIDC_ISSUER` is unset; the SSO endpoints keep
@@ -489,6 +605,16 @@ impl ThreepidConfig {
 pub struct IdpConfig {
     /// OIDC issuer URL. Discovery is fetched under it (cached in `Cache`).
     pub oidc_issuer: Option<String>,
+    /// SAML 2.0 IdP metadata URL. The SSO endpoint, entity id and signing
+    /// certificates are read from it (cached in `Cache`). SAML is disabled
+    /// while unset.
+    pub saml_metadata_url: Option<String>,
+    /// SP entity id. Defaults to the callback URL.
+    pub saml_entity_id: Option<String>,
+    /// Assertion attribute carrying group names.
+    pub saml_group_attribute: String,
+    /// `NameIDFormat` requested from the IdP.
+    pub saml_name_id_format: String,
     /// OIDC client id.
     pub client_id: String,
     /// OIDC client secret (client_secret_basic at the token endpoint).
@@ -518,6 +644,10 @@ impl Default for IdpConfig {
     fn default() -> Self {
         Self {
             oidc_issuer: None,
+            saml_metadata_url: None,
+            saml_entity_id: None,
+            saml_group_attribute: "groups".to_owned(),
+            saml_name_id_format: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent".to_owned(),
             client_id: String::new(),
             client_secret: String::new(),
             scopes: vec![
@@ -542,6 +672,16 @@ impl IdpConfig {
         let default = Self::default();
         let config = Self {
             oidc_issuer: optional("SHITPOST_IDP_OIDC_ISSUER")?,
+            saml_metadata_url: optional("SHITPOST_IDP_SAML_METADATA_URL")?,
+            saml_entity_id: optional("SHITPOST_IDP_SAML_ENTITY_ID")?,
+            saml_group_attribute: optional_with(
+                "SHITPOST_IDP_SAML_GROUP_ATTRIBUTE",
+                &default.saml_group_attribute,
+            )?,
+            saml_name_id_format: optional_with(
+                "SHITPOST_IDP_SAML_NAME_ID_FORMAT",
+                &default.saml_name_id_format,
+            )?,
             client_id: optional("SHITPOST_IDP_OIDC_CLIENT_ID")?.unwrap_or_default(),
             client_secret: optional("SHITPOST_IDP_OIDC_CLIENT_SECRET")?.unwrap_or_default(),
             scopes: optional_with("SHITPOST_IDP_OIDC_SCOPES", &default.scopes.join(" "))?
@@ -568,15 +708,48 @@ impl IdpConfig {
                 .map(Duration::from_secs)
                 .unwrap_or(default.group_sync_ttl),
         };
-        if config.oidc_issuer.is_some() {
+        if config.is_enabled() {
             config.validate()?;
         }
         Ok(config)
     }
 
     /// Whether OIDC login is configured.
-    pub fn is_enabled(&self) -> bool {
+    pub fn is_oidc_enabled(&self) -> bool {
         self.oidc_issuer.is_some()
+    }
+
+    /// Whether SAML login is configured.
+    pub fn is_saml_enabled(&self) -> bool {
+        self.saml_metadata_url.is_some()
+    }
+
+    /// Whether any SSO provider is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.is_oidc_enabled() || self.is_saml_enabled()
+    }
+
+    /// The ACS URL for one provider id.
+    pub fn callback_url(&self, idp_id: &str) -> String {
+        format!(
+            "{}/_matrix/client/v3/login/sso/callback/{idp_id}",
+            self.redirect_base.trim_end_matches('/')
+        )
+    }
+
+    /// The SP entity id, configured or the ACS URL.
+    pub fn saml_sp_entity_id(&self) -> String {
+        self.saml_entity_id
+            .clone()
+            .unwrap_or_else(|| self.callback_url("saml"))
+    }
+
+    /// The provider namespace stored in `user_external_ids.auth_provider` and
+    /// on every group/ACL row, for SAML.
+    pub fn saml_provider_id(&self) -> Option<String> {
+        self.saml_metadata_url
+            .as_ref()
+            .map(|_| format!("saml:{}", self.saml_sp_entity_id()))
     }
 
     /// The provider namespace stored in `user_external_ids.auth_provider` and
@@ -588,19 +761,31 @@ impl IdpConfig {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        let issuer = self.oidc_issuer.as_deref().unwrap_or_default();
-        if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
-            anyhow::bail!("SHITPOST_IDP_OIDC_ISSUER must start with https:// or http://");
-        }
-        if self.client_id.is_empty() {
-            anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_ID is required when the issuer is set");
-        }
-        if self.client_secret.is_empty() {
-            anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_SECRET is required when the issuer is set");
-        }
         let redirect = self.redirect_base.as_str();
         if !(redirect.starts_with("https://") || redirect.starts_with("http://")) {
             anyhow::bail!("SHITPOST_IDP_REDIRECT_BASE must start with https:// or http://");
+        }
+        if let Some(issuer) = self.oidc_issuer.as_deref() {
+            if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
+                anyhow::bail!("SHITPOST_IDP_OIDC_ISSUER must start with https:// or http://");
+            }
+            if self.client_id.is_empty() {
+                anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_ID is required when the issuer is set");
+            }
+            if self.client_secret.is_empty() {
+                anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_SECRET is required when the issuer is set");
+            }
+        }
+        if let Some(metadata) = self.saml_metadata_url.as_deref() {
+            if !(metadata.starts_with("https://") || metadata.starts_with("http://")) {
+                anyhow::bail!("SHITPOST_IDP_SAML_METADATA_URL must start with https:// or http://");
+            }
+            if self.saml_group_attribute.is_empty() {
+                anyhow::bail!("SHITPOST_IDP_SAML_GROUP_ATTRIBUTE cannot be empty");
+            }
+            if self.saml_name_id_format.is_empty() {
+                anyhow::bail!("SHITPOST_IDP_SAML_NAME_ID_FORMAT cannot be empty");
+            }
         }
         if self.allowed_group_claim.is_empty() {
             anyhow::bail!("SHITPOST_IDP_ALLOWED_GROUP_CLAIM cannot be empty");

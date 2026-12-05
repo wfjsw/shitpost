@@ -1,0 +1,21 @@
+PASS: register alice
+PASS: register bob
+PASS: login alice
+PASS: login bob
+PASS: createRoom
+PASS: invite bob
+PASS: bob joins
+PASS: initial sync
+PASS: send m.room.message
+PASS: sync returns the message
+PASS: media upload
+PASS: media download is byte-identical
+PASS: bad token is 401 M_UNKNOWN_TOKEN
+PASS: ui index served
+PASS: ui app.js served
+PASS: admin login
+PASS: admin user list
+PASS: admin report queue
+PASS: scim needs a token
+PASS: scim create user
+FLOW: PASS

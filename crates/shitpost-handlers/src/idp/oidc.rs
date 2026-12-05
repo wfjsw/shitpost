@@ -11,110 +11,34 @@
 //! nonce or mapping problem, `M_USER_DEACTIVATED` for a deactivated account.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http::{Request as HttpRequest, StatusCode, header};
+use http::Request as HttpRequest;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use ruma::api::error::ErrorKind;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
-use shitpost_data::sea_orm::TransactionTrait;
 
+#[allow(unused_imports)]
+use super::{
+    CACHE, LEASE_TTL, LEEWAY, bad_request, cached_json, constant_time_eq, finish_login, invalidate,
+    random_hex, resolve_account, resolve_redirect, sanitize_localpart, url_encode,
+    with_login_token,
+};
 use crate::Ctx;
-use crate::auth::login as credentials;
 
 /// Provider id used in the Matrix routes and `getLoginTypes`.
 pub const IDP_ID: &str = "oidc";
-
-/// How long a minted login token stays usable (Synapse's `login_via_existing`
-/// window is measured in minutes; the token is handed to a browser that
-/// immediately redeems it).
-const LOGIN_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
-
-/// Tolerated ID-token clock skew, seconds.
-const LEEWAY: u64 = 60;
 
 /// Discovery TTL in the shared cache.
 const DISCOVERY_TTL: Duration = Duration::from_secs(5 * 60);
 /// JWKS TTL: long enough to matter, short enough to recover from a rotations
 /// the unknown-`kid` refresh path missed.
 const JWKS_TTL: Duration = Duration::from_secs(60 * 60);
-/// How long one process may hold the single-flight lease.
-const LEASE_TTL: Duration = Duration::from_secs(10);
-/// Degraded-mode stale window when memcached is absent: with no cache the last
-/// document is reused for this long instead of refetching per request.
-const DEGRADED_WINDOW: Duration = Duration::from_secs(15 * 60);
-/// Cache namespace.
-const CACHE: &str = "idp_oidc";
-
-/// Last-known documents for the cache-less degraded mode. Not load-bearing:
-/// a restart re-fetches, and a value older than [`DEGRADED_WINDOW`] is only
-/// served until the next allowed refetch.
-static LAST_KNOWN: LazyLock<Mutex<HashMap<String, (Instant, JsonValue)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn last_known() -> &'static Mutex<HashMap<String, (Instant, JsonValue)>> {
-    &LAST_KNOWN
-}
-
-/// Fetch `key` through the shared cache.
-///
-/// Hit → return. Miss with memcached → one caller per key holds a lease and
-/// fetches (others re-check briefly, then fall through); the winner publishes
-/// with `ttl`. Cache absent → degraded: serve the last-known value for
-/// [`DEGRADED_WINDOW`], else refetch.
-async fn cached_json<F, Fut>(ctx: &Ctx, key: &str, ttl: Duration, fetch: F) -> Result<JsonValue>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<JsonValue>>,
-{
-    if let Some(value) = ctx.cache.get::<JsonValue>(CACHE, key).await {
-        return Ok(value);
-    }
-    if ctx.cache.is_available() {
-        if ctx.cache.lease(CACHE, key, LEASE_TTL).await {
-            let value = fetch().await?;
-            let _ = ctx.cache.publish(CACHE, key, &value, ttl).await;
-            return Ok(value);
-        }
-        // Another process is fetching: give it a moment, then fall through.
-        for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Some(value) = ctx.cache.get::<JsonValue>(CACHE, key).await {
-                return Ok(value);
-            }
-        }
-        return fetch().await;
-    }
-    // Degraded mode: no shared cache.
-    {
-        let map = last_known().lock().unwrap();
-        if let Some((stamp, value)) = map.get(key)
-            && stamp.elapsed() < DEGRADED_WINDOW
-        {
-            return Ok(value.clone());
-        }
-    }
-    let value = fetch().await?;
-    last_known()
-        .lock()
-        .unwrap()
-        .insert(key.to_owned(), (Instant::now(), value.clone()));
-    Ok(value)
-}
-
-/// Drop a cache entry (used on an unknown `kid` to force a JWKS refresh).
-async fn invalidate(ctx: &Ctx, key: &str) {
-    let _ = ctx.cache.delete(CACHE, key).await;
-    last_known().lock().unwrap().remove(key);
-}
 
 fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -127,23 +51,8 @@ fn provider_id(ctx: &Ctx) -> Result<String> {
         .ok_or_else(|| bad_request("No SSO provider configured"))
 }
 
-fn bad_request(message: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::BAD_REQUEST, ErrorKind::Unknown, message)
-}
-
-/// Random lowercase hex from the database's own RNG.
-async fn random_hex(ctx: &Ctx, bytes: usize) -> Result<String> {
-    credentials::random_token(&ctx.database, bytes * 2)
-        .await
-        .map_err(credentials::db_err)
-}
-
 fn callback_uri(ctx: &Ctx) -> String {
-    format!(
-        "{}/_matrix/client/v3/login/sso/callback/{}",
-        ctx.config.idp.redirect_base.trim_end_matches('/'),
-        IDP_ID
-    )
+    ctx.config.idp.callback_url(IDP_ID)
 }
 
 /// The issuer's RFC 8414 document, through the shared cache.
@@ -254,31 +163,6 @@ fn jwks_key<'a>(jwks: &'a JsonValue, kid: &str) -> Option<&'a JsonValue> {
 // Redirect
 // ---------------------------------------------------------------------------
 
-/// Keep a client return URL only when it stays on the configured origin;
-/// anything else falls back to `redirect_base`. A `javascript:` or `data:`
-/// value can therefore never win.
-fn resolve_redirect(ctx: &Ctx, requested: &str) -> String {
-    let base = ctx.config.idp.redirect_base.trim_end_matches('/');
-    let origin = |url: &str| -> Option<String> {
-        let rest = url.split_once("://")?;
-        if rest.0 != "http" && rest.0 != "https" {
-            return None;
-        }
-        let authority = rest.1.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.is_empty() {
-            return None;
-        }
-        Some(format!("{}://{}", rest.0, authority))
-    };
-    if requested.is_empty() {
-        return base.to_owned();
-    }
-    match (origin(requested), origin(base)) {
-        (Some(wanted), Some(allowed)) if wanted == allowed => requested.to_owned(),
-        _ => base.to_owned(),
-    }
-}
-
 /// Start a login: persist the session and build the authorization URL.
 pub async fn begin(ctx: &Ctx, idp_id: &str, redirect_url: &str) -> Result<String> {
     let provider = provider_id(ctx)?;
@@ -341,19 +225,6 @@ fn random_bytes(len: usize) -> Vec<u8> {
     bytes
 }
 
-fn url_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Callback
 // ---------------------------------------------------------------------------
@@ -411,36 +282,28 @@ pub async fn complete(ctx: &Ctx, query: &str) -> Result<String> {
     let claims = verify_id_token(ctx, &discovery, &id_token, &session.nonce).await?;
 
     let provider = session.provider.clone();
-    let user_id = resolve_account(ctx, &provider, &claims).await?;
+    let user_id = resolve_account(
+        ctx,
+        &provider,
+        &claims.sub,
+        claims.preferred_username.as_deref(),
+        claims.email.as_deref(),
+    )
+    .await?;
 
     // Groups are reconciled at most once per `group_sync_ttl` per account; a
     // login inside the window reuses the stored memberships (the IdP's next
     // report is picked up once the row ages out).
     let groups = group_claim(ctx, &claims);
-    let ttl_ms = ctx.config.idp.group_sync_ttl.as_millis() as i64;
-    if repo::identity::group_sync_due(&ctx.database, &user_id, &provider, ttl_ms).await? {
-        let tx = ctx.database.begin().await.map_err(credentials::db_err)?;
-        repo::identity::replace_user_idp_groups(&tx, &user_id, &provider, &groups).await?;
-        repo::identity::mark_group_sync(&tx, &user_id, &provider).await?;
-        tx.commit().await.map_err(credentials::db_err)?;
-    }
-
-    let token = credentials::create_login_token_for_user_id(
+    finish_login(
         ctx,
+        &provider,
+        state,
+        &session.redirect_url,
         &user_id,
-        LOGIN_TOKEN_TTL,
-        Some(&provider),
-        Some(state),
+        &groups,
     )
-    .await?;
-
-    Ok(with_login_token(&session.redirect_url, &token))
-}
-
-/// Append `loginToken` to the stored return URL, preserving its query.
-fn with_login_token(url: &str, token: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}loginToken={}", url_encode(token))
+    .await
 }
 
 fn query_pairs(query: &str) -> HashMap<String, String> {
@@ -583,16 +446,6 @@ async fn verify_id_token(
     Ok(claims)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |diff, (left, right)| diff | (left ^ right))
-        == 0
-}
-
 /// Group claim as a list. A scalar string is a one-element list (some IdPs);
 /// anything else contributes nothing.
 fn group_claim(ctx: &Ctx, claims: &IdTokenClaims) -> Vec<String> {
@@ -605,116 +458,6 @@ fn group_claim(ctx: &Ctx, claims: &IdTokenClaims) -> Vec<String> {
         Some(JsonValue::String(value)) => vec![value.clone()],
         _ => Vec::new(),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Account mapping
-// ---------------------------------------------------------------------------
-
-/// Find or (when allowed) create the local account for the subject.
-async fn resolve_account(ctx: &Ctx, provider: &str, claims: &IdTokenClaims) -> Result<String> {
-    let external_id = claims.sub.as_str();
-    if let Some(user_id) =
-        repo::accounts::get_user_by_external_id(&ctx.database, provider, external_id).await?
-    {
-        if repo::accounts::get_user_deactivated_status(&ctx.database, &user_id).await? {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                ErrorKind::UserDeactivated,
-                "This account has been deactivated",
-            ));
-        }
-        return Ok(user_id);
-    }
-
-    if !ctx.config.idp.auto_provision {
-        return Err(ApiError::forbidden(
-            "No local account is linked to this IdP subject and auto-provisioning is off",
-        ));
-    }
-
-    let localpart = localpart_for(claims);
-    let tx = ctx.database.begin().await.map_err(credentials::db_err)?;
-    let user_id = first_free_user_id(&tx, ctx.config.server_name.as_str(), &localpart).await?;
-    repo::accounts::register_user(&tx, &user_id, None, true, false, None, None, false).await?;
-    repo::accounts::record_user_external_id(&tx, provider, external_id, &user_id).await?;
-    repo::identity::seed_default_group(
-        &tx,
-        &user_id,
-        provider,
-        &ctx.config.idp.default_permissions,
-    )
-    .await?;
-    tx.commit().await.map_err(credentials::db_err)?;
-    Ok(user_id)
-}
-
-/// A Matrix-safe localpart from `preferred_username`, then `email`, then the
-/// subject.
-fn localpart_for(claims: &IdTokenClaims) -> String {
-    let candidates = [
-        claims.preferred_username.as_deref(),
-        claims
-            .email
-            .as_deref()
-            .and_then(|email| email.split_once('@').map(|(local, _)| local)),
-        Some(claims.sub.as_str()),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        let sanitized = sanitize_localpart(candidate);
-        if !sanitized.is_empty() {
-            return sanitized;
-        }
-    }
-    "sso".to_owned()
-}
-
-/// Lowercase and keep the Matrix localpart alphabet; everything else becomes
-/// `-`, runs collapse, and the result is bounded.
-fn sanitize_localpart(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for character in value.chars() {
-        let character = character.to_ascii_lowercase();
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '=' | '-' | '/') {
-            out.push(character);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').chars().take(200).collect()
-}
-
-/// The first free `@<localpart>[: -N]:server`.
-async fn first_free_user_id(
-    db: &impl shitpost_data::sea_orm::ConnectionTrait,
-    server: &str,
-    localpart: &str,
-) -> Result<String> {
-    for suffix in 1..=100 {
-        let candidate = if suffix == 1 {
-            format!("@{localpart}:{server}")
-        } else {
-            format!("@{localpart}-{suffix}:{server}")
-        };
-        if repo::accounts::get_user_by_id(db, &candidate)
-            .await?
-            .is_none()
-        {
-            return Ok(candidate);
-        }
-    }
-    Err(ApiError::internal_error(
-        "no free localpart for the provisioned account",
-    ))
-}
-
-/// Build a 302 response. Also used by the redirect endpoints.
-pub fn found(location: &str) -> Result<axum::response::Response> {
-    http::Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .body(axum::body::Body::empty())
-        .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 /// Parse the callback's query string out of a raw request URI.
@@ -786,6 +529,7 @@ mod e2e {
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
     use super::*;
+    use crate::auth::login as credentials;
     use crate::idp::permissions;
 
     const SIGNING_KEY: &str = include_str!("../../tests/fixtures/idp-signing.pem");
@@ -916,6 +660,7 @@ mod e2e {
 
     fn config(issuer: &str, auto_provision: bool) -> shitpost_core::Config {
         shitpost_core::Config {
+            ldap: shitpost_core::config::LdapConfig::default(),
             idp: IdpConfig {
                 oidc_issuer: Some(issuer.to_owned()),
                 client_id: CLIENT_ID.to_owned(),

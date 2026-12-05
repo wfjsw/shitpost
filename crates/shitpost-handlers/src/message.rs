@@ -1932,6 +1932,7 @@ mod tests {
 
     async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
+            ldap: shitpost_core::config::LdapConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),
             threepid: shitpost_core::config::ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),

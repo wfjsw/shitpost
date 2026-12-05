@@ -253,3 +253,8 @@ tr:last-child td { border-bottom: 0; }
   .chips { gap: 3px; }
   table.min { min-width: 520px; }
 }
+
+.timeline { border-bottom: 1px solid var(--border); padding: 8px 0; }
+pre.mini { margin: 4px 0 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; color: var(--muted); }
+textarea { width: 100%; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; font: 13px/1.45 var(--mono); }
+select { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; }

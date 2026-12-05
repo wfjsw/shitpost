@@ -492,6 +492,48 @@ pub async fn remove_group_member(
     Ok(result.rows_affected)
 }
 
+/// Remove every member of `group` (SCIM PUT replaces the member set).
+pub async fn delete_group_members(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+) -> Result<u64> {
+    let result = user_idp_groups::Entity::delete_many()
+        .filter(user_idp_groups::Column::Provider.eq(provider))
+        .filter(user_idp_groups::Column::GroupId.eq(group_id))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    Ok(result.rows_affected)
+}
+
+/// Drop a group entirely: memberships, ACL and catalogue row.
+pub async fn delete_idp_group(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+) -> Result<u64> {
+    let members = user_idp_groups::Entity::delete_many()
+        .filter(user_idp_groups::Column::Provider.eq(provider))
+        .filter(user_idp_groups::Column::GroupId.eq(group_id))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    group_permissions::Entity::delete_many()
+        .filter(group_permissions::Column::Provider.eq(provider))
+        .filter(group_permissions::Column::GroupId.eq(group_id))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    idp_groups::Entity::delete_many()
+        .filter(idp_groups::Column::Provider.eq(provider))
+        .filter(idp_groups::Column::GroupId.eq(group_id))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    Ok(members.rows_affected)
+}
+
 /// Every permission the user holds through any group membership, sorted and
 /// de-duplicated. This is the one query every enforcement point uses.
 pub async fn user_permissions(db: &impl ConnectionTrait, user_id: &str) -> Result<Vec<Permission>> {
@@ -596,6 +638,30 @@ pub async fn deactivate_users(db: &impl ConnectionTrait, user_ids: &[String]) ->
             .map_err(db_err)?;
     }
     Ok(deactivated)
+}
+
+/// Grant a permission by its stored spelling, including one outside the
+/// [`Permission`] enum. The admin editor keeps free-text entries.
+pub async fn grant_permission_spelling(
+    db: &impl ConnectionTrait,
+    provider: &str,
+    group_id: &str,
+    permission: &str,
+) -> Result<()> {
+    group_permissions::Entity::insert(group_permissions::ActiveModel {
+        provider: sea_orm::Set(provider.to_owned()),
+        group_id: sea_orm::Set(group_id.to_owned()),
+        permission: sea_orm::Set(permission.to_owned()),
+    })
+    .on_conflict_do_nothing_on([
+        group_permissions::Column::Provider,
+        group_permissions::Column::GroupId,
+        group_permissions::Column::Permission,
+    ])
+    .exec_without_returning(db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 #[cfg(test)]

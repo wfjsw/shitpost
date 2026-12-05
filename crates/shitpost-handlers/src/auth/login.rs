@@ -899,17 +899,21 @@ pub fn canonicalise_email(address: &str) -> Result<String> {
     Ok(trimmed.to_lowercase())
 }
 
-/// Check a password against the local `users.password_hash` (Synapse
-/// `_check_local_password`).
+/// Check a password against the directory (when configured) and then the
+/// local `users.password_hash` (Synapse `_check_local_password`).
 ///
-/// Returns the canonical user id on success. An unknown user and a wrong
-/// password are both `None`: the caller turns either into the one
-/// `invalid_credentials()` error.
+/// A configured LDAP directory is tried first, exactly like Synapse's
+/// `ldap_auth_provider`; a rejected bind falls through to the local hash, and
+/// an unknown directory entry with auto-provisioning off is an ordinary
+/// credential failure. Returns the canonical user id on success.
 pub async fn check_local_password(
     ctx: &Ctx,
     user_id: &str,
     password: &str,
 ) -> Result<Option<OwnedUserId>> {
+    if let Some(canonical) = check_ldap_password(ctx, user_id, password).await? {
+        return Ok(Some(canonical));
+    }
     let lookup = repo::accounts::get_users_by_id_case_insensitive(&ctx.database, user_id).await?;
     // Case-insensitive match with more than one candidate is ambiguous and
     // therefore not a login (Synapse `_find_user_id_and_pwd_hash`).
@@ -927,6 +931,66 @@ pub async fn check_local_password(
     } else {
         Ok(None)
     }
+}
+
+/// The LDAP leg of [`check_local_password`]: bind, then map the directory DN
+/// onto a local account and reconcile its groups. `None` means "not accepted
+/// by the directory" (wrong password, unknown entry, or no linked account
+/// while auto-provisioning is off); the caller then tries the local hash.
+async fn check_ldap_password(
+    ctx: &Ctx,
+    user_id: &str,
+    password: &str,
+) -> Result<Option<OwnedUserId>> {
+    let settings = &ctx.config.ldap;
+    if !settings.is_enabled() {
+        return Ok(None);
+    }
+    let Some(provider) = settings.provider_id() else {
+        return Ok(None);
+    };
+    // The directory knows the localpart, not the MXID.
+    let localpart = user_id.strip_prefix('@').unwrap_or(user_id);
+    let localpart = localpart.split(':').next().unwrap_or(localpart);
+    let directory = match crate::idp::ldap::authenticate(settings, localpart, password).await {
+        Ok(directory) => directory,
+        Err(error) if error.errcode().as_str() == "M_FORBIDDEN" => return Ok(None),
+        // A down/slow directory must not take local password login down with
+        // it (Synapse logs and falls through). The local hash still has to
+        // match, so this opens no bypass.
+        Err(error) => {
+            tracing::warn!(%error, "LDAP unavailable; falling back to the local password");
+            return Ok(None);
+        }
+    };
+    let user_id = match crate::idp::resolve_account(
+        ctx,
+        &provider,
+        &directory.dn,
+        Some(directory.uid.as_str()),
+        Some(directory.mail.as_str()),
+    )
+    .await
+    {
+        Ok(user_id) => user_id,
+        Err(error) if error.errcode().as_str() == "M_FORBIDDEN" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    crate::idp::reconcile_groups(ctx, &provider, &user_id, &directory.groups).await?;
+    if !directory.display_name.is_empty() {
+        let profile = repo::accounts::get_profileinfo(&ctx.database, &user_id).await?;
+        if profile.display_name.is_none() {
+            let _ = repo::accounts::set_profile_displayname(
+                &ctx.database,
+                &user_id,
+                Some(directory.display_name.as_str()),
+            )
+            .await;
+        }
+    }
+    Ok(Some(user_id.parse().map_err(|error| {
+        ApiError::internal_error(format!("users.name: {error}"))
+    })?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,5 +1275,115 @@ mod tests {
         assert_eq!(flows[0]["get_login_token"], true);
         assert_eq!(flows[1]["type"], "m.login.password");
         assert_eq!(flows[2]["type"], "m.login.application_service");
+    }
+    // ---- LDAP outage fallback --------------------------------------------
+
+    use std::time::Duration;
+
+    use shitpost_core::config::{
+        EphemeralConfig, IdpConfig, LdapConfig, MediaConfig, RegistrationConfig, ThreepidConfig,
+        TurnConfig,
+    };
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
+
+    use crate::Ctx;
+
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(index) => stripped.push_str(&line[..index]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn ldap_down_ctx() -> Ctx {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../shitpost-data/src/migrations");
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+            .collect();
+        files.sort();
+        for file in files {
+            let sql = std::fs::read_to_string(&file).unwrap();
+            for statement in split_sql(&sql) {
+                db.execute_unprepared(&statement)
+                    .await
+                    .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            }
+        }
+        let config = shitpost_core::Config {
+            idp: IdpConfig::default(),
+            ldap: LdapConfig {
+                uri: Some("ldap://127.0.0.1:1".to_owned()),
+                base_dn: "dc=example,dc=org".to_owned(),
+                pool_size: 0,
+                ..LdapConfig::default()
+            },
+            threepid: ThreepidConfig::default(),
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: MediaConfig::default(),
+            registration: RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: true,
+                enable_3pid_changes: true,
+                registration_shared_secret: None,
+                registration_token_validity: Duration::from_secs(3600),
+            },
+            turn: TurnConfig::default(),
+            ephemeral: EphemeralConfig {
+                typing_timeout: Duration::from_secs(120),
+                presence_timeout: Duration::from_secs(60),
+            },
+        };
+        Ctx::new(config, db).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn unreachable_ldap_falls_back_to_the_local_hash() {
+        let ctx = ldap_down_ctx().await;
+        let hash = hash_password(&ctx.database, "local-pass").await.unwrap();
+        repo::accounts::register_user(
+            &ctx.database,
+            "@local:example.org",
+            Some(&hash),
+            true,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            check_local_password(&ctx, "@local:example.org", "local-pass")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            check_local_password(&ctx, "@local:example.org", "wrong")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

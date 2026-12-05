@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use axum::response::Response;
 use bytes::Bytes;
-use http::{Request as HttpRequest, StatusCode};
+use http::{Request as HttpRequest, StatusCode, header};
 use ruma::api::IncomingRequestExt;
 use ruma::api::client::account::{
     check_registration_token_validity, get_username_availability, register, request_openid_token,
@@ -33,6 +33,7 @@ use shitpost_core::{ApiError, Permission, Result};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::TransactionTrait;
 use shitpost_ephemeral::RateLimit;
+use shitpost_http::error_response;
 
 use crate::Ctx;
 use crate::auth::{login as credentials, uia};
@@ -422,20 +423,22 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 /// Synapse: synapse/rest/client/login.py:LoginRestServlet.on_GET. Password,
 /// token (with `get_login_token` because `generateLoginToken` is served), and
 /// application-service are the always-present flows. `m.login.sso` is
-/// prepended with the configured provider when one exists, which is what
-/// Synapse does for each registered SSO module.
+/// prepended with every configured provider, which is what Synapse does for
+/// each registered SSO module. LDAP adds no flow of its own: it answers the
+/// password flow.
 pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_login_types::v3::Request>(request, &[])?;
     let mut flows = credentials::login_flows();
-    if ctx.config.idp.is_enabled() {
+    let providers = sso_providers(ctx);
+    if !providers.is_empty() {
         flows.insert(
             0,
             serde_json::json!({
                 "type": "m.login.sso",
-                "identity_providers": [{
-                    "id": crate::idp::oidc::IDP_ID,
-                    "name": ctx.config.idp.display_name,
-                }],
+                "identity_providers": providers
+                    .into_iter()
+                    .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                    .collect::<Vec<_>>(),
             }),
         );
     }
@@ -457,6 +460,55 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     respond(get_login_types::v3::Response::new(flows))
 }
 
+/// The configured SSO providers as `(id, display name)`, OIDC first.
+fn sso_providers(ctx: &Ctx) -> Vec<(String, String)> {
+    let mut providers = Vec::new();
+    if ctx.config.idp.is_oidc_enabled() {
+        providers.push((
+            crate::idp::oidc::IDP_ID.to_owned(),
+            ctx.config.idp.display_name.clone(),
+        ));
+    }
+    if ctx.config.idp.is_saml_enabled() {
+        providers.push((crate::idp::saml::IDP_ID.to_owned(), "SAML".to_owned()));
+    }
+    providers
+}
+
+async fn begin_sso(ctx: &Ctx, idp_id: &str, redirect_url: &str) -> Result<String> {
+    match idp_id {
+        crate::idp::oidc::IDP_ID => {
+            crate::idp::oidc::begin(ctx, crate::idp::oidc::IDP_ID, redirect_url).await
+        }
+        crate::idp::saml::IDP_ID => {
+            crate::idp::saml::begin(ctx, crate::idp::saml::IDP_ID, redirect_url).await
+        }
+        _ => Err(ApiError::not_found("Unknown SSO provider")),
+    }
+}
+
+/// A minimal provider chooser for the bare redirect endpoint when more than
+/// one provider is configured.
+fn chooser_page(ctx: &Ctx, redirect_url: &str) -> Response {
+    let mut links = String::new();
+    for (id, name) in sso_providers(ctx) {
+        links.push_str(&format!(
+            "<li><a href=\"/_matrix/client/v3/login/sso/redirect/{id}?redirectUrl={}\">{}</a></li>",
+            crate::idp::url_encode(redirect_url),
+            crate::idp::saml::xml_escape_public(&name),
+        ));
+    }
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>\
+         <h1>Sign in</h1><ul>{links}</ul>"
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| error_response(ApiError::internal_error("chooser page")))
+}
+
 // ---------------------------------------------------------------------------
 // redirectToSSO / redirectToIdP / callback
 // ---------------------------------------------------------------------------
@@ -465,22 +517,26 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 ///
 /// Synapse: synapse/rest/client/login.py:BaseSSORedirectServlet. With no IdP
 /// configured the redirect is refused with the pinned seam error rather than a
-/// half-built flow; otherwise the request is a 302 into the IdP.
+/// half-built flow; one provider is a 302 into it; several produce the
+/// selection page the spec allows.
 pub async fn redirect_to_sso(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     if !ctx.config.idp.is_enabled() {
         let _request = parse::<sso_login::v3::Request>(request, &[])?;
         return Err(bad_request("No SSO provider configured"));
     }
     let request = parse::<sso_login::v3::Request>(request, &[])?;
-    let location =
-        crate::idp::oidc::begin(ctx, crate::idp::oidc::IDP_ID, &request.redirect_url).await?;
-    crate::idp::oidc::found(&location)
+    let providers = sso_providers(ctx);
+    if providers.len() > 1 {
+        return Ok(chooser_page(ctx, &request.redirect_url));
+    }
+    let location = begin_sso(ctx, &providers[0].0, &request.redirect_url).await?;
+    crate::idp::found(&location)
 }
 
 /// `GET /_matrix/client/v3/login/sso/redirect/{idpId}` — redirectToIdP
 ///
 /// Synapse: synapse/rest/client/login.py:IdPRedirectionServlet. The `{idpId}`
-/// selects among providers; only the OIDC provider exists in this build.
+/// selects among the configured providers.
 pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let idp_id = path_arg(request.uri().path(), "/sso/redirect/")?;
     if !ctx.config.idp.is_enabled() {
@@ -488,26 +544,38 @@ pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         return Err(bad_request("No SSO provider configured"));
     }
     let request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
-    let location = crate::idp::oidc::begin(ctx, &idp_id, &request.redirect_url).await?;
-    crate::idp::oidc::found(&location)
+    let location = begin_sso(ctx, &idp_id, &request.redirect_url).await?;
+    crate::idp::found(&location)
 }
 
-/// `GET /_matrix/client/v3/login/sso/callback/{idpId}` — the IdP return leg.
+/// `GET` (OIDC) / `POST` (SAML) `/_matrix/client/v3/login/sso/callback/{idpId}`
+/// — the IdP return leg.
 ///
 /// Not in the generated catalog: it is mounted by the authentication binary
 /// (see `operations/client-server/authentication/src/main.rs`) and dispatches
 /// here directly. A success redirects to the client with `loginToken`; every
-/// failure is the `M_*` shape [`crate::idp::oidc::complete`] produced.
+/// failure is the `M_*` shape the provider module produced.
 pub async fn sso_callback(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let idp_id = path_arg(request.uri().path(), "/sso/callback/")?;
     if !ctx.config.idp.is_enabled() {
         return Err(bad_request("No SSO provider configured"));
     }
-    if idp_id != crate::idp::oidc::IDP_ID {
-        return Err(ApiError::not_found("Unknown SSO provider"));
-    }
-    let location = crate::idp::oidc::complete(ctx, &crate::idp::oidc::query_of(&request)).await?;
-    crate::idp::oidc::found(&location)
+    let location = match (request.method(), idp_id.as_str()) {
+        (&http::Method::GET, crate::idp::oidc::IDP_ID) => {
+            crate::idp::oidc::complete(ctx, &crate::idp::oidc::query_of(&request)).await?
+        }
+        (&http::Method::POST, crate::idp::saml::IDP_ID) => {
+            crate::idp::saml::complete(ctx, &crate::idp::saml::form_of(&request)).await?
+        }
+        (&http::Method::GET, crate::idp::saml::IDP_ID) => {
+            crate::idp::saml::complete(ctx, &crate::idp::saml::form_of(&request)).await?
+        }
+        (&http::Method::POST, crate::idp::oidc::IDP_ID) => {
+            crate::idp::oidc::complete(ctx, &crate::idp::oidc::query_of(&request)).await?
+        }
+        _ => return Err(ApiError::not_found("Unknown SSO provider")),
+    };
+    crate::idp::found(&location)
 }
 
 // ---------------------------------------------------------------------------
@@ -1868,6 +1936,7 @@ mod tests {
 
     async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
+            ldap: shitpost_core::config::LdapConfig::default(),
             idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),

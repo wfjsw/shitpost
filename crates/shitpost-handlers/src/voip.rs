@@ -671,6 +671,7 @@ mod tests {
 
     fn config(turn: TurnConfig) -> Config {
         Config {
+            ldap: shitpost_core::config::LdapConfig::default(),
             idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             server_name: "example.org".try_into().unwrap(),

@@ -1,9 +1,10 @@
 # Identity federation — trust model and flows
 
-Status: OIDC and LDAP bind **implemented**; the SAML SP and the SCIM 2.0
-server are **specified here and deferred** (see [Deferred sources](#deferred-sources)).
-This file is the contract: the code follows it, and the deferred sections fix
-the shape their implementation must take.
+Status: OIDC, LDAP bind, the SAML SP and the SCIM 2.0 server are
+**implemented**. OIDC and SAML can run together, and LDAP can run together
+with either: the directory supplies password login, and on a SAML login it
+also supplies the account link and group fallback (see §3.1). This file is
+the contract: the code follows it.
 
 Synapse reference: `synapse/handlers/sso.py`, `synapse/config/sso.py`,
 `synapse/rest/client/login.py`, `synapse/handlers/register.py`
@@ -109,7 +110,7 @@ list, matching common IdP quirks).
 `auth_provider` is `oidc:<issuer>` so two IdPs with overlapping `sub` values
 never collide.
 
-## 3. SAML 2.0 service provider (deferred)
+## 3. SAML 2.0 service provider
 
 - SP-initiated only: request generated as a `DEFLATE`+base64 `SAMLRequest` on
   HTTP-Redirect to the configured `sso_url`, with `RelayState` carrying the
@@ -121,6 +122,27 @@ never collide.
 - `NameID` (format `persistent`) is the stable external id; the configured
   group attribute becomes the group claim. `auth_provider = "saml:<entityID>"`.
 - Unsolicited responses are refused (no `InResponseTo` match).
+
+Implementation: `crates/shitpost-handlers/src/idp/saml.rs`. The request binding
+is HTTP-Redirect `DEFLATE`; the response binding is HTTP-POST to the callback.
+Only RSA-SHA256 / RSA-SHA1 signatures and exclusive canonicalisation are
+accepted; an XPath transform is refused rather than approximated. The SP
+entity id defaults to the callback URL (`SHITPOST_IDP_SAML_ENTITY_ID`
+overrides it); the IdP metadata URL is `SHITPOST_IDP_SAML_METADATA_URL` and
+is cached in the shared cache with a one-hour TTL and a `validUntil` re-fetch.
+
+### 3.1 LDAP combination
+
+When `SHITPOST_LDAP_URI` is also set:
+
+- the assertion's `NameID` is looked up as the directory `uid` (and as the
+  mail attribute when it is an address); a matching directory account pins
+  the local account through `user_external_ids(ldap:<uri>, <dn>)`, and an
+  account already bound to the mail address is reused;
+- directory groups fill in when the IdP sent no group attribute, and are
+  always reconciled under the `ldap:<uri>` provider, so one permission grant
+  applies to both login paths;
+- a directory lookup failure does not fail an otherwise valid SAML login.
 
 ## 4. LDAP bind (implemented)
 
@@ -139,14 +161,20 @@ widens the permission set silently. `authenticate` is the whole login path —
 hash (an unknown-DN or wrong-password bind collapses to the same
 `M_FORBIDDEN "Invalid username or password"`).
 
-## 5. SCIM 2.0 provisioning server (deferred)
+## 5. SCIM 2.0 provisioning server
 
 `/scim/v2/Users`, `/scim/v2/Groups`, `Authorization: Bearer <SCIM_TOKEN>`.
 Create/update/deactivate map onto the local account and `user_idp_groups`;
-`active=false` sets `users.deactivated = 1` and revokes access tokens.
-`externalId` is the IdP's stable id and lands in `user_external_ids` with
-`auth_provider = "scim"`. Filters support `eq` on `userName`/`externalId`
-only (the narrowest useful subset).
+`active=false` (PUT/PATCH or `DELETE`) sets `users.deactivated = 1` and
+revokes access tokens. `externalId` is the IdP's stable id and lands in
+`user_external_ids` with `auth_provider = "scim"`. Filters support `eq` on
+`userName`/`externalId` only (the narrowest useful subset). Groups use the
+`scim` provider and keep the same `group_permissions` ACL as IdP groups, so
+the admin console can grant capabilities to a provisioned group. `userName`
+is immutable after creation in this build; every other mutable field is
+supported through PUT/PATCH. Implementation:
+`crates/shitpost-handlers/src/idp/scim.rs`, served at `/scim/v2` by the
+authentication binary and proxied by nginx.
 
 ## 6. Account mapping, provisioning, collisions, deprovisioning
 
@@ -185,11 +213,19 @@ Permission enum: `server_admin`, `create_rooms`, `media_upload`,
 
 ## 8. Configuration
 
-`SHITPOST_IDP_OIDC_ISSUER` enables the provider (disabled while unset — the
-existing 400 seam stays). `_CLIENT_ID`, `_CLIENT_SECRET`, `_SCOPES`,
-`_REDIRECT_BASE`, `_AUTO_PROVISION`, `_DEFAULT_PERMISSIONS`,
-`_ALLOWED_GROUP_CLAIM`, `_DISPLAY_NAME`, `_SCIM_TOKEN`, plus the LDAP block
-already present (`SHITPOST_LDAP_*`).
+`SHITPOST_IDP_OIDC_ISSUER` enables OIDC (disabled while unset — the existing
+400 seam stays): `_CLIENT_ID`, `_CLIENT_SECRET`, `_SCOPES`, `_REDIRECT_BASE`,
+`_AUTO_PROVISION`, `_DEFAULT_PERMISSIONS`, `_ALLOWED_GROUP_CLAIM`,
+`_DISPLAY_NAME`, `_SCIM_TOKEN`.
+
+`SHITPOST_IDP_SAML_METADATA_URL` enables SAML:
+`_SAML_ENTITY_ID`, `_SAML_GROUP_ATTRIBUTE` (`groups`), `_SAML_NAME_ID_FORMAT`
+(persistent).
+
+The LDAP block is `SHITPOST_LDAP_URI` plus `_START_TLS`, `_BASE_DN`,
+`_BIND_DN`, `_BIND_PASSWORD`, `_USER_FILTER`, `_GROUP_FILTER`,
+`_GROUP_ATTRIBUTE`, `_ATTR_UID`, `_ATTR_MAIL`, `_ATTR_NAME`, `_TLS_CA`,
+`_POOL_SIZE`. TLS is mandatory in effect: `ldaps://` or StartTLS.
 
 ## 9. 100k budget
 
@@ -230,12 +266,12 @@ last-known window (one refetch per process per window, not per request), and
 group reconciliation still runs on the per-user TTL — cache loss costs a few
 upstream fetches, never correctness.
 
-## Deferred sources
+## Sources
 
-| Source | Why deferred | What is already in place |
+| Source | How it lands here | Shared with |
 |---|---|---|
-| SAML SP | needs XML-DSig + a metadata parser and no dependency is vendored | session store, account mapping, group/ACL path |
-| SCIM server | provisioning surface, not a login path; OIDC has to land first | permission model, deactivation rules, mapping table, bulk helpers in `repo::identity` |
+| SAML SP | `idp/saml.rs`: metadata cache, signed-assertion verification, SP-initiated redirect | session store, account mapping, group/ACL path |
+| SCIM server | `idp/scim.rs`: bearer-token provisioning over `/scim/v2` | permission model, deactivation rules, mapping table |
 
-Neither changes the schema below: they fill the same
-`user_external_ids` / group / ACL rows.
+Neither changes the schema below: they fill the same `user_external_ids` /
+group / ACL rows.
