@@ -18,6 +18,7 @@ struct Status {
     healthy: bool,
     fails: u8,
     successes: u8,
+    latency_ms: u64,
 }
 
 pub struct HealthMap {
@@ -39,6 +40,7 @@ impl HealthMap {
                         healthy: true,
                         fails: 0,
                         successes: 0,
+                        latency_ms: 0,
                     },
                 )
             })
@@ -55,21 +57,30 @@ impl HealthMap {
         })
     }
 
-    /// Nearest healthy region; the local region wins while healthy. Falls
-    /// back to the local region if every probe is down.
+    /// Lowest-latency healthy region. The local region wins unless another
+    /// probe is more than 50% (and 10 ms) faster; ties stay local. Falls back
+    /// to the local region if every probe is down.
     pub fn nearest(&self) -> String {
         let status = self.status.read().unwrap();
-        if status
-            .get(&self.self_region)
-            .is_some_and(|status| status.healthy)
-        {
-            return self.self_region.clone();
-        }
-        status
+        let best = status
             .iter()
-            .find(|(_, status)| status.healthy)
-            .map(|(region, _)| region.clone())
-            .unwrap_or_else(|| self.self_region.clone())
+            .filter(|(_, status)| status.healthy)
+            .min_by_key(|(region, status)| (status.latency_ms, *region != &self.self_region))
+            .map(|(region, status)| (region.clone(), status.latency_ms));
+        let Some((best_region, best_latency)) = best else {
+            return self.self_region.clone();
+        };
+        let Some(local) = status
+            .get(&self.self_region)
+            .filter(|status| status.healthy)
+        else {
+            return best_region;
+        };
+        if local.latency_ms <= best_latency + best_latency / 2 + 10 {
+            self.self_region.clone()
+        } else {
+            best_region
+        }
     }
 
     pub fn healthy(&self) -> Vec<String> {
@@ -85,23 +96,31 @@ impl HealthMap {
     pub async fn run(self: Arc<Self>, directory: Arc<dyn Directory>) {
         loop {
             for (region, url) in &self.urls {
+                let started = std::time::Instant::now();
                 let healthy = self
                     .http
                     .get(format!("{}/health", url.trim_end_matches('/')))
                     .send()
                     .await
                     .is_ok_and(|response| response.status().is_success());
+                let sample = started.elapsed().as_millis() as u64;
                 let transition = {
                     let mut status = self.status.write().unwrap();
                     let entry = status.entry(region.clone()).or_insert(Status {
                         healthy: true,
                         fails: 0,
                         successes: 0,
+                        latency_ms: sample,
                     });
                     let before = entry.healthy;
                     if healthy {
                         entry.fails = 0;
                         entry.successes = entry.successes.saturating_add(1);
+                        entry.latency_ms = if entry.latency_ms == 0 {
+                            sample
+                        } else {
+                            (entry.latency_ms * 7 + sample) / 8
+                        };
                         if entry.successes >= PROMOTE_AFTER {
                             entry.healthy = true;
                         }

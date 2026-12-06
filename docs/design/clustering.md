@@ -576,13 +576,14 @@ shape already allow it.
 
 0. **Seams, one region** — done: node_id/region config, etcd schema, signer
    trait and file backend, token prefixing, public base URL. Still one shard.
-1. **Two regions, C/S only** — placement, edge proxy, health map, user homes
-   and room placements are in the tree; sync fan-out, membership projection and
-   object store remain.
-2. **User migration**: state machine, queue/replay, fences, operator tool.
-3. **Federation** — inbound edge routing/verbatim forward, KMS/remote signer
-   backends and the key document are in the tree; the outbound queue,
-   allowlists and remote rate limits remain.
+1. **Two regions, C/S only** — done: placement, edge proxy, health map, user
+   homes, room placements, sync fan-out, membership projection and object store.
+2. **User migration** — done: state machine, queue/replay, fences, operator
+   tool.
+3. **Federation** — inbound is in the tree: verification, keys/notary, version,
+   transactions with dedupe/fan-out, state/backfill, joins/invites/knocks,
+   media, allowlists, rate limits and S2S e2e. The outbound outbox/sender and
+   remote device-list pokes remain.
 4. **Room placement migration**: internal export/import, state verification,
    S2S repair, operator tool.
 5. **Failure hardening**: etcd quorum drills, v2 region failover,

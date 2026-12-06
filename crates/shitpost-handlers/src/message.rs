@@ -762,7 +762,7 @@ fn mint_event_id(
     Ok(format!("${}", reference_hash_for_pdu(&pdu, rules)?))
 }
 
-fn reference_hash_for_pdu(pdu: &Value, rules: &RoomVersionRules) -> Result<String> {
+pub fn reference_hash_for_pdu(pdu: &Value, rules: &RoomVersionRules) -> Result<String> {
     let mut canonical: CanonicalJsonObject =
         match to_canonical_value(pdu).map_err(signature_error)? {
             CanonicalJsonValue::Object(object) => object,
@@ -1776,7 +1776,7 @@ fn stored_pdu_from_json(id: &str, body: &str) -> Result<StoredPdu> {
 /// group is reused; when the tips disagree (a forked DAG) the maps are state
 /// resolved (ruma v2 algorithm) and the caller persist snapshots the result
 /// as a fresh group.
-async fn state_before_at_tips(
+pub(crate) async fn state_before_at_tips(
     ctx: &Ctx,
     rules: &RoomVersionRules,
     tips: &[String],

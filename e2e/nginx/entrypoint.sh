@@ -28,5 +28,6 @@ rewrite 18012 "${prefix}rooms"
 rewrite 18013 "${prefix}sync"
 rewrite 18014 "${prefix}third-party"
 rewrite 18015 "${prefix}voip"
+rewrite 18016 "${prefix}edge"
 
 exec nginx -g 'daemon off;'

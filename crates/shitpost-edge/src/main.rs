@@ -14,20 +14,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum_server::tls_rustls::RustlsConfig;
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use percent_encoding::percent_decode_str;
+use ruma::canonical_json::CanonicalJsonObject;
+use ruma::signatures::to_canonical_json_string_for_signing;
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
-use serde_json::json;
+use serde_json::{Value, json};
+use shitpost_cluster::federation::{FederationVerifier, VerifyError, request_uri};
 use shitpost_cluster::health::HealthMap;
 use shitpost_cluster::signer::{FederationSigner, build_signer, key_document};
 use shitpost_cluster::{Cluster, token};
 use shitpost_core::Config;
+use std::collections::BTreeMap;
 use tokio::net::TcpListener;
 
 const CLIENT_WELL_KNOWN: &str = "/.well-known/matrix/client";
@@ -44,6 +49,8 @@ struct Edge {
     health: Arc<HealthMap>,
     signer: Arc<dyn FederationSigner>,
     upstream: reqwest::Client,
+    federation: FederationVerifier,
+    rate: Mutex<BTreeMap<String, (i64, u32)>>,
     key_cache: Mutex<Option<(serde_json::Value, i64)>>,
 }
 
@@ -86,6 +93,14 @@ impl Edge {
             cluster_config.region_urls.clone(),
         );
         tokio::spawn(health.clone().run(cluster.directory().clone()));
+        let upstream = builder.build()?;
+        let federation = FederationVerifier::new(
+            upstream.clone(),
+            cluster.directory().clone(),
+            server_name.to_string(),
+            cluster_config.federation_allowlist.clone(),
+            cluster_config.federation_insecure,
+        );
 
         Ok(Some(Arc::new(Self {
             server_name,
@@ -94,7 +109,9 @@ impl Edge {
             cluster,
             health,
             signer,
-            upstream: builder.build()?,
+            upstream,
+            federation,
+            rate: Mutex::new(BTreeMap::new()),
             key_cache: Mutex::new(None),
         })))
     }
@@ -124,8 +141,12 @@ fn json_response(status: StatusCode, body: serde_json::Value, max_age: u32) -> R
     response
 }
 
-fn matrix_error(status: StatusCode, errcode: &'static str, message: &'static str) -> Response {
-    json_response(status, json!({"errcode": errcode, "error": message}), 60)
+fn matrix_error(status: StatusCode, errcode: &'static str, message: impl Into<String>) -> Response {
+    json_response(
+        status,
+        json!({"errcode": errcode, "error": message.into()}),
+        60,
+    )
 }
 
 async fn well_known_client(State(state): State<EdgeState>) -> Response {
@@ -139,7 +160,8 @@ async fn well_known_client(State(state): State<EdgeState>) -> Response {
     let region = edge.health.nearest();
     let base = edge
         .public_base_url
-        .clone()
+        .as_ref()
+        .map(|template| template.replace("{region}", &region))
         .unwrap_or_else(|| edge.cluster.client_base_url(&region));
     json_response(
         StatusCode::OK,
@@ -216,6 +238,135 @@ async fn server_key(State(state): State<EdgeState>) -> Response {
             )
         }
     }
+}
+
+async fn federation_version(State(state): State<EdgeState>) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    json_response(
+        StatusCode::OK,
+        json!({"server": {"name": edge.server_name.as_str(), "version": env!("CARGO_PKG_VERSION")}}),
+        300,
+    )
+}
+
+async fn notary_sign_document(edge: &Edge, value: &mut Value) -> Result<()> {
+    let canonical: CanonicalJsonObject = serde_json::from_value(value.clone())?;
+    let payload = to_canonical_json_string_for_signing(&canonical)?;
+    let signature = edge.signer.sign(payload.as_bytes()).await?;
+    let signatures = value
+        .as_object_mut()
+        .context("key document is not an object")?
+        .entry("signatures")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("signatures is not an object")?;
+    let entity = signatures
+        .entry(edge.server_name.to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("signature entity is not an object")?;
+    entity.insert(signature.key_id, Value::String(signature.signature));
+    Ok(())
+}
+
+async fn key_query_for(edge: &Edge, requested: Vec<String>) -> Response {
+    let now = now_ms();
+    let local = match key_document(
+        edge.signer.as_ref(),
+        edge.server_name.as_str(),
+        now + 7 * 24 * 60 * 60 * 1000,
+    )
+    .await
+    {
+        Ok(document) => document,
+        Err(error) => {
+            tracing::error!(%error, "sign key query");
+            return matrix_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                "Signing failed",
+            );
+        }
+    };
+    let mut keys = Vec::new();
+    for server in requested {
+        let mut document = if server == edge.server_name.as_str() {
+            local.clone()
+        } else {
+            match edge.federation.remote_key_doc(&server).await {
+                Ok(document) => document,
+                Err(_) => continue,
+            }
+        };
+        if let Err(error) = notary_sign_document(edge, &mut document).await {
+            tracing::error!(%error, "sign key query document");
+            continue;
+        }
+        keys.push(document);
+    }
+    json_response(StatusCode::OK, json!({"server_keys": keys}), 300)
+}
+
+async fn key_query_server(State(state): State<EdgeState>, Path(server): Path<String>) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    let server = percent_decode_str(&server).decode_utf8_lossy().into_owned();
+    key_query_for(&edge, vec![server]).await
+}
+
+async fn key_query(State(state): State<EdgeState>, RawQuery(query): RawQuery) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    let mut requested = Vec::new();
+    for pair in query.unwrap_or_default().split('&') {
+        if let Some(raw) = pair.strip_prefix("server_name=") {
+            let server = percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            if !server.is_empty() {
+                requested.push(server);
+            }
+        }
+    }
+    if requested.is_empty() {
+        requested.push(edge.server_name.to_string());
+    }
+    key_query_for(&edge, requested).await
+}
+
+async fn key_query_post(State(state): State<EdgeState>, body: bytes::Bytes) -> Response {
+    let Some(edge) = state else {
+        return matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "Clustering is disabled",
+        );
+    };
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return matrix_error(StatusCode::BAD_REQUEST, "M_NOT_JSON", error.to_string());
+        }
+    };
+    let requested = value["server_keys"]
+        .as_object()
+        .map(|keys| keys.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    key_query_for(&edge, requested).await
 }
 
 fn admin(edge: &Edge, headers: &HeaderMap) -> bool {
@@ -561,11 +712,489 @@ fn queue_path(uri: &Uri) -> String {
     }
 }
 
+fn verify_error_response(error: VerifyError) -> Response {
+    match error {
+        VerifyError::Malformed(message) | VerifyError::Unauthorized(message) => {
+            matrix_error(StatusCode::UNAUTHORIZED, "M_UNAUTHORIZED", message)
+        }
+        VerifyError::NotAllowed(origin) => matrix_error(
+            StatusCode::FORBIDDEN,
+            "M_FORBIDDEN",
+            format!("origin {origin}"),
+        ),
+        VerifyError::Upstream(message) => {
+            matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", message)
+        }
+    }
+}
+
+fn rate_check(edge: &Edge, origin: &str) -> Option<u64> {
+    let limit = edge.cluster.config().federation_rate_limit_per_min;
+    if limit == 0 {
+        return None;
+    }
+    let now = now_ms();
+    let window = now / 60_000;
+    let mut rate = edge.rate.lock().unwrap();
+    rate.retain(|_, (entry_window, _)| *entry_window >= window);
+    let entry = rate.entry(origin.to_owned()).or_insert((window, 0));
+    if entry.0 != window {
+        *entry = (window, 0);
+    }
+    if entry.1 >= limit {
+        return Some(((window + 1) * 60_000 - now).max(1) as u64);
+    }
+    entry.1 += 1;
+    None
+}
+
+fn federation_room_from_path(uri: &Uri) -> Option<String> {
+    let segments = uri
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let at = segments.iter().position(|s| *s == "federation")?;
+    let verb = *segments.get(at + 2)?;
+    if verb == "rooms" {
+        return segments
+            .get(at + 3)
+            .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned());
+    }
+    if matches!(
+        verb,
+        "invite"
+            | "make_join"
+            | "send_join"
+            | "send_leave"
+            | "make_knock"
+            | "send_knock"
+            | "state"
+            | "state_ids"
+            | "backfill"
+            | "get_missing_events"
+            | "event_auth"
+            | "timestamp_to_event"
+    ) {
+        return segments
+            .get(at + 3)
+            .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned());
+    }
+    None
+}
+
+fn federation_media_from_path(uri: &Uri) -> Option<String> {
+    let segments = uri
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let at = segments.iter().position(|s| *s == "media")?;
+    if !matches!(*segments.get(at + 1)?, "download" | "thumbnail") {
+        return None;
+    }
+    segments
+        .get(at + 3)
+        .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned())
+}
+
+fn query_value(uri: &Uri, name: &str) -> Option<String> {
+    query_param(uri, name)
+}
+
+async fn forward_federation(
+    edge: &Edge,
+    region: &str,
+    method: &axum::http::Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+) -> Response {
+    let Some(base) = edge.cluster.config().region_urls.get(region) else {
+        return matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Unknown region");
+    };
+    let mut out = forward_headers(headers);
+    // The body may have been re-serialised by fan-out; never forward its old
+    // length.
+    out.remove(header::CONTENT_LENGTH);
+    out.insert("x-shitpost-hop", HeaderValue::from_static("0"));
+    let url = format!("{}{}", base.trim_end_matches('/'), request_uri(uri));
+    let request = edge
+        .upstream
+        .request(method.clone(), url)
+        .headers(out)
+        .body(bytes.to_vec());
+    let upstream = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(%error, %region, "federation forward");
+            return matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Upstream");
+        }
+    };
+    let status = upstream.status();
+    let response_headers = forward_headers(upstream.headers());
+    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers;
+    response
+}
+
+async fn fanout_send(
+    edge: &Edge,
+    method: &axum::http::Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+) -> Response {
+    let body: Value = match serde_json::from_slice(bytes) {
+        Ok(body) => body,
+        Err(error) => {
+            return matrix_error(StatusCode::BAD_REQUEST, "M_NOT_JSON", error.to_string());
+        }
+    };
+    let mut by_region = BTreeMap::<String, Vec<usize>>::new();
+    if let Some(pdus) = body["pdus"].as_array() {
+        for (index, pdu) in pdus.iter().enumerate() {
+            let room = pdu["room_id"].as_str().map(str::to_owned).or_else(|| {
+                (pdu["type"].as_str() == Some("m.room.create")
+                    && pdu["content"]["room_version"].as_str() == Some("12"))
+                .then(|| {
+                    shitpost_handlers::event_auth::room_version_rules("12")
+                        .ok()
+                        .and_then(|rules| {
+                            shitpost_handlers::message::reference_hash_for_pdu(pdu, &rules)
+                                .ok()
+                                .map(|hash| format!("!{hash}"))
+                        })
+                        .unwrap_or_else(|| format!("!create-{}", token::hash(&pdu.to_string())))
+                })
+            });
+            let Some(room) = room else {
+                return matrix_error(StatusCode::BAD_REQUEST, "M_NOT_JSON", "PDU without room");
+            };
+            match edge.cluster.ensure_room(&room).await {
+                Ok(placement) => {
+                    by_region.entry(placement.region).or_default().push(index);
+                }
+                Err(error) => {
+                    return matrix_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "M_UNKNOWN",
+                        error.to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if by_region.is_empty() {
+        for region in edge.cluster.healthy_regions().await {
+            by_region.insert(region, Vec::new());
+        }
+    }
+    if by_region.is_empty() {
+        by_region.insert(edge.cluster.self_region().to_owned(), Vec::new());
+    }
+    let mut merged = serde_json::Map::new();
+    for (region, indexes) in by_region {
+        let mut out = headers.clone();
+        out.insert(
+            "x-shitpost-pdus",
+            HeaderValue::from_str(
+                &indexes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .unwrap(),
+        );
+        let response = forward_federation(edge, &region, method, uri, &out, bytes).await;
+        if !response.status().is_success() {
+            return response;
+        }
+        match response.into_body().collect().await {
+            Ok(body) => {
+                if let Ok(value) = serde_json::from_slice::<Value>(&body.to_bytes())
+                    && let Some(pdus) = value["pdus"].as_object()
+                {
+                    for (event_id, result) in pdus {
+                        let success = result.get("error").is_none();
+                        match merged.get(event_id).and_then(Value::as_object) {
+                            Some(existing) if existing.get("error").is_some() && success => {
+                                merged.insert(event_id.clone(), result.clone());
+                            }
+                            Some(_) => {}
+                            None => {
+                                merged.insert(event_id.clone(), result.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                return matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", error.to_string());
+            }
+        }
+    }
+    json_response(StatusCode::OK, json!({"pdus": merged}), 0)
+}
+
+async fn federation_event(
+    edge: &Edge,
+    method: &axum::http::Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Response {
+    let mut last = None;
+    for (region, base) in &edge.cluster.config().region_urls {
+        let mut out = forward_headers(headers);
+        out.remove(header::CONTENT_LENGTH);
+        out.insert("x-shitpost-hop", HeaderValue::from_static("0"));
+        let url = format!("{}{}", base.trim_end_matches('/'), request_uri(uri));
+        let request = edge.upstream.request(method.clone(), url).headers(out);
+        let upstream = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, %region, "event forward");
+                continue;
+            }
+        };
+        let status = upstream.status();
+        if status.is_success() {
+            let response_headers = forward_headers(upstream.headers());
+            let bytes = match upstream.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!(%error, "event body");
+                    continue;
+                }
+            };
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = status;
+            *response.headers_mut() = response_headers;
+            return response;
+        }
+        if status != StatusCode::NOT_FOUND {
+            let text = upstream.text().await.unwrap_or_default();
+            last = Some(matrix_error(status, "M_UNKNOWN", text));
+        }
+    }
+    last.unwrap_or_else(|| matrix_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", "Event not found"))
+}
+
+async fn federation_query_keys(
+    edge: &Edge,
+    method: &axum::http::Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Response {
+    let maps = [
+        "device_keys",
+        "master_keys",
+        "self_signing_keys",
+        "user_signing_keys",
+        "one_time_keys",
+        "failures",
+    ];
+    let mut merged = serde_json::Map::new();
+    for name in maps {
+        merged.insert(name.to_owned(), Value::Object(Default::default()));
+    }
+    let mut answered = false;
+    let mut last = None;
+    for (region, base) in &edge.cluster.config().region_urls {
+        let mut out = forward_headers(headers);
+        out.remove(header::CONTENT_LENGTH);
+        out.insert("x-shitpost-hop", HeaderValue::from_static("0"));
+        let url = format!("{}{}", base.trim_end_matches('/'), request_uri(uri));
+        let request = edge
+            .upstream
+            .request(method.clone(), url)
+            .headers(out)
+            .body(body.to_vec());
+        let upstream = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, %region, "key query forward");
+                continue;
+            }
+        };
+        let status = upstream.status();
+        if !status.is_success() {
+            let text = upstream.text().await.unwrap_or_default();
+            last = Some(matrix_error(status, "M_UNKNOWN", text));
+            continue;
+        }
+        let Ok(value) = upstream.json::<Value>().await else {
+            continue;
+        };
+        answered = true;
+        for name in maps {
+            if let (Some(target), Some(source)) = (
+                merged.get_mut(name).and_then(Value::as_object_mut),
+                value[name].as_object(),
+            ) {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    if answered {
+        json_response(StatusCode::OK, Value::Object(merged), 0)
+    } else {
+        last.unwrap_or_else(|| matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "No region"))
+    }
+}
+
+async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Body) -> Response {
+    let bytes = match axum::body::to_bytes(body, 20 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return matrix_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "M_TOO_LARGE",
+                error.to_string(),
+            );
+        }
+    };
+    let Some(auth) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return matrix_error(
+            StatusCode::UNAUTHORIZED,
+            "M_UNAUTHORIZED",
+            "Missing X-Matrix",
+        );
+    };
+    let uri = request_uri(&parts.uri);
+    let origin = match edge
+        .federation
+        .verify(parts.method.as_str(), &uri, &bytes, auth)
+        .await
+    {
+        Ok(origin) => origin,
+        Err(error) => return verify_error_response(error),
+    };
+    if let Some(retry) = rate_check(&edge, &origin) {
+        let mut response = json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": retry}),
+            0,
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&(retry.div_ceil(1000)).to_string()).unwrap(),
+        );
+        return response;
+    }
+
+    if parts.uri.path().contains("/send/") {
+        return fanout_send(&edge, &parts.method, &parts.uri, &parts.headers, &bytes).await;
+    }
+    if parts
+        .uri
+        .path()
+        .starts_with("/_matrix/federation/v1/event/")
+    {
+        return federation_event(&edge, &parts.method, &parts.uri, &parts.headers).await;
+    }
+    if matches!(
+        parts.uri.path(),
+        "/_matrix/federation/v1/query/keys"
+            | "/_matrix/federation/v1/user/keys/query"
+            | "/_matrix/federation/v1/user/keys/claim"
+    ) {
+        return federation_query_keys(&edge, &parts.method, &parts.uri, &parts.headers, &bytes)
+            .await;
+    }
+
+    let region = if let Some(media_id) = federation_media_from_path(&parts.uri) {
+        match edge.cluster.directory().get_media(&media_id).await {
+            Ok(Some(placement)) => Some(placement.region),
+            _ => None,
+        }
+    } else if parts.uri.path().contains("/invite/")
+        && let Some(user) = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| {
+                body["event"]["state_key"]
+                    .as_str()
+                    .or_else(|| body["state_key"].as_str())
+                    .map(str::to_owned)
+            })
+    {
+        match edge.cluster.directory().get_user(&user).await {
+            Ok(Some(placement)) => Some(placement.region),
+            _ => None,
+        }
+    } else if let Some(room) = federation_room_from_path(&parts.uri).or_else(|| {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| body["room_id"].as_str().map(str::to_owned))
+    }) {
+        match edge.cluster.ensure_room(&room).await {
+            Ok(placement) => Some(placement.region),
+            Err(_) => None,
+        }
+    } else if let Some(user) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|body| body["state_key"].as_str().map(str::to_owned))
+        .or_else(|| query_value(&parts.uri, "user_id"))
+        .or_else(|| {
+            let segments = parts
+                .uri
+                .path()
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            let at = segments.iter().position(|s| *s == "user")?;
+            segments
+                .get(at + 2)
+                .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned())
+        })
+    {
+        match edge.cluster.directory().get_user(&user).await {
+            Ok(Some(placement)) => Some(placement.region),
+            _ => None,
+        }
+    } else if parts.uri.path().contains("/query/directory")
+        && let Some(alias) = query_value(&parts.uri, "room_alias")
+    {
+        match edge.cluster.directory().get_alias(&alias).await {
+            Ok(Some(room)) => match edge.cluster.ensure_room(&room).await {
+                Ok(placement) => Some(placement.region),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let region = region.unwrap_or_else(|| edge.health.nearest());
+    forward_federation(
+        &edge,
+        &region,
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        &bytes,
+    )
+    .await
+}
+
 async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     let Some(edge) = state else {
         return matrix_error(StatusCode::SERVICE_UNAVAILABLE, "M_UNKNOWN", "No region");
     };
     let (parts, body) = request.into_parts();
+
+    if parts.uri.path().starts_with("/_matrix/federation/") {
+        return federation_proxy(edge, parts, body).await;
+    }
 
     let is_send = parts.uri.path().starts_with("/_matrix/federation/v1/send/");
     let is_write = matches!(
@@ -785,6 +1414,9 @@ fn app(state: EdgeState) -> Router {
             get(well_known_server).options(cors_options),
         )
         .route(SERVER_KEY, get(server_key))
+        .route("/_matrix/key/v2/query", get(key_query).post(key_query_post))
+        .route("/_matrix/key/v2/query/{server_name}", get(key_query_server))
+        .route("/_matrix/federation/v1/version", get(federation_version))
         .route("/_shitpost/keys/rotate", post(rotate_key))
         .route("/_shitpost/keys/activate", post(activate_key))
         .fallback(proxy)
@@ -935,6 +1567,14 @@ mod tests {
             health,
             signer,
             upstream: reqwest::Client::new(),
+            federation: FederationVerifier::new(
+                reqwest::Client::new(),
+                directory.clone(),
+                "example.org".into(),
+                Vec::new(),
+                true,
+            ),
+            rate: Mutex::new(BTreeMap::new()),
             key_cache: Mutex::new(None),
         })
     }
@@ -1146,16 +1786,12 @@ mod tests {
             .create_room("!r:example.org", "b")
             .await
             .unwrap();
-        let response = app(Some(edge))
-            .oneshot(request(
-                "/_matrix/federation/v1/rooms/%21r%3Aexample.org/state",
-            ))
-            .await
+        let uri: Uri = "/_matrix/federation/v1/rooms/%21r%3Aexample.org/state"
+            .parse()
             .unwrap();
-        let bytes: AxBody = body_collect(response).await;
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["region"], "b");
-        assert_eq!(json["fence"], "1");
+        let (region, fence) = route(&edge, &HeaderMap::new(), &uri, None).await;
+        assert_eq!(region, "b");
+        assert_eq!(fence, Some(1));
     }
 
     #[tokio::test]

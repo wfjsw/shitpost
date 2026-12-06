@@ -29,6 +29,7 @@ pub mod cluster_gc;
 pub mod directory;
 pub mod discovery;
 pub mod event_auth;
+pub mod federation;
 pub mod idp;
 pub mod internal;
 pub mod keys;

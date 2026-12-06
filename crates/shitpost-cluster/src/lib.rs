@@ -4,6 +4,7 @@
 //! process holds handles only.
 
 pub mod directory;
+pub mod federation;
 pub mod health;
 pub mod signer;
 pub mod token;

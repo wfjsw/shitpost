@@ -19,6 +19,7 @@ x-service-env: &service-env
   SHITPOST_FEDERATION_SIGNER: file
   SHITPOST_FEDERATION_SIGNER_FILE: /key.pem
   SHITPOST_FEDERATION_SIGNER_KEY_ID: "1"
+  SHITPOST_FEDERATION_INSECURE: "1"
 
 x-b-service-env: &b-service-env
   <<: *service-env
@@ -167,6 +168,9 @@ services:
   directory:
     <<: *service
     command: ["/usr/local/bin/shitpost-client-server-directory"]
+    volumes:
+      - media:/media
+      - ./federation-key.pem:/key.pem:ro
     environment:
       <<: *service-env
       SHITPOST_BIND: 0.0.0.0:18003
@@ -401,6 +405,23 @@ services:
       timeout: 3s
       retries: 30
 
+  remote:
+    build:
+      context: remote
+      network: host
+    image: shitpost-e2e-remote:local
+    restart: "no"
+    networks:
+      default:
+        aliases: [remote]
+    environment:
+      REMOTE_NAME: remote:8448
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8448/health')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   client:
     build:
       context: client
@@ -524,6 +545,9 @@ services:
   b-directory:
     <<: *service
     command: ["/usr/local/bin/shitpost-client-server-directory"]
+    volumes:
+      - media:/media
+      - ./federation-key.pem:/key.pem:ro
     environment:
       <<: *service-env
       SHITPOST_CLUSTER_REGION: b

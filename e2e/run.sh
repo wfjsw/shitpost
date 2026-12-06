@@ -137,7 +137,7 @@ if [ "${SHITPOST_E2E_NO_BUILD:-0}" = "1" ]; then
         no "image missing (rebuild the debug image first)"
         exit 1
     fi
-    "${COMPOSE[@]}" --profile client --profile migration build client migration-client 2>&1 | tail -3
+    "${COMPOSE[@]}" --profile client --profile migration build client migration-client remote 2>&1 | tail -3
 else
     "${COMPOSE[@]}" --profile client --profile migration build 2>&1 | tee "$build_log"
     build_rc=${PIPESTATUS[0]}

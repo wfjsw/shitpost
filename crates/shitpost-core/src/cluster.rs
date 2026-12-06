@@ -69,6 +69,12 @@ pub struct ClusterConfig {
     /// How long a settled room placement with no members and no alias stays
     /// before GC.
     pub room_gc_retention: std::time::Duration,
+    /// Empty allows every origin; otherwise exact server names only.
+    pub federation_allowlist: Vec<String>,
+    /// Per-origin fixed-window budget per minute; 0 disables limiting.
+    pub federation_rate_limit_per_min: u32,
+    /// Use `http://` for testing (production is `https://`).
+    pub federation_insecure: bool,
     pub signer: SignerConfig,
 }
 
@@ -119,6 +125,25 @@ impl ClusterConfig {
                 })
                 .transpose()?
                 .unwrap_or(std::time::Duration::from_secs(7 * 24 * 3600)),
+            federation_allowlist: optional("SHITPOST_FEDERATION_ALLOWLIST")?
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|server| !server.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            federation_rate_limit_per_min: optional("SHITPOST_FEDERATION_RATE_LIMIT")?
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| anyhow::anyhow!("SHITPOST_FEDERATION_RATE_LIMIT: {value}"))
+                })
+                .transpose()?
+                .unwrap_or(600),
+            federation_insecure: parse_bool("SHITPOST_FEDERATION_INSECURE")?,
             signer: SignerConfig {
                 kind: optional("SHITPOST_FEDERATION_SIGNER")?
                     .map(|value| SignerKind::parse(&value))
@@ -167,6 +192,14 @@ impl ClusterConfig {
 
     pub fn federation_host(&self, region: &str) -> String {
         self.federation_host_template.replace("{region}", region)
+    }
+
+    pub fn federation_allowed(&self, origin: &str) -> bool {
+        self.federation_allowlist.is_empty()
+            || self
+                .federation_allowlist
+                .iter()
+                .any(|server| server == origin)
     }
 
     fn validate(&mut self) -> anyhow::Result<()> {

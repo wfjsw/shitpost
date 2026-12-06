@@ -16,6 +16,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom.workspace = true
 pkcs8 = { version = "0.10", features = ["pem", "alloc"] }
 http.workspace = true
+hickory-resolver.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 ruma.workspace = true
 serde.workspace = true
@@ -26,7 +27,8 @@ tokio = { workspace = true, features = ["time", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 
 [lints]
 workspace = true

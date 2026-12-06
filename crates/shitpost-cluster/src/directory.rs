@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ const MEDIA_PREFIX: &str = "/media/";
 const REGISTRATION_PREFIX: &str = "/registrations/";
 const APPSERVICE_PREFIX: &str = "/appservices/";
 const APPSERVICE_TOKEN_PREFIX: &str = "/appservice-tokens/";
+const FEDERATION_KEY_PREFIX: &str = "/federation-keys/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
@@ -139,6 +141,8 @@ pub trait Directory: Send + Sync {
     async fn token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn healthy_regions(&self) -> Result<Vec<String>>;
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()>;
+    async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()>;
+    async fn get_remote_key(&self, server: &str) -> Result<Option<Value>>;
 }
 
 fn registration_valid(value: &Value) -> bool {
@@ -523,6 +527,35 @@ impl Directory for EtcdDirectory {
             .get(&format!("{TOKEN_PREFIX}{token_hash}"))
             .await?
             .and_then(|value| String::from_utf8(value).ok()))
+    }
+
+    async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()> {
+        let key = format!("{FEDERATION_KEY_PREFIX}{server}");
+        let lease: Value = self
+            .post(
+                "/v3/lease/grant",
+                json!({"TTL": ttl.as_secs().max(1)}),
+                true,
+            )
+            .await?;
+        self.post(
+            "/v3/kv/put",
+            json!({
+                "key": key_b64(&key),
+                "value": value_b64(&serde_json::to_vec(&value)?),
+                "lease": lease["ID"].as_str().unwrap_or_default()
+            }),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_remote_key(&self, server: &str) -> Result<Option<Value>> {
+        self.get(&format!("{FEDERATION_KEY_PREFIX}{server}"))
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes).context("remote key JSON"))
+            .transpose()
     }
 
     async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
@@ -931,6 +964,7 @@ pub struct MemoryDirectory {
     registrations: Mutex<BTreeMap<String, Value>>,
     appservices: Mutex<BTreeMap<String, Value>>,
     appservice_tokens: Mutex<BTreeMap<String, String>>,
+    federation_keys: Mutex<BTreeMap<String, (Value, i64)>>,
 }
 
 #[async_trait]
@@ -1282,6 +1316,26 @@ impl Directory for MemoryDirectory {
             health.remove(region);
         }
         Ok(())
+    }
+
+    async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()> {
+        self.federation_keys.lock().unwrap().insert(
+            server.to_owned(),
+            (value, now_ms().saturating_add(ttl.as_millis() as i64)),
+        );
+        Ok(())
+    }
+
+    async fn get_remote_key(&self, server: &str) -> Result<Option<Value>> {
+        let mut keys = self.federation_keys.lock().unwrap();
+        match keys.get(server) {
+            Some((value, expiry)) if *expiry > now_ms() => Ok(Some(value.clone())),
+            Some(_) => {
+                keys.remove(server);
+                Ok(None)
+            }
+            None => Ok(None),
+        }
     }
 }
 

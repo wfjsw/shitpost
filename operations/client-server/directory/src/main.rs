@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use http::StatusCode;
 use shitpost_client_server_directory::{SERVICE, routes};
@@ -265,6 +265,454 @@ async fn internal_search_room(
     }
 }
 
+async fn federation_request(
+    state: &ServiceState,
+    request: axum::extract::Request,
+) -> std::result::Result<(http::request::Parts, bytes::Bytes, String), Box<Response>> {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 20 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) => {
+            return Err(Box::new(shitpost_http::error_response(
+                shitpost_core::ApiError::internal_error(error.to_string()),
+            )));
+        }
+    };
+    let auth_request = http::Request::from_parts(parts.clone(), body.clone());
+    let origin = shitpost_handlers::federation::authenticate(state.ctx(), &auth_request)
+        .await
+        .map_err(|error| Box::new(shitpost_http::error_response(error)))?;
+    Ok((parts, body, origin))
+}
+
+fn fed_err(error: shitpost_core::ApiError) -> Response {
+    shitpost_http::error_response(error)
+}
+
+async fn federation_send(
+    State(state): State<ServiceState>,
+    Path(txn_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let mut value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    let indexes = parts
+        .headers
+        .get("x-shitpost-pdus")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|part| part.parse::<usize>().ok())
+                .collect::<Vec<_>>()
+        });
+    if let (Some(indexes), Some(pdus)) = (indexes, value["pdus"].as_array()) {
+        value["pdus"] = serde_json::Value::Array(
+            pdus.iter()
+                .enumerate()
+                .filter(|(index, _)| indexes.contains(index))
+                .map(|(_, pdu)| pdu.clone())
+                .collect(),
+        );
+    }
+    match shitpost_handlers::federation::send(state.ctx(), &origin, &txn_id, &value).await {
+        Ok((status, value)) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            Json(value),
+        )
+            .into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_state(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    match shitpost_handlers::federation::state(
+        state.ctx(),
+        &room_id,
+        query.get("event_id").map(String::as_str),
+        &origin,
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_state_ids(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    match shitpost_handlers::federation::state_ids(
+        state.ctx(),
+        &room_id,
+        query.get("event_id").map(String::as_str),
+        &origin,
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_event(
+    State(state): State<ServiceState>,
+    Path(event_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    match shitpost_handlers::federation::event(state.ctx(), &event_id, &origin).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_event_auth(
+    State(state): State<ServiceState>,
+    Path((_room_id, event_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    match shitpost_handlers::federation::event_auth(state.ctx(), &event_id, &origin).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_backfill(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let from = query.get("from").map(String::as_str).unwrap_or("");
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    match shitpost_handlers::federation::backfill(state.ctx(), &room_id, from, limit, &origin).await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_missing(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    let earliest = value["earliest_events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let latest = value["latest_events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let limit = value["limit"].as_u64().unwrap_or(10) as u32;
+    match shitpost_handlers::federation::get_missing_events(
+        state.ctx(),
+        &room_id,
+        &earliest,
+        &latest,
+        limit,
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_timestamp(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    let ts = query.get("ts").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let dir = query.get("dir").map(String::as_str).unwrap_or("b");
+    match shitpost_handlers::federation::timestamp_to_event(state.ctx(), &room_id, ts, dir).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_directory(
+    State(state): State<ServiceState>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    let alias = query.get("room_alias").map(String::as_str).unwrap_or("");
+    match shitpost_handlers::federation::query_directory(state.ctx(), alias).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_profile(
+    State(state): State<ServiceState>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    let user = query.get("user_id").map(String::as_str).unwrap_or("");
+    match shitpost_handlers::federation::query_profile(state.ctx(), user).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_query_keys(
+    State(state): State<ServiceState>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    let users = value["device_keys"]
+        .as_object()
+        .map(|users| users.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_else(|| {
+            value["user_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
+    match shitpost_handlers::federation::query_keys(state.ctx(), &users).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_claim_keys(
+    State(state): State<ServiceState>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    match shitpost_handlers::federation::claim_keys(state.ctx(), &value).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_user_keys(
+    State(state): State<ServiceState>,
+    Path(user): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    match shitpost_handlers::federation::user_keys(state.ctx(), &user).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_user_devices(
+    State(state): State<ServiceState>,
+    Path(user): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    match shitpost_handlers::federation::user_devices(state.ctx(), &user).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_media(
+    State(state): State<ServiceState>,
+    Path((_origin, media_id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    let thumbnail = query.contains_key("width") || query.contains_key("height");
+    match shitpost_handlers::federation::media(state.ctx(), &media_id, thumbnail).await {
+        Ok((kind, bytes)) => ([(axum::http::header::CONTENT_TYPE, kind)], bytes).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_make_join(
+    State(state): State<ServiceState>,
+    Path((room_id, user_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    match shitpost_handlers::federation::make_join(state.ctx(), &room_id, &user_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_make_knock(
+    State(state): State<ServiceState>,
+    Path((room_id, user_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = federation_request(&state, request).await {
+        return *response;
+    }
+    match shitpost_handlers::federation::make_knock(state.ctx(), &room_id, &user_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_send_join(
+    State(state): State<ServiceState>,
+    Path((room_id, event_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    match shitpost_handlers::federation::send_join(state.ctx(), &room_id, &event_id, value).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_send_knock(
+    State(state): State<ServiceState>,
+    Path((room_id, event_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    match shitpost_handlers::federation::send_knock(state.ctx(), &room_id, &event_id, value).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_send_leave(
+    State(state): State<ServiceState>,
+    Path((room_id, event_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, _) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    match shitpost_handlers::federation::send_leave(state.ctx(), &room_id, &event_id, value).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
+async fn federation_invite(
+    State(state): State<ServiceState>,
+    Path((room_id, event_id)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (_, body, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    match shitpost_handlers::federation::invite(state.ctx(), &room_id, &event_id, value, &origin)
+        .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_DIRECTORY_BIND", "127.0.0.1:18003")?;
@@ -280,6 +728,107 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/_internal/search/room/{room_id}",
             post(internal_search_room),
+        )
+        .route(
+            "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
+            get(federation_make_join),
+        )
+        .route(
+            "/_matrix/federation/v1/make_knock/{room_id}/{user_id}",
+            get(federation_make_knock),
+        )
+        .route(
+            "/_matrix/federation/v2/send_join/{room_id}/{event_id}",
+            put(federation_send_join),
+        )
+        .route(
+            "/_matrix/federation/v1/send_join/{room_id}/{event_id}",
+            put(federation_send_join),
+        )
+        .route(
+            "/_matrix/federation/v1/send_knock/{room_id}/{event_id}",
+            put(federation_send_knock),
+        )
+        .route(
+            "/_matrix/federation/v2/send_leave/{room_id}/{event_id}",
+            put(federation_send_leave),
+        )
+        .route(
+            "/_matrix/federation/v1/send_leave/{room_id}/{event_id}",
+            put(federation_send_leave),
+        )
+        .route(
+            "/_matrix/federation/v2/invite/{room_id}/{event_id}",
+            put(federation_invite),
+        )
+        .route(
+            "/_matrix/federation/v1/invite/{room_id}/{event_id}",
+            put(federation_invite),
+        )
+        .route("/_matrix/federation/v1/send/{txn_id}", put(federation_send))
+        .route(
+            "/_matrix/federation/v1/state/{room_id}",
+            get(federation_state),
+        )
+        .route(
+            "/_matrix/federation/v1/state_ids/{room_id}",
+            get(federation_state_ids),
+        )
+        .route(
+            "/_matrix/federation/v1/event/{event_id}",
+            get(federation_event),
+        )
+        .route(
+            "/_matrix/federation/v1/event_auth/{room_id}/{event_id}",
+            get(federation_event_auth),
+        )
+        .route(
+            "/_matrix/federation/v1/backfill/{room_id}",
+            get(federation_backfill),
+        )
+        .route(
+            "/_matrix/federation/v1/get_missing_events/{room_id}",
+            post(federation_missing),
+        )
+        .route(
+            "/_matrix/federation/v1/timestamp_to_event/{room_id}",
+            get(federation_timestamp),
+        )
+        .route(
+            "/_matrix/federation/v1/query/directory",
+            get(federation_directory),
+        )
+        .route(
+            "/_matrix/federation/v1/query/profile",
+            get(federation_profile),
+        )
+        .route(
+            "/_matrix/federation/v1/query/keys",
+            post(federation_query_keys),
+        )
+        .route(
+            "/_matrix/federation/v1/user/keys/query",
+            post(federation_query_keys),
+        )
+        .route(
+            "/_matrix/federation/v1/user/keys/claim",
+            post(federation_claim_keys),
+        )
+        .route(
+            "/_matrix/federation/v1/user/keys/{user}",
+            get(federation_user_keys),
+        )
+        .route(
+            "/_matrix/federation/v1/user/devices/{user}",
+            get(federation_user_devices),
+        )
+        .route(
+            "/_matrix/federation/v1/media/download/{origin}/{media_id}",
+            get(federation_media),
+        )
+        .route(
+            "/_matrix/federation/v1/media/thumbnail/{origin}/{media_id}",
+            get(federation_media),
         )
         .route(
             "/_internal/users/{user_id}/snapshot",

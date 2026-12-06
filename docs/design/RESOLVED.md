@@ -537,7 +537,7 @@ signatures; no `device_federation_*`, no `remote_media_cache` writes anywhere.
 
 | banned surface | seam |
 | --- | --- |
-| federation (remote PDUs, soft-fail, backfill from remote, device-list pokes) | `not_implemented`/`bad_request("...not supported")`; no tables beyond the already-listed empty caches |
+| federation outbound (outbox, sender, device-list pokes) | inbound S2S (verification, transactions, state/backfill, joins/invites/knocks, media, notary keys) is implemented; the outbound queue/sender and remote pokes remain seams |
 | sliding sync | no tables, no routes; `/sync` only |
 | delayed events | no tables, no routes |
 | dehydrated devices | no tables, no routes |

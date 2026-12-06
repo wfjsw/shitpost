@@ -884,6 +884,9 @@ impl RoomCreationConfig {
             "invite": 50,
             "historical": 100
         });
+        if self.preset == "public_chat" {
+            content["invite"] = json!(0);
+        }
         if self.preset == "trusted_private_chat" {
             content["invite"] = json!(100);
         }
@@ -903,7 +906,11 @@ impl RoomCreationConfig {
 
 fn state_event_from_json(value: Value) -> Option<message::NewRoomEvent> {
     let event_type = value.get("type")?.as_str()?.to_owned();
-    let state_key = value.get("state_key")?.as_str()?.to_owned();
+    let state_key = value
+        .get("state_key")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_owned();
     let content = value.get("content")?.clone();
     Some(message::NewRoomEvent {
         event_type,

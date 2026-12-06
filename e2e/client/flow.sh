@@ -4,6 +4,8 @@
 set -u
 
 BASE=${BASE_URL:-http://nginx:8080}
+EDGE=${BASE_EDGE:-http://edge:18016}
+REMOTE=${REMOTE_URL:-http://remote:8448}
 SERVER=${SERVER_NAME:-example.org}
 TIMEOUT=15
 FAIL=0
@@ -263,6 +265,183 @@ if [ "$status" = "201" ] && [ "$(json /tmp/scim-user.json .userName)" = "carol" 
 else
     no "scim create user (status $status: $(cat /tmp/scim-user.json 2>/dev/null))"
 fi
+
+# --- federation: version, notary keys, signed transaction ---
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-version.json -w '%{http_code}' \
+    "$EDGE/_matrix/federation/v1/version")
+if [ "$status" = "200" ] && [ "$(json /tmp/fed-version.json .server.name)" = "$SERVER" ]; then
+    ok "federation version"
+else
+    no "federation version ($status)"
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-keys.json -w '%{http_code}' \
+    "$EDGE/_matrix/key/v2/query?server_name=$SERVER")
+if [ "$status" = "200" ] \
+    && json /tmp/fed-keys.json ".server_keys[] | select(.server_name == \"$SERVER\") | .signatures[\"$SERVER\"]" >/dev/null; then
+    ok "notary key query is signed"
+else
+    no "notary key query ($status)"
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-room.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"name":"federation","preset":"public_chat","visibility":"public"}')
+ROOM=$(json /tmp/fed-room.json .room_id)
+[ "$status" = "200" ] && [ -n "$ROOM" ] && ok "federation room" || no "federation room ($status)"
+
+ROOM_ENC=$(printf %s "$ROOM" | jq -sRr @uri)
+REMOTE_USER="@remote:remote:8448"
+REMOTE_ENC=$(printf %s "$REMOTE_USER" | jq -sRr @uri)
+CAROL_ENC=$(printf %s '@carol:example.org' | jq -sRr @uri)
+xsign() {
+    jq -cn --arg method "$1" --arg uri "$2" --arg dest "$SERVER" --argjson content "$3" \
+        '{method:$method,uri:$uri,origin:"remote:8448",destination:$dest,content:$content}' \
+        | curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/xmatrix" \
+            -H 'Content-Type: application/json' -d @- | jq -r .header
+}
+
+MJ_URI="/_matrix/federation/v1/make_join/$ROOM_ENC/$REMOTE_ENC"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makejoin.json -w '%{http_code}' \
+    "$EDGE$MJ_URI" -H "Authorization: $(xsign GET "$MJ_URI" '{}')")
+TEMPLATE=$(jq -c '.event' /tmp/fed-makejoin.json 2>/dev/null)
+[ "$status" = "200" ] && [ -n "$TEMPLATE" ] && [ "$TEMPLATE" != "null" ] \
+    && ok "federation make_join" || no "federation make_join ($status)"
+
+JOIN_ID="\$join-$(date +%s%N)"
+JOIN_PDU=$(printf %s "$TEMPLATE" | jq -c --arg id "$JOIN_ID" '. + {event_id:$id}')
+SIGNED_JOIN=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
+    -H 'Content-Type: application/json' -d "$JOIN_PDU")
+SJ_URI="/_matrix/federation/v2/send_join/$ROOM_ENC/$(printf %s "$JOIN_ID" | jq -sRr @uri)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-sendjoin.json -w '%{http_code}' \
+    -X PUT "$EDGE$SJ_URI" -H "Authorization: $(xsign PUT "$SJ_URI" "$SIGNED_JOIN")" \
+    -H 'Content-Type: application/json' -d "$SIGNED_JOIN")
+[ "$status" = "200" ] && [ "$(json /tmp/fed-sendjoin.json '.state | length')" -gt 0 ] \
+    && ok "federation send_join" || no "federation send_join ($status)"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-members.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/rooms/$ROOM/joined_members" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && jq -e --arg u "$REMOTE_USER" '.joined[$u]' /tmp/fed-members.json >/dev/null \
+    && ok "remote member joined" || no "remote member join ($status)"
+
+TS=$(( $(date +%s) * 1000 ))
+PDU=$(jq -cn --arg room "$ROOM" --argjson ts "$TS" \
+    '{type:"m.room.message",sender:"@remote:remote:8448",room_id:$room,content:{msgtype:"m.text",body:"over federation"},origin_server_ts:$ts,depth:100,prev_events:[],auth_events:[]}')
+SIGNED=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" -H 'Content-Type: application/json' -d "$PDU")
+CONTENT=$(jq -cn --argjson pdu "$SIGNED" '{pdus:[$pdu]}')
+TXN="fed-$(date +%s%N)"
+URI="/_matrix/federation/v1/send/$TXN"
+XJSON=$(jq -cn --arg uri "$URI" --arg dest "$SERVER" --argjson content "$CONTENT" \
+    '{method:"PUT",uri:$uri,origin:"remote:8448",destination:$dest,content:$content}')
+XHEADER=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/xmatrix" \
+    -H 'Content-Type: application/json' -d "$XJSON" | jq -r .header)
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-send.json -w '%{http_code}' \
+    -X PUT "$EDGE$URI" -H "Authorization: $XHEADER" -H 'Content-Type: application/json' -d "$CONTENT")
+EVENT=$(jq -r '.pdus | keys[0] // empty' /tmp/fed-send.json 2>/dev/null)
+[ -n "$EVENT" ] || echo "TXBODY $(cat /tmp/fed-send.json 2>/dev/null)"
+[ "$status" = "200" ] && [ -n "$EVENT" ] && ok "signed federation transaction" \
+    || no "signed federation transaction ($status: $(cat /tmp/fed-send.json 2>/dev/null))"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-msg.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/rooms/$ROOM/messages?dir=b&limit=20" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && jq -e --arg id "$EVENT" '.chunk[] | select(.event_id == $id)' /tmp/fed-msg.json >/dev/null \
+    && ok "federated event is stored" || no "federated event ($status)"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-dup.json -w '%{http_code}' \
+    -X PUT "$EDGE$URI" -H "Authorization: $XHEADER" -H 'Content-Type: application/json' -d "$CONTENT")
+COUNT=$(curl -sS --max-time "$TIMEOUT" "$BASE/_matrix/client/v3/rooms/$ROOM/messages?dir=b&limit=50" \
+    -H "Authorization: Bearer $ALICE" | jq --arg id "$EVENT" '[.chunk[] | select(.event_id == $id)] | length')
+[ "$status" = "200" ] && [ "$COUNT" = "1" ] && ok "federation txn deduped" \
+    || no "federation dedupe ($status, copies $COUNT)"
+
+MEDIA_URI="/_matrix/federation/v1/media/download/remote%3A8448/$MEDIA_ID"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-media.out -w '%{http_code}' \
+    "$EDGE$MEDIA_URI" -H "Authorization: $(xsign GET "$MEDIA_URI" '{}')")
+[ "$status" = "200" ] && cmp -s /tmp/media.in /tmp/fed-media.out \
+    && ok "federation media download" || no "federation media download ($status)"
+
+BADHEADER=$(printf %s "$XHEADER" | sed -E 's/sig="[^"]*"/sig="AAAA"/')
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$EDGE$URI" -H "Authorization: $BADHEADER" -H 'Content-Type: application/json' -d "$CONTENT")
+[ "$status" = "401" ] && ok "bad federation signature is 401" || no "bad signature ($status)"
+
+XWRONG=$(jq -cn --arg uri "$URI" --argjson content "$CONTENT" \
+    '{method:"PUT",uri:$uri,origin:"remote:8448",destination:"other.example",content:$content}')
+WRONGHEADER=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/xmatrix" \
+    -H 'Content-Type: application/json' -d "$XWRONG" | jq -r .header)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$EDGE$URI" -H "Authorization: $WRONGHEADER" -H 'Content-Type: application/json' -d "$CONTENT")
+[ "$status" = "401" ] && ok "wrong destination is 401" || no "wrong destination ($status)"
+
+INVITE_ID="\$invite-$(date +%s%N)"
+INVITE_PDU=$(jq -cn --arg room "$ROOM" --arg id "$INVITE_ID" --argjson ts "$TS" \
+    '{type:"m.room.member",sender:"@remote:remote:8448",state_key:"@carol:example.org",room_id:$room,content:{membership:"invite"},origin_server_ts:$ts,depth:101,prev_events:[],auth_events:[],event_id:$id}')
+SIGNED_INVITE=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
+    -H 'Content-Type: application/json' -d "$INVITE_PDU")
+INVITE_BODY=$(jq -cn --argjson event "$SIGNED_INVITE" \
+    '{room_version:"12",event:$event,invite_room_state:[]}')
+IV_URI="/_matrix/federation/v2/invite/$ROOM_ENC/$(printf %s "$INVITE_ID" | jq -sRr @uri)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-invite.json -w '%{http_code}' \
+    -X PUT "$EDGE$IV_URI" -H "Authorization: $(xsign PUT "$IV_URI" "$INVITE_BODY")" \
+    -H 'Content-Type: application/json' -d "$INVITE_BODY")
+if [ "$status" = "200" ] \
+    && json /tmp/fed-invite.json '.event.signatures["example.org"]["ed25519:1"]' >/dev/null; then
+    ok "federation invite"
+else
+    no "federation invite ($status)"
+fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-invite-state.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/rooms/$ROOM/state/m.room.member/$CAROL_ENC" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && [ "$(json /tmp/fed-invite-state.json .membership)" = "invite" ] \
+    && ok "invited member is in state" || no "invited member state ($status)"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-knock-room.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' \
+    -d '{"name":"knock","preset":"public_chat","initial_state":[{"type":"m.room.join_rules","content":{"join_rule":"knock"}}]}')
+KNOCK_ROOM=$(json /tmp/fed-knock-room.json .room_id)
+if [ "$status" = "200" ] && [ -n "$KNOCK_ROOM" ]; then
+    ok "federation knock room"
+else
+    no "federation knock room ($status)"
+    KNOCK_ROOM="$ROOM"
+fi
+KNOCK_ROOM_ENC=$(printf %s "$KNOCK_ROOM" | jq -sRr @uri)
+
+JOIN2="@remote2:remote:8448"
+JOIN2_ENC=$(printf %s "$JOIN2" | jq -sRr @uri)
+MK_URI="/_matrix/federation/v1/make_knock/$KNOCK_ROOM_ENC/$JOIN2_ENC"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makeknock.json -w '%{http_code}' \
+    "$EDGE$MK_URI" -H "Authorization: $(xsign GET "$MK_URI" '{}')")
+[ "$status" = "200" ] && ok "federation make_knock" || no "federation make_knock ($status)"
+
+KNOCK_ID="\$knock-$(date +%s%N)"
+KNOCK_PDU=$(jq -c --arg id "$KNOCK_ID" '.event + {event_id:$id}' /tmp/fed-makeknock.json)
+SIGNED_KNOCK=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
+    -H 'Content-Type: application/json' -d "$KNOCK_PDU")
+SK_URI="/_matrix/federation/v1/send_knock/$KNOCK_ROOM_ENC/$(printf %s "$KNOCK_ID" | jq -sRr @uri)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$EDGE$SK_URI" -H "Authorization: $(xsign PUT "$SK_URI" "$SIGNED_KNOCK")" \
+    -H 'Content-Type: application/json' -d "$SIGNED_KNOCK")
+[ "$status" = "200" ] && ok "federation send_knock" || no "federation send_knock ($status)"
+
+LEAVE_ID="\$leave-$(date +%s%N)"
+LEAVE_PDU=$(jq -cn --arg room "$ROOM" --arg id "$LEAVE_ID" --argjson ts "$TS" \
+    '{type:"m.room.member",sender:"@remote:remote:8448",state_key:"@remote:remote:8448",room_id:$room,content:{membership:"leave"},origin_server_ts:$ts,depth:102,prev_events:[],auth_events:[],event_id:$id}')
+SIGNED_LEAVE=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
+    -H 'Content-Type: application/json' -d "$LEAVE_PDU")
+SL_URI="/_matrix/federation/v2/send_leave/$ROOM_ENC/$(printf %s "$LEAVE_ID" | jq -sRr @uri)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$EDGE$SL_URI" -H "Authorization: $(xsign PUT "$SL_URI" "$SIGNED_LEAVE")" \
+    -H 'Content-Type: application/json' -d "$SIGNED_LEAVE")
+[ "$status" = "200" ] && ok "federation send_leave" || no "federation send_leave ($status)"
+
+NOPE="/_matrix/federation/v1/nope"
+XJSON=$(jq -cn --arg uri "$NOPE" --arg dest "$SERVER" '{method:"GET",uri:$uri,origin:"remote:8448",destination:$dest,content:{}}')
+NOPEH=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/xmatrix" -H 'Content-Type: application/json' -d "$XJSON" | jq -r .header)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' "$EDGE$NOPE" -H "Authorization: $NOPEH")
+[ "$status" = "404" ] && ok "unknown federation endpoint is 404" || no "unknown federation endpoint ($status)"
 
 if [ "$FAIL" -eq 0 ]; then
     echo "FLOW: PASS"

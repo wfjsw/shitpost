@@ -81,6 +81,7 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
         }
     }
 
+    let _ = repo::federation::delete_before(&ctx.database, now - 7 * 24 * 3600 * 1000).await;
     for (user_id, target, fence, _) in
         repo::user_migration::draining_before(&ctx.database, now - 3_600_000)
             .await
