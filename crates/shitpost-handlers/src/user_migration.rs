@@ -256,6 +256,7 @@ pub async fn finish(ctx: &Ctx, user_id: &str) -> Result<Value> {
         placement.state,
         PlacementState::Draining | PlacementState::Settled
     ) || placement.region == cluster.self_region()
+        || placement.region != target
     {
         return Err(ApiError::invalid_param("Finish on the draining source."));
     }
@@ -636,6 +637,9 @@ pub fn today() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
     use super::*;
     use shitpost_cluster::MemoryDirectory;
     use shitpost_core::Config;
@@ -655,6 +659,10 @@ mod tests {
     }
 
     async fn ctx() -> Ctx {
+        ctx_with_mock().await.0
+    }
+
+    async fn ctx_with_mock() -> (Ctx, Arc<AtomicU16>) {
         let mut options = ConnectOptions::new("sqlite::memory:");
         options.max_connections(1).sqlx_logging(false);
         let database = Database::connect(options).await.unwrap();
@@ -670,9 +678,16 @@ mod tests {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let status = Arc::new(AtomicU16::new(200));
+        let reply_status = status.clone();
         tokio::spawn(async move {
-            let app = axum::Router::new()
-                .fallback(|| async { axum::Json(serde_json::json!({"replayed": 0})) });
+            let app = axum::Router::new().fallback(move || {
+                let status = reply_status.clone();
+                async move {
+                    let code = http::StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap();
+                    (code, axum::Json(serde_json::json!({"replayed": 0})))
+                }
+            });
             axum::serve(listener, app).await.unwrap();
         });
         let cluster = ClusterConfig {
@@ -744,18 +759,21 @@ mod tests {
         )
         .await
         .unwrap();
-        Ctx {
-            objects,
-            config,
-            database,
-            temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
-            notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),
-            cache: shitpost_ephemeral::Cache::connect(None).await.unwrap(),
-            http: reqwest::Client::new(),
-            internal: reqwest::Client::new(),
-            cluster: Some(cluster),
-            signer: Some(signer),
-        }
+        (
+            Ctx {
+                objects,
+                config,
+                database,
+                temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
+                notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),
+                cache: shitpost_ephemeral::Cache::connect(None).await.unwrap(),
+                http: reqwest::Client::new(),
+                internal: reqwest::Client::new(),
+                cluster: Some(cluster),
+                signer: Some(signer),
+            },
+            status,
+        )
     }
 
     async fn ctx_seed(db: &impl ConnectionTrait) {
@@ -873,6 +891,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switch_replay_failure_keeps_the_move_moving() {
+        let (ctx, status) = ctx_with_mock().await;
+        start(&ctx, "@alice:example.org", "b", true).await.unwrap();
+        status.store(500, Ordering::SeqCst);
+        assert!(switch(&ctx, "@alice:example.org").await.is_err());
+        let placement = ctx
+            .cluster
+            .as_ref()
+            .unwrap()
+            .directory()
+            .get_user("@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(placement.state, PlacementState::Moving);
+        let journal = repo::user_migration::get(&ctx.database, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal["state"], "moving");
+    }
+
+    #[tokio::test]
+    async fn finish_replay_failure_keeps_the_queue() {
+        let (ctx, status) = ctx_with_mock().await;
+        start(&ctx, "@alice:example.org", "b", true).await.unwrap();
+        switch(&ctx, "@alice:example.org").await.unwrap();
+        enqueue(
+            &ctx,
+            "@alice:example.org",
+            "late",
+            "PUT",
+            "/x2",
+            "",
+            200,
+            "Bearer t",
+        )
+        .await
+        .unwrap();
+        status.store(500, Ordering::SeqCst);
+        assert!(finish(&ctx, "@alice:example.org").await.is_err());
+        assert_eq!(
+            repo::user_migration::queue_len(&ctx.database, "@alice:example.org")
+                .await
+                .unwrap(),
+            1
+        );
+        let journal = repo::user_migration::get(&ctx.database, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal["state"], "draining");
+    }
+
+    #[tokio::test]
     async fn snapshot_returns_user_columns() {
         let ctx = ctx().await;
         let page =
@@ -917,7 +990,7 @@ mod tests {
             .execute_unprepared("DELETE FROM users")
             .await
             .unwrap();
-        crate::user_migration_copy::insert(&target, "users", &columns, &types, &rows, 0)
+        crate::user_migration_copy::insert(&target, "users", &columns, &types, &rows, 0, None)
             .await
             .unwrap();
         assert!(
@@ -967,9 +1040,17 @@ mod tests {
             .map(|value| value.as_str().unwrap().to_owned())
             .collect();
         let rows = page["rows"].as_array().cloned().unwrap();
-        crate::user_migration_copy::insert(&target, "access_tokens", &columns, &types, &rows, 1)
-            .await
-            .unwrap();
+        crate::user_migration_copy::insert(
+            &target,
+            "access_tokens",
+            &columns,
+            &types,
+            &rows,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
         let backend = target.database.get_database_backend();
         let row = target
             .database

@@ -330,25 +330,51 @@ async fn appservice_puppet(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Optio
         .map(|placement| placement.region)
 }
 
-async fn token_region(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    let token = bearer(headers, uri)?;
+async fn token_home(edge: &Edge, token: &str) -> Option<String> {
     let known = |region: &str| edge.cluster.config().region_urls.contains_key(region);
     // The token row is authoritative; the prefix is only a hint when no index
     // entry exists (legacy token or directory outage).
     match edge
         .cluster
         .directory()
-        .token_region(&token::hash(&token))
+        .token_region(&token::hash(token))
         .await
     {
         Ok(Some(region)) if known(&region) => return Some(region),
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "token region lookup"),
     }
-    token::parse(&token)
+    token::parse(token)
         .map(|(_, region, _)| region)
         .filter(|region| known(region))
         .map(str::to_owned)
+}
+
+async fn token_region(edge: &Edge, headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    token_home(edge, &bearer(headers, uri)?).await
+}
+
+async fn home_from_body(edge: &Edge, path: &str, body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if path.ends_with("/refresh") {
+        return token_home(edge, value["refresh_token"].as_str()?).await;
+    }
+    if path.ends_with("/login") {
+        let raw = value["identifier"]["user"].as_str()?;
+        let user_id = if raw.starts_with('@') {
+            raw.to_owned()
+        } else {
+            format!("@{raw}:{}", edge.server_name)
+        };
+        return edge
+            .cluster
+            .directory()
+            .get_user(&user_id)
+            .await
+            .ok()?
+            .map(|placement| placement.region);
+    }
+    None
 }
 
 fn room_from_path(uri: &Uri) -> Option<String> {
@@ -456,6 +482,11 @@ async fn route(
     if let Some(region) = token_region(edge, headers, uri).await {
         return (region, placement.map(|placement| placement.fence));
     }
+    if let Some(body) = body
+        && let Some(region) = home_from_body(edge, uri.path(), body).await
+    {
+        return (region, placement.map(|placement| placement.fence));
+    }
     if let Some(placement) = placement {
         return (placement.region, Some(placement.fence));
     }
@@ -489,7 +520,7 @@ fn hop_header(name: &HeaderName) -> bool {
 fn forward_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if !hop_header(name) {
+        if !hop_header(name) && name.as_str() != "x-shitpost-replay" {
             out.append(name.clone(), value.clone());
         }
     }
@@ -512,6 +543,22 @@ fn queue_auth(headers: &HeaderMap, uri: &Uri) -> Option<HeaderValue> {
         return HeaderValue::from_str(&format!("Bearer {token}")).ok();
     }
     None
+}
+
+fn queue_path(uri: &Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_owned();
+    };
+    let kept = query
+        .split('&')
+        .filter(|pair| !pair.starts_with("access_token="))
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
 }
 
 async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
@@ -542,8 +589,9 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
             Some(bytes),
         )
     } else {
-        let (region, fence) = route(&edge, &parts.headers, &parts.uri, None).await;
-        if is_write {
+        let body_endpoint =
+            parts.uri.path().ends_with("/login") || parts.uri.path().ends_with("/refresh");
+        if is_write || body_endpoint {
             let bytes = match body.collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(error) => {
@@ -551,13 +599,16 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
                     return matrix_error(StatusCode::BAD_REQUEST, "M_UNKNOWN", "Unreadable body");
                 }
             };
+            let route_body = body_endpoint.then_some(bytes.as_ref());
+            let (region, fence) = route(&edge, &parts.headers, &parts.uri, route_body).await;
             (
                 region,
                 fence,
                 reqwest::Body::from(bytes.clone()),
-                Some(bytes),
+                is_write.then_some(bytes),
             )
         } else {
+            let (region, fence) = route(&edge, &parts.headers, &parts.uri, None).await;
             (
                 region,
                 fence,
@@ -635,12 +686,7 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     let auth = queue_auth(&parts.headers, &parts.uri);
     let queue = match (status.is_success(), queue_body, auth) {
         (true, Some(body), Some(auth)) => {
-            let path = parts
-                .uri
-                .path_and_query()
-                .map(|value| value.as_str())
-                .unwrap_or("/")
-                .to_owned();
+            let path = queue_path(&parts.uri);
             Some((
                 base.clone(),
                 auth,
@@ -1224,6 +1270,58 @@ mod tests {
     async fn disabled_cluster_well_known_is_404() {
         let response = app(None).oneshot(request(SERVER_WELL_KNOWN)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn tokenless_login_and_refresh_route_by_home() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a.clone()), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_user("@alice:example.org", "b")
+            .await
+            .unwrap();
+
+        let body = serde_json::to_vec(&json!({
+            "identifier": {"type": "m.id.user", "user": "alice"}
+        }))
+        .unwrap();
+        assert_eq!(
+            home_from_body(&edge, "/_matrix/client/v3/login", &body)
+                .await
+                .as_deref(),
+            Some("b")
+        );
+
+        let token = "syr_a_refresh";
+        edge.cluster
+            .directory()
+            .set_token_region(&shitpost_cluster::token::hash(token), "b")
+            .await
+            .unwrap();
+        let body = serde_json::to_vec(&json!({"refresh_token": token})).unwrap();
+        assert_eq!(
+            home_from_body(&edge, "/_matrix/client/v3/refresh", &body)
+                .await
+                .as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn replay_header_is_not_forwarded_and_queue_path_drops_query_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-shitpost-replay", "1".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer t".parse().unwrap());
+        let forwarded = forward_headers(&headers);
+        assert!(!forwarded.contains_key("x-shitpost-replay"));
+        assert_eq!(forwarded[header::AUTHORIZATION], "Bearer t");
+
+        let uri: Uri = "/send/e?access_token=abc&org.matrix.msc=1".parse().unwrap();
+        assert_eq!(queue_path(&uri), "/send/e?org.matrix.msc=1");
+        let uri: Uri = "/send/e?access_token=abc".parse().unwrap();
+        assert_eq!(queue_path(&uri), "/send/e");
     }
 
     async fn body_collect(response: Response) -> Bytes {

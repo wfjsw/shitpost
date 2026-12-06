@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
-use shitpost_data::sea_orm::ConnectionTrait;
+use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
 
 use crate::Ctx;
 
@@ -343,7 +343,30 @@ pub async fn copy(ctx: &Ctx, user_id: &str, source: &str) -> Result<Value> {
                 "copy page"
             );
             if !rows.is_empty() {
-                insert(ctx, table.name, &columns, &types, &rows, id_offset).await?;
+                let stream_ids = if table.name == "e2e_cross_signing_keys" {
+                    let txn = ctx.database.begin().await.map_err(db)?;
+                    let ids = repo::streams::stream_id_alloc::allocate_stream_ids(
+                        &txn,
+                        "e2e_cross_signing_keys",
+                        rows.len() as u32,
+                    )
+                    .await
+                    .map_err(db)?;
+                    txn.commit().await.map_err(db)?;
+                    Some(ids)
+                } else {
+                    None
+                };
+                insert(
+                    ctx,
+                    table.name,
+                    &columns,
+                    &types,
+                    &rows,
+                    id_offset,
+                    stream_ids.as_deref(),
+                )
+                .await?;
             }
             let next = page["next"].as_str().unwrap_or(&after).to_owned();
             if rows.len() < 500 || next == after {
@@ -420,6 +443,7 @@ pub(crate) async fn insert(
     types: &[String],
     rows: &[Value],
     offset: i64,
+    stream_ids: Option<&[i64]>,
 ) -> Result<()> {
     if columns.is_empty() {
         return Ok(());
@@ -435,7 +459,7 @@ pub(crate) async fn insert(
         .map(|column| quote(column))
         .collect::<Vec<_>>()
         .join(", ");
-    for row in rows {
+    for (row_index, row) in rows.iter().enumerate() {
         let Some(object) = row.as_object() else {
             return Err(ApiError::internal_error("snapshot row is not an object"));
         };
@@ -491,6 +515,12 @@ pub(crate) async fn insert(
                     if let Some(last) = params.last_mut() {
                         *last = shitpost_data::sea_orm::Value::BigInt(Some(number + offset));
                     }
+                }
+                if column == "stream_id"
+                    && let Some(id) = stream_ids.and_then(|ids| ids.get(row_index))
+                    && let Some(last) = params.last_mut()
+                {
+                    *last = shitpost_data::sea_orm::Value::BigInt(Some(*id));
                 }
                 placeholder
             })

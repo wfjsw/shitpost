@@ -85,6 +85,11 @@ from `access_tokens`; the directory placement is authoritative.
 - Snapshot pages use a JSON document keyset cursor, not `OFFSET`.
 - Copied surrogate ids are shifted past a 1,000,000 gap; the auth sequence is
   reserved before copying, and pusher/stream sequences are advanced after.
+  Cross-signing rows get fresh target stream ids.
+- Tokenless login and refresh are routed by the identifier or refresh-token
+  index; registration stays on the serving edge.
+- Queued paths drop `access_token` and replay with a bearer header; the edge
+  strips a client-supplied `x-shitpost-replay`.
 - Token indices are rewritten before the switch CAS; GC sweeps them again
   before deleting rows.
 - Target replay/delete validate the fence and `moving`/`draining` side;
