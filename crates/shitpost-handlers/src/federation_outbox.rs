@@ -47,6 +47,11 @@ async fn retire_or_fail(
     row: &shitpost_data::repo::federation_outbox::OutboxRow,
     delivered: bool,
 ) {
+    if delivered {
+        crate::metrics::outbox_sent();
+    } else {
+        crate::metrics::outbox_failed();
+    }
     if delivered || row.attempts >= MAX_ATTEMPTS {
         let _ = shitpost_data::repo::federation_outbox::delete(
             &ctx.database,

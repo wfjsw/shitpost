@@ -512,7 +512,7 @@ a consequence of user migration.
 | --- | --- |
 | one node down | region rendezvous remaps its users/rooms to healthy nodes; same shard |
 | directory quorum unavailable | reads use cached placements within the 5 s TTL (then serve local homes only); remote writes fail closed |
-| user home / room placement region down | requests fail `502 M_UNKNOWN` until the region returns; no standby/promotion in v1 |
+| user home / room placement region down | requests fail `502 M_UNKNOWN` until the region returns; no standby/promotion in v1. The e2e stops the target edge/directory and asserts the other region plus recovery |
 | region partition from directory | minority region serves local traffic but cannot write placements; majority continues; no fence takeover in v1 |
 | edge down | well-known/TTL and DNS shift traffic; in-flight requests and clients/remotes with a cached edge fail until retry |
 | object store unavailable | media requests fail; event traffic continues |
@@ -584,10 +584,11 @@ shape already allow it.
    transactions with dedupe/fan-out, state/backfill, joins/invites/knocks,
    media, allowlists, rate limits and S2S e2e. The outbound outbox/sender and
    remote device-list pokes remain.
-4. **Room placement migration**: internal export/import, state verification,
-   S2S repair, operator tool.
-5. **Failure hardening**: etcd quorum drills, v2 region failover,
-   media/search/push distribution.
+4. **Room placement migration** — done: fenced start/copy/switch/finish/
+   rollback, id-remapping internal snapshot, state/signature verification and
+   `history_gap`; see `adr-room-migration.md`.
+5. **Failure hardening** — done for v1: `/metrics` on edge/directory, region
+   and directory-outage drills; v2 synchronous failover remains out of scope.
 
 ## Rejected alternatives
 

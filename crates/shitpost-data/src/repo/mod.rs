@@ -31,6 +31,8 @@ pub mod moderation;
 pub mod persist;
 pub mod push;
 pub mod relations;
+pub mod room_migration;
+pub mod room_snapshot;
 pub mod rooms;
 pub mod state;
 pub mod streams;

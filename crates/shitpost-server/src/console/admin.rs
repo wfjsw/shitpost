@@ -131,6 +131,26 @@ pub fn routes() -> Router<ServiceState> {
             "/_shitpost/admin/rooms/{roomId}/visibility",
             put(room_visibility),
         )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move",
+            get(room_move_status).post(room_move_start),
+        )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move/rollback",
+            axum::routing::post(room_move_rollback),
+        )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move/copy",
+            axum::routing::post(room_move_copy),
+        )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move/switch",
+            axum::routing::post(room_move_switch),
+        )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move/finish",
+            axum::routing::post(room_move_finish),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +226,149 @@ async fn remove_member(
         Err(error) => return error_response(error),
     };
     match member_change(state.ctx(), &request, &path, false).await {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_status(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::status(state.ctx(), room_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_start(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        let body: JsonValue = serde_json::from_slice(request.body())
+            .map_err(|error| ApiError::bad_json(error.to_string()))?;
+        let target = body["target"]
+            .as_str()
+            .ok_or_else(|| ApiError::invalid_param("missing target"))?;
+        shitpost_handlers::room_migration::start(state.ctx(), room_id, target).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::ACCEPTED, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_copy(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::copy(state.ctx(), room_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::ACCEPTED, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_switch(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::switch(state.ctx(), room_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_finish(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::finish(state.ctx(), room_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_rollback(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::rollback(state.ctx(), room_id).await
+    }
+    .await
+    {
         Ok(body) => json_response(StatusCode::OK, &body),
         Err(error) => error_response(error),
     }

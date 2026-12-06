@@ -226,6 +226,48 @@ if [ "$code" = "200" ] && [ "$FAIL" -eq 0 ]; then
     fi
 fi
 
+echo "--- room migration flow ---"
+room_log=$(mktemp)
+docker run --rm --network shitpost-e2e_default \
+    -e BASE_A=http://ingress:8080 -e BASE_B=http://b-ingress:8080 \
+    -e PGPASSWORD=shitpost \
+    -v "$HERE/client/room_migration.sh:/room_migration.sh:ro" \
+    --entrypoint /bin/sh shitpost-e2e-client:local /room_migration.sh \
+    2>&1 | tee "$room_log"
+room_rc=${PIPESTATUS[0]}
+if [ "$room_rc" -eq 0 ]; then
+    ok "room migration flow"
+else
+    no "room migration flow (exit $room_rc)"
+    tail -60 "$room_log"
+fi
+
+echo "--- metrics ---"
+status=$(curl -sS --max-time 5 -o /tmp/metrics -w '%{http_code}' http://127.0.0.1:18080/metrics)
+[ "$status" = "200" ] && grep -q 'shitpost_federation_requests_total' /tmp/metrics \
+    && ok "metrics exposed" || no "metrics ($status)"
+
+echo "--- failover drill ---"
+"${COMPOSE[@]}" stop b-edge b-directory >/dev/null 2>&1
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 \
+    http://127.0.0.1:18081/_matrix/federation/v1/version || true)
+case "$code" in 502|000) ok "down target federation fails" ;; *) no "down target federation ($code)" ;; esac
+status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
+[ "$status" = "200" ] && ok "local region stays up" || no "local region during outage ($status)"
+"${COMPOSE[@]}" start b-edge b-directory >/dev/null 2>&1
+for _ in $(seq 1 60); do
+    health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
+    [ "$health" = "healthy" ] && break
+    sleep 1
+done
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+    http://127.0.0.1:18081/_matrix/federation/v1/version || true)
+[ "$code" = "200" ] && ok "target recovers" || no "target recovery ($code)"
+"${COMPOSE[@]}" stop etcd >/dev/null 2>&1
+status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
+[ "$status" = "200" ] && ok "directory quorum loss keeps local reads" || no "etcd loss ($status)"
+"${COMPOSE[@]}" start etcd >/dev/null 2>&1
+
 if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"
 else

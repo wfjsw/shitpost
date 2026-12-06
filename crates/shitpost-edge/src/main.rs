@@ -619,6 +619,16 @@ async fn route(
         },
         None => None,
     };
+    // Room-move admin calls go to the source region named by the operator
+    // (or the current placement), not to the admin's home region.
+    if uri.path().starts_with("/_shitpost/admin/rooms/") {
+        if let Some(region) = query_value(uri, "region") {
+            return (region, placement.map(|placement| placement.fence));
+        }
+        if let Some(placement) = &placement {
+            return (placement.region.clone(), Some(placement.fence));
+        }
+    }
     // A re-entering edge with a hop already counted goes straight to the
     // placement; a fresh request goes to the user home, which performs the
     // second hop and repairs a stale fence.
@@ -1048,7 +1058,18 @@ async fn federation_query_keys(
     }
 }
 
+async fn federation_metrics() -> ([(axum::http::HeaderName, &'static str); 1], String) {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        shitpost_handlers::metrics::edge_metrics(),
+    )
+}
+
 async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Body) -> Response {
+    shitpost_handlers::metrics::federation_request();
     let bytes = match axum::body::to_bytes(body, 20 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1077,9 +1098,13 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
         .await
     {
         Ok(origin) => origin,
-        Err(error) => return verify_error_response(error),
+        Err(error) => {
+            shitpost_handlers::metrics::federation_rejected();
+            return verify_error_response(error);
+        }
     };
     if let Some(retry) = rate_check(&edge, &origin) {
+        shitpost_handlers::metrics::federation_rate_limited();
         let mut response = json_response(
             StatusCode::TOO_MANY_REQUESTS,
             json!({"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": retry}),
@@ -1112,7 +1137,18 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
             .await;
     }
 
-    let region = if let Some(media_id) = federation_media_from_path(&parts.uri) {
+    let region = if let Some(rest) = parts.uri.path().strip_prefix("/_shitpost/admin/rooms/") {
+        if let Some(region) = query_value(&parts.uri, "region") {
+            Some(region)
+        } else {
+            let raw = rest.split('/').next().unwrap_or_default();
+            let room = percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            match edge.cluster.ensure_room(&room).await {
+                Ok(placement) => Some(placement.region),
+                Err(_) => None,
+            }
+        }
+    } else if let Some(media_id) = federation_media_from_path(&parts.uri) {
         match edge.cluster.directory().get_media(&media_id).await {
             Ok(Some(placement)) => Some(placement.region),
             _ => None,
@@ -1405,6 +1441,7 @@ async fn health() -> &'static str {
 fn app(state: EdgeState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(federation_metrics))
         .route(
             CLIENT_WELL_KNOWN,
             get(well_known_client).options(cors_options),

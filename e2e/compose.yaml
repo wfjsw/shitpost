@@ -791,6 +791,7 @@ services:
   b-ingress:
     image: nginx:alpine
     restart: "no"
+    ports: ["127.0.0.1:18081:8080"]
     depends_on:
       b-account: {condition: service_healthy}
       b-authentication: {condition: service_healthy}

@@ -20,4 +20,5 @@ rewrite 18012 b-rooms
 rewrite 18013 sync
 rewrite 18014 third-party
 rewrite 18015 voip
+rewrite 18016 b-edge
 exec nginx -g 'daemon off;'

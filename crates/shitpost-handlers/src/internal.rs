@@ -194,6 +194,16 @@ pub(crate) struct AssertionTarget<'a> {
     region: &'a str,
 }
 
+impl<'a> AssertionTarget<'a> {
+    pub(crate) fn new(room: &'a str, fence: i64, region: &'a str) -> Self {
+        Self {
+            room,
+            fence,
+            region,
+        }
+    }
+}
+
 pub(crate) async fn assertion(
     ctx: &Ctx,
     session: &Session,

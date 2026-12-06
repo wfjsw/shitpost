@@ -713,6 +713,60 @@ async fn federation_invite(
     }
 }
 
+async fn metrics(State(state): State<ServiceState>) -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        shitpost_handlers::metrics::outbox_metrics(state.ctx()).await,
+    )
+        .into_response()
+}
+
+async fn internal_room_import(
+    State(state): State<ServiceState>,
+    Path((_room_id, action)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) => return fed_err(shitpost_core::ApiError::internal_error(error.to_string())),
+    };
+    let request = http::Request::from_parts(parts, body);
+    let (room_id, fence, body) =
+        match shitpost_handlers::room_migration::internal(state.ctx(), request, &action).await {
+            Ok(value) => value,
+            Err(error) => return fed_err(error),
+        };
+    let result = match action.as_str() {
+        "start" => {
+            shitpost_handlers::room_migration::import_start(state.ctx(), &room_id, fence, &body)
+                .await
+        }
+        "restore" => {
+            shitpost_handlers::room_migration::import_restore(state.ctx(), &room_id, fence, &body)
+                .await
+        }
+        "finalize" => {
+            shitpost_handlers::room_migration::import_finalize(state.ctx(), &room_id, fence, &body)
+                .await
+        }
+        "abort" => {
+            shitpost_handlers::room_migration::import_abort(state.ctx(), &room_id, fence, &body)
+                .await
+        }
+        _ => Err(shitpost_core::ApiError::not_found(
+            "Unknown room import action",
+        )),
+    };
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_DIRECTORY_BIND", "127.0.0.1:18003")?;
@@ -726,9 +780,14 @@ async fn run() -> anyhow::Result<()> {
         state.ctx().cluster.clone(),
     ));
     let router: Router<ServiceState> = routes()
+        .route("/metrics", get(metrics))
         .route(
             "/_internal/search/room/{room_id}",
             post(internal_search_room),
+        )
+        .route(
+            "/_internal/room-import/{room_id}/{action}",
+            post(internal_room_import),
         )
         .route(
             "/_matrix/federation/v1/make_join/{room_id}/{user_id}",

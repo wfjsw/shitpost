@@ -537,7 +537,8 @@ signatures; no `device_federation_*`, no `remote_media_cache` writes anywhere.
 
 | banned surface | seam |
 | --- | --- |
-| federation outbound (outbox, sender, device-list pokes) | inbound S2S (verification, transactions, state/backfill, joins/invites/knocks, media, notary keys) is implemented; the outbound queue/sender and remote pokes remain seams |
+| federation outbound (outbox, sender, device-list pokes) | implemented: signed/hashed enqueue, leased sender, retries, pokes; inbound S2S complete |
+| room placement migration | implemented: fenced snapshot copy, id remap, verification, switch/finish/rollback and gap record (`adr-room-migration.md`) |
 | sliding sync | no tables, no routes; `/sync` only |
 | delayed events | no tables, no routes |
 | dehydrated devices | no tables, no routes |
