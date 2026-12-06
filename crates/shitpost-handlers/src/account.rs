@@ -29,7 +29,7 @@ use ruma::api::error::{Error as RumaError, ErrorBody, ErrorKind, UnknownTokenErr
 use ruma::api::{IncomingRequestExt, OutgoingResponse, OutgoingResponseExt};
 use ruma::serde::Raw;
 use ruma::thirdparty::{Medium, ThirdPartyIdentifier, ThirdPartyIdentifierInit};
-use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId};
+use ruma::{OwnedDeviceId, OwnedUserId};
 use serde_json::{Value, json};
 use shitpost_core::{ApiError, Result, types::DeviceRow};
 use shitpost_data::repo::{
@@ -621,16 +621,8 @@ async fn apply_device_deletion(
         }
     }
 
-    // Device-list notification: Synapse pokes every room the user is joined to.
-    let room_ids: Vec<ruma::OwnedRoomId> = rooms::get_rooms_for_user(&txn, user_id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .filter_map(|room_id| ruma::OwnedRoomId::try_from(room_id.as_str()).ok())
-        .collect();
-    devices::add_device_change_to_streams(&txn, &user, &typed, &room_ids)
-        .await
-        .map_err(db_err)?;
+    // Device-list notification (local stream + federation pokes).
+    crate::keys::notify_device_update(ctx, &txn, &user, &typed).await?;
 
     txn.commit().await.map_err(db_err)?;
     Ok(())
@@ -681,16 +673,8 @@ fn check_device_name_length(name: Option<&str>) -> Result<()> {
 async fn notify_device_update(ctx: &Ctx, user_id: &str, device_id: &str) -> Result<()> {
     let user = owned_user_id(user_id)?;
     let typed = [OwnedDeviceId::from(device_id)];
-    let room_ids: Vec<OwnedRoomId> = rooms::get_rooms_for_user(&ctx.database, user_id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .filter_map(|room_id| OwnedRoomId::try_from(room_id.as_str()).ok())
-        .collect();
     let txn = ctx.database.begin().await.map_err(db_err)?;
-    devices::add_device_change_to_streams(&txn, &user, &typed, &room_ids)
-        .await
-        .map_err(db_err)?;
+    crate::keys::notify_device_update(ctx, &txn, &user, &typed).await?;
     txn.commit().await.map_err(db_err)?;
     Ok(())
 }

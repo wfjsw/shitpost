@@ -533,6 +533,31 @@ pub async fn sign_json(
     Ok(())
 }
 
+/// Build the `X-Matrix` authorization header for one request.
+pub async fn sign_request(
+    signer: &dyn FederationSigner,
+    origin: &str,
+    destination: &str,
+    method: &str,
+    uri: &str,
+    content: &serde_json::Value,
+) -> Result<String> {
+    let value = serde_json::json!({
+        "method": method,
+        "uri": uri,
+        "origin": origin,
+        "destination": destination,
+        "content": content,
+    });
+    let canonical: ruma::canonical_json::CanonicalJsonObject = serde_json::from_value(value)?;
+    let bytes = ruma::signatures::to_canonical_json_string_for_signing(&canonical)?;
+    let signature = signer.sign(bytes.as_bytes()).await?;
+    Ok(format!(
+        "X-Matrix origin=\"{origin}\",key=\"{}\",sig=\"{}\"",
+        signature.key_id, signature.signature
+    ))
+}
+
 /// Build and sign `/_matrix/key/v2/server`.
 pub async fn key_document(
     signer: &dyn FederationSigner,

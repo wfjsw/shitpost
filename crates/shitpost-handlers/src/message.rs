@@ -100,6 +100,8 @@ pub struct PreparedClientEvent {
     txn_pair: Option<(String, String)>,
     request: ClientEventRequest,
     projection_region: Option<String>,
+    federation_region: Option<String>,
+    server_name: String,
 }
 
 /// The outcome of planning one client event: either there is nothing to
@@ -990,6 +992,20 @@ async fn prepare_client_event(
         check_redaction_permissions(ctx, event, request.redacts.as_deref(), &rules).await?;
     }
 
+    // Sign the outgoing PDU before it is stored: remote servers verify the
+    // signature and content hash on the event body itself.
+    let mut pdu_json = built.pdu_json.clone();
+    if let Some(signer) = &ctx.signer {
+        let mut canonical: ruma::canonical_json::CanonicalJsonObject =
+            serde_json::from_value(pdu_json.clone())
+                .map_err(|error| ApiError::bad_json(error.to_string()))?;
+        ruma::signatures::add_content_hash_to_event(&mut canonical).map_err(signature_error)?;
+        pdu_json["hashes"] = canonical["hashes"].clone().into();
+        pdu_json["signatures"] = json!({});
+        crate::federation::sign_pdu(ctx, &mut pdu_json, &rules).await?;
+        let _ = signer;
+    }
+
     let input = shitpost_data::repo::persist::EventToPersist {
         event: event.clone(),
         context: context.clone(),
@@ -997,7 +1013,7 @@ async fn prepare_client_event(
         auth_events: built.auth_events.clone(),
         depth: built.depth,
         redacts: request.redacts.clone(),
-        pdu_json: built.pdu_json.clone(),
+        pdu_json,
     };
 
     // Push rule evaluation (Synapse `BulkPushRuleEvaluator`): which users get
@@ -1027,6 +1043,11 @@ async fn prepare_client_event(
             .cluster
             .as_ref()
             .map(|cluster| cluster.self_region().to_owned()),
+        federation_region: ctx
+            .cluster
+            .as_ref()
+            .map(|cluster| cluster.self_region().to_owned()),
+        server_name: ctx.config.server_name.to_string(),
     })
 }
 
@@ -1054,6 +1075,8 @@ pub async fn persist_planned_client_event(
         txn_pair,
         request,
         projection_region,
+        federation_region,
+        server_name,
     } = *prepared;
     let event = &input.event;
 
@@ -1096,6 +1119,38 @@ pub async fn persist_planned_client_event(
     persist_directory_side_effects(&db_txn, event, stream_ordering)
         .await
         .map_err(persist_error)?;
+
+    // Outbound federation: enqueue before commit, only for events this
+    // server authored and only to remote member servers of the room.
+    if let Some(region) = &federation_region
+        && event
+            .sender
+            .parse::<ruma::OwnedUserId>()
+            .is_ok_and(|sender| sender.server_name().as_str() == server_name)
+    {
+        let destinations = shitpost_data::repo::federation_outbox::remote_destinations_in_room(
+            &db_txn,
+            &event.room_id,
+            &server_name,
+        )
+        .await
+        .map_err(persist_error)?;
+        if !destinations.is_empty() {
+            let pdu = serde_json::to_string(&input.pdu_json).map_err(|error| {
+                persist_error(shitpost_data::sea_orm::DbErr::Json(error.to_string()))
+            })?;
+            shitpost_data::repo::federation_outbox::enqueue_event(
+                &db_txn,
+                region,
+                &event.event_id,
+                &event.room_id,
+                &pdu,
+                &destinations,
+            )
+            .await
+            .map_err(persist_error)?;
+        }
+    }
 
     // Application-service fan-out, in the same transaction as the event
     // (Synapse's `notify_interested_services` enqueues from a stream

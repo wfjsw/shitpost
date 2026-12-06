@@ -720,6 +720,7 @@ async fn run() -> anyhow::Result<()> {
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
     tokio::spawn(shitpost_handlers::cluster_gc::spawn(state.shared()));
+    tokio::spawn(shitpost_handlers::federation_outbox::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::auth::reaper::spawn(
         state.ctx().database.clone(),
         state.ctx().cluster.clone(),

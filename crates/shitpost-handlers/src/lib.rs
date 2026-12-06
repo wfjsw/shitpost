@@ -30,6 +30,7 @@ pub mod directory;
 pub mod discovery;
 pub mod event_auth;
 pub mod federation;
+pub mod federation_outbox;
 pub mod idp;
 pub mod internal;
 pub mod keys;

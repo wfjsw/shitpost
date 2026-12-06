@@ -22,6 +22,7 @@ pub mod directory;
 pub mod ephemeral;
 pub mod events;
 pub mod federation;
+pub mod federation_outbox;
 pub mod identity;
 pub mod keys;
 pub mod media;

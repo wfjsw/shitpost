@@ -354,6 +354,41 @@ COUNT=$(curl -sS --max-time "$TIMEOUT" "$BASE/_matrix/client/v3/rooms/$ROOM/mess
 [ "$status" = "200" ] && [ "$COUNT" = "1" ] && ok "federation txn deduped" \
     || no "federation dedupe ($status, copies $COUNT)"
 
+OUTBOUND="outbound-$(date +%s%N)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/outbound" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$OUTBOUND\"}")
+seen=""
+for _ in $(seq 1 20); do
+    if curl -sS --max-time 2 "$REMOTE/received" | jq -e --arg body "$OUTBOUND" \
+        '.pdus[] | select(.content.body == $body) | select(.hashes.sha256 and .signatures["example.org"]["ed25519:1"])' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+[ "$status" = "200" ] && [ -n "$seen" ] && ok "outbound event reached remote" \
+    || no "outbound event ($status, seen ${seen:-no})"
+
+ALICE_DEVICE=$(json /tmp/alice.login.json .device_id)
+POKE=$(jq -cn --arg user "@alice:example.org" --arg device "$ALICE_DEVICE" \
+    '{device_keys:{user_id:$user,device_id:$device,algorithms:["m.olm.v1.curve25519-aes-sha2"],keys:{},signatures:{}}}')
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/keys/upload" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d "$POKE")
+seen=""
+for _ in $(seq 1 20); do
+    if curl -sS --max-time 2 "$REMOTE/received/edus" | jq -e --arg user "@alice:example.org" \
+        '.edus[] | select(.edu_type == "m.device_list_update" and .content.user_id == $user)' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+[ "$status" = "200" ] && [ -n "$seen" ] && ok "device-list poke reached remote" \
+    || no "device-list poke ($status, seen ${seen:-no})"
+
 MEDIA_URI="/_matrix/federation/v1/media/download/remote%3A8448/$MEDIA_ID"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-media.out -w '%{http_code}' \
     "$EDGE$MEDIA_URI" -H "Authorization: $(xsign GET "$MEDIA_URI" '{}')")

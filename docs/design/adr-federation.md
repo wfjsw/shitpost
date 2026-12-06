@@ -66,13 +66,18 @@ Media download/thumbnail resolve the media index and stream the object.
 
 ## Outbound
 
-Writes that must leave the server append a `federation_outbox` row on the
-owning shard in the same transaction. A sender drains by destination with
-bounded exponential backoff, signs at send time with `origin=server_name` and
-the remote `destination`, and resolves the destination with well-known/SRV.
-Only the placement drains room rows; user-shard rows are key/device pokes.
-The outbox is at-least-once; remote transaction IDs are stable per attempt
-batch.
+Local events are signed and content-hashed before persist, so the stored and
+federated PDU are identical. Writes that must leave the server append a
+`federation_outbox` row on the owning shard in the same transaction. Rows are
+claimed with a 30 s lease, batched per destination, signed at send time with
+`origin=server_name` and the remote `destination`, and resolved with
+well-known/SRV. A `200` retires only PDUs whose response entry has no `error`;
+400/413 batches split in half; other failures back off exponentially, capped
+at ten attempts. Only the placement drains room rows; user-shard rows are
+device-list pokes. Device key changes and deletions poke every remote server
+sharing a room with the user; inbound pokes update the remote device cache and
+drop older stream ids. The outbox is at-least-once and duplicates are harmless
+by event id.
 
 ## Consequences
 

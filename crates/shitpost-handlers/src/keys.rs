@@ -415,7 +415,8 @@ fn json_dict(value: &JsonValue) -> Result<JsonDict> {
 /// Synapse `DeviceHandler.notify_device_update`: poke the device-list stream
 /// for every room the user is joined to, so `/keys/changes` and `/sync` see
 /// the change. Federation pokes are out of scope.
-async fn notify_device_update(
+pub(crate) async fn notify_device_update(
+    ctx: &Ctx,
     txn: &DatabaseTransaction,
     user_id: &OwnedUserId,
     device_ids: &[OwnedDeviceId],
@@ -429,9 +430,58 @@ async fn notify_device_update(
         .into_iter()
         .filter_map(|room_id| room_id.try_into().ok())
         .collect();
-    devices::add_device_change_to_streams(txn, user_id, device_ids, &room_ids)
+    let stream = devices::add_device_change_to_streams(txn, user_id, device_ids, &room_ids)
         .await
         .map_err(db_error)?;
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(());
+    };
+    let destinations = shitpost_data::repo::federation_outbox::remote_destinations_for_user(
+        txn,
+        user_id.as_str(),
+        ctx.config.server_name.as_str(),
+    )
+    .await
+    .map_err(db_error)?;
+    if destinations.is_empty() {
+        return Ok(());
+    }
+    let keys = keys_repo::get_e2e_device_keys_for_cs_api(
+        txn,
+        device_ids
+            .iter()
+            .map(|device| (user_id.to_string(), Some(device.to_string()))),
+    )
+    .await
+    .map_err(db_error)?;
+    let stream = stream.unwrap_or_default();
+    for device in device_ids {
+        let key = keys
+            .get(&(user_id.to_string(), device.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        let deleted = key.is_empty();
+        let content = json!({
+            "user_id": user_id,
+            "device_id": device,
+            "stream_id": stream,
+            "keys": key,
+            "deleted": deleted,
+        });
+        let id = format!("edu-{}-{}-{}", user_id, device, stream);
+        for destination in &destinations {
+            shitpost_data::repo::federation_outbox::enqueue_edu(
+                txn,
+                cluster.self_region(),
+                destination,
+                &id,
+                "m.device_list_update",
+                &content,
+            )
+            .await
+            .map_err(db_error)?;
+        }
+    }
     Ok(())
 }
 
@@ -523,7 +573,13 @@ pub async fn upload_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         .await
         .map_err(db_error)?;
         if changed {
-            notify_device_update(&txn, &session.user_id, std::slice::from_ref(&device_id)).await?;
+            notify_device_update(
+                ctx,
+                &txn,
+                &session.user_id,
+                std::slice::from_ref(&device_id),
+            )
+            .await?;
         }
         // Synapse `check_device_registered`: keys must not outlive a racing
         // device delete without a device row to belong to.
@@ -1296,7 +1352,7 @@ async fn upload_signing_keys_for_user(
         .await
         .map_err(db_error)?;
     }
-    notify_device_update(&txn, user_id, &notify).await?;
+    notify_device_update(ctx, &txn, user_id, &notify).await?;
     txn.commit().await.map_err(db_error)?;
     Ok(())
 }
@@ -1371,7 +1427,7 @@ pub async fn upload_cross_signing_signatures(
         // data-gap note in the report.
         if !self_device_ids.is_empty() {
             let txn = ctx.database.begin().await.map_err(db_error)?;
-            notify_device_update(&txn, &session.user_id, &self_device_ids).await?;
+            notify_device_update(ctx, &txn, &session.user_id, &self_device_ids).await?;
             txn.commit().await.map_err(db_error)?;
         }
     }

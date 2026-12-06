@@ -221,6 +221,42 @@ impl FederationVerifier {
         Ok(format!("{origin}:8448"))
     }
 
+    pub async fn destination_url(
+        &self,
+        destination: &str,
+        uri: &str,
+    ) -> Result<String, VerifyError> {
+        let host = self
+            .host(destination)
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let scheme = if self.insecure { "http" } else { "https" };
+        Ok(format!("{scheme}://{host}{uri}"))
+    }
+
+    pub async fn post(
+        &self,
+        url: &str,
+        authorization: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        let response = self
+            .client
+            .post(url)
+            .header(http::header::AUTHORIZATION, authorization)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        Ok((status, bytes.to_vec()))
+    }
+
     async fn keys(&self, origin: &str) -> Result<Value, VerifyError> {
         if let Some(cached) = self
             .directory

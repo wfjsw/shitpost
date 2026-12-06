@@ -69,7 +69,7 @@ fn verifier(ctx: &Ctx) -> Result<FederationVerifier> {
     ))
 }
 
-async fn sign_pdu(
+pub(crate) async fn sign_pdu(
     ctx: &Ctx,
     pdu: &mut Value,
     rules: &ruma::room_version_rules::RoomVersionRules,
@@ -385,6 +385,13 @@ pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result
             }
         }
     }
+    if let Some(edus) = body["edus"].as_array() {
+        for edu in edus {
+            if let Err(error) = handle_edu(ctx, origin, edu).await {
+                tracing::debug!(%error, "federation EDU");
+            }
+        }
+    }
     let response = json!({"pdus": results});
     if let Ok(text) = serde_json::to_string(&response) {
         let _ =
@@ -432,6 +439,56 @@ pub async fn require_server_in_room(ctx: &Ctx, origin: &str, room_id: &str) -> R
         return Ok(());
     }
     Err(ApiError::forbidden("Server is not in the room"))
+}
+
+async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
+    if edu["edu_type"].as_str() != Some("m.device_list_update") {
+        return Ok(());
+    }
+    let content = edu["content"].clone();
+    let user: ruma::OwnedUserId = content["user_id"]
+        .as_str()
+        .unwrap_or("")
+        .parse()
+        .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
+    if user.server_name() != origin {
+        return Err(ApiError::forbidden("Device-list user is not the origin"));
+    }
+    let device = content["device_id"]
+        .as_str()
+        .filter(|device| !device.is_empty())
+        .map(ruma::OwnedDeviceId::from)
+        .ok_or_else(|| ApiError::bad_json("EDU missing device_id"))?;
+    let stream = content["stream_id"]
+        .as_i64()
+        .or_else(|| content["stream_id"].as_str().and_then(|v| v.parse().ok()))
+        .ok_or_else(|| ApiError::bad_json("EDU missing stream_id"))?;
+    let content: shitpost_core::types::JsonDict = content
+        .as_object()
+        .cloned()
+        .ok_or_else(|| ApiError::bad_json("EDU content"))?;
+    let txn = ctx.database.begin().await.map_err(db)?;
+    if let Some(previous) =
+        shitpost_data::repo::devices::get_device_list_last_stream_id_for_remote(&txn, &user)
+            .await
+            .map_err(db)?
+            .and_then(|value| value.parse::<i64>().ok())
+        && previous >= stream
+    {
+        txn.commit().await.map_err(db)?;
+        return Ok(());
+    }
+    shitpost_data::repo::devices::update_remote_device_list_cache_entry(
+        &txn,
+        &user,
+        &device,
+        &content,
+        &stream.to_string(),
+    )
+    .await
+    .map_err(db)?;
+    txn.commit().await.map_err(db)?;
+    Ok(())
 }
 
 async fn state_ids_for(ctx: &Ctx, room_id: &str, event_id: Option<&str>) -> Result<Vec<String>> {

@@ -3,8 +3,11 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
+import tempfile
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAME = os.environ.get("REMOTE_NAME", "remote:8448")
@@ -45,6 +48,55 @@ DOCUMENT = {
 }
 DOCUMENT["signatures"] = {NAME: {KEY_ID: sign(DOCUMENT)}}
 
+RECEIVED = []
+RECEIVED_EDUS = []
+OUR_KEY = None
+
+
+def our_key():
+    global OUR_KEY
+    if OUR_KEY is None:
+        with urllib.request.urlopen("http://edge:18016/_matrix/key/v2/server", timeout=5) as response:
+            doc = json.load(response)
+        OUR_KEY = doc["verify_keys"]["ed25519:1"]["key"]
+    return OUR_KEY
+
+
+def pem(raw_b64):
+    der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(raw_b64 + "=" * (-len(raw_b64) % 4))
+    text = base64.b64encode(der).decode()
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(text[i:i + 64] for i in range(0, len(text), 64)) + "\n-----END PUBLIC KEY-----\n"
+
+
+def verify_signature(payload, signature):
+    try:
+        raw = base64.b64decode(signature + "=" * (-len(signature) % 4))
+    except Exception:
+        return False
+    with tempfile.NamedTemporaryFile(delete=False) as keyfile:
+        keyfile.write(pem(our_key()).encode())
+        key_path = keyfile.name
+    with tempfile.NamedTemporaryFile(delete=False) as sigfile:
+        sigfile.write(raw)
+        sig_path = sigfile.name
+    with tempfile.NamedTemporaryFile(delete=False) as datafile:
+        datafile.write(canonical(payload))
+        data_path = datafile.name
+    try:
+        subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", key_path, "-sigfile", sig_path, "-rawin", "-in", data_path],
+            check=True,
+            capture_output=True,
+        )
+        return True
+    except Exception as error:
+        print("VERIFY FAIL", error)
+        return False
+    finally:
+        os.unlink(key_path)
+        os.unlink(sig_path)
+        os.unlink(data_path)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -63,6 +115,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, DOCUMENT)
         elif self.path == "/health":
             self.send_json(200, {"ok": True})
+        elif self.path == "/received":
+            self.send_json(200, {"pdus": RECEIVED})
+        elif self.path == "/received/edus":
+            self.send_json(200, {"edus": RECEIVED_EDUS})
         else:
             self.send_json(404, {"errcode": "M_NOT_FOUND"})
 
@@ -72,6 +128,33 @@ class Handler(BaseHTTPRequestHandler):
             value = json.loads(self.rfile.read(length))
         except Exception:
             return self.send_json(400, {"errcode": "M_NOT_JSON"})
+        if self.path.startswith("/_matrix/federation/v1/send/"):
+            header = self.headers.get("Authorization", "")
+            match = re.fullmatch(r'X-Matrix origin="([^"]+)",key="([^"]+)",sig="([^"]+)"', header)
+            ok = bool(match) and match.group(1) == "example.org" and verify_signature(
+                {
+                    "method": "PUT",
+                    "uri": self.path,
+                    "origin": "example.org",
+                    "destination": NAME,
+                    "content": value,
+                },
+                match.group(3),
+            ) if match else False
+            if not ok:
+                return self.send_json(401, {"errcode": "M_UNAUTHORIZED"})
+            results = {}
+            for pdu in value.get("pdus", []):
+                if not pdu.get("hashes", {}).get("sha256") or not pdu.get("signatures", {}).get("example.org"):
+                    return self.send_json(400, {"errcode": "M_BAD_JSON"})
+                base = {k: v for k, v in pdu.items() if k not in ("hashes", "signatures", "unsigned")}
+                digest = base64.b64encode(hashlib.sha256(canonical(base)).digest()).decode().rstrip("=")
+                if digest != pdu["hashes"]["sha256"]:
+                    return self.send_json(400, {"errcode": "M_BAD_JSON"})
+                results[pdu.get("event_id", "")] = {}
+            RECEIVED.extend(value.get("pdus", []))
+            RECEIVED_EDUS.extend(value.get("edus", []))
+            return self.send_json(200, {"pdus": results})
         if self.path == "/xmatrix":
             signature = sign(value)
             header = (
