@@ -66,6 +66,30 @@ pub fn routes() -> Router<ServiceState> {
             "/_shitpost/admin/users/{userId}/deactivated",
             put(put_deactivated),
         )
+        .route(
+            "/_shitpost/admin/users/{userId}/move",
+            get(move_status).post(move_start),
+        )
+        .route(
+            "/_shitpost/admin/users/{userId}/move/rollback",
+            axum::routing::post(move_rollback),
+        )
+        .route(
+            "/_shitpost/admin/users/{userId}/move/copy",
+            axum::routing::post(move_copy),
+        )
+        .route(
+            "/_shitpost/admin/users/{userId}/move/switch",
+            axum::routing::post(move_switch),
+        )
+        .route(
+            "/_shitpost/admin/users/{userId}/move/finish",
+            axum::routing::post(move_finish),
+        )
+        .route(
+            "/_shitpost/admin/users/{userId}/move/gc",
+            axum::routing::post(move_gc),
+        )
         .route("/_shitpost/admin/groups", get(groups).put(put_group))
         .route(
             "/_shitpost/admin/groups/{group}",
@@ -182,6 +206,174 @@ async fn remove_member(
         Err(error) => return error_response(error),
     };
     match member_change(state.ctx(), &request, &path, false).await {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_start(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    let result = async {
+        let session = admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        let body: JsonValue = if request.body().is_empty() {
+            JsonValue::Null
+        } else {
+            serde_json::from_slice(request.body().as_ref())
+                .map_err(|error| ApiError::bad_json(error.to_string()))?
+        };
+        let target = body["target"]
+            .as_str()
+            .ok_or_else(|| ApiError::invalid_param("missing target"))?;
+        let force = body["force"].as_bool().unwrap_or(false);
+        let value =
+            shitpost_handlers::user_migration::start(state.ctx(), user_id, target, force).await?;
+        let _ = session;
+        Ok::<_, ApiError>(value)
+    }
+    .await;
+    match result {
+        Ok(body) => json_response(StatusCode::ACCEPTED, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_status(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        shitpost_handlers::user_migration::status(state.ctx(), user_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_gc(State(state): State<ServiceState>, request: Request) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let (rooms, media) = shitpost_handlers::cluster_gc::gc_once(state.ctx()).await?;
+        Ok::<_, ApiError>(json!({"rooms": rooms, "media": media}))
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_rollback(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        shitpost_handlers::user_migration::rollback(state.ctx(), user_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_copy(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        shitpost_handlers::user_migration::copy_target(state.ctx(), user_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::ACCEPTED, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_switch(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        shitpost_handlers::user_migration::switch(state.ctx(), user_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn move_finish(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let user_id = path
+            .get("userId")
+            .ok_or_else(|| ApiError::invalid_param("missing userId"))?;
+        shitpost_handlers::user_migration::finish(state.ctx(), user_id).await
+    }
+    .await
+    {
         Ok(body) => json_response(StatusCode::OK, &body),
         Err(error) => error_response(error),
     }

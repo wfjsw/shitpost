@@ -132,8 +132,10 @@ pub trait Directory: Send + Sync {
     ) -> Result<bool>;
     async fn has_alias_for_room(&self, room_id: &str) -> Result<bool>;
     async fn list_room_placements(&self) -> Result<Vec<(String, Placement)>>;
+    async fn list_user_placements(&self) -> Result<Vec<(String, Placement)>>;
     async fn list_media_placements(&self) -> Result<Vec<(String, Placement)>>;
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()>;
+    async fn get_token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn healthy_regions(&self) -> Result<Vec<String>>;
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()>;
@@ -516,6 +518,13 @@ impl Directory for EtcdDirectory {
         Ok(())
     }
 
+    async fn get_token_region(&self, token_hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .get(&format!("{TOKEN_PREFIX}{token_hash}"))
+            .await?
+            .and_then(|value| String::from_utf8(value).ok()))
+    }
+
     async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
         Ok(self
             .get(&format!("{ALIAS_PREFIX}{alias}"))
@@ -841,6 +850,22 @@ impl Directory for EtcdDirectory {
         Ok(out)
     }
 
+    async fn list_user_placements(&self) -> Result<Vec<(String, Placement)>> {
+        let mut out = Vec::new();
+        for (key, value) in self.range(USER_PREFIX, true).await? {
+            let Ok(key) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some(user_id) = key.strip_prefix(USER_PREFIX) else {
+                continue;
+            };
+            if let Ok(placement) = serde_json::from_slice(&value) {
+                out.push((user_id.to_owned(), placement));
+            }
+        }
+        Ok(out)
+    }
+
     async fn list_media_placements(&self) -> Result<Vec<(String, Placement)>> {
         let mut out = Vec::new();
         for (key, value) in self.range(MEDIA_PREFIX, true).await? {
@@ -968,6 +993,10 @@ impl Directory for MemoryDirectory {
         current.fence += 1;
         current.state = state;
         Ok(current.clone())
+    }
+
+    async fn get_token_region(&self, token_hash: &str) -> Result<Option<String>> {
+        Ok(self.tokens.lock().unwrap().get(token_hash).cloned())
     }
 
     async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
@@ -1186,6 +1215,16 @@ impl Directory for MemoryDirectory {
             .unwrap()
             .iter()
             .map(|(room, placement)| (room.clone(), placement.clone()))
+            .collect())
+    }
+
+    async fn list_user_placements(&self) -> Result<Vec<(String, Placement)>> {
+        Ok(self
+            .users
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(user, placement)| (user.clone(), placement.clone()))
             .collect())
     }
 

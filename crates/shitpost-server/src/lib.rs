@@ -162,8 +162,128 @@ impl OperationServer {
         routes: axum::Router<ServiceState>,
     ) -> anyhow::Result<()> {
         let config = state.ctx().config.clone();
+        let ctx = state.shared();
+        let routes = routes.layer(axum::middleware::from_fn_with_state(
+            ctx,
+            stale_user_redirect,
+        ));
         shitpost_http::serve(self.service, config, routes.with_state(state)).await
     }
+}
+
+/// Directory index first, token prefix second. Survives GC deleting local rows.
+async fn token_target(cluster: &shitpost_cluster::Cluster, token: &str) -> Option<String> {
+    cluster
+        .directory()
+        .token_region(&shitpost_cluster::token::hash(token))
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| cluster.region_for_token(token))
+}
+
+/// Redirect a request still addressed to a drained old home.
+async fn stale_user_redirect(
+    axum::extract::State(ctx): axum::extract::State<std::sync::Arc<Ctx>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !request.uri().path().starts_with("/_matrix/client/") {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_owned();
+    let Some(cluster) = &ctx.cluster else {
+        return next.run(request).await;
+    };
+    if request.headers().contains_key("x-shitpost-replay") {
+        return next.run(request).await;
+    }
+    let body_endpoint = path.ends_with("/login") || path.ends_with("/refresh");
+    let (parts, body) = request.into_parts();
+    let (body, body_bytes) = if body_endpoint {
+        // 1 MiB is far above both request shapes; a failed read still leaves
+        // the handler a well-formed empty body.
+        let bytes = axum::body::to_bytes(body, 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        (axum::body::Body::from(bytes.clone()), Some(bytes))
+    } else {
+        (body, None)
+    };
+    let auth_request = http::Request::from_parts(parts.clone(), bytes::Bytes::new());
+    let mut target = None;
+    let mut user_id = None;
+    if let Some(token) = shitpost_handlers::auth::login::access_token_from_request(&auth_request)
+        && let Some(region) = token_target(cluster, &token).await
+        && region != cluster.self_region()
+    {
+        target = Some(region);
+    }
+    if target.is_none()
+        && let Some(bytes) = &body_bytes
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+    {
+        if path.ends_with("/refresh") {
+            if let Some(token) = value["refresh_token"].as_str() {
+                if let Some(region) = token_target(cluster, token).await
+                    && region != cluster.self_region()
+                {
+                    target = Some(region);
+                }
+                if target.is_none() {
+                    user_id = shitpost_data::repo::auth::lookup_refresh_token(&ctx.database, token)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|refresh| refresh.user_id);
+                }
+            }
+        } else if path.ends_with("/login") {
+            user_id = shitpost_handlers::auth::login::resolve_identifier(
+                &ctx,
+                &value,
+                &ctx.config.server_name,
+            )
+            .await
+            .ok();
+        }
+    }
+    if target.is_none()
+        && user_id.is_none()
+        && let Ok(session) = shitpost_handlers::auth::login::authenticate(&ctx, &auth_request).await
+    {
+        user_id = Some(session.user_id.to_string());
+    }
+    if target.is_none()
+        && let Some(user_id) = user_id
+        && let Ok(Some(placement)) = cluster.directory().get_user(&user_id).await
+        && placement.region != cluster.self_region()
+    {
+        target = Some(placement.region);
+    }
+    let request = axum::extract::Request::from_parts(parts, body);
+    let Some(target) = target else {
+        return next.run(request).await;
+    };
+    let Some(base) = cluster.region_urls().get(&target) else {
+        return next.run(request).await;
+    };
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let Ok(location) =
+        http::HeaderValue::from_str(&format!("{}{}", base.trim_end_matches('/'), path))
+    else {
+        return next.run(request).await;
+    };
+    let mut response = axum::response::Response::new(axum::body::Body::empty());
+    *response.status_mut() = http::StatusCode::TEMPORARY_REDIRECT;
+    response
+        .headers_mut()
+        .insert(http::header::LOCATION, location);
+    response
 }
 
 #[cfg(test)]

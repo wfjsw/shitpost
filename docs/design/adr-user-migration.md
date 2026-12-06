@@ -70,6 +70,27 @@ Queue overflow is a 507 on the C/S write, surfacing before the event commits.
 Token-index update failure after the CAS is retried by every region's sweeper
 from `access_tokens`; the directory placement is authoritative.
 
+## Implementation notes
+
+- `start` writes the journal before the CAS and deletes it if the CAS loses.
+- The target synthesises its local journal from the fenced placement; a stale
+  target journal is replaced, and a partially copied target is cleared before
+  retry.
+- The edge waits for the queue append before returning the client response.
+  The source accepts appends while `draining` if its journal says it is the
+  source; depth is capped at 10,000 with a 507.
+- `switch`, `finish` and GC each replay the remaining queue on the target
+  before the transition, clearing or deleting it. Acks use the highest applied
+  `seq`, never a row count.
+- Snapshot pages use a JSON document keyset cursor, not `OFFSET`.
+- Copied surrogate ids are shifted past a 1,000,000 gap; the auth sequence is
+  reserved before copying, and pusher/stream sequences are advanced after.
+- Token indices are rewritten before the switch CAS; GC sweeps them again
+  before deleting rows.
+- Target replay/delete validate the fence and `moving`/`draining` side;
+  rollback is refused once the placement is `draining`.
+- GC skips settlement when replay or a real row delete fails.
+
 ## Tests
 
 - Transition CAS and rollback never reuse a fence.

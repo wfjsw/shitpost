@@ -1108,9 +1108,18 @@ pub async fn refresh(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response>
         .begin()
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let new_refresh_token = credentials::random_token(&txn, 24)
-        .await
-        .map_err(credentials::db_err)?;
+    let user_id: ruma::OwnedUserId = existing
+        .user_id
+        .parse()
+        .map_err(|error| ApiError::internal_error(format!("refresh user: {error}")))?;
+    let new_refresh_token = credentials::mint_bearer(
+        ctx,
+        &txn,
+        &user_id,
+        shitpost_cluster::token::TokenKind::Refresh,
+        24,
+    )
+    .await?;
     let new_refresh_token_id = repo::auth::add_refresh_token_to_user(
         &txn,
         &existing.user_id,
@@ -1121,9 +1130,14 @@ pub async fn refresh(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response>
     )
     .await
     .map_err(credentials::db_err)?;
-    let new_access_token = credentials::random_token(&txn, 24)
-        .await
-        .map_err(credentials::db_err)?;
+    let new_access_token = credentials::mint_bearer(
+        ctx,
+        &txn,
+        &user_id,
+        shitpost_cluster::token::TokenKind::Access,
+        24,
+    )
+    .await?;
     repo::auth::add_access_token_to_user(
         &txn,
         &existing.user_id,

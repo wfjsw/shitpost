@@ -271,6 +271,16 @@ impl Cluster {
         self.directory.list_media_placements().await
     }
 
+    pub async fn user_placements(&self) -> Result<Vec<(String, Placement)>> {
+        self.directory.list_user_placements().await
+    }
+
+    pub async fn delete_user_placement(&self, user_id: &str, expected_fence: i64) -> Result<bool> {
+        self.directory
+            .delete_placement(PlacementKind::User, user_id, expected_fence)
+            .await
+    }
+
     pub async fn delete_room_placement(&self, room_id: &str, expected_fence: i64) -> Result<bool> {
         self.directory
             .delete_placement(PlacementKind::Room, room_id, expected_fence)

@@ -15,6 +15,7 @@ serde_json.workspace = true
 shitpost-core.workspace = true
 shitpost-data.workspace = true
 shitpost-handlers.workspace = true
+shitpost-cluster.workspace = true
 shitpost-http.workspace = true
 tracing.workspace = true
 

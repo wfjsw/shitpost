@@ -518,6 +518,240 @@ pub(crate) async fn call_projection(
     Ok(rows)
 }
 
+fn user_uri(path: &str, user: &str) -> String {
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    format!("{path}{}", encode(user))
+}
+
+async fn user_assertion(
+    ctx: &Ctx,
+    user: &str,
+    fence: i64,
+    region: &str,
+    method: &Method,
+    uri: &str,
+    body: &[u8],
+) -> Result<String> {
+    let session = Session::user(
+        user.parse().map_err(|_| ApiError::unknown_token(false))?,
+        "".into(),
+    );
+    assertion(
+        ctx,
+        &session,
+        AssertionTarget {
+            room: user,
+            fence,
+            region,
+        },
+        method,
+        uri,
+        body,
+    )
+    .await
+}
+
+pub(crate) async fn call_snapshot(
+    ctx: &Ctx,
+    region: &str,
+    user: &str,
+    fence: i64,
+    table: &str,
+    after: &str,
+    limit: u64,
+) -> Result<serde_json::Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let body = serde_json::to_vec(&json!({
+        "table": table,
+        "after": after,
+        "limit": limit
+    }))
+    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let mut uri = user_uri("/_internal/users/", user);
+    uri.push_str("/snapshot");
+    let assertion = user_assertion(ctx, user, fence, region, &Method::POST, &uri, &body).await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(CONTENT_TYPE, "application/json")
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("snapshot: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "snapshot {}",
+            response.status()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("snapshot JSON: {error}")))
+}
+
+pub(crate) async fn call_delete_user(
+    ctx: &Ctx,
+    region: &str,
+    user: &str,
+    fence: i64,
+) -> Result<()> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let uri = user_uri("/_internal/users/", user) + "/delete";
+    let assertion = user_assertion(ctx, user, fence, region, &Method::POST, &uri, &[]).await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("delete user: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "delete user {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn call_replay(ctx: &Ctx, region: &str, user: &str, fence: i64) -> Result<u64> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let uri = user_uri("/_internal/users/", user) + "/replay";
+    let assertion = user_assertion(ctx, user, fence, region, &Method::POST, &uri, &[]).await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("replay: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "replay {}",
+            response.status()
+        )));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("replay JSON: {error}")))?;
+    Ok(value["replayed"].as_u64().unwrap_or(0))
+}
+
+pub(crate) async fn call_queue(
+    ctx: &Ctx,
+    region: &str,
+    user: &str,
+    fence: i64,
+    limit: u64,
+) -> Result<serde_json::Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let mut uri = user_uri("/_internal/users/", user);
+    uri.push_str(&format!("/queue?limit={limit}"));
+    let assertion = user_assertion(ctx, user, fence, region, &Method::GET, &uri, &[]).await?;
+    let response = ctx
+        .internal
+        .get(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("queue: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "queue {}",
+            response.status()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("queue JSON: {error}")))
+}
+
+pub(crate) async fn ack_queue(
+    ctx: &Ctx,
+    region: &str,
+    user: &str,
+    fence: i64,
+    through: i64,
+) -> Result<()> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let uri = format!("{} /queue/ack", user_uri("/_internal/users/", user)).replace(' ', "");
+    let body = serde_json::to_vec(&serde_json::json!({"through": through}))
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let assertion = user_assertion(ctx, user, fence, region, &Method::POST, &uri, &body).await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{}", base.trim_end_matches('/'), uri))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("ack: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "ack {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an assertion-bearing request and build its session.
 pub async fn session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<Session>> {
     let Some(value) = request.headers().get(ASSERTION) else {

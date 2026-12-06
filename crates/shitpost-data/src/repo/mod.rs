@@ -34,6 +34,7 @@ pub mod state;
 pub mod streams;
 pub mod threads;
 pub mod to_device;
+pub mod user_migration;
 pub mod wakeup;
 
 pub use events::plain_text_topic;

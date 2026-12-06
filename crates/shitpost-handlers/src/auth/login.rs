@@ -34,7 +34,7 @@ pub const INVALID_CREDENTIALS: &str = "Invalid username or password";
 
 /// Mint a bearer through `random_token`, prefixed with this region when the
 /// cluster is on. The prefix is a routing hint; the row stays authoritative.
-async fn mint_bearer(
+pub(crate) async fn mint_bearer(
     ctx: &Ctx,
     db: &impl ConnectionTrait,
     user_id: &UserId,

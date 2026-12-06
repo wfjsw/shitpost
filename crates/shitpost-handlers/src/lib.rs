@@ -44,6 +44,8 @@ pub mod rooms;
 pub mod sync;
 pub mod third_party;
 pub mod threepid;
+pub mod user_migration;
+pub mod user_migration_copy;
 pub mod visibility;
 pub mod voip;
 

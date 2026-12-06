@@ -366,6 +366,30 @@ pub async fn delete_access_token(
     Ok(result.rows_affected)
 }
 
+/// Every refresh token string of a user, for a placement move.
+pub async fn user_refresh_tokens(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = refresh_tokens::Entity::find()
+        .filter(refresh_tokens::Column::UserId.eq(user_id))
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().map(|row| row.token).collect())
+}
+
+/// Every access token string of a user, for a placement move.
+pub async fn user_access_tokens(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = access_tokens::Entity::find()
+        .filter(access_tokens::Column::UserId.eq(user_id))
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().map(|row| row.token).collect())
+}
+
 /// Revoke every access token (and every refresh token) belonging to a user.
 ///
 /// Synapse `user_delete_access_tokens` (registration.py:2425) deletes both
@@ -647,7 +671,8 @@ pub async fn lookup_refresh_token(
             rt.device_id,
             rt.token,
             rt.next_token_id,
-            (nrt.next_token_id IS NOT NULL) AS has_next_refresh_token_been_refreshed,
+            CAST((CASE WHEN nrt.next_token_id IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT) \
+                AS has_next_refresh_token_been_refreshed,
             at.used AS has_next_access_token_been_used,
             rt.expiry_ts,
             rt.ultimate_session_expiry_ts

@@ -462,6 +462,15 @@ async fn route(
     (edge.health.nearest(), None)
 }
 
+fn replay_mint(method: &str, path: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    path == "/_matrix/client/v3/createRoom"
+        || (path.starts_with("/_matrix/client/v3/user/") && path.ends_with("/filter"))
+}
+
 fn hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -487,6 +496,24 @@ fn forward_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
+fn queue_auth(headers: &HeaderMap, uri: &Uri) -> Option<HeaderValue> {
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        return Some(value.clone());
+    }
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let Some(raw) = pair.strip_prefix("access_token=") else {
+            continue;
+        };
+        let token = percent_decode_str(raw).decode_utf8().ok()?;
+        if token.is_empty() {
+            continue;
+        }
+        return HeaderValue::from_str(&format!("Bearer {token}")).ok();
+    }
+    None
+}
+
 async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     let Some(edge) = state else {
         return matrix_error(StatusCode::SERVICE_UNAVAILABLE, "M_UNKNOWN", "No region");
@@ -494,7 +521,12 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
 
     let is_send = parts.uri.path().starts_with("/_matrix/federation/v1/send/");
-    let (region, fence, body) = if is_send {
+    let is_write = matches!(
+        parts.method,
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE
+    ) && parts.uri.path().starts_with("/_matrix/client/")
+        && !is_send;
+    let (region, fence, body, queue_body) = if is_send {
         let bytes = match body.collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(error) => {
@@ -503,14 +535,36 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
             }
         };
         let (region, fence) = route(&edge, &parts.headers, &parts.uri, Some(&bytes)).await;
-        (region, fence, reqwest::Body::from(bytes))
-    } else {
-        let (region, fence) = route(&edge, &parts.headers, &parts.uri, None).await;
         (
             region,
             fence,
-            reqwest::Body::wrap_stream(body.into_data_stream()),
+            reqwest::Body::from(bytes.clone()),
+            Some(bytes),
         )
+    } else {
+        let (region, fence) = route(&edge, &parts.headers, &parts.uri, None).await;
+        if is_write {
+            let bytes = match body.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(error) => {
+                    tracing::warn!(%error, "read client write");
+                    return matrix_error(StatusCode::BAD_REQUEST, "M_UNKNOWN", "Unreadable body");
+                }
+            };
+            (
+                region,
+                fence,
+                reqwest::Body::from(bytes.clone()),
+                Some(bytes),
+            )
+        } else {
+            (
+                region,
+                fence,
+                reqwest::Body::wrap_stream(body.into_data_stream()),
+                None,
+            )
+        }
     };
 
     let Some(base) = edge.cluster.config().region_urls.get(&region) else {
@@ -556,7 +610,11 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
             .expect("hex id"),
         );
     }
-
+    let queue_request_id = headers
+        .get("x-shitpost-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let upstream = match edge
         .upstream
         .request(parts.method.clone(), &url)
@@ -574,6 +632,91 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
 
     let status = upstream.status();
     let response_headers = forward_headers(upstream.headers());
+    let auth = queue_auth(&parts.headers, &parts.uri);
+    let queue = match (status.is_success(), queue_body, auth) {
+        (true, Some(body), Some(auth)) => {
+            let path = parts
+                .uri
+                .path_and_query()
+                .map(|value| value.as_str())
+                .unwrap_or("/")
+                .to_owned();
+            Some((
+                base.clone(),
+                auth,
+                queue_request_id,
+                parts.method.clone(),
+                path,
+                body,
+            ))
+        }
+        _ => None,
+    };
+    if let Some((base, auth, request_id, method, path, body)) = queue
+        && !replay_mint(method.as_str(), &path)
+    {
+        let payload = json!({
+            "request_id": request_id,
+            "method": method.as_str(),
+            "path": path,
+            "body": String::from_utf8_lossy(&body),
+            "status": status.as_u16(),
+        });
+        let result = edge
+            .upstream
+            .post(format!(
+                "{}/_internal/migration/queue",
+                base.trim_end_matches('/')
+            ))
+            .header(header::AUTHORIZATION, auth)
+            .json(&payload)
+            .send()
+            .await;
+        match result {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                tracing::warn!(status = %response.status(), "user move queue");
+                return matrix_error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "M_UNKNOWN",
+                    "User move queue unavailable",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "user move queue");
+                return matrix_error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "M_UNKNOWN",
+                    "User move queue unavailable",
+                );
+            }
+        }
+    }
+
+    if parts.uri.path().starts_with("/_matrix/client/")
+        && let Some(auth) = parts.headers.get(header::AUTHORIZATION)
+        && let Some(base) = edge
+            .cluster
+            .config()
+            .region_urls
+            .get(edge.cluster.self_region())
+    {
+        let edge = Arc::clone(&edge);
+        let auth = auth.clone();
+        let base = base.clone();
+        tokio::spawn(async move {
+            let _ = edge
+                .upstream
+                .post(format!(
+                    "{}/_internal/migration/activity",
+                    base.trim_end_matches('/')
+                ))
+                .header(header::AUTHORIZATION, auth)
+                .send()
+                .await;
+        });
+    }
+
     let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;

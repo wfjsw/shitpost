@@ -35,7 +35,11 @@ teardown() {
         return 0
     fi
     echo "--- teardown: down -v --remove-orphans --rmi local ---"
-    "${COMPOSE[@]}" --profile client down -v --remove-orphans --rmi local || true
+    for container in $(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" --filter "name=shitpost-e2e-"); do
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    done
+    "${COMPOSE[@]}" --profile client --profile migration down -v --remove-orphans --rmi local || true
+    docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
 
     echo "--- residue: project containers ---"
     containers=$(docker ps -a \
@@ -104,7 +108,22 @@ timeout 60 docker pull alpine:3.20 >/dev/null 2>&1 \
 echo "--- pre-clean ---"
 # Keep the image here: the build below reuses it (cache); the teardown at the
 # end removes it again.
-"${COMPOSE[@]}" --profile client down -v --remove-orphans 2>/dev/null || true
+docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker ps -aq --filter "name=^/${PROJECT}-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+down_flags=(-v --remove-orphans)
+# `down --rmi local` would delete the image NO_BUILD was given.
+if [ "${SHITPOST_E2E_NO_BUILD:-0}" != "1" ]; then
+    down_flags+=(--rmi local)
+fi
+"${COMPOSE[@]}" --profile client --profile migration down "${down_flags[@]}" 2>/dev/null || true
+docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
+# `down -v` can race an exiting migrate container on some Docker versions;
+# remove the named volumes again and wait until they are really gone.
+docker volume rm -f shitpost-e2e_pgdata shitpost-e2e_pgdata-b shitpost-e2e_media >/dev/null 2>&1 || true
+for _ in $(seq 1 50); do
+    docker volume ls -q | grep -q "^${PROJECT}_" || break
+    sleep 0.2
+done
 
 export BUILDKIT_PROGRESS=plain
 build_log=$(mktemp)
@@ -112,9 +131,15 @@ build_log=$(mktemp)
 echo "--- build ---"
 if [ "${SHITPOST_E2E_NO_BUILD:-0}" = "1" ]; then
     # A pre-tagged image at the same Rust source is used as-is; nothing compiles.
-    ok "image present ($(docker image inspect --format '{{.Id}}' shitpost-e2e:local | cut -c8-19))"
+    if image_id=$(docker image inspect --format '{{.Id}}' shitpost-e2e:local 2>/dev/null); then
+        ok "image present (${image_id:7:12})"
+    else
+        no "image missing (rebuild the debug image first)"
+        exit 1
+    fi
+    "${COMPOSE[@]}" --profile client --profile migration build client migration-client 2>&1 | tail -3
 else
-    "${COMPOSE[@]}" --profile client build 2>&1 | tee "$build_log"
+    "${COMPOSE[@]}" --profile client --profile migration build 2>&1 | tee "$build_log"
     build_rc=${PIPESTATUS[0]}
     if [ "$build_rc" -eq 0 ]; then
         ok "image build"
@@ -127,10 +152,16 @@ else
 fi
 
 echo "--- up ---"
-if "${COMPOSE[@]}" up -d; then
-    ok "compose up"
+if ! "${COMPOSE[@]}" up -d --no-build; then
+    echo "--- retry compose up ---"
+    if "${COMPOSE[@]}" up -d --no-build; then
+        ok "compose up (retry)"
+    else
+        no "compose up"
+        docker logs shitpost-e2e-edge-1 2>&1 | tail -80 || true
+    fi
 else
-    no "compose up"
+    ok "compose up"
 fi
 
 # Fast, bounded readiness: nginx answers /versions only after all sixteen
@@ -153,7 +184,10 @@ fi
 if [ "$code" = "200" ]; then
     echo "--- CS flow ---"
     flow_log=$(mktemp)
-    "${COMPOSE[@]}" --profile client run --rm -T client 2>&1 | tee "$flow_log"
+    docker run --rm --network "${PROJECT}_default" \
+        -e BASE_URL=http://nginx:8080 -e SERVER_NAME=example.org \
+        -v "$HERE/client/flow.sh:/flow.sh:ro" \
+        --entrypoint /bin/sh shitpost-e2e-client:local /flow.sh 2>&1 | tee "$flow_log"
     flow_rc=${PIPESTATUS[0]}
     if [ "$flow_rc" -eq 0 ]; then
         ok "CS flow"
@@ -163,6 +197,32 @@ if [ "$code" = "200" ]; then
         "${COMPOSE[@]}" ps -a || true
         echo "--- last client output ---"
         tail -60 "$flow_log"
+    fi
+fi
+
+if [ "$code" = "200" ] && [ "$FAIL" -eq 0 ]; then
+    echo "--- wait for target edge ---"
+    for _ in $(seq 1 60); do
+        health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
+        [ "$health" = "healthy" ] && break
+        sleep 1
+    done
+    [ "$health" = "healthy" ] && ok "target edge healthy" || no "target edge ($health)"
+    echo "--- user migration flow ---"
+    migration_log=$(mktemp)
+    docker run --rm --network shitpost-e2e_default \
+        -e BASE_A=http://ingress:8080 -e BASE_B=http://b-ingress:8080 \
+        -e PGPASSWORD=shitpost \
+        -v "$HERE/client/migration.sh:/migration.sh:ro" \
+        --entrypoint /bin/sh shitpost-e2e-client:local /migration.sh \
+        2>&1 | tee "$migration_log"
+    migration_rc=${PIPESTATUS[0]}
+    if [ "$migration_rc" -eq 0 ]; then
+        ok "user migration flow"
+    else
+        no "user migration flow (exit $migration_rc)"
+        echo "--- last migration output ---"
+        tail -60 "$migration_log"
     fi
 fi
 
