@@ -29,8 +29,10 @@ routing:
 6. Apply an origin-sharded fixed-window limit and return `429
    M_LIMIT_EXCEEDED` with `retry_after_ms`. The public front sends every
    federation path to the edge; the edge marks its internal second hop so the
-   ingress sends only that hop to the directory, so a client-supplied hop
-   header cannot bypass the edge.
+   ingress sends only that hop to the directory. The hop header is only
+   consumed on that internal hop, so with an ingress reachable only privately
+   a client cannot spoof it. A directly exposed ingress can still bypass the
+   edge limit.
 
 PDUs are verified by the target again, over the room version's redacted event
 (the full canonical form is also accepted for older peers), and their

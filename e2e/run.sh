@@ -251,13 +251,14 @@ echo "--- failover drill ---"
 "${COMPOSE[@]}" stop b-edge b-directory >/dev/null 2>&1
 code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 \
     http://127.0.0.1:18081/_matrix/federation/v1/version || true)
-case "$code" in 502|000) ok "down target federation fails" ;; *) no "down target federation ($code)" ;; esac
+[ "$code" = "502" ] && ok "down target federation fails" || no "down target federation ($code)"
 status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
 [ "$status" = "200" ] && ok "local region stays up" || no "local region during outage ($status)"
 "${COMPOSE[@]}" start b-edge b-directory >/dev/null 2>&1
 for _ in $(seq 1 60); do
-    health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
-    [ "$health" = "healthy" ] && break
+    edge_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
+    directory_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-directory-1 2>/dev/null || true)
+    [ "$edge_health" = "healthy" ] && [ "$directory_health" = "healthy" ] && break
     sleep 1
 done
 code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
@@ -265,8 +266,13 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
 [ "$code" = "200" ] && ok "target recovers" || no "target recovery ($code)"
 "${COMPOSE[@]}" stop etcd >/dev/null 2>&1
 status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
-[ "$status" = "200" ] && ok "directory quorum loss keeps local reads" || no "etcd loss ($status)"
+[ "$status" = "200" ] && ok "local versions serve without etcd" || no "etcd loss ($status)"
 "${COMPOSE[@]}" start etcd >/dev/null 2>&1
+for _ in $(seq 1 30); do
+    etcd_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-etcd-1 2>/dev/null || true)
+    [ "$etcd_health" = "healthy" ] && break
+    sleep 1
+done
 
 if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"

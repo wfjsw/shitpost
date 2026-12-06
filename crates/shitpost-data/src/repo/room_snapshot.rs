@@ -35,6 +35,17 @@ const TABLES: &[(&str, &str)] = &[
     ),
     ("events", "room_id = ?"),
     ("event_json", "room_id = ?"),
+    ("event_txn_id_device_id", "room_id = ?"),
+    (
+        "redactions",
+        "event_id IN (SELECT event_id FROM events WHERE room_id = ?)",
+    ),
+    ("event_search", "room_id = ?"),
+    ("receipts_linearized", "room_id = ?"),
+    ("receipts_graph", "room_id = ?"),
+    ("room_account_data", "room_id = ?"),
+    ("room_tags", "room_id = ?"),
+    ("room_tags_revisions", "room_id = ?"),
     (
         "event_to_state_groups",
         "event_id IN (SELECT event_id FROM events WHERE room_id = ?)",
@@ -207,6 +218,42 @@ async fn remap_ids(db: &DatabaseTransaction, snapshot: &mut Value) -> Result<Opt
         .await?;
         for (old, id) in old_positions.into_iter().zip(ids) {
             positions.insert(old, id);
+        }
+    }
+    let mut receipts = HashMap::new();
+    if let Some(rows) = tables
+        .get_mut("receipts_linearized")
+        .and_then(Value::as_array_mut)
+    {
+        let ids = allocate_ids(db, "receipts", rows.len() as i64, true).await?;
+        for (row, id) in rows.iter_mut().zip(ids) {
+            if let Some(old) = row["stream_id"].as_i64() {
+                receipts.insert(old, id);
+            }
+            row["stream_id"] = json!(id);
+        }
+    }
+    let mut account = HashMap::new();
+    let mut account_count = 0;
+    for table in ["room_account_data", "room_tags_revisions"] {
+        account_count += tables
+            .get(table)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+    }
+    if account_count > 0 {
+        let ids = allocate_ids(db, "account_data", account_count as i64, true).await?;
+        let mut ids = ids.into_iter();
+        for table in ["room_account_data", "room_tags_revisions"] {
+            if let Some(rows) = tables.get_mut(table).and_then(Value::as_array_mut) {
+                for row in rows {
+                    let Some(id) = ids.next() else { break };
+                    if let Some(old) = row["stream_id"].as_i64() {
+                        account.insert(old, id);
+                    }
+                    row["stream_id"] = json!(id);
+                }
+            }
         }
     }
     let remap_group = |value: &mut Value, field: &str| {
