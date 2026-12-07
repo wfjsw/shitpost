@@ -2186,6 +2186,122 @@ pub async fn get_forward_extremities_for_room(
     Ok(out)
 }
 
+/// Persist `event_prev_state` rows (MSC4242 state-DAG edges). Each tuple is
+/// `(event_id, room_id, state_event_id)`; duplicates are ignored.
+pub async fn insert_event_prev_state(
+    txn: &DatabaseTransaction,
+    edges: &[(String, String, String)],
+) -> Result<(), DbErr> {
+    for (event_id, room_id, state_event_id) in edges {
+        let sql = "INSERT INTO event_prev_state (event_id, room_id, state_event_id) \
+                   VALUES (?, ?, ?) \
+                   ON CONFLICT (event_id, state_event_id) DO NOTHING";
+        txn.execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            sql,
+            [v(event_id), v(room_id), v(state_event_id)],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// `prev_state_events` recorded for an event, ordered by event id.
+pub async fn get_prev_state_events_for_event(
+    db: &impl ConnectionTrait,
+    event_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let sql =
+        "SELECT state_event_id FROM event_prev_state WHERE event_id = ? ORDER BY state_event_id";
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(
+            db.get_database_backend(),
+            sql,
+            [v(event_id)],
+        ))
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.try_get("", "state_event_id")?);
+    }
+    Ok(out)
+}
+
+/// The state DAG's forward extremities: state events no state event has
+/// referenced. Used as `prev_state_events` for the next event.
+pub async fn get_state_forward_extremities_for_room(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let sql = "SELECT s.event_id FROM room_state_extremities AS s \
+               INNER JOIN events AS e USING (event_id) \
+               WHERE s.room_id = ? ORDER BY e.depth DESC LIMIT 20";
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(
+            db.get_database_backend(),
+            sql,
+            [v(room_id)],
+        ))
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.try_get("", "event_id")?);
+    }
+    Ok(out)
+}
+
+/// Remove consumed state extremities and add a new state event.
+pub async fn update_state_extremities(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    consumed: &[String],
+    added: Option<&str>,
+) -> Result<(), DbErr> {
+    for event_id in consumed {
+        txn.execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "DELETE FROM room_state_extremities WHERE room_id = ? AND event_id = ?",
+            [v(room_id), v(event_id)],
+        ))
+        .await?;
+    }
+    if let Some(event_id) = added {
+        txn.execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "INSERT INTO room_state_extremities (room_id, event_id) VALUES (?, ?) \
+             ON CONFLICT (room_id, event_id) DO NOTHING",
+            [v(room_id), v(event_id)],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Replace a room's state extremities outright (used when a batch is the
+/// whole new state tip set).
+pub async fn replace_state_extremities(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    new_extremities: &HashSet<String>,
+) -> Result<(), DbErr> {
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "DELETE FROM room_state_extremities WHERE room_id = ?",
+        [v(room_id)],
+    ))
+    .await?;
+    for event_id in new_extremities {
+        txn.execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "INSERT INTO room_state_extremities (room_id, event_id) VALUES (?, ?) \
+             ON CONFLICT (room_id, event_id) DO NOTHING",
+            [v(room_id), v(event_id)],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
 /// The `prev_events` of the next event to be created in this room: the 10
 /// newest forward extremities by depth (Synapse
 /// `get_prev_events_for_room`, event_federation.py:1451-1486).
@@ -2279,6 +2395,12 @@ pub async fn delete_forward_extremities_for_room(
             [v(room_id)],
         ))
         .await?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "DELETE FROM room_state_extremities WHERE room_id = ?",
+        [v(room_id)],
+    ))
+    .await?;
     Ok(result.rows_affected())
 }
 
@@ -3176,6 +3298,9 @@ mod tests {
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await.expect("connect");
         for statement in split_sql(include_str!("../migrations/0400_rooms.sql")) {
+            db.execute_unprepared(&statement).await.expect("migration");
+        }
+        for statement in split_sql(include_str!("../migrations/3000_state_dags.sql")) {
             db.execute_unprepared(&statement).await.expect("migration");
         }
         db.execute_unprepared(

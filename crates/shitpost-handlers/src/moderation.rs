@@ -297,13 +297,37 @@ pub async fn get_wellknown_support(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 
 /// The MSC1929 support document, read from the process configuration.
 ///
-/// `Config` (owned by `shitpost-core`) has no `contacts` / `support_page`
-/// seam yet, so nothing is ever served and the endpoint answers the spec's
-/// other allowed response. When the seam lands, this is the single place
-/// that turns it into `discover_support::Response` — it is not a cache and
+/// `contacts` and `support_page` are both optional in the config, but at
+/// least one of them must be present for the document to exist; the spec
+/// allows only the 404 when both are empty. This is the single place that
+/// turns the config into `discover_support::Response` — it is not a cache and
 /// holds no state.
-fn support_document(_ctx: &Ctx) -> Option<discover_support::Response> {
-    None
+fn support_document(ctx: &Ctx) -> Option<discover_support::Response> {
+    let config = &ctx.config.support;
+    if config.contacts.is_empty() && config.support_page.is_none() {
+        return None;
+    }
+    let contacts = config
+        .contacts
+        .iter()
+        .map(|contact| {
+            let role = discover_support::ContactRole::from(contact.role.as_str());
+            let mut built = match contact.matrix_id.as_deref().and_then(|id| id.parse().ok()) {
+                Some(matrix_id) => discover_support::Contact::with_matrix_id(role, matrix_id),
+                None => discover_support::Contact::with_email_address(
+                    role,
+                    contact.email_address.clone().unwrap_or_default(),
+                ),
+            };
+            if let Some(email) = contact.email_address.clone() {
+                built.email_address = Some(email);
+            }
+            built
+        })
+        .collect();
+    let mut response = discover_support::Response::with_contacts(contacts);
+    response.support_page = config.support_page.clone();
+    Some(response)
 }
 
 // ---------------------------------------------------------------------------

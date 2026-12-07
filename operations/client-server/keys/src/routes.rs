@@ -1,6 +1,11 @@
 //! Routes generated from Matrix OpenAPI service `keys`.
 
-use axum::{Router, routing};
+use axum::{
+    Router,
+    extract::{Request, State},
+    response::Response,
+    routing,
+};
 use shitpost_server::ServiceState;
 
 use super::endpoints;
@@ -62,4 +67,75 @@ pub fn routes() -> Router<ServiceState> {
                 .put(endpoints::v3::put_matrix_client_room_keys_version_version::handle)
                 .delete(endpoints::v3::delete_matrix_client_room_keys_version_version::handle),
         )
+        .route(
+            DEHYDRATED,
+            routing::put(put_dehydrated_device)
+                .get(get_dehydrated_device)
+                .delete(delete_dehydrated_device),
+        )
+        .route(
+            DEHYDRATED_UNSTABLE,
+            routing::put(put_dehydrated_device)
+                .get(get_dehydrated_device)
+                .delete(delete_dehydrated_device),
+        )
+        .route(
+            DEHYDRATED_EVENTS,
+            routing::get(get_dehydrated_events).post(get_dehydrated_events),
+        )
+        .route(
+            DEHYDRATED_EVENTS_UNSTABLE,
+            routing::get(get_dehydrated_events).post(get_dehydrated_events),
+        )
+}
+
+// MSC3814 dehydrated devices. The endpoints are hand-written (not in the
+// generated OpenAPI service) and called straight through this adapter.
+const DEHYDRATED: &str = "/_matrix/client/v3/dehydrated_device";
+const DEHYDRATED_UNSTABLE: &str =
+    "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device";
+const DEHYDRATED_EVENTS: &str = "/_matrix/client/v3/dehydrated_device/{deviceId}/events";
+const DEHYDRATED_EVENTS_UNSTABLE: &str =
+    "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device/{deviceId}/events";
+
+async fn into_handler_request(request: Request) -> axum::http::Request<axum::body::Bytes> {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    axum::http::Request::from_parts(parts, body)
+}
+
+async fn put_dehydrated_device(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = into_handler_request(request).await;
+    match shitpost_handlers::dehydrated_devices::put_dehydrated_device(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
+async fn get_dehydrated_device(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = into_handler_request(request).await;
+    match shitpost_handlers::dehydrated_devices::get_dehydrated_device(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
+async fn delete_dehydrated_device(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = into_handler_request(request).await;
+    match shitpost_handlers::dehydrated_devices::delete_dehydrated_device(state.ctx(), request)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
+async fn get_dehydrated_events(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = into_handler_request(request).await;
+    match shitpost_handlers::dehydrated_devices::get_events(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
 }

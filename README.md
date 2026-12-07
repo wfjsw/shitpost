@@ -100,6 +100,27 @@ accounts and groups and deactivates with `active=false`.
 The design and threat model are in `docs/design/identity-federation.md`. The
 admin console is served at `/ui/` and documented in `webui/README.md`.
 
+## Federation and MSC features
+
+The homeserver speaks Matrix federation v1.19 and these MSC surfaces:
+MSC4186 sliding sync, MSC4140 delayed events, MSC3814 dehydrated devices,
+MSC4306 thread subscriptions, MSC2716 historical batch import, and MSC4242 state
+DAGs. Their client endpoints are mounted at the stable paths where the MSC
+defines one, plus the unstable aliases.
+
+Relevant configuration:
+
+- `SHITPOST_SLIDING_SYNC_ENABLED` (default true), `SHITPOST_SLIDING_SYNC_MAX_CONNECTIONS`, `SHITPOST_SLIDING_SYNC_MAX_TIMEOUT_SECS`
+- `SHITPOST_DELAYED_EVENTS_ENABLED` (default true), `SHITPOST_DELAYED_EVENTS_MAX_DELAY_MS`, `SHITPOST_DELAYED_EVENTS_MAX_SCHEDULED`
+- `SHITPOST_ALLOW_GUEST_ACCESS` (default false), `SHITPOST_AUTO_JOIN_ROOMS_FOR_GUESTS`, `SHITPOST_AUTO_JOIN_ROOMS`
+- `SHITPOST_SUPPORT_CONTACTS` (JSON array), `SHITPOST_SUPPORT_PAGE`
+- `SHITPOST_DEFAULT_IDENTITY_SERVER`, `SHITPOST_WELL_KNOWN_CLIENT_EXTRA` (JSON object)
+- `SHITPOST_SMTP_URL`, `SHITPOST_SMTP_USERNAME`, `SHITPOST_SMTP_PASSWORD`, `SHITPOST_SMTP_FROM`
+- `SHITPOST_EMAIL_GATEWAY_URL` / `SHITPOST_EMAIL_FROM`, `SHITPOST_SMS_GATEWAY_URL` / `SHITPOST_SMS_FROM`, `SHITPOST_IDENTITY_SERVER`
+
+Remote profile, alias, public-room, hierarchy and media reads use signed
+server-server requests through the same discovery and key rules as the edge.
+
 ## Checks
 
 ```powershell

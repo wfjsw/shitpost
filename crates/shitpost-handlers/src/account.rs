@@ -654,7 +654,7 @@ fn device_response(row: &DeviceRow) -> r_device::Device {
 }
 
 /// Synapse `handlers/device.py:_check_device_name_length`.
-fn check_device_name_length(name: Option<&str>) -> Result<()> {
+pub(crate) fn check_device_name_length(name: Option<&str>) -> Result<()> {
     if let Some(name) = name
         && name.len() > MAX_DEVICE_DISPLAY_NAME_LEN
     {
@@ -932,6 +932,12 @@ async fn apply_account_deactivation(
         .map_err(db_err)?;
     txn.commit().await.map_err(db_err)?;
 
+    // Delayed events belong to a dead identity: drop the rows and their
+    // retained content immediately (MSC4140 permits it).
+    shitpost_data::repo::delayed_events::delete_all_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db_err)?;
+
     // The room parting runs out of band; this row is the queue.
     accounts::add_user_pending_deactivation(&ctx.database, user_id).await?;
     directory::remove_from_user_dir(&ctx.database, user_id)
@@ -1166,7 +1172,7 @@ pub async fn get_account_data(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         let enabled = push::get_push_rules_enabled_for_user(&ctx.database, &lookup.user_id)
             .await
             .map_err(db_err)?;
-        let merged = base_rules::merged_rules(&rows, &enabled);
+        let merged = base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled);
         let document =
             clientformat::format_push_rules_for_user(&lookup.user_id, user.localpart(), &merged);
         return json_response(StatusCode::OK, &document);
@@ -1309,9 +1315,8 @@ pub async fn add_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
 ///
 /// Synapse: synapse/rest/client/account.py:ThreepidBindRestServlet + synapse/handlers/identity.py
 ///
-/// The bind is an outbound identity-server call. No identity server is
-/// configured (and this process has no outbound IS client), so this is the
-/// network seam from `docs/design/RESOLVED.md` network-seams, not a fake bind.
+/// The identity server named by the request (or the configured fallback when
+/// it names none) is called; its status and errcode are proxied unchanged.
 pub async fn bind_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let lookup = require_session(ctx, &request, false).await?;
     let (parts, body) = request.into_parts();
@@ -1319,24 +1324,29 @@ pub async fn bind_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respons
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
-    // This deployment needs a configured identity server to bind at all; the
-    // client names the one it validated with and the configured one answers
-    // when it names none.
-    let Some(configured) = ctx.config.threepid.identity_server.as_deref() else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorKind::BadJson,
-            "No identity server is configured",
-        ));
-    };
     let id_server = match request.identity_server_info.id_server.as_str() {
-        "" => configured,
-        server => server,
+        "" => ctx
+            .config
+            .threepid
+            .identity_server
+            .as_deref()
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorKind::BadJson,
+                    "No identity server is configured",
+                )
+            })?
+            .to_owned(),
+        server => {
+            crate::threepid::validate_id_server(server)?;
+            server.to_owned()
+        }
     };
     crate::threepid::bind_threepid(
         ctx,
         &lookup.user_id,
-        id_server,
+        &id_server,
         request.sid.as_str(),
         request.client_secret.as_str(),
         &request.identity_server_info.id_access_token,
@@ -1393,7 +1403,7 @@ pub async fn request_token_to_3pid_email(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    if ctx.config.threepid.email_gateway_url.is_none() {
+    if !crate::threepid::medium_available(ctx, "email") {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ErrorKind::ThreepidMediumNotSupported,
@@ -1452,7 +1462,7 @@ pub async fn request_token_to_3pid_msisdn(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    if ctx.config.threepid.sms_gateway_url.is_none() {
+    if !crate::threepid::medium_available(ctx, "msisdn") {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ErrorKind::ThreepidMediumNotSupported,
@@ -1512,7 +1522,10 @@ pub async fn unbind_3pid_from_account(ctx: &Ctx, request: HttpRequest<Bytes>) ->
     // every server the user is known-bound on is asked (Synapse).
     let configured = ctx.config.threepid.identity_server.as_deref();
     let id_server = match request.id_server.as_deref() {
-        Some(server) if !server.is_empty() => Some(server),
+        Some(server) if !server.is_empty() => {
+            crate::threepid::validate_id_server(server)?;
+            Some(server)
+        }
         _ => configured,
     };
     let supported = crate::threepid::unbind_threepid(
@@ -1699,7 +1712,7 @@ pub async fn request_token_to_reset_password_email(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    if ctx.config.threepid.email_gateway_url.is_none() {
+    if !crate::threepid::medium_available(ctx, "email") {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ErrorKind::Unknown,
@@ -1751,7 +1764,7 @@ pub async fn request_token_to_reset_password_msisdn(
             http::Request::from_parts(parts, body.as_ref()),
             &[],
         )?;
-    if ctx.config.threepid.sms_gateway_url.is_none() {
+    if !crate::threepid::medium_available(ctx, "msisdn") {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ErrorKind::ThreepidMediumNotSupported,
@@ -1978,9 +1991,17 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
@@ -2034,6 +2055,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
     }
@@ -2696,7 +2719,7 @@ mod tests {
                 Some(json!({
                     "client_secret": "secret",
                     "id_access_token": "idat",
-                    "id_server": "example.org",
+                    "id_server": "",
                     "sid": "sid",
                 })),
             ),

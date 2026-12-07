@@ -15,7 +15,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ruma::OwnedServerName;
+use ruma::{OwnedRoomId, OwnedServerName};
+use serde::Deserialize;
+use serde_json::Value;
 
 pub use crate::cluster::ClusterConfig;
 use crate::types::Permission;
@@ -40,12 +42,50 @@ pub struct Config {
     pub memcached_url: Option<String>,
     pub media: MediaConfig,
     pub registration: RegistrationConfig,
+    pub guest: GuestConfig,
+    pub support: SupportConfig,
+    pub well_known: WellKnownConfig,
+    pub smtp: SmtpConfig,
+    pub delayed_events: DelayedEventsConfig,
+    pub sliding_sync: SlidingSyncConfig,
+    /// MSC4306 thread subscriptions (default off while unstable). Gates the
+    /// `postcontent` push rules, the `thread_subscription` condition and the
+    /// `org.matrix.msc4306` unstable feature advertisement.
+    pub msc4306_enabled: bool,
     pub turn: TurnConfig,
     pub ephemeral: EphemeralConfig,
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
     pub ldap: LdapConfig,
     pub cluster: ClusterConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server_name: "example.org".try_into().expect("static server name"),
+            public_base_url: None,
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: MediaConfig::default(),
+            registration: RegistrationConfig::default(),
+            guest: GuestConfig::default(),
+            support: SupportConfig::default(),
+            well_known: WellKnownConfig::default(),
+            smtp: SmtpConfig::default(),
+            delayed_events: DelayedEventsConfig::default(),
+            sliding_sync: SlidingSyncConfig::default(),
+            msc4306_enabled: false,
+            turn: TurnConfig::default(),
+            ephemeral: EphemeralConfig::default(),
+            threepid: ThreepidConfig::default(),
+            idp: IdpConfig::default(),
+            ldap: LdapConfig::default(),
+            cluster: ClusterConfig::default(),
+        }
+    }
 }
 
 impl Config {
@@ -74,6 +114,13 @@ impl Config {
             memcached_url: optional("SHITPOST_MEMCACHED_URL")?,
             media: MediaConfig::from_env()?,
             registration: RegistrationConfig::from_env()?,
+            guest: GuestConfig::from_env()?,
+            support: SupportConfig::from_env()?,
+            well_known: WellKnownConfig::from_env()?,
+            smtp: SmtpConfig::from_env()?,
+            delayed_events: DelayedEventsConfig::from_env()?,
+            sliding_sync: SlidingSyncConfig::from_env()?,
+            msc4306_enabled: optional_t("SHITPOST_MSC4306_ENABLED")?.unwrap_or(false),
             turn: TurnConfig::from_env()?,
             ephemeral: EphemeralConfig::from_env()?,
             threepid: ThreepidConfig::from_env()?,
@@ -328,6 +375,261 @@ impl Default for RcMediaCreate {
     }
 }
 
+/// Guest access (Synapse `allow_guest_access` /
+/// `auto_join_rooms_for_guests`).
+#[derive(Clone, Debug)]
+pub struct GuestConfig {
+    pub allow_guest_access: bool,
+    pub auto_join_rooms_for_guests: bool,
+    pub auto_join_rooms: Vec<OwnedRoomId>,
+}
+
+impl Default for GuestConfig {
+    fn default() -> Self {
+        Self {
+            allow_guest_access: false,
+            auto_join_rooms_for_guests: true,
+            auto_join_rooms: Vec::new(),
+        }
+    }
+}
+
+impl GuestConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        Ok(Self {
+            allow_guest_access: optional_t("SHITPOST_ALLOW_GUEST_ACCESS")?
+                .unwrap_or(default.allow_guest_access),
+            auto_join_rooms_for_guests: optional_t("SHITPOST_AUTO_JOIN_ROOMS_FOR_GUESTS")?
+                .unwrap_or(default.auto_join_rooms_for_guests),
+            auto_join_rooms: optional("SHITPOST_AUTO_JOIN_ROOMS")?
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|room| !room.is_empty())
+                        .map(|room| {
+                            room.parse().map_err(|error| {
+                                anyhow::anyhow!("SHITPOST_AUTO_JOIN_ROOMS: {error}")
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SupportContact {
+    pub role: String,
+    #[serde(default)]
+    pub matrix_id: Option<String>,
+    #[serde(default)]
+    pub email_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SupportConfig {
+    pub contacts: Vec<SupportContact>,
+    pub support_page: Option<String>,
+}
+
+impl SupportConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let contacts: Vec<SupportContact> = optional("SHITPOST_SUPPORT_CONTACTS")?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("SHITPOST_SUPPORT_CONTACTS: {error}"))?
+            .unwrap_or_default();
+        for contact in &contacts {
+            if contact.matrix_id.is_none() && contact.email_address.is_none() {
+                anyhow::bail!(
+                    "SHITPOST_SUPPORT_CONTACTS: contact has neither matrix_id nor email_address"
+                );
+            }
+            if contact.role != "m.role.admin" && contact.role != "m.role.security" {
+                anyhow::bail!(
+                    "SHITPOST_SUPPORT_CONTACTS: unknown role {:?} (m.role.admin or m.role.security)",
+                    contact.role
+                );
+            }
+            if let Some(matrix_id) = contact.matrix_id.as_deref()
+                && matrix_id.parse::<ruma::OwnedUserId>().is_err()
+            {
+                anyhow::bail!("SHITPOST_SUPPORT_CONTACTS: invalid matrix_id {matrix_id:?}");
+            }
+            if let Some(email) = contact.email_address.as_deref()
+                && !is_email_address(email)
+            {
+                anyhow::bail!("SHITPOST_SUPPORT_CONTACTS: invalid email_address {email:?}");
+            }
+        }
+        let support_page = optional("SHITPOST_SUPPORT_PAGE")?;
+        if let Some(page) = support_page.as_deref()
+            && !is_http_url(page)
+        {
+            anyhow::bail!("SHITPOST_SUPPORT_PAGE is not an http(s) URL: {page}");
+        }
+        Ok(Self {
+            contacts,
+            support_page,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WellKnownConfig {
+    pub identity_server: Option<String>,
+    pub extra_client: Value,
+}
+
+impl WellKnownConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let extra = optional("SHITPOST_WELL_KNOWN_CLIENT_EXTRA")?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("SHITPOST_WELL_KNOWN_CLIENT_EXTRA: {error}"))?
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if !extra.is_object() {
+            anyhow::bail!("SHITPOST_WELL_KNOWN_CLIENT_EXTRA is not a JSON object");
+        }
+        for reserved in ["m.homeserver", "m.identity_server"] {
+            if extra.get(reserved).is_some() {
+                anyhow::bail!("SHITPOST_WELL_KNOWN_CLIENT_EXTRA must not set {reserved}");
+            }
+        }
+        let identity_server = optional("SHITPOST_DEFAULT_IDENTITY_SERVER")?;
+        if let Some(identity) = identity_server.as_deref()
+            && !is_http_url(identity)
+        {
+            anyhow::bail!("SHITPOST_DEFAULT_IDENTITY_SERVER is not an http(s) URL: {identity}");
+        }
+        Ok(Self {
+            identity_server,
+            extra_client: extra,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SmtpConfig {
+    pub url: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub from: Option<String>,
+}
+
+impl SmtpConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let settings = Self {
+            url: optional("SHITPOST_SMTP_URL")?,
+            username: optional("SHITPOST_SMTP_USERNAME")?,
+            password: optional("SHITPOST_SMTP_PASSWORD")?,
+            from: optional("SHITPOST_SMTP_FROM")?,
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Whether SMTP delivery is configured at all.
+    pub fn is_enabled(&self) -> bool {
+        self.url.is_some()
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let Some(url) = self.url.as_deref() else {
+            if self.username.is_some() || self.password.is_some() || self.from.is_some() {
+                anyhow::bail!(
+                    "SHITPOST_SMTP_URL is required by the other SHITPOST_SMTP_* settings"
+                );
+            }
+            return Ok(());
+        };
+        if !(url.starts_with("smtp://") || url.starts_with("smtps://")) {
+            anyhow::bail!("SHITPOST_SMTP_URL must start with smtp:// or smtps://");
+        }
+        let authority = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+            .unwrap_or("");
+        if authority.is_empty() || authority.contains('@') && !authority.contains(':') {
+            anyhow::bail!("SHITPOST_SMTP_URL needs a user:password and a host: {url}");
+        }
+        if self.username.is_some() != self.password.is_some() {
+            anyhow::bail!("SHITPOST_SMTP_USERNAME and SHITPOST_SMTP_PASSWORD go together");
+        }
+        if let Some(from) = self.from.as_deref()
+            && from.parse::<lettre::message::Mailbox>().is_err()
+        {
+            anyhow::bail!("SHITPOST_SMTP_FROM is not a mailbox: {from}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DelayedEventsConfig {
+    pub enabled: bool,
+    pub max_delay_ms: u64,
+    pub max_scheduled: u64,
+}
+
+impl Default for DelayedEventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_delay_ms: 7 * 24 * 60 * 60 * 1000,
+            max_scheduled: 50,
+        }
+    }
+}
+
+impl DelayedEventsConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        Ok(Self {
+            enabled: optional_t("SHITPOST_DELAYED_EVENTS_ENABLED")?.unwrap_or(default.enabled),
+            max_delay_ms: optional_t("SHITPOST_DELAYED_EVENTS_MAX_DELAY_MS")?
+                .unwrap_or(default.max_delay_ms),
+            max_scheduled: optional_t("SHITPOST_DELAYED_EVENTS_MAX_SCHEDULED")?
+                .unwrap_or(default.max_scheduled),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SlidingSyncConfig {
+    pub enabled: bool,
+    pub max_connections: u64,
+    pub max_timeout: Duration,
+}
+
+impl Default for SlidingSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_connections: 8,
+            max_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+impl SlidingSyncConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        Ok(Self {
+            enabled: optional_t("SHITPOST_SLIDING_SYNC_ENABLED")?.unwrap_or(default.enabled),
+            max_connections: optional_t("SHITPOST_SLIDING_SYNC_MAX_CONNECTIONS")?
+                .unwrap_or(default.max_connections),
+            max_timeout: Duration::from_secs(
+                optional_t("SHITPOST_SLIDING_SYNC_MAX_TIMEOUT_SECS")?
+                    .unwrap_or(default.max_timeout.as_secs()),
+            ),
+        })
+    }
+}
+
 /// Registration settings.
 #[derive(Clone, Debug)]
 pub struct RegistrationConfig {
@@ -336,6 +638,18 @@ pub struct RegistrationConfig {
     pub enable_3pid_changes: bool,
     pub registration_shared_secret: Option<String>,
     pub registration_token_validity: Duration,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            enable_registration: true,
+            enable_registration_without_verification: false,
+            enable_3pid_changes: true,
+            registration_shared_secret: None,
+            registration_token_validity: Duration::from_secs(24 * 60 * 60),
+        }
+    }
 }
 
 impl RegistrationConfig {
@@ -413,6 +727,15 @@ pub struct EphemeralConfig {
     pub presence_timeout: Duration,
 }
 
+impl Default for EphemeralConfig {
+    fn default() -> Self {
+        Self {
+            typing_timeout: Duration::from_secs(2 * 60),
+            presence_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
 impl EphemeralConfig {
     fn from_env() -> anyhow::Result<Self> {
         Ok(Self {
@@ -473,12 +796,30 @@ impl Default for ThreepidConfig {
 impl ThreepidConfig {
     fn from_env() -> anyhow::Result<Self> {
         let default = Self::default();
+        let email_gateway_url = optional("SHITPOST_EMAIL_GATEWAY_URL")?;
+        if let Some(url) = email_gateway_url.as_deref()
+            && !is_http_url(url)
+        {
+            anyhow::bail!("SHITPOST_EMAIL_GATEWAY_URL is not an http(s) URL: {url}");
+        }
+        let sms_gateway_url = optional("SHITPOST_SMS_GATEWAY_URL")?;
+        if let Some(url) = sms_gateway_url.as_deref()
+            && !is_http_url(url)
+        {
+            anyhow::bail!("SHITPOST_SMS_GATEWAY_URL is not an http(s) URL: {url}");
+        }
+        let identity_server = optional("SHITPOST_IDENTITY_SERVER")?;
+        if let Some(identity) = identity_server.as_deref()
+            && !is_http_url(identity)
+        {
+            anyhow::bail!("SHITPOST_IDENTITY_SERVER is not an http(s) URL: {identity}");
+        }
         Ok(Self {
-            email_gateway_url: optional("SHITPOST_EMAIL_GATEWAY_URL")?,
+            email_gateway_url,
             email_from: optional("SHITPOST_EMAIL_FROM")?.unwrap_or(default.email_from),
-            sms_gateway_url: optional("SHITPOST_SMS_GATEWAY_URL")?,
+            sms_gateway_url,
             sms_from: optional("SHITPOST_SMS_FROM")?.unwrap_or(default.sms_from),
-            identity_server: optional("SHITPOST_IDENTITY_SERVER")?,
+            identity_server,
             validation_token_lifetime: Duration::from_secs(
                 optional_t("SHITPOST_THREEPID_VALIDATION_TOKEN_LIFETIME_SECS")?
                     .unwrap_or(default.validation_token_lifetime.as_secs()),
@@ -861,6 +1202,26 @@ where
         .transpose()
 }
 
+/// A URL a client can reach: `http://` or `https://` with a host.
+fn is_http_url(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/')
+}
+
+/// The `local@domain` shape the support document allows (the spec only says
+/// "email address"; this is enough to reject swapped fields at startup).
+fn is_email_address(value: &str) -> bool {
+    let Some((local, domain)) = value.rsplit_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && domain.contains('.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +1234,40 @@ mod tests {
     #[test]
     fn optional_t_rejects_a_present_but_unparseable_value() {
         assert!(optional_t::<u64>("SHITPOST_DEFINITELY_NOT_SET").is_ok());
+    }
+
+    #[test]
+    fn http_urls_and_emails_are_validated() {
+        assert!(is_http_url("https://hs.example.org"));
+        assert!(is_http_url("http://127.0.0.1:8008"));
+        assert!(!is_http_url("ftp://hs.example.org"));
+        assert!(!is_http_url("https:///path"));
+        assert!(is_email_address("admin@example.org"));
+        assert!(!is_email_address("admin"));
+        assert!(!is_email_address("@example.org"));
+    }
+
+    #[test]
+    fn smtp_validation_requires_one_transport_and_a_whole_credential() {
+        let base = SmtpConfig {
+            url: Some("smtp://mail.example.org:25".to_owned()),
+            ..Default::default()
+        };
+        assert!(base.validate().is_ok());
+        assert!(SmtpConfig::default().validate().is_ok());
+
+        let mut half_credentials = base.clone();
+        half_credentials.username = Some("user".to_owned());
+        assert!(half_credentials.validate().is_err());
+
+        let mut unsupported_scheme = base.clone();
+        unsupported_scheme.url = Some("https://mail.example.org".to_owned());
+        assert!(unsupported_scheme.validate().is_err());
+
+        let stray_from = SmtpConfig {
+            from: Some("admin@example.org".to_owned()),
+            ..Default::default()
+        };
+        assert!(stray_from.validate().is_err());
     }
 }

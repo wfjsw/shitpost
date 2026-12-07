@@ -1,9 +1,33 @@
 //! Routes generated from Matrix OpenAPI service `authentication`.
 
-use axum::{Router, routing};
+use axum::{
+    Router,
+    extract::{Request, State},
+    response::Response,
+    routing,
+};
 use shitpost_server::ServiceState;
 
 use super::endpoints;
+
+/// `submitToken` is not modelled by ruma; it goes straight to the handler
+/// rather than through dispatch's operation-id table.
+async fn submit_token(State(state): State<ServiceState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 1 << 20).await {
+        Ok(body) => body,
+        Err(error) => {
+            return shitpost_http::error_response(shitpost_core::ApiError::bad_json(format!(
+                "cannot read request body: {error}"
+            )));
+        }
+    };
+    let request = axum::http::Request::from_parts(parts, body);
+    match shitpost_handlers::threepid::submit_token(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
 
 pub fn routes() -> Router<ServiceState> {
     Router::new()
@@ -20,5 +44,7 @@ pub fn routes() -> Router<ServiceState> {
         .route("/_matrix/client/v3/register/available", routing::get(endpoints::v3::get_matrix_client_register_available::handle))
         .route("/_matrix/client/v3/register/email/requestToken", routing::post(endpoints::v3::post_matrix_client_register_email_request_token::handle))
         .route("/_matrix/client/v3/register/msisdn/requestToken", routing::post(endpoints::v3::post_matrix_client_register_msisdn_request_token::handle))
+        .route("/_matrix/client/v3/register/email/submitToken", routing::post(submit_token))
+        .route("/_matrix/client/v3/register/msisdn/submitToken", routing::post(submit_token))
         .route("/_matrix/client/v3/user/{userId}/openid/request_token", routing::post(endpoints::v3::post_matrix_client_user_user_id_openid_request_token::handle))
 }

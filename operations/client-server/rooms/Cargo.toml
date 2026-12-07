@@ -42,6 +42,7 @@ axum.workspace = true
 serde_json.workspace = true
 shitpost-core.workspace = true
 shitpost-data.workspace = true
+shitpost-handlers.workspace = true
 shitpost-http.workspace = true
 shitpost-server.workspace = true
 tokio.workspace = true

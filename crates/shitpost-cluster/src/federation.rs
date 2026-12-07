@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::directory::Directory;
-use crate::signer::verify_signature;
+use crate::signer::{FederationSigner, sign_request, sign_request_get, verify_signature};
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -751,6 +751,73 @@ impl FederationVerifier {
         Ok((status, bytes.to_vec()))
     }
 
+    /// Signed federation GET. `accept` is forwarded for media negotiation.
+    pub async fn signed_get(
+        &self,
+        signer: &dyn FederationSigner,
+        destination: &str,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        let header = sign_request_get(signer, &self.server_name, destination, "GET", uri)
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let route = self.route(destination).await?;
+        let scheme = if self.insecure { "http" } else { "https" };
+        let client = match (&self.discovery_client, route.remote()) {
+            (Some(client), true) => client,
+            _ => &self.client,
+        };
+        let mut request = client
+            .get(route.url(scheme, uri))
+            .header(http::header::HOST, &route.host_header)
+            .header(http::header::AUTHORIZATION, header);
+        if let Some(accept) = accept {
+            request = request.header(http::header::ACCEPT, accept);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = read_bounded(response).await?;
+        Ok((status, bytes))
+    }
+
+    /// Signed federation POST with a JSON body.
+    pub async fn signed_post(
+        &self,
+        signer: &dyn FederationSigner,
+        destination: &str,
+        uri: &str,
+        body: &Value,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        let header = sign_request(signer, &self.server_name, destination, "POST", uri, body)
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let route = self.route(destination).await?;
+        let scheme = if self.insecure { "http" } else { "https" };
+        let client = match (&self.discovery_client, route.remote()) {
+            (Some(client), true) => client,
+            _ => &self.client,
+        };
+        let response = client
+            .post(route.url(scheme, uri))
+            .header(http::header::HOST, &route.host_header)
+            .header(http::header::AUTHORIZATION, header)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(body)
+                    .map_err(|error| VerifyError::Upstream(error.to_string()))?,
+            )
+            .send()
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = read_bounded(response).await?;
+        Ok((status, bytes))
+    }
+
     async fn keys(&self, origin: &str, minimum: Option<i64>) -> Result<Value, VerifyError> {
         self.keys_with(origin, minimum, false).await
     }
@@ -1045,6 +1112,31 @@ fn verify_pdu_with_doc(
         }
     }
     false
+}
+
+/// Federation bodies are bounded before they reach serde/cache: a remote
+/// without a truthful Content-Length cannot grow memory without limit.
+const MAX_FEDERATION_BODY: usize = 64 * 1024 * 1024;
+
+async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>, VerifyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_FEDERATION_BODY as u64)
+    {
+        return Err(VerifyError::Upstream("federation body too large".into()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| VerifyError::Upstream(error.to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_FEDERATION_BODY {
+            return Err(VerifyError::Upstream("federation body too large".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub fn request_uri(uri: &http::Uri) -> String {

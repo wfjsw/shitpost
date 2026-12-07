@@ -261,6 +261,11 @@ async fn unsigned_extras(
     let redactions = shitpost_data::repo::relations::get_redactions_for_events(&ctx.database, &ids)
         .await
         .map_err(db)?;
+    // Finalised delayed events carry their delay id to the requester only
+    // (MSC4140 `unsigned.delay_id`); everyone else sees a normal event.
+    let delayed = shitpost_data::repo::delayed_events::get_by_event_ids(&ctx.database, &ids)
+        .await
+        .map_err(db)?;
 
     let mut out: HashMap<String, message::UnsignedExtras> = HashMap::new();
     for event in events {
@@ -268,6 +273,11 @@ async fn unsigned_extras(
         let mut extras = serde_json::Map::new();
         let ts = event_auth::millis_as_i64(event.event.origin_server_ts());
         extras.insert("age".to_owned(), json!(now.saturating_sub(ts)));
+        if let Some((owner, delay_id)) = delayed.get(&event_id)
+            && owner == user_id
+        {
+            extras.insert("delay_id".to_owned(), json!(delay_id));
+        }
 
         // `unsigned.prev_content` for state events (Synapse stores it at
         // persist time; recomputed here from the timeline).
@@ -477,7 +487,14 @@ async fn serialize_events<T>(
                 .get(event.event.event_id().as_str())
                 .cloned()
                 .unwrap_or_default();
-            let value = message::wire_json(&event.event, &extra)?;
+            let mut value = message::wire_json(&event.event, &extra)?;
+            // MSC4140: a delayed event SHOULD NOT carry
+            // `unsigned.transaction_id`; its txn id is the delay id's twin.
+            if extra.contains_key("delay_id")
+                && let Some(unsigned) = value.get_mut("unsigned").and_then(Value::as_object_mut)
+            {
+                unsigned.remove("transaction_id");
+            }
             let raw = serde_json::value::to_raw_value(&value)
                 .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
             Ok(Raw::<serde_json::Value>::from_json(raw).cast_unchecked())
@@ -2225,10 +2242,18 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             // The send/redact persist path stages push actions, writes the
@@ -2283,6 +2308,8 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
     }

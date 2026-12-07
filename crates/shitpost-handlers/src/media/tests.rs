@@ -2,8 +2,20 @@
 
 use super::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::Router;
+use axum::body::Body as AxumBody;
+use axum::extract::Request as AxumRequest;
+use axum::http::header::ACCEPT;
+use axum::response::IntoResponse;
+use axum::routing::get;
 use ruma::api::error::ErrorCode;
+use shitpost_cluster::Cluster;
+use shitpost_cluster::directory::MemoryDirectory;
+use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
 use shitpost_core::Config;
 use shitpost_core::config::{
     EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, ThumbnailMethod,
@@ -11,6 +23,7 @@ use shitpost_core::config::{
 };
 use shitpost_data::DatabaseConnection;
 use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
+use tokio::net::TcpListener;
 
 fn split_sql(sql: &str) -> Vec<String> {
     sql.lines()
@@ -77,6 +90,7 @@ fn test_config(root: PathBuf) -> Config {
             typing_timeout: Duration::from_secs(2 * 60),
             presence_timeout: Duration::from_secs(60),
         },
+        ..Default::default()
     }
 }
 
@@ -99,6 +113,171 @@ fn session() -> Session {
         appservice_id: None,
         is_guest: false,
     }
+}
+
+struct TestSigner(ed25519_dalek::SigningKey);
+
+impl TestSigner {
+    fn new() -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]))
+    }
+}
+
+#[async_trait::async_trait]
+impl FederationSigner for TestSigner {
+    fn key_id(&self) -> String {
+        "ed25519:test".to_owned()
+    }
+    async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+        use ed25519_dalek::Signer as _;
+        Ok(Signature {
+            key_id: self.key_id(),
+            signature: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                self.0.sign(bytes).to_bytes(),
+            ),
+        })
+    }
+    async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.0.verifying_key().to_bytes().to_vec())
+    }
+    fn verify_keys(&self) -> Vec<KeyMaterial> {
+        vec![KeyMaterial {
+            key_id: self.key_id(),
+            public_key: self.0.verifying_key().to_bytes().to_vec(),
+        }]
+    }
+    async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+        Ok(self.verify_keys().remove(0))
+    }
+    async fn activate_rotation(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn old_keys(&self) -> Vec<OldKey> {
+        Vec::new()
+    }
+}
+
+async fn federation_ctx(root: PathBuf) -> Ctx {
+    let mut ctx = test_ctx(root).await;
+    let directory = Arc::new(MemoryDirectory::default());
+    let cluster = shitpost_core::config::ClusterConfig {
+        federation_insecure: true,
+        ..Default::default()
+    };
+    ctx.cluster = Some(Cluster::from_directory(cluster, directory));
+    ctx.signer = Some(Arc::new(TestSigner::new()));
+    ctx
+}
+
+struct Mock {
+    addr: String,
+    hits: Arc<AtomicUsize>,
+    accepts: Arc<Mutex<Vec<String>>>,
+}
+
+fn multipart(part_type: &str, bytes: &[u8], location: Option<&str>) -> Vec<u8> {
+    let mut out = b"--B\r\nContent-Type: application/json\r\n\r\n{}\r\n--B\r\n".to_vec();
+    match location {
+        Some(location) => {
+            out.extend_from_slice(b"Location: ");
+            out.extend_from_slice(location.as_bytes());
+        }
+        None => {
+            out.extend_from_slice(b"Content-Type: ");
+            out.extend_from_slice(part_type.as_bytes());
+            out.extend_from_slice(b"\r\nContent-Disposition: inline; filename=\"a b.txt\"");
+        }
+    }
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n--B--\r\n");
+    out
+}
+
+/// A mock federation media server. `path` is `download`, `thumbnail` or
+/// `redirected`; the response is the multipart body for that route.
+async fn spawn_media(path: &'static str, status: u16, body: Vec<u8>) -> Mock {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let accepts = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    for route in ["download", "thumbnail"] {
+        router = router.route(
+            &format!("/_matrix/federation/v1/media/{route}/{{mediaId}}"),
+            get({
+                let hits = hits.clone();
+                let accepts = accepts.clone();
+                let body = body.clone();
+                move |request: AxumRequest| {
+                    let hits = hits.clone();
+                    let accepts = accepts.clone();
+                    let body = body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            request.headers().contains_key(http::header::AUTHORIZATION),
+                            "signed GET must carry X-Matrix"
+                        );
+                        let accept = request
+                            .headers()
+                            .get(ACCEPT)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        accepts.lock().unwrap().push(accept);
+                        let mut response = axum::response::Response::builder()
+                            .status(StatusCode::from_u16(status).unwrap())
+                            .header(header::CONTENT_TYPE, "multipart/mixed; boundary=B");
+                        if path != "download" || status != 200 {
+                            response = response.header("x-mock", path);
+                        }
+                        response.body(AxumBody::from(body)).unwrap().into_response()
+                    }
+                }
+            }),
+        );
+    }
+    router = router.route(
+        "/redirected",
+        get({
+            let hits = hits.clone();
+            let accepts = accepts.clone();
+            let body = body.clone();
+            move |request: AxumRequest| {
+                let hits = hits.clone();
+                let accepts = accepts.clone();
+                let body = body.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let accept = request
+                        .headers()
+                        .get(ACCEPT)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    accepts.lock().unwrap().push(accept);
+                    ([(header::CONTENT_TYPE, "text/plain")], AxumBody::from(body)).into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Mock {
+        addr: format!("127.0.0.1:{}", addr.port()),
+        hits,
+        accepts,
+    }
+}
+
+async fn response_body(response: Response) -> Vec<u8> {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
 }
 
 #[test]
@@ -288,21 +467,304 @@ async fn quarantined_and_authenticated_media_are_404_on_the_legacy_endpoint() {
 }
 
 #[tokio::test]
-async fn remote_media_is_the_network_seam() {
+async fn remote_media_is_fetched_and_cached() {
+    let mock = spawn_media("download", 200, multipart("text/plain", b"hello", None)).await;
     let root = temp_root();
-    let ctx = test_ctx(root.clone()).await;
+    let ctx = federation_ctx(root.clone()).await;
+    let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
+    let media_id = "aabbccddeeff0011223344";
+
+    let response = serve_local_media(&ctx, &server, media_id, None, Duration::from_secs(5), true)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, b"hello");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    assert!(
+        mock.accepts.lock().unwrap()[0].contains("application/octet-stream"),
+        "download must negotiate octets"
+    );
+
+    let row = media_repo::get_cached_remote_media_row(&ctx.database, &mock.addr, media_id)
+        .await
+        .unwrap()
+        .expect("cache row");
+    assert_eq!(row.media_type.as_deref(), Some("text/plain"));
+    assert_eq!(row.upload_name.as_deref(), Some("a b.txt"));
+    assert_eq!(row.media_length, Some(5));
+    let object = ctx
+        .objects
+        .get(&store::content_key(row.sha256.as_deref().unwrap()))
+        .await
+        .unwrap()
+        .expect("cached bytes");
+    assert_eq!(object.as_ref(), b"hello");
+
+    // Second read is served from the cache; the origin is not contacted.
+    let response = serve_local_media(&ctx, &server, media_id, None, Duration::from_secs(5), true)
+        .await
+        .unwrap();
+    assert_eq!(response_body(response).await, b"hello");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn remote_media_maps_upstream_errors() {
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+
+    for (status, expected) in [
+        (404, StatusCode::NOT_FOUND),
+        (502, StatusCode::BAD_GATEWAY),
+        (504, StatusCode::GATEWAY_TIMEOUT),
+        (403, StatusCode::FORBIDDEN),
+        (500, StatusCode::BAD_GATEWAY),
+    ] {
+        let mock = spawn_media("download", status, Vec::new()).await;
+        let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
+        let error = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, expected, "status {status}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn remote_media_rejects_oversized_content() {
+    let mock = spawn_media("download", 200, multipart("text/plain", b"hello", None)).await;
+    let root = temp_root();
+    let mut ctx = federation_ctx(root.clone()).await;
+    ctx.config.media.max_upload_size = 3;
+    let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
     let error = serve_local_media(
         &ctx,
-        "other.example.org".try_into().unwrap(),
+        &server,
         "aabbccddeeff0011223344",
         None,
         Duration::ZERO,
         true,
     )
     .await
-    .expect_err("remote");
-    assert_eq!(error.errcode(), ErrorCode::NotFound);
-    assert!(error.to_string().contains("Remote media is not supported"));
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.errcode(), ErrorCode::TooLarge);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn remote_media_follows_a_location_part_without_caching_the_url() {
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+
+    // The Location points at a second route on the same mock.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target = format!("http://127.0.0.1:{}/redirected", addr.port());
+    let body = multipart("", b"redirected", Some(&target));
+    let app = Router::new()
+        .route(
+            "/_matrix/federation/v1/media/download/{mediaId}",
+            get({
+                let body = body.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "multipart/mixed; boundary=B")],
+                            AxumBody::from(body),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/redirected",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    AxumBody::from("redirected"),
+                )
+                    .into_response()
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let server: ruma::OwnedServerName = format!("127.0.0.1:{}", addr.port()).parse().unwrap();
+    let response = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+        .await
+        .unwrap();
+    assert_eq!(response_body(response).await, b"redirected");
+    let row = media_repo::get_cached_remote_media_row(&ctx.database, server.as_str(), media_id)
+        .await
+        .unwrap()
+        .expect("cache row");
+    assert_eq!(row.media_type.as_deref(), Some("text/plain"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn remote_thumbnail_caches_content_metadata_and_the_thumbnail() {
+    let payload = multipart("image/png", b"\x89PNGthumb", None);
+    let mock = spawn_media("thumbnail", 200, payload).await;
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
+    let media_id = "aabbccddeeff0011223344";
+
+    let response = serve_thumbnail(
+        &ctx,
+        &server,
+        media_id,
+        UInt::from(32u8),
+        UInt::from(32u8),
+        None,
+        false,
+        Duration::ZERO,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_body(response).await, b"\x89PNGthumb");
+    assert!(
+        mock.accepts.lock().unwrap()[1].contains("image/png"),
+        "thumbnails must negotiate an image type"
+    );
+    assert!(
+        media_repo::get_cached_remote_media_row(&ctx.database, &mock.addr, media_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let thumbs = media_repo::get_remote_media_thumbnails(&ctx.database, &mock.addr, media_id)
+        .await
+        .unwrap();
+    assert_eq!(thumbs.len(), 1);
+    assert_eq!(thumbs[0].thumbnail_type, "image/png");
+
+    // The stored thumbnail serves the second request without a fetch.
+    let hits = mock.hits.load(Ordering::SeqCst);
+    let response = serve_thumbnail(
+        &ctx,
+        &server,
+        media_id,
+        UInt::from(32u8),
+        UInt::from(32u8),
+        None,
+        false,
+        Duration::ZERO,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_body(response).await, b"\x89PNGthumb");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), hits);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn inbound_federation_serves_a_cached_remote_media_id() {
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+    let image = {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    };
+    let sha = sha256_hex(&image);
+    let key = store::content_key(&sha);
+    ctx.objects.put(&key, &image).await.unwrap();
+    media_repo::store_cached_remote_media(
+        &ctx.database,
+        "other.example.org",
+        media_id,
+        "image/png",
+        i32::try_from(image.len()).unwrap(),
+        now_ms(),
+        None,
+        &key,
+        Some(&sha),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let part = crate::federation_media::download_part(&ctx, media_id, None)
+        .await
+        .unwrap();
+    assert_eq!(part.bytes.as_ref(), image.as_slice());
+    assert_eq!(part.content_type, "image/png");
+    assert_eq!(
+        crate::federation_media::thumbnail_part(
+            &ctx,
+            media_id,
+            Some("8"),
+            Some("8"),
+            None,
+            false,
+            None
+        )
+        .await
+        .unwrap()
+        .content_type,
+        "image/png"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cached_remote_media_still_honours_the_authenticated_gate() {
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+    let sha = sha256_hex(b"cached");
+    let key = store::content_key(&sha);
+    ctx.objects.put(&key, b"cached").await.unwrap();
+    media_repo::store_cached_remote_media(
+        &ctx.database,
+        "other.example.org",
+        media_id,
+        "text/plain",
+        6,
+        now_ms(),
+        None,
+        &key,
+        Some(&sha),
+        true,
+    )
+    .await
+    .unwrap();
+    let server: ruma::OwnedServerName = "other.example.org".try_into().unwrap();
+
+    // Legacy endpoint: the authenticated row is invisible.
+    let error = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+
+    // Authenticated endpoint: it is served from cache.
+    let response = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+        .await
+        .unwrap();
+    assert_eq!(response_body(response).await, b"cached");
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

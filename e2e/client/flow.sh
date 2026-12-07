@@ -65,6 +65,18 @@ else
     exit 1
 fi
 
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/wksupport.json -w '%{http_code}' "$BASE/.well-known/matrix/support")
+[ "$status" = "200" ] && [ "$(json /tmp/wksupport.json '.contacts[0].matrix_id')" = "@alice:example.org" ] \
+    && ok "support well-known" || no "support well-known ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/wkpolicy.json -w '%{http_code}' "$BASE/.well-known/matrix/policy_server")
+[ "$status" = "200" ] && json /tmp/wkpolicy.json '.public_keys.ed25519' >/dev/null \
+    && ok "policy well-known" || no "policy well-known ($status)"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/guest.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/register?kind=guest" -H 'Content-Type: application/json' -d '{}')
+GUEST=$(json /tmp/guest.json .user_id)
+[ "$status" = "200" ] && [ -n "$GUEST" ] && ok "guest registration" || no "guest registration ($status)"
+
 # --- 1. register both users (verification is disabled server-side) ----------
 status=$(register alice /tmp/alice.reg.json)
 if [ "$status" = "200" ] && ALICE=$(json /tmp/alice.reg.json .access_token); then
@@ -77,6 +89,17 @@ else
     no "register alice (status $status: $(cat /tmp/alice.reg.json 2>/dev/null))"
     exit 1
 fi
+
+DAG_STATUS=$(curl -sS --max-time "$TIMEOUT" -o /tmp/dag-room.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"room_version":"org.matrix.msc4242","name":"dag"}')
+DAG_ROOM=$(json /tmp/dag-room.json .room_id)
+[ "$DAG_STATUS" = "200" ] && [ -n "$DAG_ROOM" ] && ok "MSC4242 room create" || no "MSC4242 room create ($DAG_STATUS)"
+status=$(curl -sS --max-time 20 -o /tmp/sliding.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v4/sync" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"lists":{"main":{"ranges":[[0,5]],"timeline_limit":3}},"room_subscriptions":{}}')
+[ "$status" = "200" ] && json /tmp/sliding.json '.pos' >/dev/null \
+    && ok "sliding sync" || no "sliding sync ($status)"
 
 status=$(register bob /tmp/bob.reg.json)
 if [ "$status" = "200" ] && BOB=$(json /tmp/bob.reg.json .access_token); then
@@ -296,6 +319,93 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
     -H 'Content-Type: application/json' -d '{"visibility":"public"}')
 [ "$status" = "200" ] && ok "federation room published" || no "federation room publish ($status)"
 REMOTE_USER="@remote:remote:8448"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-profile.json -w '%{http_code}' "$BASE/_matrix/client/v3/profile/$REMOTE_USER")
+[ "$status" = "200" ] && [ "$(json /tmp/remote-profile.json .displayname)" = "Remote Dave" ] \
+    && ok "remote profile" || no "remote profile ($status)"
+REMOTE_ALIAS='#remote:remote:8448'
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-alias.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/directory/room/$(printf %s "$REMOTE_ALIAS" | jq -sRr @uri)")
+[ "$status" = "200" ] && [ "$(json /tmp/remote-alias.json .room_id)" = "!remote:remote:8448" ] \
+    && ok "remote alias" || no "remote alias ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-public.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/publicRooms?server=remote%3A8448")
+[ "$status" = "200" ] && json /tmp/remote-public.json '.chunk[0].room_id' >/dev/null \
+    && ok "remote public rooms" || no "remote public rooms ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-media.png -w '%{http_code}' \
+    "$BASE/_matrix/client/v1/media/download/remote%3A8448/remoteimage" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && [ "$(head -c 4 /tmp/remote-media.png | od -An -tx1 | tr -d ' \n')" = "89504e47" ] \
+    && ok "remote media" || no "remote media ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/dehydrated.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/dehydrated_device" -H "Authorization: Bearer $ALICE")
+[ "$status" = "404" ] && ok "dehydrated device route" || no "dehydrated device route ($status)"
+
+# Local space with a remote child exercises federated hierarchy.
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/space.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"name":"space","creation_content":{"type":"m.space"}}')
+SPACE=$(json /tmp/space.json .room_id)
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/space-child.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$SPACE/state/m.space.child/$(printf %s '!remote:remote:8448' | jq -sRr @uri)" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"via":["remote:8448"]}')
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/hierarchy.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v1/rooms/$SPACE/hierarchy" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && grep -q '!remote:remote:8448' /tmp/hierarchy.json \
+    && ok "remote hierarchy" || no "remote hierarchy ($status)"
+
+# Delayed events: schedule, inspect, send immediately.
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/delayed_event/m.room.message/delay-e2e" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d '{"delay_ms":60000,"content":{"msgtype":"m.text","body":"delayed"}}')
+DELAY_ID=$(json /tmp/delay.json .delay_id)
+[ "$status" = "200" ] && [ -n "$DELAY_ID" ] && ok "delayed event schedule" || no "delayed event schedule ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-get.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v1/delayed_events/$DELAY_ID" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && ok "delayed event get" || no "delayed event get ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-send.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v1/delayed_events/$DELAY_ID/send" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && ok "delayed event send" || no "delayed event send ($status)"
+
+# Thread subscription lifecycle on a fresh root event.
+THREAD_STATUS=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-root.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/thread-root" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d '{"msgtype":"m.text","body":"thread root"}')
+THREAD_ID=$(json /tmp/thread-root.json .event_id)
+THREAD_URI="/_matrix/client/v1/rooms/$ROOM/thread/$(printf %s "$THREAD_ID" | jq -sRr @uri)/subscription"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-sub.json -w '%{http_code}' \
+    -X PUT "$BASE$THREAD_URI" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{}')
+[ "$THREAD_STATUS" = "200" ] && [ "$status" = "200" ] \
+    && ok "thread subscription" || no "thread subscription ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-get.json -w '%{http_code}' \
+    "$BASE$THREAD_URI" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && [ "$(json /tmp/thread-get.json .subscribed)" = "true" ] \
+    && ok "thread subscription read" || no "thread subscription read ($status: $(cat /tmp/thread-get.json 2>/dev/null))"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-del.json -w '%{http_code}' \
+    -X DELETE "$BASE$THREAD_URI" -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && ok "thread unsubscribe" || no "thread unsubscribe ($status: $(cat /tmp/thread-del.json 2>/dev/null))"
+
+# Search a room after leaving it.
+SEARCH_TERM="needle-$(date +%s%N)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/search-room.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"name":"search-left"}')
+SEARCH_ROOM=$(json /tmp/search-room.json .room_id)
+curl -sS --max-time "$TIMEOUT" -o /dev/null -X PUT \
+    "$BASE/_matrix/client/v3/rooms/$SEARCH_ROOM/send/m.room.message/search-1" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$SEARCH_TERM\"}"
+curl -sS --max-time "$TIMEOUT" -o /dev/null -X POST "$BASE/_matrix/client/v3/rooms/$SEARCH_ROOM/leave" \
+    -H "Authorization: Bearer $ALICE"
+SEARCH_BODY=$(jq -cn --arg term "$SEARCH_TERM" --arg room "$SEARCH_ROOM" \
+    '{search_categories:{room_events:{search_term:$term,keys:["content.body"],filter:{rooms:[$room]}}}}')
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/search.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/search" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d "$SEARCH_BODY")
+[ "$status" = "200" ] && grep -q "$SEARCH_TERM" /tmp/search.json \
+    && ok "search left room" || no "search left room ($status)"
+
 REMOTE_ENC=$(printf %s "$REMOTE_USER" | jq -sRr @uri)
 CAROL_ENC=$(printf %s '@carol:example.org' | jq -sRr @uri)
 xsign() {

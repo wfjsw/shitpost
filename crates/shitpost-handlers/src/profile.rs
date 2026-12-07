@@ -22,12 +22,10 @@
 //!
 //! Seams, not fakes:
 //!
-//! * **Federation** is out of scope. `ProfileHandler.get_profile` fetches a
-//!   remote user's profile over federation; that path returns the
-//!   network-seam error here (`docs/design/RESOLVED.md` `network-seams`, the
-//!   same shape as "Remote media is not supported"). Writes to a remote
-//!   user's profile are refused exactly as Synapse refuses them — no fetch is
-//!   involved.
+//! * **Federation**: remote profile and profile-field reads are signed GETs to
+//!   the target's `/_matrix/federation/v1/query/profile`, whose 200 body is
+//!   served (404/403 map through). Writes to a remote user's profile are
+//!   refused exactly as Synapse refuses them — no fetch is involved.
 //! * **Join-state propagation**: Synapse's `set_displayname` / `set_avatar_url`
 //!   end in `_update_join_states`, which rewrites the `m.room.member` event of
 //!   every room the target has joined (task-scheduler task
@@ -57,6 +55,7 @@ use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
 use http::{Request as HttpRequest, StatusCode, header};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ruma::UserId;
 use ruma::api::client::profile::{
     delete_profile_field, get_profile, get_profile_field, set_profile_field,
@@ -796,6 +795,62 @@ fn random_token() -> String {
 // Operations
 // ---------------------------------------------------------------------------
 
+/// `GET /_matrix/federation/v1/query/profile` for a remote user. The body is
+/// the server's JSON object, either whole or restricted to `field`.
+async fn remote_profile(ctx: &Ctx, user: &UserId, field: Option<&str>) -> Result<Value> {
+    let mut uri = format!(
+        "/_matrix/federation/v1/query/profile?user_id={}",
+        utf8_percent_encode(user.as_str(), NON_ALPHANUMERIC)
+    );
+    if let Some(field) = field {
+        uri.push_str("&field=");
+        uri.push_str(&utf8_percent_encode(field, NON_ALPHANUMERIC).to_string());
+    }
+    let (status, body) = crate::federation_media::verifier(ctx)?
+        .signed_get(
+            crate::federation_media::signer(ctx)?,
+            user.server_name().as_str(),
+            &uri,
+            Some("application/json"),
+        )
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                ErrorKind::Unknown,
+                error.to_string(),
+            )
+        })?;
+    match status {
+        200 => serde_json::from_slice(&body).map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                ErrorKind::Unknown,
+                error.to_string(),
+            )
+        }),
+        403 => Err(ApiError::forbidden(
+            "Remote server denied the profile request",
+        )),
+        404 => Err(ApiError::not_found("Profile was not found")),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            ErrorKind::Unknown,
+            format!("Remote server returned {status}"),
+        )),
+    }
+}
+
+fn json_body(status: StatusCode, value: Value) -> Result<Response> {
+    let body =
+        serde_json::to_vec(&value).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
 /// `GET /_matrix/client/v3/profile/{userId}` — getUserProfile
 ///
 /// Synapse: `rest/client/profile.py:ProfileRestServlet` +
@@ -818,8 +873,8 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     let target = request.user_id;
 
     if !is_local(ctx, &target) {
-        // Synapse fetches this over federation (`make_query`, "profile").
-        return Err(ApiError::not_found("Remote profile is not supported"));
+        let profile = remote_profile(ctx, &target, None).await?;
+        return json_body(StatusCode::OK, profile);
     }
 
     let profile = accounts::get_profileinfo(&ctx.database, target.as_str()).await?;
@@ -870,7 +925,13 @@ pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let target = request.user_id;
 
     if !is_local(ctx, &target) {
-        return Err(ApiError::not_found("Remote profile is not supported"));
+        let profile = remote_profile(ctx, &target, Some(&field)).await?;
+        let mut object = Map::new();
+        object.insert(
+            field.clone(),
+            profile.get(&field).cloned().unwrap_or(Value::Null),
+        );
+        return json_body(StatusCode::OK, Value::Object(object));
     }
 
     let value = match field.as_str() {
@@ -1111,14 +1172,26 @@ fn build_write(field: &str, value: Value, check_size: bool) -> Result<FieldWrite
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use axum::Json;
+    use axum::Router;
+    use axum::extract::Request as AxumRequest;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
     use serde_json::json;
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
     use shitpost_core::config::{
         EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::repo::{accounts, auth, streams};
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -1153,10 +1226,18 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
@@ -1201,6 +1282,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }
@@ -1253,6 +1336,114 @@ mod tests {
     fn error_json(error: &ApiError) -> Value {
         let response = error.0.clone().try_into_http_response::<Vec<u8>>().unwrap();
         serde_json::from_slice(response.body()).unwrap()
+    }
+
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD_NO_PAD,
+                    self.0.sign(bytes).to_bytes(),
+                ),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.0.verifying_key().to_bytes().to_vec())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.0.verifying_key().to_bytes().to_vec(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    async fn federation_ctx() -> Ctx {
+        let mut ctx = test_ctx().await;
+        let directory = Arc::new(MemoryDirectory::default());
+        let cluster = shitpost_core::config::ClusterConfig {
+            federation_insecure: true,
+            ..Default::default()
+        };
+        ctx.cluster = Some(Cluster::from_directory(cluster, directory));
+        ctx.signer = Some(Arc::new(TestSigner::new()));
+        ctx
+    }
+
+    struct Mock {
+        addr: String,
+        queries: Arc<Mutex<Vec<String>>>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_profile(status: u16, body: Value) -> Mock {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route(
+            "/_matrix/federation/v1/query/profile",
+            get({
+                let hits = hits.clone();
+                let queries = queries.clone();
+                move |request: AxumRequest| {
+                    let hits = hits.clone();
+                    let queries = queries.clone();
+                    let body = body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            request.headers().contains_key(http::header::AUTHORIZATION),
+                            "signed GET must carry X-Matrix"
+                        );
+                        queries
+                            .lock()
+                            .unwrap()
+                            .push(request.uri().query().unwrap_or_default().to_owned());
+                        if status == 200 {
+                            Json(body).into_response()
+                        } else {
+                            (
+                                StatusCode::from_u16(status).unwrap(),
+                                Json(json!({"errcode": "M_FORBIDDEN", "error": "no"})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Mock {
+            addr: format!("127.0.0.1:{}", addr.port()),
+            queries,
+            hits,
+        }
     }
 
     #[tokio::test]
@@ -1355,23 +1546,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_user_profile_of_a_remote_user_is_the_federation_seam() {
-        let ctx = test_ctx().await;
-        let error = get_user_profile(
-            &ctx,
-            request(
-                http::Method::GET,
-                "/_matrix/client/v3/profile/@bob:remote.example",
-                None,
-                None,
-            ),
+    async fn get_user_profile_reads_a_remote_profile_over_federation() {
+        let mock = spawn_profile(
+            200,
+            json!({"displayname": "Bob", "avatar_url": "mxc://remote.example/x"}),
         )
-        .await
-        .unwrap_err();
+        .await;
+        let ctx = federation_ctx().await;
+        let uri = format!("/_matrix/client/v3/profile/@bob:{}", mock.addr);
+        let response = get_user_profile(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({"displayname": "Bob", "avatar_url": "mxc://remote.example/x"})
+        );
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn get_user_profile_maps_a_remote_404() {
+        let mock = spawn_profile(404, json!({})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!("/_matrix/client/v3/profile/@bob:{}", mock.addr);
+        let error = get_user_profile(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
-        let body = error_json(&error);
-        assert_eq!(body["errcode"], "M_NOT_FOUND");
-        assert_eq!(body["error"], "Remote profile is not supported");
+        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn get_user_profile_maps_a_remote_403() {
+        let mock = spawn_profile(403, json!({})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!("/_matrix/client/v3/profile/@bob:{}", mock.addr);
+        let error = get_user_profile(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(error_json(&error)["errcode"], "M_FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn get_profile_field_asks_the_remote_for_only_that_field() {
+        let mock = spawn_profile(200, json!({"displayname": "Bob"})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!("/_matrix/client/v3/profile/@bob:{}/displayname", mock.addr);
+        let response = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({"displayname": "Bob"}));
+        let query = &mock.queries.lock().unwrap()[0];
+        assert!(query.contains("field=displayname"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_field_returns_a_remote_null_for_an_absent_field() {
+        let mock = spawn_profile(200, json!({})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!("/_matrix/client/v3/profile/@bob:{}/displayname", mock.addr);
+        let response = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({"displayname": null}));
     }
 
     #[tokio::test]
@@ -2099,6 +2340,7 @@ mod tests {
                         app_service_requests: Vec::new(),
                     },
                     prev_events: Vec::new(),
+                    prev_state_events: None,
                     auth_events: Vec::new(),
                     depth: 1,
                     redacts: None,
@@ -2121,6 +2363,7 @@ mod tests {
                         app_service_requests: Vec::new(),
                     },
                     prev_events: vec![create_id.clone()],
+                    prev_state_events: None,
                     auth_events: vec![create_id.clone()],
                     depth: 2,
                     redacts: None,
@@ -2143,6 +2386,7 @@ mod tests {
                         app_service_requests: Vec::new(),
                     },
                     prev_events: vec![pl_id.clone()],
+                    prev_state_events: None,
                     auth_events: vec![create_id.clone(), pl_id.clone()],
                     depth: 3,
                     redacts: None,
@@ -2165,6 +2409,7 @@ mod tests {
                         app_service_requests: Vec::new(),
                     },
                     prev_events: vec![jr_id.clone()],
+                    prev_state_events: None,
                     auth_events: vec![create_id, pl_id, jr_id],
                     depth: 4,
                     redacts: None,

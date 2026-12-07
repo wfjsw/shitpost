@@ -13,6 +13,14 @@ use super::endpoints;
 pub fn routes() -> Router<ServiceState> {
     Router::new()
         .route(
+            "/_matrix/client/v1/rooms/{roomId}/batch_send",
+            routing::post(post_batch_send),
+        )
+        .route(
+            "/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send",
+            routing::post(post_batch_send),
+        )
+        .route(
             "/_matrix/client/v1/room_summary/{roomIdOrAlias}",
             routing::get(endpoints::v1::get_matrix_client_room_summary_room_id_or_alias::handle),
         )
@@ -79,4 +87,22 @@ async fn get_state_no_key(
         request,
     )
     .await
+}
+
+/// MSC2716 batch send (stable v1 and unstable path share one handler).
+async fn post_batch_send(State(state): State<ServiceState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(body) => body,
+        Err(error) => {
+            return shitpost_http::error_response(shitpost_core::ApiError::bad_json(format!(
+                "cannot read request body: {error}"
+            )));
+        }
+    };
+    let request = axum::http::Request::from_parts(parts, body);
+    match shitpost_handlers::batch_send::batch_send(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
 }

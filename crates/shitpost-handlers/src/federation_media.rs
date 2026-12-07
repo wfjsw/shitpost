@@ -1,13 +1,16 @@
-//! Inbound federation media (`GET /_matrix/federation/v1/media/...`).
+//! Inbound federation media (`GET /_matrix/federation/v1/media/...`) and the
+//! outbound client used to fill the remote media cache.
 //!
 //! The specification paths carry no origin: a server asks *this* server for a
-//! media id, so every lookup is local. The coordinator owns the route; this
-//! module owns the payload.
+//! media id, so a local row is served first. A miss falls back to a cached
+//! remote row with that id (the C/S read path fetched it from its origin). The
+//! coordinator owns the route; this module owns the payload.
 //!
 //! The success body is RFC 2046 `multipart/mixed` with exactly two parts: an
 //! empty JSON metadata object, then the bytes with their own `Content-Type`
 //! (and `Content-Disposition` when the media has an upload name). See the
-//! Server-Server API, "Content Repository".
+//! Server-Server API, "Content Repository". A `Location` header in the second
+//! part is a redirect to fetch instead of caching.
 //!
 //! Errors follow the same section: unknown/quarantined/expired media is `404`;
 //! content above `max_upload_size` is `502 M_TOO_LARGE`; a still-pending upload
@@ -24,12 +27,15 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use ruma::api::error::ErrorKind;
 use ruma::http_headers::{ContentDisposition, ContentDispositionType};
+use shitpost_cluster::federation::FederationVerifier;
+use shitpost_cluster::signer::FederationSigner;
 use shitpost_core::types::{LocalMedia, ThumbnailInfo};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo::{auth::now_ms, media as media_repo};
 use shitpost_data::sea_orm::DbErr;
 
 use crate::Ctx;
+use crate::media::sha256_hex;
 use crate::media::store::{content_key, thumbnail_key};
 
 /// Synapse `media/_base.py` `DEFAULT_MAX_TIMEOUT_MS`.
@@ -85,13 +91,24 @@ pub async fn thumbnail(
 // ---------------------------------------------------------------------------
 
 /// The download payload: the row is read once, the size is checked before
-/// any bytes are loaded, and the bytes are loaded exactly once.
+/// any bytes are loaded, and the bytes are loaded exactly once. Federation
+/// paths carry no origin, so a miss falls back to any cached remote row with
+/// this id.
 pub async fn download_part(
     ctx: &Ctx,
     media_id: &str,
     timeout_ms: Option<u64>,
 ) -> Result<MediaPart> {
-    let info = local_media_info(ctx, media_id, timeout_ms).await?;
+    let info = match local_media_info(ctx, media_id, timeout_ms).await {
+        Ok(info) => info,
+        Err(error) if error.0.status_code == StatusCode::NOT_FOUND => {
+            return match remote_cached_download(ctx, media_id).await? {
+                Some(part) => Ok(part),
+                None => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     ensure_servable(ctx, info.media_length, "Content is too large to serve")?;
     touch(ctx, media_id).await?;
 
@@ -123,13 +140,24 @@ pub async fn thumbnail_part(
     let height = parse_dimension("height", height)?;
     let method = parse_method(method)?;
 
-    let info = local_media_info(ctx, media_id, timeout_ms).await?;
-    ensure_servable(ctx, info.media_length, "Content is too large to thumbnail")?;
-    touch(ctx, media_id).await?;
-
     // Synapse requests `image/webp` for animated thumbnails and `image/png`
     // otherwise (the Accept-header negotiation is a TODO there too).
     let desired_type = if animated { "image/webp" } else { "image/png" };
+
+    let info = match local_media_info(ctx, media_id, timeout_ms).await {
+        Ok(info) => info,
+        Err(error) if error.0.status_code == StatusCode::NOT_FOUND => {
+            return match remote_cached_thumbnail(ctx, media_id, width, height, method, desired_type)
+                .await?
+            {
+                Some(part) => Ok(part),
+                None => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    ensure_servable(ctx, info.media_length, "Content is too large to thumbnail")?;
+    touch(ctx, media_id).await?;
 
     let stored = media_repo::get_local_media_thumbnails(&ctx.database, media_id)
         .await
@@ -417,6 +445,9 @@ fn generate(
     method: &str,
     desired_type: &str,
 ) -> Option<Vec<u8>> {
+    if !crate::media::thumbnail::header_within_pixel_limit(bytes) {
+        return None;
+    }
     let source = image::load_from_memory(bytes).ok()?;
     let (src_w, src_h) = source.dimensions();
     if u64::from(src_w) * u64::from(src_h) > MAX_PIXELS {
@@ -523,6 +554,741 @@ fn db_error(error: DbErr) -> ApiError {
 
 fn duration_ms(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Outbound federation: fetching and caching remote media
+// ---------------------------------------------------------------------------
+//
+// A C/S media request names an origin and an id. The bytes are fetched from the
+// origin's federation media endpoints, signed with this server's key, and kept
+// in the shared `remote_media_cache*` tables plus the content-addressed byte
+// store. Quarantine, lifetime, the authenticated-media freeze and every wire
+// error are decided here so the C/S serve path only formats a response.
+
+/// A remote payload: bytes plus the metadata that describes them.
+pub(crate) struct RemotePart {
+    pub content_type: String,
+    pub upload_name: Option<String>,
+    pub bytes: Bytes,
+}
+
+/// The verifier used for outbound signed GETs.
+pub(crate) fn verifier(ctx: &Ctx) -> Result<FederationVerifier> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    Ok(FederationVerifier::new(
+        ctx.http.clone(),
+        cluster.directory().clone(),
+        ctx.config.server_name.to_string(),
+        cluster.config().federation_allowlist.clone(),
+        cluster.config().federation_insecure,
+    ))
+}
+
+/// This server's federation signer.
+pub(crate) fn signer(ctx: &Ctx) -> Result<&dyn FederationSigner> {
+    ctx.signer
+        .as_deref()
+        .ok_or_else(|| ApiError::internal_error("no federation signer"))
+}
+
+/// The suffix and Accept header of a federation media request.
+enum Fetch<'a> {
+    Download,
+    Thumbnail {
+        width: u32,
+        height: u32,
+        method: &'a str,
+        animated: bool,
+    },
+}
+
+impl Fetch<'_> {
+    fn uri(&self, media_id: &str, timeout_ms: u64) -> String {
+        match self {
+            Self::Download => {
+                format!("/_matrix/federation/v1/media/download/{media_id}?timeout_ms={timeout_ms}")
+            }
+            Self::Thumbnail {
+                width,
+                height,
+                method,
+                animated,
+            } => {
+                let mut uri = format!(
+                    "/_matrix/federation/v1/media/thumbnail/{media_id}?width={width}&height={height}&method={method}&timeout_ms={timeout_ms}"
+                );
+                if *animated {
+                    uri.push_str("&animated=true");
+                }
+                uri
+            }
+        }
+    }
+
+    fn accept(&self) -> &'static str {
+        match self {
+            Self::Download => "application/octet-stream",
+            Self::Thumbnail { animated: true, .. } => "image/webp, image/png;q=0.9, image/*;q=0.8",
+            Self::Thumbnail { .. } => "image/png, image/webp;q=0.9, image/*;q=0.8",
+        }
+    }
+}
+
+/// Fetch a remote download, using and refreshing the cache.
+pub(crate) async fn remote_download(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    timeout: Duration,
+    authenticated: bool,
+) -> Result<RemotePart> {
+    if let Some(part) = cached_media(ctx, origin, media_id, authenticated).await? {
+        return Ok(part);
+    }
+    let part = fetch(ctx, origin, media_id, Fetch::Download, timeout).await?;
+    store_media(ctx, origin, media_id, &part, authenticated).await?;
+    Ok(part)
+}
+
+/// Fetch a remote thumbnail, using and refreshing the cache. The parent
+/// content is cached first so the entry has metadata and can be served as a
+/// download too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_thumbnail(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    method: &str,
+    animated: bool,
+    timeout: Duration,
+    authenticated: bool,
+) -> Result<RemotePart> {
+    let desired_type = if animated { "image/webp" } else { "image/png" };
+
+    let _media = remote_download(ctx, origin, media_id, timeout, authenticated).await?;
+    if let Some(part) = cached_thumbnail(
+        ctx,
+        origin,
+        media_id,
+        width,
+        height,
+        method,
+        desired_type,
+        authenticated,
+    )
+    .await?
+    {
+        return Ok(part);
+    }
+
+    let fetch = Fetch::Thumbnail {
+        width,
+        height,
+        method,
+        animated,
+    };
+    let part = fetch_remote(ctx, origin, media_id, &fetch, timeout).await?;
+    let length = check_size(ctx, &part)?;
+    let key = remote_thumbnail_key(origin, media_id, width, height, method);
+    ctx.objects.put(&key, &part.bytes).await?;
+    media_repo::store_remote_media_thumbnail(
+        &ctx.database,
+        origin,
+        media_id,
+        &key,
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+        &part.content_type,
+        method,
+        length,
+    )
+    .await
+    .map_err(db_error)?;
+    touch_remote(ctx, origin, media_id).await?;
+    Ok(part)
+}
+
+/// A cached download, when the row is present, live, unquarantined, allowed
+/// for this endpoint class and its bytes still exist.
+async fn cached_media(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    authenticated: bool,
+) -> Result<Option<RemotePart>> {
+    let Some(row) = live_row(ctx, origin, media_id).await? else {
+        return Ok(None);
+    };
+    authenticated_gate(ctx, row.authenticated, authenticated)?;
+    ensure_servable(ctx, row.media_length, "Content is too large to serve")?;
+    let Some(sha) = row.sha256.as_deref() else {
+        return Ok(None);
+    };
+    let Some(bytes) = ctx.objects.get(&content_key(sha)).await? else {
+        return Ok(None);
+    };
+    touch_remote(ctx, origin, media_id).await?;
+    Ok(Some(RemotePart {
+        content_type: row
+            .media_type
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_owned()),
+        upload_name: row.upload_name,
+        bytes,
+    }))
+}
+
+/// A cached thumbnail selected the same way Synapse selects a stored one.
+#[allow(clippy::too_many_arguments)]
+async fn cached_thumbnail(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    method: &str,
+    desired_type: &str,
+    authenticated: bool,
+) -> Result<Option<RemotePart>> {
+    let Some(row) = live_row(ctx, origin, media_id).await? else {
+        return Ok(None);
+    };
+    authenticated_gate(ctx, row.authenticated, authenticated)?;
+    ensure_servable(ctx, row.media_length, "Content is too large to thumbnail")?;
+
+    let stored = media_repo::get_remote_media_thumbnails(&ctx.database, origin, media_id)
+        .await
+        .map_err(db_error)?;
+    let candidates: Vec<_> = stored.iter().map(Candidate::from_info).collect();
+    let Some(picked) = select_thumbnail(width, height, method, desired_type, &candidates) else {
+        return Ok(None);
+    };
+    let picked_width = picked.width;
+    let picked_height = picked.height;
+    let key = remote_thumbnail_key(
+        origin,
+        media_id,
+        picked_width,
+        picked_height,
+        &picked.method,
+    );
+    let Some(bytes) = ctx.objects.get(&key).await? else {
+        return Ok(None);
+    };
+    touch_remote(ctx, origin, media_id).await?;
+    Ok(Some(RemotePart {
+        content_type: picked.thumbnail_type.clone(),
+        upload_name: None,
+        bytes,
+    }))
+}
+
+/// Read the row, rejecting quarantined media and purging entries past
+/// `remote_media_lifetime`.
+async fn live_row(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+) -> Result<Option<media_repo::RemoteMediaRow>> {
+    let Some(row) = media_repo::get_cached_remote_media_row(&ctx.database, origin, media_id)
+        .await
+        .map_err(db_error)?
+    else {
+        return Ok(None);
+    };
+    if row.quarantined_by.is_some() {
+        return Err(media_missing());
+    }
+    let expired = ctx
+        .config
+        .media
+        .remote_media_lifetime
+        .is_some_and(|lifetime| row.created_ts.unwrap_or(0) < now_ms() - duration_ms(lifetime));
+    if expired {
+        purge(ctx, &row).await?;
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// Drop a stale cache entry and every byte it references.
+async fn purge(ctx: &Ctx, row: &media_repo::RemoteMediaRow) -> Result<()> {
+    // Objects are content-addressed and shared with local uploads/cache hits;
+    // deleting the row must not remove bytes another row still points at.
+    for info in
+        media_repo::get_remote_media_thumbnails(&ctx.database, &row.media_origin, &row.media_id)
+            .await
+            .map_err(db_error)?
+    {
+        let key = remote_thumbnail_key(
+            &row.media_origin,
+            &row.media_id,
+            u32::try_from(info.width).unwrap_or(0),
+            u32::try_from(info.height).unwrap_or(0),
+            &info.method,
+        );
+        ctx.objects.delete(&key).await?;
+    }
+    media_repo::delete_remote_media(&ctx.database, &row.media_origin, &row.media_id)
+        .await
+        .map_err(db_error)
+}
+
+/// Check the size limit, returning the stored length.
+fn check_size(ctx: &Ctx, part: &RemotePart) -> Result<i32> {
+    if u64::try_from(part.bytes.len()).unwrap_or(u64::MAX) > ctx.config.media.max_upload_size {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            ErrorKind::TooLarge,
+            "Remote content is too large",
+        ));
+    }
+    Ok(i32::try_from(part.bytes.len()).unwrap_or(i32::MAX))
+}
+
+/// Write the bytes and the cache row. A concurrent fetcher that won the
+/// unique key is fine: this request still has bytes to serve.
+async fn store_media(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    part: &RemotePart,
+    authenticated: bool,
+) -> Result<()> {
+    let length = check_size(ctx, part)?;
+    let sha = sha256_hex(&part.bytes);
+    let key = content_key(&sha);
+    ctx.objects.put(&key, &part.bytes).await?;
+    let result = media_repo::store_cached_remote_media(
+        &ctx.database,
+        origin,
+        media_id,
+        &part.content_type,
+        length,
+        now_ms(),
+        part.upload_name.as_deref(),
+        &key,
+        Some(&sha),
+        authenticated,
+    )
+    .await;
+    if let Err(error) = result {
+        let exists = media_repo::get_cached_remote_media_row(&ctx.database, origin, media_id)
+            .await
+            .map_err(db_error)?
+            .is_some();
+        if !exists {
+            return Err(db_error(error));
+        }
+    }
+    Ok(())
+}
+
+async fn touch_remote(ctx: &Ctx, origin: &str, media_id: &str) -> Result<()> {
+    media_repo::update_cached_last_access_time(
+        &ctx.database,
+        &[],
+        &[(origin.to_owned(), media_id.to_owned())],
+        now_ms(),
+    )
+    .await
+    .map_err(db_error)
+}
+
+async fn fetch(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    spec: Fetch<'_>,
+    timeout: Duration,
+) -> Result<RemotePart> {
+    fetch_remote(ctx, origin, media_id, &spec, timeout).await
+}
+
+async fn fetch_remote(
+    ctx: &Ctx,
+    origin: &str,
+    media_id: &str,
+    spec: &Fetch<'_>,
+    timeout: Duration,
+) -> Result<RemotePart> {
+    if !valid_media_id(media_id) {
+        return Err(media_missing());
+    }
+    let wait = u64::try_from(timeout.as_millis())
+        .unwrap_or(MAXIMUM_ALLOWED_MAX_TIMEOUT_MS)
+        .min(MAXIMUM_ALLOWED_MAX_TIMEOUT_MS);
+    let uri = spec.uri(media_id, wait);
+    let (status, body) = verifier(ctx)?
+        .signed_get(signer(ctx)?, origin, &uri, Some(spec.accept()))
+        .await
+        .map_err(|error| bad_gateway(error.to_string()))?;
+
+    if status == 200 {
+        let scheme = if ctx.config.cluster.federation_insecure {
+            "http"
+        } else {
+            "https"
+        };
+        parse_response(ctx, &format!("{scheme}://{origin}/"), &body, spec.accept()).await
+    } else {
+        Err(status_error(status))
+    }
+}
+
+/// Parse the two-part multipart body (or a lenient raw body), following a
+/// `Location` instead of caching when the second part is a redirect.
+async fn parse_response(ctx: &Ctx, base: &str, body: &[u8], accept: &str) -> Result<RemotePart> {
+    let Some(part) = parse_multipart(body) else {
+        return Ok(RemotePart {
+            content_type: "application/octet-stream".to_owned(),
+            upload_name: None,
+            bytes: Bytes::copy_from_slice(body),
+        });
+    };
+    if let Some(location) = header(&part.headers, "location") {
+        return fetch_location(ctx, base, location, accept).await;
+    }
+    Ok(RemotePart {
+        content_type: header(&part.headers, "content-type")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_owned(),
+        upload_name: content_disposition_filename(&part.headers),
+        bytes: part.body,
+    })
+}
+
+async fn fetch_location(ctx: &Ctx, base: &str, location: &str, accept: &str) -> Result<RemotePart> {
+    let base = reqwest::Url::parse(base)
+        .map_err(|error| bad_gateway(format!("invalid base URL: {error}")))?;
+    let parsed = base
+        .join(location)
+        .map_err(|error| bad_gateway(format!("invalid redirect URL: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(bad_gateway("invalid redirect scheme"));
+    }
+    let response = ctx
+        .http
+        .get(parsed)
+        .header(header::ACCEPT, accept)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| bad_gateway(error.to_string()))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(status_error(status));
+    }
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let upload_name = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(disposition_filename);
+    if response
+        .content_length()
+        .is_some_and(|length| length > ctx.config.media.max_upload_size)
+    {
+        return Err(bad_gateway("Content is too large"));
+    }
+    let mut bytes = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| bad_gateway(error.to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > ctx.config.media.max_upload_size as usize {
+            return Err(bad_gateway("Content is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(RemotePart {
+        content_type,
+        upload_name,
+        bytes: Bytes::from(bytes),
+    })
+}
+
+struct ParsedPart {
+    headers: Vec<(String, String)>,
+    body: Bytes,
+}
+
+/// The boundary comes from the body's first line because only status and
+/// bytes cross `signed_get`; a body that does not open with `--` is raw.
+fn parse_multipart(body: &[u8]) -> Option<ParsedPart> {
+    if !body.starts_with(b"--") {
+        return None;
+    }
+    let first_end = find(body, b"\r\n")?;
+    let boundary = &body[2..first_end];
+    if boundary.is_empty() {
+        return None;
+    }
+    let mut next = Vec::with_capacity(boundary.len() + 4);
+    next.extend_from_slice(b"\r\n--");
+    next.extend_from_slice(boundary);
+    next.extend_from_slice(b"\r\n");
+    let start = find_from(body, &next, first_end + 2)? + next.len();
+    let header_end = find_from(body, b"\r\n\r\n", start)?;
+    let headers = parse_headers(&body[start..header_end]);
+    let payload_start = header_end + 4;
+    let mut terminator = Vec::with_capacity(boundary.len() + 4);
+    terminator.extend_from_slice(b"\r\n--");
+    terminator.extend_from_slice(boundary);
+    let payload_end = find_from(body, &terminator, payload_start)?;
+    Some(ParsedPart {
+        headers,
+        body: Bytes::copy_from_slice(&body[payload_start..payload_end]),
+    })
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    find_from(haystack, needle, 0)
+}
+
+fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|index| index + from)
+}
+
+fn parse_headers(block: &[u8]) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    for line in block.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    headers
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn content_disposition_filename(headers: &[(String, String)]) -> Option<String> {
+    header(headers, "content-disposition").and_then(disposition_filename)
+}
+
+fn disposition_filename(value: &str) -> Option<String> {
+    let mut plain = None;
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some(encoded) = part.strip_prefix("filename*=") {
+            let encoded = encoded.split_once("''").map_or(encoded, |(_, rest)| rest);
+            let decoded = crate::media::percent_decode(encoded);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if let Some(name) = part.strip_prefix("filename=") {
+            let name = name.trim().trim_matches('"');
+            if !name.is_empty() {
+                plain = Some(name.to_owned());
+            }
+        }
+    }
+    plain
+}
+
+fn valid_media_id(media_id: &str) -> bool {
+    !media_id.is_empty()
+        && media_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn status_error(status: u16) -> ApiError {
+    match status {
+        400 => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Remote server could not generate a thumbnail",
+        ),
+        401 | 403 => ApiError::forbidden("Remote server denied the request"),
+        404 => media_missing(),
+        429 => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::LimitExceeded(ruma::api::error::LimitExceededErrorData::new()),
+            "Remote server is rate limiting requests",
+        ),
+        502 => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            ErrorKind::TooLarge,
+            "Remote content is too large",
+        ),
+        504 => not_yet_uploaded(),
+        _ => bad_gateway(format!("Remote server returned {status}")),
+    }
+}
+
+fn bad_gateway(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, ErrorKind::Unknown, message)
+}
+
+/// Synapse `get_local_media`'s MSC3916 gate, shared with the C/S serve path.
+pub(crate) fn authenticated_gate(
+    ctx: &Ctx,
+    authenticated: bool,
+    allow_authenticated: bool,
+) -> Result<()> {
+    if ctx.config.media.enable_authenticated_media && !allow_authenticated && authenticated {
+        return Err(media_missing());
+    }
+    Ok(())
+}
+
+/// A remote cache row found by media id alone (inbound federation has no
+/// origin in the path).
+async fn cached_by_id(ctx: &Ctx, media_id: &str) -> Result<Option<media_repo::RemoteMediaRow>> {
+    media_repo::get_cached_remote_media_by_id(&ctx.database, media_id)
+        .await
+        .map_err(db_error)
+}
+
+/// Serve a cached remote download by id, if one is live and unquarantined.
+async fn remote_cached_download(ctx: &Ctx, media_id: &str) -> Result<Option<MediaPart>> {
+    let Some(row) = cached_by_id(ctx, media_id).await? else {
+        return Ok(None);
+    };
+    if row.quarantined_by.is_some() {
+        return Ok(None);
+    }
+    ensure_servable(ctx, row.media_length, "Content is too large to serve")?;
+    let Some(sha) = row.sha256.as_deref() else {
+        return Ok(None);
+    };
+    let Some(bytes) = ctx.objects.get(&content_key(sha)).await? else {
+        return Ok(None);
+    };
+    touch_remote(ctx, &row.media_origin, media_id).await?;
+    Ok(Some(MediaPart {
+        content_type: content_type_of(&row),
+        content_disposition: content_disposition(row.upload_name.as_deref()),
+        bytes,
+    }))
+}
+
+/// Serve or generate a thumbnail for a cached remote source by id.
+async fn remote_cached_thumbnail(
+    ctx: &Ctx,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    method: &str,
+    desired_type: &str,
+) -> Result<Option<MediaPart>> {
+    let Some(row) = cached_by_id(ctx, media_id).await? else {
+        return Ok(None);
+    };
+    if row.quarantined_by.is_some() {
+        return Ok(None);
+    }
+    ensure_servable(ctx, row.media_length, "Content is too large to thumbnail")?;
+
+    let stored =
+        media_repo::get_remote_media_thumbnails(&ctx.database, &row.media_origin, media_id)
+            .await
+            .map_err(db_error)?;
+    let candidates: Vec<_> = stored.iter().map(Candidate::from_info).collect();
+    if let Some(picked) = select_thumbnail(width, height, method, desired_type, &candidates) {
+        let key = remote_thumbnail_key(
+            &row.media_origin,
+            media_id,
+            picked.width,
+            picked.height,
+            &picked.method,
+        );
+        if let Some(bytes) = ctx.objects.get(&key).await? {
+            touch_remote(ctx, &row.media_origin, media_id).await?;
+            return Ok(Some(MediaPart {
+                content_type: picked.thumbnail_type.clone(),
+                content_disposition: None,
+                bytes,
+            }));
+        }
+    }
+
+    let Some(sha) = row.sha256.as_deref() else {
+        return Ok(None);
+    };
+    let Some(source) = ctx.objects.get(&content_key(sha)).await? else {
+        return Ok(None);
+    };
+    let generated = generate(&source, width, height, method, desired_type).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Cannot generate thumbnails for the requested content",
+        )
+    })?;
+
+    let key = remote_thumbnail_key(&row.media_origin, media_id, width, height, method);
+    ctx.objects.put(&key, &generated).await?;
+    let length = i32::try_from(generated.len()).unwrap_or(i32::MAX);
+    media_repo::store_remote_media_thumbnail(
+        &ctx.database,
+        &row.media_origin,
+        media_id,
+        &key,
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+        desired_type,
+        method,
+        length,
+    )
+    .await
+    .map_err(db_error)?;
+    touch_remote(ctx, &row.media_origin, media_id).await?;
+
+    Ok(Some(MediaPart {
+        content_type: desired_type.to_owned(),
+        content_disposition: None,
+        bytes: Bytes::from(generated),
+    }))
+}
+
+fn content_type_of(row: &media_repo::RemoteMediaRow) -> String {
+    row.media_type
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned()
+}
+
+fn remote_thumbnail_key(
+    origin: &str,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    method: &str,
+) -> String {
+    format!("thumbnails/remote/{origin}/{media_id}/{width}x{height}-{method}")
 }
 
 #[cfg(test)]

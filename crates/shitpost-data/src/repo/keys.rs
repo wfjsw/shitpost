@@ -842,10 +842,9 @@ pub async fn get_e2e_unused_fallback_key_types(
 // ---------------------------------------------------------------------------
 
 /// Delete the device keys, one-time keys, and fallback keys of one device
-/// (device deletion / account deactivation). Synapse's
-/// `delete_e2e_keys_by_device` also clears `dehydrated_devices` — out of
-/// scope here (no such table). Call inside the caller's transaction together
-/// with the `devices` delete.
+/// (device deletion / account deactivation), plus the `dehydrated_devices`
+/// row when this device was the user's dehydrated device. Call inside the
+/// caller's transaction together with the `devices` delete.
 pub async fn delete_e2e_keys_by_device(
     db: &impl ConnectionTrait,
     user_id: &str,
@@ -865,6 +864,8 @@ pub async fn delete_e2e_keys_by_device(
         .filter(e2e_fallback_keys_json::Column::UserId.eq(user_id))
         .filter(e2e_fallback_keys_json::Column::DeviceId.eq(device_id))
         .exec(db)
+        .await?;
+    crate::repo::dehydrated_devices::delete_dehydrated_device_by_device_id(db, user_id, device_id)
         .await?;
     Ok(())
 }
@@ -1926,6 +1927,9 @@ mod tests {
         .await
         .expect("devices");
         for statement in split_sql(include_str!("../migrations/1100_keys.sql")) {
+            db.execute_unprepared(&statement).await.expect("migration");
+        }
+        for statement in split_sql(include_str!("../migrations/2600_dehydrated_devices.sql")) {
             db.execute_unprepared(&statement).await.expect("migration");
         }
         db

@@ -161,10 +161,18 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
@@ -219,6 +227,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
     }
@@ -250,6 +260,7 @@ mod tests {
             &[(
                 "@bob:example.org".to_owned(),
                 vec![serde_json::json!("notify")],
+                true,
             )],
             true,
             "main",

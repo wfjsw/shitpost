@@ -16,6 +16,20 @@ use shitpost_core::Result;
 use crate::Ctx;
 use crate::event_auth;
 
+/// The tombstone predecessor of an upgraded room, or `None` when the create
+/// event has no usable `predecessor`. v12 omits `predecessor.event_id`
+/// (MSC4291), so only `room_id` is required and `event_id` is carried when
+/// present.
+fn previous_room(create: Option<&Value>) -> Option<Value> {
+    let predecessor = create?.get("predecessor")?;
+    let mut previous = serde_json::Map::new();
+    previous.insert("room_id".to_owned(), predecessor.get("room_id")?.clone());
+    if let Some(event_id) = predecessor.get("event_id") {
+        previous.insert("event_id".to_owned(), event_id.clone());
+    }
+    Some(Value::Object(previous))
+}
+
 /// Synapse `_build_room_entry`: the MSC3266 / hierarchy summary dict for one
 /// room, with `None`-valued fields omitted.
 ///
@@ -55,13 +69,7 @@ pub async fn build_room_entry(ctx: &Ctx, room_id: &str) -> Result<Value> {
         .and_then(|c| c.get("type"))
         .and_then(|v| v.as_str())
         .map(str::to_owned);
-    let previous_room = create.as_ref().and_then(|c| {
-        let predecessor = c.get("predecessor")?;
-        Some(json!({
-            "room_id": predecessor.get("room_id")?,
-            "event_id": predecessor.get("event_id")?,
-        }))
-    });
+    let previous_room = previous_room(create.as_ref());
 
     // Synapse keeps the restricted-join `allowed_room_ids` on the entry.
     let allowed_room_ids = allowed_rooms_for_restricted(ctx, room_id, &state).await?;
@@ -173,6 +181,13 @@ pub async fn is_local_room_accessible(
             .await
             .map_err(db)?
         && matches!(membership.as_str(), "join" | "invite" | "knock")
+    {
+        return Ok(true);
+    }
+
+    if let Some(requester) = requester
+        && let Ok(room_id) = ruma::RoomId::parse(room_id)
+        && crate::directory::local_room_accessible(ctx, &room_id, requester).await?
     {
         return Ok(true);
     }
@@ -292,4 +307,40 @@ async fn allowed_rooms_for_restricted(
 
 fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
     ApiError::internal_error(format!("database error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predecessor_keeps_event_id_when_present() {
+        let create = json!({
+            "predecessor": {"room_id": "!old:example.org", "event_id": "$tomb"}
+        });
+        assert_eq!(
+            previous_room(Some(&create)),
+            Some(json!({"room_id": "!old:example.org", "event_id": "$tomb"}))
+        );
+    }
+
+    #[test]
+    fn predecessor_without_event_id_is_v12_shape() {
+        let create = json!({"predecessor": {"room_id": "!old:example.org"}});
+        assert_eq!(
+            previous_room(Some(&create)),
+            Some(json!({"room_id": "!old:example.org"}))
+        );
+    }
+
+    #[test]
+    fn predecessor_needs_a_room_id() {
+        assert_eq!(previous_room(None), None);
+        assert_eq!(previous_room(Some(&json!({}))), None);
+        assert_eq!(previous_room(Some(&json!({"predecessor": {}}))), None);
+        assert_eq!(
+            previous_room(Some(&json!({"predecessor": {"event_id": "$t"}}))),
+            None
+        );
+    }
 }

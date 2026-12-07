@@ -127,12 +127,14 @@ pub fn default_highlight_action() -> Vec<serde_json::Value> {
 }
 
 /// Synapse `PRIORITY_CLASS_MAP` (`synapse/push/rulekinds.py`): Matrix rule kind
-/// -> storage integer. `postcontent` (MSC4306) is out of scope and absent.
+/// -> storage integer. `postcontent` (MSC4306) sits between `content` and
+/// `room` in evaluation order.
 pub fn priority_class_for_kind(kind: &str) -> Option<i16> {
     match kind {
         "underride" => Some(1),
         "sender" => Some(2),
         "room" => Some(3),
+        "postcontent" => Some(6),
         "content" => Some(4),
         "override" => Some(5),
         _ => None,
@@ -148,6 +150,7 @@ pub fn kind_for_priority_class(priority_class: i16) -> Option<&'static str> {
         3 => Some("room"),
         4 => Some("content"),
         5 => Some("override"),
+        6 => Some("postcontent"),
         _ => None,
     }
 }
@@ -1824,7 +1827,7 @@ pub async fn count_push_rules_for_user<C: ConnectionTrait>(
 pub async fn add_push_actions_to_staging<C: ConnectionTrait>(
     db: &C,
     event_id: &str,
-    user_id_actions: &[(String, Vec<serde_json::Value>)],
+    user_id_actions: &[(String, Vec<serde_json::Value>, bool)],
     count_as_unread: bool,
     thread_id: &str,
     inserted_ts: i64,
@@ -1832,7 +1835,7 @@ pub async fn add_push_actions_to_staging<C: ConnectionTrait>(
     if user_id_actions.is_empty() {
         return Ok(());
     }
-    for (user_id, actions) in user_id_actions {
+    for (user_id, actions, user_count_as_unread) in user_id_actions {
         let is_highlight = action_has_highlight(actions);
         let notif = if action_has_notify(actions) { 1 } else { 0 };
         let highlight = if is_highlight { 1 } else { 0 };
@@ -1847,7 +1850,11 @@ pub async fn add_push_actions_to_staging<C: ConnectionTrait>(
                 v(&serialize_action(actions, is_highlight)),
                 Value::from(notif),
                 Value::from(highlight),
-                Value::from(if count_as_unread { 1i16 } else { 0i16 }),
+                Value::from(if count_as_unread && *user_count_as_unread {
+                    1i16
+                } else {
+                    0i16
+                }),
                 v(thread_id),
                 v_i64(inserted_ts),
             ],
@@ -3466,7 +3473,8 @@ mod tests {
         assert_eq!(priority_class_for_kind("room"), Some(3));
         assert_eq!(priority_class_for_kind("sender"), Some(2));
         assert_eq!(priority_class_for_kind("underride"), Some(1));
-        assert_eq!(priority_class_for_kind("postcontent"), None);
+        assert_eq!(priority_class_for_kind("postcontent"), Some(6));
+        assert_eq!(kind_for_priority_class(6), Some("postcontent"));
         assert_eq!(kind_for_priority_class(5), Some("override"));
         assert_eq!(kind_for_priority_class(-1), None);
     }
@@ -3928,8 +3936,8 @@ mod tests {
             &db,
             "$ev",
             &[
-                ("@a:hs".to_owned(), default_notif_action()),
-                ("@b:hs".to_owned(), default_highlight_action()),
+                ("@a:hs".to_owned(), default_notif_action(), true),
+                ("@b:hs".to_owned(), default_highlight_action(), true),
             ],
             true,
             MAIN_TIMELINE,
@@ -4008,7 +4016,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$gone",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             false,
             MAIN_TIMELINE,
             1,
@@ -4029,7 +4037,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$e1",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             true,
             MAIN_TIMELINE,
             1,
@@ -4040,7 +4048,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$e2",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             true,
             MAIN_TIMELINE,
             1,
@@ -4052,7 +4060,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$e2",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             true,
             "$thread",
             1,
@@ -4115,7 +4123,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$e",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             true,
             MAIN_TIMELINE,
             1,
@@ -4151,7 +4159,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$e",
-            &[("@b:hs".to_owned(), default_highlight_action())],
+            &[("@b:hs".to_owned(), default_highlight_action(), true)],
             false,
             MAIN_TIMELINE,
             2,
@@ -4190,7 +4198,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$old",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             false,
             MAIN_TIMELINE,
             1,
@@ -4200,7 +4208,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$new",
-            &[("@a:hs".to_owned(), default_notif_action())],
+            &[("@a:hs".to_owned(), default_notif_action(), true)],
             false,
             MAIN_TIMELINE,
             10_000,

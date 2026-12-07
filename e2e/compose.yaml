@@ -157,6 +157,7 @@ services:
     command: ["/usr/local/bin/shitpost-client-server-authentication"]
     environment:
       <<: *service-env
+      SHITPOST_ALLOW_GUEST_ACCESS: "true"
       SHITPOST_BIND: 0.0.0.0:18002
     ports: ["0.0.0.0:18002:18002"]
     healthcheck:
@@ -187,6 +188,9 @@ services:
     environment:
       <<: *service-env
       SHITPOST_BIND: 0.0.0.0:18004
+      SHITPOST_DEFAULT_IDENTITY_SERVER: https://id.example.org
+      SHITPOST_SUPPORT_CONTACTS: '[{"role":"m.role.admin","matrix_id":"@alice:example.org"}]'
+      SHITPOST_SUPPORT_PAGE: https://example.org/support
     ports: ["0.0.0.0:18004:18004"]
     healthcheck:
       test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18004/"]
@@ -229,6 +233,8 @@ services:
     environment:
       <<: *service-env
       SHITPOST_BIND: 0.0.0.0:18007
+      SHITPOST_SUPPORT_CONTACTS: '[{"role":"m.role.admin","matrix_id":"@alice:example.org"}]'
+      SHITPOST_SUPPORT_PAGE: https://example.org/support
     ports: ["0.0.0.0:18007:18007"]
     healthcheck:
       test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18007/"]

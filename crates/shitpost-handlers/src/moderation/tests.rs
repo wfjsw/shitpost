@@ -44,10 +44,18 @@ async fn test_db() -> DatabaseConnection {
         include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
         include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
         include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+        include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+        include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+        include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+        include_str!("../../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+        include_str!("../../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+        include_str!("../../../shitpost-data/src/migrations/2900_batch_import.sql"),
+        include_str!("../../../shitpost-data/src/migrations/3000_state_dags.sql"),
         include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
         include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
         include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
         include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+        include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
         include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
         include_str!("../../../shitpost-data/src/migrations/1400_directory.sql"),
         include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
@@ -87,6 +95,8 @@ async fn test_ctx() -> Ctx {
             typing_timeout: Duration::from_secs(2 * 60),
             presence_timeout: Duration::from_secs(60),
         },
+
+        ..Default::default()
     };
     Ctx::new(config, test_db().await).await.unwrap()
 }
@@ -990,6 +1000,28 @@ async fn wellknown_support_is_404_when_unconfigured() {
     );
 }
 
+#[tokio::test]
+async fn wellknown_support_serves_the_configured_document() {
+    let mut ctx = test_ctx().await;
+    ctx.config.support.contacts = vec![shitpost_core::config::SupportContact {
+        role: "m.role.admin".to_owned(),
+        matrix_id: Some("@admin:example.org".to_owned()),
+        email_address: None,
+    }];
+    ctx.config.support.support_page = Some("https://example.org/help".to_owned());
+    let response = get_wellknown_support(
+        &ctx,
+        request(http::Method::GET, "/.well-known/matrix/support", None, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["support_page"], "https://example.org/help");
+    assert_eq!(body["contacts"][0]["role"], "m.role.admin");
+    assert_eq!(body["contacts"][0]["matrix_id"], "@admin:example.org");
+}
+
 // ---------------------------------------------------------------------------
 // room_membership: every operation, happy path and the handler's denial path
 // ---------------------------------------------------------------------------
@@ -1347,16 +1379,18 @@ async fn invite_by_3pid_validates_the_body_and_hits_the_identity_seam() {
             Some(json!({
                 "medium": "email",
                 "address": "carol@example.org",
-                "id_server": "identity.example.org",
+                "id_server": "127.0.0.1:1",
                 "id_access_token": "idt",
             })),
         ),
     )
     .await
     .unwrap_err();
-    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    // The body is complete, so the request reaches the outbound identity call;
+    // a closed port is the deterministic transport failure (500).
+    assert_eq!(error.0.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         error_json(&error)["error"],
-        "No identity server is configured"
+        "Failed to contact the identity server"
     );
 }

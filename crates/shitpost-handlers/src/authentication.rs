@@ -1552,15 +1552,8 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
 }
 
 /// Synapse `registration.allow_guest_access` (config/registration.py:93).
-///
-/// The knob itself belongs on `RegistrationConfig` (`shitpost-core`), which
-/// this service group may not extend — adding a field there breaks the struct
-/// literals in other groups' test fixtures. Synapse's default for the knob is
-/// `False`, and that default is what this function reports, so guest
-/// registration matches a stock Synapse config until the knob lands (see the
-/// report's gap list).
-fn allow_guest_access() -> bool {
-    false
+fn allow_guest_access(ctx: &Ctx) -> bool {
+    ctx.config.guest.allow_guest_access
 }
 /// Whether a closed registration still lets this localpart through because the
 /// (already provisioned) account holds `registration_bypass`.
@@ -1583,7 +1576,7 @@ async fn bypasses_closed_registration(ctx: &Ctx, username: Option<&str>) -> Resu
 /// **false**: a server that never opted in raises `403 "Guest access is
 /// disabled"`.
 async fn register_guest(ctx: &Ctx, request: &register::v3::Request) -> Result<Response> {
-    if !allow_guest_access() {
+    if !allow_guest_access(ctx) {
         return Err(ApiError::forbidden("Guest access is disabled"));
     }
     // One transaction: sequence bump + users row + profile row
@@ -1634,7 +1627,40 @@ async fn register_guest(ctx: &Ctx, request: &register::v3::Request) -> Result<Re
     .await?;
     let mut response = register::v3::Response::new(owned);
     response.access_token = Some(issued.access_token);
-    response.device_id = Some(issued.device_id);
+    response.device_id = Some(issued.device_id.clone());
+    // Synapse `_do_guest_registration`'s `auto_join_rooms_for_guests` pass:
+    // a failure to join one room is logged, never fatal to the registration.
+    if ctx.config.guest.auto_join_rooms_for_guests {
+        let joins = ctx.config.guest.auto_join_rooms.iter().map(|room_id| {
+            let room_id = room_id.clone();
+            let user_id = user_id.clone();
+            let device_id = issued.device_id.to_string();
+            async move {
+                let result = crate::room_membership::update_membership(
+                    ctx,
+                    &crate::room_membership::MembershipRequest {
+                        requester: user_id.clone(),
+                        target: user_id.clone(),
+                        room_id: room_id.to_string(),
+                        action: "join".to_owned(),
+                        txn_id: None,
+                        content: serde_json::json!({}),
+                        prev_event_ids: None,
+                        new_room: false,
+                        ratelimit: false,
+                        device_id: Some(device_id),
+                    },
+                )
+                .await;
+                (room_id, result)
+            }
+        });
+        for (room_id, result) in futures_util::future::join_all(joins).await {
+            if let Err(error) = result {
+                tracing::warn!(%room_id, %error, "guest auto-join failed");
+            }
+        }
+    }
     respond(response)
 }
 
@@ -1690,7 +1716,7 @@ async fn register_appservice(
     repo::accounts::register_user(
         &txn,
         &user_id,
-        Some(""),
+        None,
         true,
         false,
         None,
@@ -1740,7 +1766,7 @@ pub async fn request_token_to_register_email(
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let request = parse::<request_registration_token_via_email::v3::Request>(request, &[])?;
-    if ctx.config.threepid.email_gateway_url.is_none() {
+    if !threepid::medium_available(ctx, "email") {
         return Err(bad_request("No email server is configured"));
     }
     let email = threepid::validate_email(&request.email)?;
@@ -1781,7 +1807,7 @@ pub async fn request_token_to_register_msisdn(
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let request = parse::<request_registration_token_via_msisdn::v3::Request>(request, &[])?;
-    if ctx.config.threepid.sms_gateway_url.is_none() {
+    if !threepid::medium_available(ctx, "msisdn") {
         return Err(bad_request(
             "Registration by phone number is not supported on this homeserver",
         ));
@@ -2183,6 +2209,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }
@@ -2975,8 +3003,7 @@ mod tests {
         // Synapse `registration.allow_guest_access` defaults to `False`
         // (config/registration.py:93), and `_do_guest_registration` then
         // raises `403 "Guest access is disabled"` (register.py:871-872) before
-        // any account is made. This build has no knob to opt in (see the
-        // report's gap list), so the Synapse default is the behaviour.
+        // any account is made.
         let ctx = test_ctx().await;
         let error = register(
             &ctx,
@@ -2990,6 +3017,44 @@ mod tests {
         assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
         assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
         assert_eq!(message(&error), "Guest access is disabled");
+    }
+
+    #[tokio::test]
+    async fn guest_registration_succeeds_when_enabled() {
+        let mut ctx = test_ctx().await;
+        ctx.config.guest.allow_guest_access = true;
+        let response = register(
+            &ctx,
+            post(
+                "/_matrix/client/v3/register?kind=guest",
+                &json!({ "initial_device_display_name": "guest" }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert!(body["user_id"].as_str().unwrap().starts_with('@'));
+        assert!(body["device_id"].is_string());
+        assert!(body["access_token"].is_string());
+    }
+
+    #[tokio::test]
+    async fn guest_auto_join_of_an_unknown_room_is_not_fatal() {
+        let mut ctx = test_ctx().await;
+        ctx.config.guest.allow_guest_access = true;
+        ctx.config.guest.auto_join_rooms_for_guests = true;
+        ctx.config.guest.auto_join_rooms = vec!["!missing:example.org".try_into().unwrap()];
+        let response = register(
+            &ctx,
+            post("/_matrix/client/v3/register?kind=guest", &json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

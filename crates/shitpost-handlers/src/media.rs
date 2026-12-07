@@ -9,10 +9,11 @@
 //! `<media_store_path>/local_content/...`, so any process in the pool can
 //! answer any request.
 //!
-//! Seams (docs/design/RESOLVED.md "network-seams"): a remote `mxc://` is a
-//! `404 M_NOT_FOUND "Remote media is not supported"` — `remote_media_cache*`
-//! is never written. URL previews are `404` when `url_preview_enabled` is
-//! false, and a real fetch through `media/preview.rs` otherwise.
+//! Seams (docs/design/RESOLVED.md "network-seams"): a remote `mxc://` is
+//! fetched over federation into `remote_media_cache*` and the byte store
+//! (`federation_media`); a local `mxc://` never leaves the local tables. URL
+//! previews are `404` when `url_preview_enabled` is false, and a real fetch
+//! through `media/preview.rs` otherwise.
 
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ mod storage;
 pub mod store;
 #[cfg(test)]
 mod tests;
-mod thumbnail;
+pub(crate) mod thumbnail;
 
 /// Synapse `media/_base.py`: the maximum `timeout_ms` a download will wait for
 /// a pending upload before answering `504 M_NOT_YET_UPLOADED`. The default
@@ -159,6 +160,8 @@ pub async fn get_content_thumbnail_authed(
 /// `unused_expiration_time` after creation if never filled.
 pub async fn create_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_session(ctx, &request).await?;
+    crate::idp::permissions::require(ctx, session.user_id.as_str(), Permission::MediaUpload)
+        .await?;
     let _request = parse_request::<create_mxc_uri::v1::Request>(request, 0)?;
 
     // Synapse rate-limits id creation (`rc_media_create`) before the pending
@@ -338,6 +341,8 @@ pub async fn upload_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
 /// `409 M_CANNOT_OVERWRITE_MEDIA`.
 pub async fn upload_content_to_mxc(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_session(ctx, &request).await?;
+    crate::idp::permissions::require(ctx, session.user_id.as_str(), Permission::MediaUpload)
+        .await?;
     let request = parse_request::<create_content_async::v3::Request>(request, 2)?;
 
     if request.server_name != ctx.config.server_name {
@@ -421,6 +426,18 @@ async fn serve_local_media(
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
+    if server_name != ctx.config.server_name {
+        return serve_remote_media(
+            ctx,
+            server_name.as_str(),
+            media_id,
+            name_override,
+            timeout,
+            allow_authenticated,
+        )
+        .await;
+    }
+
     let media_info = local_media_info(ctx, server_name, media_id, timeout).await?;
     authenticated_gate(ctx, &media_info, allow_authenticated)?;
 
@@ -475,6 +492,21 @@ async fn serve_thumbnail(
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
+    if server_name != ctx.config.server_name {
+        return serve_remote_thumbnail(
+            ctx,
+            server_name.as_str(),
+            media_id,
+            width,
+            height,
+            method,
+            animated,
+            timeout,
+            allow_authenticated,
+        )
+        .await;
+    }
+
     let media_info = local_media_info(ctx, server_name, media_id, timeout).await?;
     authenticated_gate(ctx, &media_info, allow_authenticated)?;
 
@@ -579,6 +611,64 @@ async fn serve_thumbnail(
     respond_with_media(generated, &desired_type, None)
 }
 
+/// Serve (and cache) a download from another server over federation.
+async fn serve_remote_media(
+    ctx: &Ctx,
+    server_name: &str,
+    media_id: &str,
+    name_override: Option<&str>,
+    timeout: Duration,
+    allow_authenticated: bool,
+) -> Result<Response> {
+    let part = crate::federation_media::remote_download(
+        ctx,
+        server_name,
+        media_id,
+        timeout,
+        allow_authenticated,
+    )
+    .await?;
+    let upload_name = name_override.map(str::to_owned).or(part.upload_name);
+    respond_with_media(
+        part.bytes.to_vec(),
+        &part.content_type,
+        upload_name.as_deref(),
+    )
+}
+
+/// Serve (and cache) a thumbnail from another server over federation.
+#[allow(clippy::too_many_arguments)]
+async fn serve_remote_thumbnail(
+    ctx: &Ctx,
+    server_name: &str,
+    media_id: &str,
+    width: UInt,
+    height: UInt,
+    method: Option<ruma::api::client::media::get_content_thumbnail::v3::Method>,
+    animated: bool,
+    timeout: Duration,
+    allow_authenticated: bool,
+) -> Result<Response> {
+    let desired_width = u32::try_from(i64::from(width)).unwrap_or(0);
+    let desired_height = u32::try_from(i64::from(height)).unwrap_or(0);
+    let desired_method = method
+        .map(|value| value.to_string().to_lowercase())
+        .unwrap_or_else(|| "scale".to_owned());
+    let part = crate::federation_media::remote_thumbnail(
+        ctx,
+        server_name,
+        media_id,
+        desired_width,
+        desired_height,
+        &desired_method,
+        animated,
+        timeout,
+        allow_authenticated,
+    )
+    .await?;
+    respond_with_media(part.bytes.to_vec(), &part.content_type, None)
+}
+
 /// Synapse `get_local_media_info`: the metadata gate every serve path passes
 /// through. Unknown, quarantined, and expired-without-content rows are 404;
 /// a still-pending row waits up to `timeout` and then answers
@@ -628,7 +718,7 @@ async fn local_media_info(
 /// Synapse `get_local_media`'s MSC3916 gate: when authenticated media is on,
 /// the legacy unauthenticated endpoints must not serve rows written with
 /// `authenticated = true`.
-fn authenticated_gate(
+pub(crate) fn authenticated_gate(
     ctx: &Ctx,
     media_info: &shitpost_core::types::LocalMedia,
     allow_authenticated: bool,
@@ -906,7 +996,7 @@ pub(crate) fn random_media_id() -> String {
 }
 
 /// SHA-256 of `bytes`, lowercase hex (Synapse's hash-quarantine key).
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -970,7 +1060,7 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Result<Response
 }
 
 /// Percent-decode one path segment (ruma's `path_args` must be decoded).
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -1013,6 +1013,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(120),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }

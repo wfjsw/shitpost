@@ -1,5 +1,6 @@
 //! Consume the placement projection stream into the local projection table.
 
+use ruma::events::room::member::MembershipState;
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
 
@@ -259,6 +260,49 @@ pub async fn joined_rooms(ctx: &Ctx, user_id: &str) -> Result<Vec<String>> {
         }
     }
     rooms.sort();
+    Ok(rooms)
+}
+
+/// Rooms whose newest membership for `user_id` is one of `memberships`,
+/// forgetting the forgotten. Projection rows cover remote rooms; local rows
+/// cover rooms this region hosts. Search uses `join|leave|ban`.
+pub async fn rooms_for_user_where_membership_is(
+    ctx: &Ctx,
+    user_id: &str,
+    memberships: &[MembershipState],
+) -> Result<Vec<String>> {
+    consume(ctx, user_id).await?;
+    let membership_strings: Vec<String> = memberships
+        .iter()
+        .map(|membership| membership.as_str().to_owned())
+        .collect();
+    let mut rooms = repo::membership_projection::rooms_where_membership_is(
+        &ctx.database,
+        user_id,
+        &membership_strings,
+    )
+    .await
+    .map_err(db)?;
+    for (room, _, _) in repo::rooms::get_rooms_for_local_user_where_membership_is(
+        &ctx.database,
+        user_id,
+        memberships,
+    )
+    .await
+    .map_err(db)?
+    {
+        if !rooms.contains(&room) {
+            rooms.push(room);
+        }
+    }
+    // Projection rows survive leave, so forgotten rooms would otherwise
+    // reappear through this half.
+    let forgotten = repo::rooms::get_forgotten_rooms_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db)?;
+    rooms.retain(|room| !forgotten.contains(room));
+    rooms.sort();
+    rooms.dedup();
     Ok(rooms)
 }
 

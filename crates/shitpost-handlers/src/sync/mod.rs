@@ -236,6 +236,13 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
     )
     .await
     .map_err(db)?;
+    // Per-user thread-subscription stream (MSC4306). Only the affected user's
+    // token moves, but the shared key is the allocator watermark like every
+    // other stream slot.
+    let thread_subscriptions =
+        shitpost_data::repo::thread_subscriptions::current_token(&ctx.database)
+            .await
+            .map_err(db)?;
     let to_device = shitpost_data::repo::to_device::get_to_device_stream_token(&ctx.database)
         .await
         .map_err(db)?;
@@ -274,7 +281,7 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
         },
         groups_key: 0,
         un_partial_stated_rooms_key: 0,
-        thread_subscriptions_key: 0,
+        thread_subscriptions_key: thread_subscriptions,
         sticky_events_key: 0,
         quarantined_media_key: MultiWriterStreamToken {
             stream: quarantined_media,
@@ -1383,10 +1390,12 @@ async fn load_filtered_recents(
         let mut timeline = Timeline::new();
         timeline.limited = false;
         timeline.prev_batch = Some(prev_batch_token(ctx, &chunk_start).await?);
-        timeline.events = filtered
-            .iter()
-            .map(|event| to_sync_timeline_raw(event, user_id, filter))
-            .collect::<Result<Vec<_>>>()?;
+        let delayed = delayed_for(ctx, &filtered).await?;
+        for event in &filtered {
+            timeline
+                .events
+                .push(to_sync_timeline_raw(event, user_id, filter, &delayed).await?);
+        }
         return Ok((timeline, chunk_start));
     }
 
@@ -1443,10 +1452,12 @@ async fn load_filtered_recents(
     // workspace has no timeline-gap tracking, so `gap_token` stays absent.
     timeline.limited = limited || newly_joined;
     timeline.prev_batch = Some(prev_batch_token(ctx, &chunk_start).await?);
-    timeline.events = filtered
-        .iter()
-        .map(|event| to_sync_timeline_raw(event, user_id, filter))
-        .collect::<Result<Vec<_>>>()?;
+    let delayed = delayed_for(ctx, &filtered).await?;
+    for event in &filtered {
+        timeline
+            .events
+            .push(to_sync_timeline_raw(event, user_id, filter, &delayed).await?);
+    }
     Ok((timeline, chunk_start))
 }
 
@@ -2263,7 +2274,7 @@ async fn push_rules_document(ctx: &Ctx, user_id: &str) -> Result<Value> {
         shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
             .await
             .map_err(db)?;
-    let merged = crate::push::base_rules::merged_rules(&rows, &enabled);
+    let merged = crate::push::base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled);
     Ok(crate::push::clientformat::format_push_rules_for_user(
         user_id,
         user.localpart(),
@@ -2976,10 +2987,24 @@ async fn unused_fallback_key_types(
 /// Serialize one timeline event in the client event format: `room_id` is
 /// stripped (Synapse's `client_event=True`), `unsigned.age` is added, and the
 /// filter's `event_fields` projection is applied.
-fn to_sync_timeline_raw(
+async fn delayed_for(
+    ctx: &Ctx,
+    events: &[StoredEvent],
+) -> Result<std::collections::HashMap<String, (String, String)>> {
+    let ids: Vec<String> = events
+        .iter()
+        .map(|event| event.event.event_id().to_string())
+        .collect();
+    shitpost_data::repo::delayed_events::get_by_event_ids(&ctx.database, &ids)
+        .await
+        .map_err(db)
+}
+
+async fn to_sync_timeline_raw(
     event: &StoredEvent,
     user_id: &str,
     filter: &FilterCollection,
+    delayed: &std::collections::HashMap<String, (String, String)>,
 ) -> Result<Raw<ruma::events::AnySyncTimelineEvent>> {
     let mut extras = UnsignedExtras::new();
     extras.insert(
@@ -2989,13 +3014,21 @@ fn to_sync_timeline_raw(
                 - event_auth::millis_as_i64(event.event.origin_server_ts())
         ),
     );
+    let event_id = event.event.event_id().to_string();
+    let is_delayed = delayed
+        .get(&event_id)
+        .is_some_and(|(owner, _)| owner == user_id);
+    if let Some((_, delay_id)) = delayed.get(&event_id).filter(|_| is_delayed) {
+        extras.insert("delay_id".to_owned(), json!(delay_id));
+    }
     let mut json = wire_json(&event.event, &extras)?;
     if let Some(object) = json.as_object_mut() {
         object.remove("room_id");
-        // The requester's own transaction id is per-device; the stored event
-        // has none, so `unsigned.transaction_id` is only set from ruma's
-        // accessor when it is present.
-        let _ = user_id;
+        if is_delayed
+            && let Some(unsigned) = object.get_mut("unsigned").and_then(Value::as_object_mut)
+        {
+            unsigned.remove("transaction_id");
+        }
     }
     filter.apply_event_fields(&mut json);
     raw_of(&json)
@@ -3551,10 +3584,18 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
@@ -3614,6 +3655,8 @@ mod tests {
             ldap: shitpost_core::config::LdapConfig::default(),
             cluster: shitpost_core::config::ClusterConfig::default(),
             idp: shitpost_core::config::IdpConfig::default(),
+
+            ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
     }

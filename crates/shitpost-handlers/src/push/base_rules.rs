@@ -283,6 +283,39 @@ fn append_content() -> Vec<BaseRule> {
     }]
 }
 
+/// Synapse `BASE_APPEND_POSTCONTENT_RULES` (MSC4306): runs after `content`
+/// (so mentions and keywords still win and trigger auto-subscription) and
+/// before `room` (so `room` rules cannot defeat thread subscriptions).
+///
+/// The unsubscribed rule has no actions: it stops the scan with an empty
+/// action list, which suppresses notification and (via the bulk evaluator)
+/// unread. The subscribed rule always notifies, regardless of the room's
+/// effective notification settings.
+fn append_postcontent() -> Vec<BaseRule> {
+    vec![
+        BaseRule {
+            rule_id: "global/postcontent/.m.rule.unsubscribed_thread",
+            priority_class: 6,
+            conditions: vec![json!({
+                "kind": "io.element.msc4306.thread_subscription",
+                "subscribed": false,
+            })],
+            actions: vec![],
+            default_enabled: true,
+        },
+        BaseRule {
+            rule_id: "global/postcontent/.m.rule.subscribed_thread",
+            priority_class: 6,
+            conditions: vec![json!({
+                "kind": "io.element.msc4306.thread_subscription",
+                "subscribed": true,
+            })],
+            actions: vec![json!("notify"), sound_default()],
+            default_enabled: true,
+        },
+    ]
+}
+
 /// Synapse `BASE_APPEND_UNDERRIDE_RULES`, in source order. The msc1767 /
 /// msc3933 extensible-events rules and the msc3930 poll rules are kept in the
 /// table (they are part of Synapse's set) but are invisible at Synapse's
@@ -483,6 +516,7 @@ pub fn base_rules() -> Vec<Rule> {
         .collect();
     out.extend(append_override().into_iter().map(BaseRule::into_rule));
     out.extend(append_content().into_iter().map(BaseRule::into_rule));
+    out.extend(append_postcontent().into_iter().map(BaseRule::into_rule));
     out.extend(append_underride().into_iter().map(BaseRule::into_rule));
     out
 }
@@ -496,6 +530,7 @@ pub fn is_base_rule(rule_id: &str) -> bool {
         .into_iter()
         .chain(append_override())
         .chain(append_content())
+        .chain(append_postcontent())
         .chain(append_underride())
         .any(|rule| rule.rule_id == rule_id)
 }
@@ -504,9 +539,11 @@ pub fn is_base_rule(rule_id: &str) -> bool {
 /// flag at its default (`false` in `synapse/config/experimental.py`).
 /// msc4210 is also off, so the legacy mention rules stay (their per-event
 /// `m.mentions` gating is evaluator behaviour, not CS-shape behaviour).
-/// thread_subscriptions (msc4306) is out of scope: no `postcontent` rules
-/// exist to gate.
-fn rule_visible(rule_id: &str) -> bool {
+/// msc4306 gates the whole `postcontent` class on the config flag.
+fn rule_visible(rule_id: &str, msc4306_enabled: bool) -> bool {
+    if rule_id.contains("/postcontent/") && !msc4306_enabled {
+        return false;
+    }
     if rule_id.contains("org.matrix.msc1767") || rule_id.contains("org.matrix.msc3933") {
         return false;
     }
@@ -532,12 +569,14 @@ fn rule_visible(rule_id: &str) -> bool {
 pub fn merged_rules(
     user_rows: &[PushRuleRow],
     enabled: &HashMap<String, bool>,
+    msc4306_enabled: bool,
 ) -> Vec<(Rule, bool)> {
     // Synapse `PushRules::new`: a row whose id names a base rule is an actions
     // override of that rule, wherever it sits in the class order.
     let mut overridden: HashMap<String, Vec<Value>> = HashMap::new();
     let mut override_rules: Vec<Rule> = Vec::new();
     let mut content_rules: Vec<Rule> = Vec::new();
+    let mut postcontent_rules: Vec<Rule> = Vec::new();
     let mut room_rules: Vec<Rule> = Vec::new();
     let mut sender_rules: Vec<Rule> = Vec::new();
     let mut underride_rules: Vec<Rule> = Vec::new();
@@ -551,6 +590,7 @@ pub fn merged_rules(
         match row.priority_class {
             5 => override_rules.push(rule),
             4 => content_rules.push(rule),
+            6 => postcontent_rules.push(rule),
             3 => room_rules.push(rule),
             2 => sender_rules.push(rule),
             1 => underride_rules.push(rule),
@@ -576,6 +616,8 @@ pub fn merged_rules(
         .chain(append_override().into_iter().map(BaseRule::into_rule))
         .chain(content_rules.iter().cloned())
         .chain(append_content().into_iter().map(BaseRule::into_rule))
+        .chain(postcontent_rules.iter().cloned())
+        .chain(append_postcontent().into_iter().map(BaseRule::into_rule))
         .chain(room_rules.iter().cloned())
         .chain(sender_rules.iter().cloned())
         .chain(underride_rules.iter().cloned())
@@ -585,7 +627,7 @@ pub fn merged_rules(
 
     ordered
         .into_iter()
-        .filter(|rule| rule_visible(&rule.rule_id))
+        .filter(|rule| rule_visible(&rule.rule_id, msc4306_enabled))
         .map(|rule| {
             let is_enabled = enabled
                 .get(&rule.rule_id)
@@ -620,8 +662,8 @@ mod tests {
         assert!(is_base_rule("global/content/.m.rule.contains_user_name"));
         assert!(!is_base_rule("global/override/.m.rule.custom"));
         // The table is complete: 1 prepend + 14 append-override + 1 content +
-        // 22 underride (postcontent absent by design).
-        assert_eq!(base_rules().len(), 1 + 14 + 1 + 22);
+        // 2 postcontent + 22 underride.
+        assert_eq!(base_rules().len(), 1 + 14 + 1 + 2 + 22);
     }
 
     #[test]
@@ -630,7 +672,7 @@ mod tests {
             row("global/override/my-rule", 5, 0),
             row("global/underride/my-underride", 1, 0),
         ];
-        let merged = merged_rules(&rows, &HashMap::new());
+        let merged = merged_rules(&rows, &HashMap::new(), true);
         let order = ids(&merged);
 
         // Master first, user override before the append-override defaults.
@@ -644,6 +686,21 @@ mod tests {
             .position(|id| *id == "global/override/.m.rule.suppress_notices")
             .unwrap();
         assert!(user < suppress);
+
+        // postcontent rules sit after content and before room rules.
+        let content = order
+            .iter()
+            .position(|id| *id == "global/content/.m.rule.contains_user_name")
+            .unwrap();
+        let unsubscribed = order
+            .iter()
+            .position(|id| *id == "global/postcontent/.m.rule.unsubscribed_thread")
+            .unwrap();
+        let subscribed = order
+            .iter()
+            .position(|id| *id == "global/postcontent/.m.rule.subscribed_thread")
+            .unwrap();
+        assert!(content < unsubscribed && unsubscribed < subscribed);
 
         // User underride rules run before the append-underride defaults.
         let user_underride = order
@@ -659,7 +716,7 @@ mod tests {
 
     #[test]
     fn experimental_rules_are_hidden_at_default_flags() {
-        let merged = merged_rules(&[], &HashMap::new());
+        let merged = merged_rules(&[], &HashMap::new(), false);
         let order = ids(&merged);
         assert!(!order.iter().any(|id| id.contains("msc3933")));
         assert!(!order.iter().any(|id| id.contains("msc3930")));
@@ -680,7 +737,7 @@ mod tests {
             conditions: json!([]),
             actions: json!(["notify"]),
         }];
-        let merged = merged_rules(&rows, &HashMap::new());
+        let merged = merged_rules(&rows, &HashMap::new(), false);
         let (rule, enabled) = merged
             .iter()
             .find(|(r, _)| r.rule_id == "global/override/.m.rule.suppress_notices")
@@ -692,7 +749,7 @@ mod tests {
 
     #[test]
     fn master_is_disabled_unless_the_enable_row_says_otherwise() {
-        let merged = merged_rules(&[], &HashMap::new());
+        let merged = merged_rules(&[], &HashMap::new(), false);
         let (_, enabled) = merged
             .iter()
             .find(|(r, _)| r.rule_id == "global/override/.m.rule.master")
@@ -701,11 +758,66 @@ mod tests {
 
         let mut enable = HashMap::new();
         enable.insert("global/override/.m.rule.master".to_owned(), true);
-        let merged = merged_rules(&[], &enable);
+        let merged = merged_rules(&[], &enable, false);
         let (_, enabled) = merged
             .iter()
             .find(|(r, _)| r.rule_id == "global/override/.m.rule.master")
             .unwrap();
         assert!(enabled);
+    }
+
+    #[test]
+    fn postcontent_rules_are_gated_and_sit_between_content_and_underride() {
+        // Off: the class is hidden from the merged list.
+        let hidden = merged_rules(&[], &HashMap::new(), false);
+        assert!(
+            hidden
+                .iter()
+                .all(|(rule, _)| !rule.rule_id.contains("/postcontent/"))
+        );
+
+        // On: both defaults appear, in order, after content and before the
+        // underride rules. Their actions are the MSC4306 ones.
+        let visible = merged_rules(&[], &HashMap::new(), true);
+        let position = |id: &str| visible.iter().position(|(r, _)| r.rule_id == id).unwrap();
+        let content = position("global/content/.m.rule.contains_user_name");
+        let unsubscribed = position("global/postcontent/.m.rule.unsubscribed_thread");
+        let subscribed = position("global/postcontent/.m.rule.subscribed_thread");
+        let underride = position("global/underride/.m.rule.message");
+        assert!(content < unsubscribed && unsubscribed < subscribed && subscribed < underride);
+
+        let (unsubscribed_rule, enabled) = &visible[unsubscribed];
+        assert!(enabled);
+        assert!(unsubscribed_rule.default);
+        assert!(unsubscribed_rule.actions.is_empty());
+        assert_eq!(
+            unsubscribed_rule.conditions,
+            vec![json!({
+                "kind": "io.element.msc4306.thread_subscription",
+                "subscribed": false,
+            })]
+        );
+
+        let (subscribed_rule, enabled) = &visible[subscribed];
+        assert!(enabled);
+        assert_eq!(
+            subscribed_rule.actions,
+            vec![json!("notify"), sound_default()]
+        );
+        assert_eq!(
+            subscribed_rule.conditions,
+            vec![json!({
+                "kind": "io.element.msc4306.thread_subscription",
+                "subscribed": true,
+            })]
+        );
+    }
+
+    #[test]
+    fn postcontent_rule_ids_are_base_rules() {
+        assert!(is_base_rule(
+            "global/postcontent/.m.rule.unsubscribed_thread"
+        ));
+        assert!(is_base_rule("global/postcontent/.m.rule.subscribed_thread"));
     }
 }

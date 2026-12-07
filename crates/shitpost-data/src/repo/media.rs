@@ -761,6 +761,21 @@ pub async fn get_cached_remote_media_row(
     Ok(row.map(remote_to_row))
 }
 
+/// Find a remote cache row by id alone, newest first. Inbound federation media
+/// has no origin in its path, so the id is all there is to go on.
+pub async fn get_cached_remote_media_by_id(
+    db: &impl ConnectionTrait,
+    media_id: &str,
+) -> Result<Option<RemoteMediaRow>, DbErr> {
+    let row = rmr::Entity::find()
+        .filter(rmr::Column::MediaId.eq(media_id))
+        .order_by_desc(rmr::Column::LastAccessTs)
+        .limit(1)
+        .one(db)
+        .await?;
+    Ok(row.map(remote_to_row))
+}
+
 /// Insert a remote media cache entry after fetch. Synapse
 /// `store_cached_remote_media` (plain insert; sets created_ts AND
 /// last_access_ts to time_now_ms).

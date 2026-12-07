@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -11,6 +11,41 @@ use ruma::directory::{Filter, RoomNetwork};
 use shitpost_client_server_directory::{SERVICE, routes};
 use shitpost_core::Config;
 use shitpost_server::{Ctx, OperationServer, ServiceState};
+
+async fn delayed_request(request: Request) -> shitpost_core::Result<http::Request<bytes::Bytes>> {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .map_err(|error| shitpost_core::ApiError::bad_json(format!("cannot read body: {error}")))?;
+    Ok(http::Request::from_parts(parts, body))
+}
+
+fn delayed_response(result: shitpost_core::Result<Response>) -> Response {
+    match result {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
+async fn delayed_update(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = match delayed_request(request).await {
+        Ok(request) => request,
+        Err(error) => return shitpost_http::error_response(error),
+    };
+    delayed_response(
+        shitpost_handlers::delayed_events::update_delayed_event(state.ctx(), request).await,
+    )
+}
+
+async fn delayed_get(State(state): State<ServiceState>, request: Request) -> Response {
+    let request = match delayed_request(request).await {
+        Ok(request) => request,
+        Err(error) => return shitpost_http::error_response(error),
+    };
+    delayed_response(
+        shitpost_handlers::delayed_events::get_delayed_event(state.ctx(), request).await,
+    )
+}
 
 fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
@@ -480,6 +515,7 @@ async fn federation_missing(
         .collect::<Vec<_>>();
     let limit = value["limit"].as_u64().unwrap_or(10) as u32;
     let min_depth = value["min_depth"].as_u64().unwrap_or(0) as u32;
+    let state_dag = value["state_dag"].as_bool().unwrap_or(false);
     match shitpost_handlers::federation::get_missing_events(
         state.ctx(),
         &room_id,
@@ -487,6 +523,7 @@ async fn federation_missing(
         &latest,
         limit,
         min_depth,
+        state_dag,
         &origin,
     )
     .await
@@ -879,6 +916,9 @@ async fn federation_send_join(
     let omit_members = repeated_query(request.uri(), "omit_members")
         .first()
         .is_some_and(|value| value == "true" || value == "1");
+    let timeline_limit = repeated_query(request.uri(), "timeline_limit")
+        .first()
+        .and_then(|value| value.parse::<u32>().ok());
     let (parts, body, _) = match federation_request(&state, request).await {
         Ok(value) => value,
         Err(response) => return *response,
@@ -897,6 +937,7 @@ async fn federation_send_join(
             &event_id,
             value,
             omit_members,
+            timeline_limit,
         )
         .await
     };
@@ -1058,11 +1099,28 @@ async fn run() -> anyhow::Result<()> {
     let state = ServiceState::new(SERVICE, ctx);
     tokio::spawn(shitpost_handlers::cluster_gc::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::federation_outbox::spawn(state.shared()));
+    tokio::spawn(shitpost_handlers::delayed_events::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::auth::reaper::spawn(
         state.ctx().database.clone(),
         state.ctx().cluster.clone(),
     ));
     let router: Router<ServiceState> = routes()
+        .route(
+            "/_matrix/client/v1/delayed_events/{delayId}",
+            get(delayed_get),
+        )
+        .route(
+            "/_matrix/client/v1/delayed_events/{delayId}/{action}",
+            post(delayed_update),
+        )
+        .route(
+            "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}",
+            get(delayed_get),
+        )
+        .route(
+            "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}/{action}",
+            post(delayed_update),
+        )
         .route("/metrics", get(metrics))
         .route(
             "/_internal/search/room/{room_id}",

@@ -1,0 +1,1081 @@
+//! MSC2716 `POST /_matrix/client/v1/rooms/{roomId}/batch_send` — historical
+//! batch import (Synapse `rest/client/room_batch.py` +
+//! `handlers/room_batch.py`).
+//!
+//! Application-service only. A batch is grafted next to `?prev_event_id` as a
+//! floating chain: an insertion event, the chronological events, and a batch
+//! event. `state_events_at_start` floats beside it as outliers and auths the
+//! batch; none of it resolves into current state. Every event carries
+//! `historical: true`. See MSC2716 §"What does the batch send endpoint do
+//! behind the scenes".
+//!
+//! Ordering: all events share the inherited depth; the backfill stream
+//! sequence makes `(depth, stream_ordering)` sort the batch oldest-to-newest
+//! inside its slot (`repo::room_batch`).
+//!
+//! Redaction retention: the three event types (`m.room.insertion`,
+//! `m.room.batch`, `m.room.marker`) and the `historical` content key are not
+//! covered by ruma's `RedactionRules`, so redactions of MSC2716 events keep
+//! `historical` only through the `event_json` body; this module leaves a
+//! marker in the response for clients that cache.
+
+use axum::body::Body;
+use axum::response::Response;
+use bytes::Bytes;
+use http::Request as HttpRequest;
+use ruma::events::TimelineEventType;
+use ruma::room_version_rules::RoomVersionRules;
+use serde_json::{Value, json};
+use shitpost_core::types::{EventBase, Session, StateMap};
+use shitpost_core::{ApiError, Result};
+use shitpost_data::repo;
+use shitpost_data::repo::room_batch::HistoricalEvent;
+use shitpost_data::sea_orm::TransactionTrait;
+
+use crate::Ctx;
+use crate::event_auth;
+use crate::message;
+
+fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
+    ApiError::internal_error(format!("database error: {error}"))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The last non-empty path segment before `batch_send`.
+fn room_id_from_path(path: &str) -> Result<String> {
+    let mut segments = path.trim_end_matches('/').rsplit('/');
+    if segments.next() != Some("batch_send") {
+        return Err(ApiError::unrecognized(format!(
+            "path {path:?} is not batch_send"
+        )));
+    }
+    segments
+        .next()
+        .map(percent_decode)
+        .filter(|room_id| !room_id.is_empty())
+        .ok_or_else(|| ApiError::unrecognized(format!("no room ID in path {path:?}")))
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+fn respond_json(value: &Value) -> Result<Response> {
+    let body =
+        serde_json::to_vec(value).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    http::Response::builder()
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .map_err(|error| ApiError::internal_error(format!("response build: {error}")))
+}
+
+/// One `state_events_at_start` / `events` entry, validated.
+struct NewEvent {
+    event_type: String,
+    sender: String,
+    state_key: Option<String>,
+    content: Value,
+    origin_server_ts: i64,
+}
+
+fn parse_events(value: &Value, name: &str, require_state_key: bool) -> Result<Vec<NewEvent>> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| ApiError::bad_json(format!("{name} must be an array")))?;
+    let mut out = Vec::with_capacity(array.len());
+    for entry in array {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| ApiError::bad_json(format!("{name} entries must be objects")))?;
+        let event_type = object
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ApiError::bad_json(format!("{name} entry is missing type")))?;
+        let sender = object
+            .get("sender")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ApiError::bad_json(format!("{name} entry is missing sender")))?;
+        let content = object
+            .get("content")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| ApiError::bad_json(format!("{name} entry is missing content")))?;
+        let origin_server_ts = object
+            .get("origin_server_ts")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                ApiError::bad_json(format!("{name} entry is missing origin_server_ts"))
+            })?;
+        let state_key = object
+            .get("state_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if require_state_key && state_key.is_none() {
+            return Err(ApiError::bad_json(
+                "state_events_at_start entries need a state_key",
+            ));
+        }
+        out.push(NewEvent {
+            event_type: event_type.to_owned(),
+            sender: sender.to_owned(),
+            state_key,
+            content: content.clone(),
+            origin_server_ts,
+        });
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pdu(
+    room_id: &str,
+    sender: &str,
+    origin_server_ts: i64,
+    depth: i64,
+    prev_events: &[String],
+    auth_events: &[String],
+    event_type: &str,
+    state_key: Option<&str>,
+    content: &Value,
+) -> Value {
+    let mut pdu = serde_json::Map::new();
+    pdu.insert("type".to_owned(), json!(event_type));
+    pdu.insert("room_id".to_owned(), json!(room_id));
+    pdu.insert("sender".to_owned(), json!(sender));
+    pdu.insert("origin_server_ts".to_owned(), json!(origin_server_ts));
+    pdu.insert("depth".to_owned(), json!(depth));
+    pdu.insert(
+        "prev_events".to_owned(),
+        json!(prev_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
+    );
+    pdu.insert(
+        "auth_events".to_owned(),
+        json!(auth_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
+    );
+    if let Some(state_key) = state_key {
+        pdu.insert("state_key".to_owned(), json!(state_key));
+    }
+    pdu.insert("content".to_owned(), content.clone());
+    Value::Object(pdu)
+}
+
+/// Build, auth-check, and prepare one historical event.
+///
+/// `state` is the auth state at this point (base state plus earlier batch
+/// state events); the event is added to it by the caller when it is a state
+/// event, so later events in the batch can auth against it.
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    ctx: &Ctx,
+    rules: &RoomVersionRules,
+    room_id: &str,
+    depth: i64,
+    spec: NewEvent,
+    prev_events: Vec<String>,
+    state: &StateMap<String>,
+    outlier: bool,
+) -> Result<HistoricalEvent> {
+    let sender: ruma::OwnedUserId = spec
+        .sender
+        .parse()
+        .map_err(|error| ApiError::invalid_param(format!("invalid sender: {error}")))?;
+    let mut content = spec.content;
+    if let Some(object) = content.as_object_mut() {
+        object.insert("historical".to_owned(), json!(true));
+    } else {
+        return Err(ApiError::bad_json("event content must be an object"));
+    }
+    let raw_content = serde_json::value::to_raw_value(&content)
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+
+    let auth_events = event_auth::compute_auth_events(
+        rules,
+        &TimelineEventType::from(spec.event_type.clone()),
+        &sender,
+        spec.state_key.as_deref(),
+        &raw_content,
+        state,
+    )?;
+    let pdu_json = build_pdu(
+        room_id,
+        sender.as_str(),
+        spec.origin_server_ts,
+        depth,
+        &prev_events,
+        &auth_events,
+        &spec.event_type,
+        spec.state_key.as_deref(),
+        &content,
+    );
+    let event_id = format!("${}", message::reference_hash_for_pdu(&pdu_json, rules)?);
+
+    let event = EventBase {
+        event_id,
+        room_id: room_id.to_owned(),
+        sender: sender.to_string(),
+        event_type: spec.event_type,
+        state_key: spec.state_key,
+        content,
+        origin_server_ts: spec.origin_server_ts,
+    };
+
+    // Only the batch state auths the batch (MSC2716 §"state_events_at_start");
+    // pass exactly the auth set ruma's state-independent rules expect.
+    let auth_state = event_auth::filter_auth_state(rules, &event, state)?;
+    event_auth::check_auth_rules_for_event(ctx, &event, &auth_state, &prev_events, None).await?;
+
+    let mut state_after = state.clone();
+    if let Some(state_key) = &event.state_key {
+        state_after.insert(
+            (event.event_type.clone(), state_key.clone()),
+            event.event_id.clone(),
+        );
+    }
+
+    Ok(HistoricalEvent {
+        event,
+        prev_events,
+        auth_events,
+        depth,
+        pdu_json,
+        state_after,
+        outlier,
+        insertion_event_id: None,
+        batch_event_id: None,
+        batch_id: None,
+    })
+}
+
+fn next_batch_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Fall back to the clock; uniqueness is only per insertion point.
+        let now = shitpost_data::repo::auth::now_ms();
+        return format!("{now:x}");
+    }
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    bytes
+        .iter()
+        .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// `POST /_matrix/client/v1/rooms/{roomId}/batch_send` — `batchSend`
+/// (unstable: `/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send`).
+pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let session: Session = crate::auth::login::authenticate(ctx, &request).await?;
+    let forbidden = "Only application services can use the /batch_send endpoint";
+    let Some(as_id) = session.appservice_id.clone() else {
+        return Err(ApiError::forbidden(forbidden));
+    };
+    let service = repo::appservice::get_app_service_by_id(&ctx.database, &as_id)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::forbidden(forbidden))?;
+
+    let path = request.uri().path().to_owned();
+    let room_id = room_id_from_path(&path)?;
+    let query = request.uri().query().unwrap_or_default();
+    let prev_event_id = query_param(query, "prev_event_id").ok_or_else(|| {
+        ApiError::missing_param(
+            "prev_event query parameter is required when inserting historical messages back in time",
+        )
+    })?;
+    let requested_batch_id = query_param(query, "batch_id").filter(|id| !id.is_empty());
+    let requested_batch_id_present = requested_batch_id.is_some();
+
+    let body: Value = serde_json::from_slice(request.body())
+        .map_err(|error| ApiError::bad_json(format!("invalid JSON: {error}")))?;
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_json("request body must be an object"))?;
+    let state_at_start = parse_events(
+        object
+            .get("state_events_at_start")
+            .ok_or_else(|| ApiError::bad_json("state_events_at_start is required"))?,
+        "state_events_at_start",
+        true,
+    )?;
+    let events = parse_events(
+        object
+            .get("events")
+            .ok_or_else(|| ApiError::bad_json("events is required"))?,
+        "events",
+        false,
+    )?;
+    if events.is_empty() {
+        return Err(ApiError::bad_json("events must not be empty"));
+    }
+
+    let room = repo::rooms::get_room(&ctx.database, &room_id)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::not_found("Room not found"))?;
+    let rules = event_auth::room_version_rules(room.room_version.as_deref().unwrap_or("11"))?;
+
+    if !repo::room_batch::is_timeline_event(&ctx.database, &room_id, &prev_event_id)
+        .await
+        .map_err(db)?
+    {
+        return Err(ApiError::invalid_param(format!(
+            "prev_event {prev_event_id} does not exist, or is an outlier"
+        )));
+    }
+    if let Some(batch_id) = &requested_batch_id
+        && repo::room_batch::insertion_event_for_batch_id(&ctx.database, &room_id, batch_id)
+            .await
+            .map_err(db)?
+            .is_none()
+    {
+        return Err(ApiError::invalid_param(
+            "No insertion event corresponds to the given ?batch_id",
+        ));
+    }
+
+    // Every sender must be controlled by the calling appservice.
+    for spec in state_at_start.iter().chain(events.iter()) {
+        crate::auth::login::validate_appservice_can_control_user_id(ctx, &service, &spec.sender)
+            .await?;
+    }
+
+    // Base auth state: the state at the event we insert next to. Never
+    // resolved into current state.
+    let (base_state, _) =
+        message::state_before_at_tips(ctx, &rules, std::slice::from_ref(&prev_event_id)).await?;
+    let depth = repo::room_batch::inherited_depth(&ctx.database, &room_id, &prev_event_id)
+        .await
+        .map_err(db)?;
+
+    let mut batch_state = base_state;
+    let mut prepared: Vec<HistoricalEvent> = Vec::new();
+
+    // Floating outlier state chain: the first has no prev_events, the rest
+    // hang off each other. Not current state, not extremities.
+    let mut outlier_prev: Vec<String> = Vec::new();
+    let mut state_event_ids: Vec<String> = Vec::new();
+    for spec in state_at_start {
+        let prepared_event = prepare(
+            ctx,
+            &rules,
+            &room_id,
+            depth,
+            spec,
+            outlier_prev.clone(),
+            &batch_state,
+            true,
+        )
+        .await?;
+        outlier_prev = vec![prepared_event.event.event_id.clone()];
+        state_event_ids.push(prepared_event.event.event_id.clone());
+        if let Some(state_key) = &prepared_event.event.state_key {
+            batch_state.insert(
+                (prepared_event.event.event_type.clone(), state_key.clone()),
+                prepared_event.event.event_id.clone(),
+            );
+        }
+        prepared.push(prepared_event);
+    }
+    let batch_state_at_chain = batch_state.clone();
+
+    // The id the next batch connects with, and the one this batch's batch
+    // event carries.
+    let next_batch_id = next_batch_id();
+    let batch_id = requested_batch_id.unwrap_or_else(|| next_batch_id.clone());
+
+    // First batch only: a base insertion event hanging off prev_event_id.
+    let mut base_insertion_event_id = None;
+    if !requested_batch_id_present {
+        let spec = NewEvent {
+            event_type: "m.room.insertion".to_owned(),
+            sender: session.user_id.to_string(),
+            state_key: None,
+            content: json!({ "next_batch_id": batch_id }),
+            origin_server_ts: events
+                .last()
+                .map(|event| event.origin_server_ts)
+                .unwrap_or_else(shitpost_data::repo::auth::now_ms),
+        };
+        let mut base = prepare(
+            ctx,
+            &rules,
+            &room_id,
+            depth,
+            spec,
+            vec![prev_event_id.clone()],
+            &batch_state_at_chain,
+            false,
+        )
+        .await?;
+        check_historical_power_level(ctx, &base.event, &batch_state_at_chain, &rules).await?;
+        base.insertion_event_id = Some(base.event.event_id.clone());
+        base.batch_id = Some(batch_id.clone());
+        base_insertion_event_id = Some(base.event.event_id.clone());
+        prepared.push(base);
+    }
+
+    // The batch's own insertion event floats: the next batch connects to its
+    // next_batch_id, and it carries the batch state explicitly.
+    let insertion_spec = NewEvent {
+        event_type: "m.room.insertion".to_owned(),
+        sender: session.user_id.to_string(),
+        state_key: None,
+        content: json!({ "next_batch_id": next_batch_id }),
+        origin_server_ts: events[0].origin_server_ts,
+    };
+    let insertion = prepare(
+        ctx,
+        &rules,
+        &room_id,
+        depth,
+        insertion_spec,
+        Vec::new(),
+        &batch_state_at_chain,
+        false,
+    )
+    .await?;
+    check_historical_power_level(ctx, &insertion.event, &batch_state_at_chain, &rules).await?;
+    let insertion_event_id = insertion.event.event_id.clone();
+
+    let last_ts = events
+        .last()
+        .map(|event| event.origin_server_ts)
+        .unwrap_or_else(shitpost_data::repo::auth::now_ms);
+    let mut chain_state = batch_state;
+    let mut chain_prev = vec![insertion_event_id.clone()];
+    let mut chain: Vec<HistoricalEvent> = vec![insertion];
+    let mut event_ids: Vec<String> = Vec::new();
+
+    for spec in events {
+        let prepared_event = prepare(
+            ctx,
+            &rules,
+            &room_id,
+            depth,
+            spec,
+            std::mem::take(&mut chain_prev),
+            &chain_state,
+            false,
+        )
+        .await?;
+        if let Some(state_key) = &prepared_event.event.state_key {
+            chain_state.insert(
+                (prepared_event.event.event_type.clone(), state_key.clone()),
+                prepared_event.event.event_id.clone(),
+            );
+        }
+        chain_prev = vec![prepared_event.event.event_id.clone()];
+        event_ids.push(prepared_event.event.event_id.clone());
+        chain.push(prepared_event);
+    }
+
+    let batch_spec = NewEvent {
+        event_type: "m.room.batch".to_owned(),
+        sender: session.user_id.to_string(),
+        state_key: None,
+        content: json!({ "batch_id": batch_id }),
+        origin_server_ts: last_ts,
+    };
+    let batch_event = prepare(
+        ctx,
+        &rules,
+        &room_id,
+        depth,
+        batch_spec,
+        std::mem::take(&mut chain_prev),
+        &chain_state,
+        false,
+    )
+    .await?;
+    check_historical_power_level(ctx, &batch_event.event, &chain_state, &rules).await?;
+    let batch_event_id = batch_event.event.event_id.clone();
+    chain.push(batch_event);
+
+    // Back-reference every chain event to its insertion and batch events.
+    for item in prepared.iter_mut().chain(chain.iter_mut()) {
+        item.insertion_event_id = Some(insertion_event_id.clone());
+        item.batch_event_id = Some(batch_event_id.clone());
+        if item.batch_id.is_none() {
+            item.batch_id = Some(batch_id.clone());
+        }
+    }
+
+    let mut all = prepared;
+    all.extend(chain);
+
+    let txn = ctx.database.begin().await.map_err(db)?;
+    repo::room_batch::persist_historical_events(&txn, &all)
+        .await
+        .map_err(db)?;
+    txn.commit().await.map_err(db)?;
+    ctx.notify.publish("events");
+
+    let mut response = serde_json::Map::new();
+    response.insert("state_event_ids".to_owned(), json!(state_event_ids));
+    response.insert("event_ids".to_owned(), json!(event_ids));
+    response.insert("next_batch_id".to_owned(), json!(next_batch_id));
+    response.insert("insertion_event_id".to_owned(), json!(insertion_event_id));
+    response.insert("batch_event_id".to_owned(), json!(batch_event_id));
+    if let Some(base) = base_insertion_event_id {
+        response.insert("base_insertion_event_id".to_owned(), json!(base));
+    }
+    respond_json(&Value::Object(response))
+}
+
+/// MSC2716's `historical` power level: the sender must reach the named level
+/// (default 100) to emit insertion/batch/marker events. The field lives in
+/// `m.room.power_levels.content.historical`; old room versions just carry it
+/// as an unknown key (MSC2716 §"Power levels").
+async fn check_historical_power_level(
+    ctx: &Ctx,
+    event: &EventBase,
+    state: &StateMap<String>,
+    rules: &RoomVersionRules,
+) -> Result<()> {
+    let user = event_auth::user_power_level_with(ctx, &event.sender, state, rules).await?;
+    let required = event_auth::named_power_level(ctx, "historical", 100, state).await?;
+    if user < required {
+        return Err(ApiError::forbidden(
+            "You don't have permission to send historical related events (\"insertion\", \"batch\", and \"marker\")",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(index) => stripped.push_str(&line[..index]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn test_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect sqlite");
+        for file in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
+            include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
+        }
+        // The fixture seeds state group 1 directly; keep the allocator past it.
+        db.execute_unprepared(
+            "INSERT INTO stream_sequences (stream_name, last_id) VALUES ('state_group_id_seq', 1)",
+        )
+        .await
+        .expect("state group sequence");
+        db
+    }
+
+    async fn test_ctx(db: DatabaseConnection) -> Ctx {
+        let config = shitpost_core::Config {
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            ..Default::default()
+        };
+        Ctx::new(config, db).await.unwrap()
+    }
+
+    async fn seed_user(db: &DatabaseConnection, user_id: &str) {
+        shitpost_data::repo::accounts::register_user(
+            db, user_id, None, false, false, None, None, false,
+        )
+        .await
+        .expect("register");
+    }
+
+    async fn seed_appservice(db: &DatabaseConnection) {
+        db.execute_unprepared(
+            "INSERT INTO application_services (id, token, sender, namespaces, rate_limited, supports_ephemeral) \
+             VALUES ('as', 'as-token', '@as:example.org', \
+             '{\"users\":[{\"regex\":\"@hist:example.org\",\"exclusive\":true}]}', 0, 0)",
+        )
+        .await
+        .expect("appservice");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_event(
+        db: &DatabaseConnection,
+        event_id: &str,
+        room_id: &str,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        stream: i64,
+    ) {
+        let state_key_sql = match state_key {
+            Some(key) => format!("'{key}'"),
+            None => "NULL".to_owned(),
+        };
+        db.execute_unprepared(&format!(
+            "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+             origin_server_ts, sender, stream_ordering, state_key) \
+             VALUES ({stream}, '{event_id}', '{event_type}', '{room_id}', 0, {stream}, \
+             800, '{sender}', {stream}, {state_key_sql})"
+        ))
+        .await
+        .expect("events row");
+        let mut json = serde_json::Map::new();
+        json.insert("event_id".to_owned(), json!(event_id));
+        json.insert("room_id".to_owned(), json!(room_id));
+        json.insert("sender".to_owned(), json!(sender));
+        json.insert("type".to_owned(), json!(event_type));
+        json.insert("origin_server_ts".to_owned(), json!(800));
+        json.insert("content".to_owned(), content);
+        if let Some(state_key) = state_key {
+            json.insert("state_key".to_owned(), json!(state_key));
+        }
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json) \
+             VALUES ('{event_id}', '{room_id}', '{{}}', '{}')",
+            Value::Object(json).to_string().replace('\'', "''")
+        ))
+        .await
+        .expect("event_json row");
+    }
+
+    async fn seed_state_snapshot(
+        db: &DatabaseConnection,
+        group: i64,
+        room_id: &str,
+        event_id: &str,
+        snapshot: &[(&str, &str, &str)],
+    ) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO state_groups (id, room_id, event_id) VALUES ({group}, '{room_id}', '{event_id}')"
+        ))
+        .await
+        .expect("state group");
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_to_state_groups (event_id, state_group) VALUES ('{event_id}', {group})"
+        ))
+        .await
+        .expect("event state group");
+        for (event_type, state_key, state_event_id) in snapshot {
+            db.execute_unprepared(&format!(
+                "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) \
+                 VALUES ({group}, '{room_id}', '{event_type}', '{state_key}', '{state_event_id}')"
+            ))
+            .await
+            .expect("state row");
+        }
+    }
+
+    const ROOM: &str = "!room:example.org";
+    const PREV: &str = "$prev";
+
+    /// Room with a create, the AS joined, public join rules, permissive power
+    /// levels (so the AS can send), and a timelined `$prev` message.
+    async fn seed_room(db: &DatabaseConnection) {
+        seed_appservice(db).await;
+        seed_user(db, "@as:example.org").await;
+        seed_user(db, "@hist:example.org").await;
+        shitpost_data::repo::rooms::store_room(db, ROOM, "@creator:example.org", false, "11")
+            .await
+            .unwrap();
+        seed_event(
+            db,
+            "$create",
+            ROOM,
+            "@creator:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@creator:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            db,
+            "$pl",
+            ROOM,
+            "@creator:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({
+                "users": {"@as:example.org": 100},
+                "users_default": 0,
+                "events_default": 0,
+                "state_default": 0,
+                "historical": 0,
+                "invite": 0
+            }),
+            2,
+        )
+        .await;
+        seed_event(
+            db,
+            "$joinrules",
+            ROOM,
+            "@creator:example.org",
+            "m.room.join_rules",
+            Some(""),
+            json!({"join_rule": "public"}),
+            3,
+        )
+        .await;
+        seed_event(
+            db,
+            "$asjoin",
+            ROOM,
+            "@as:example.org",
+            "m.room.member",
+            Some("@as:example.org"),
+            json!({"membership": "join"}),
+            4,
+        )
+        .await;
+        seed_event(
+            db,
+            PREV,
+            ROOM,
+            "@as:example.org",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "prev"}),
+            10,
+        )
+        .await;
+        seed_event(
+            db,
+            "$succ",
+            ROOM,
+            "@as:example.org",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "succ"}),
+            12,
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_edges (event_id, prev_event_id, room_id, is_state) VALUES ('$succ', '{PREV}', '{ROOM}', 0)"
+        ))
+        .await
+        .unwrap();
+        for (event_type, state_key, event_id) in [
+            ("m.room.create", "", "$create"),
+            ("m.room.power_levels", "", "$pl"),
+            ("m.room.join_rules", "", "$joinrules"),
+            ("m.room.member", "@as:example.org", "$asjoin"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO current_state_events (event_id, room_id, type, state_key)                  VALUES ('{event_id}', '{ROOM}', '{event_type}', '{state_key}')"
+            ))
+            .await
+            .unwrap();
+        }
+        seed_state_snapshot(
+            db,
+            1,
+            ROOM,
+            PREV,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.power_levels", "", "$pl"),
+                ("m.room.join_rules", "", "$joinrules"),
+                ("m.room.member", "@as:example.org", "$asjoin"),
+            ],
+        )
+        .await;
+    }
+
+    fn request(uri: &str, token: Option<&str>, body: Option<Value>) -> HttpRequest<Bytes> {
+        let mut builder = http::Request::builder().method(http::Method::POST).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = body.map(|body| Bytes::from(body.to_string()));
+        builder
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body.unwrap_or_default())
+            .unwrap()
+    }
+
+    fn body() -> Value {
+        json!({
+            "state_events_at_start": [{
+                "type": "m.room.member",
+                "sender": "@hist:example.org",
+                "origin_server_ts": 900,
+                "content": {"membership": "join"},
+                "state_key": "@hist:example.org"
+            }],
+            "events": [
+                {"type": "m.room.message", "sender": "@as:example.org", "origin_server_ts": 901,
+                 "content": {"msgtype": "m.text", "body": "one"}},
+                {"type": "m.room.message", "sender": "@as:example.org", "origin_server_ts": 902,
+                 "content": {"msgtype": "m.text", "body": "two"}}
+            ]
+        })
+    }
+
+    async fn call(ctx: &Ctx, query: &str, token: &str, body: Value) -> Result<Value> {
+        let uri = format!("/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={PREV}{query}");
+        let response = batch_send(ctx, request(&uri, Some(token), Some(body))).await?;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn event_json(db: &DatabaseConnection, event_id: &str) -> Value {
+        let raw = shitpost_data::repo::events::get_event_json(db, event_id)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    async fn scalar_i64(db: &DatabaseConnection, sql: &str) -> i64 {
+        db.query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+            shitpost_data::sea_orm::DatabaseBackend::Sqlite,
+            sql.to_owned(),
+        ))
+        .await
+        .unwrap()[0]
+            .try_get_by_index(0)
+            .unwrap()
+    }
+
+    async fn prevs(db: &DatabaseConnection, event_id: &str) -> Vec<String> {
+        shitpost_data::repo::rooms::get_prev_events_for_event(db, event_id)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn first_batch_builds_the_chain_and_response() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        let response = call(&ctx, "", "as-token", body()).await.unwrap();
+        let keys: std::collections::BTreeSet<&str> = response
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "state_event_ids",
+                "event_ids",
+                "next_batch_id",
+                "insertion_event_id",
+                "batch_event_id",
+                "base_insertion_event_id"
+            ])
+        );
+
+        let state_ids: Vec<String> =
+            serde_json::from_value(response["state_event_ids"].clone()).unwrap();
+        let event_ids: Vec<String> = serde_json::from_value(response["event_ids"].clone()).unwrap();
+        assert_eq!(state_ids.len(), 1);
+        assert_eq!(event_ids.len(), 2);
+
+        let insertion: String =
+            serde_json::from_value(response["insertion_event_id"].clone()).unwrap();
+        let batch: String = serde_json::from_value(response["batch_event_id"].clone()).unwrap();
+        let base: String =
+            serde_json::from_value(response["base_insertion_event_id"].clone()).unwrap();
+        let next_batch_id: String =
+            serde_json::from_value(response["next_batch_id"].clone()).unwrap();
+        assert_eq!(
+            event_json(&db, &base).await["content"]["next_batch_id"],
+            json!(next_batch_id)
+        );
+
+        // The batch is an isolated straight chain; the base insertion hangs
+        // off prev_event_id.
+        assert!(prevs(&db, &insertion).await.is_empty());
+        assert_eq!(prevs(&db, &event_ids[0]).await, vec![insertion.clone()]);
+        assert_eq!(prevs(&db, &event_ids[1]).await, vec![event_ids[0].clone()]);
+        assert_eq!(prevs(&db, &batch).await, vec![event_ids[1].clone()]);
+        assert_eq!(prevs(&db, &base).await, vec![PREV.to_owned()]);
+        assert_eq!(prevs(&db, &state_ids[0]).await, Vec::<String>::new());
+
+        // historical flag and content, outliers for state at start.
+        for id in [
+            &state_ids[0],
+            &insertion,
+            &event_ids[0],
+            &event_ids[1],
+            &batch,
+            &base,
+        ] {
+            let json = event_json(&db, id).await;
+            assert_eq!(json["content"]["historical"], true, "{id}");
+        }
+        assert_eq!(
+            event_json(&db, &insertion).await["content"]["next_batch_id"],
+            json!(next_batch_id)
+        );
+        assert_eq!(
+            event_json(&db, &batch).await["content"]["batch_id"],
+            json!(next_batch_id)
+        );
+        assert_eq!(
+            event_json(&db, &base).await["content"]["next_batch_id"],
+            json!(next_batch_id)
+        );
+
+        assert_eq!(
+            scalar_i64(
+                &db,
+                &format!(
+                    "SELECT outlier FROM events WHERE event_id = '{}'",
+                    state_ids[0]
+                )
+            )
+            .await,
+            1
+        );
+
+        // Outlier never enters current state; the batch message is visible.
+        let current: Vec<String> = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                shitpost_data::sea_orm::DatabaseBackend::Sqlite,
+                "SELECT event_id FROM current_state_events WHERE room_id = '!room:example.org' AND type = 'm.room.member'",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect();
+        assert!(!current.contains(&state_ids[0]));
+        assert!(current.contains(&"$asjoin".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn continuation_reuses_the_insertion_point() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        let first = call(&ctx, "", "as-token", body()).await.unwrap();
+        let batch_id: String = serde_json::from_value(first["next_batch_id"].clone()).unwrap();
+        let prev: String = serde_json::from_value(first["batch_event_id"].clone()).unwrap();
+
+        let uri = format!(
+            "/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={prev}&batch_id={batch_id}"
+        );
+        let response = batch_send(&ctx, request(&uri, Some("as-token"), Some(json!({
+            "state_events_at_start": [],
+            "events": [{"type":"m.room.message","sender":"@as:example.org","origin_server_ts":903,
+                        "content":{"msgtype":"m.text","body":"older"}}]
+        }))))
+        .await
+        .unwrap();
+        let response: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert!(response.get("base_insertion_event_id").is_none());
+        let batch: String = serde_json::from_value(response["batch_event_id"].clone()).unwrap();
+        assert_eq!(
+            event_json(&db, &batch).await["content"]["batch_id"],
+            json!(batch_id)
+        );
+        let insertion: String =
+            serde_json::from_value(response["insertion_event_id"].clone()).unwrap();
+        assert!(prevs(&db, &insertion).await.is_empty());
+        let event: String = serde_json::from_value(response["event_ids"][0].clone()).unwrap();
+        assert_eq!(prevs(&db, &event).await, vec![insertion.clone()]);
+        assert_eq!(prevs(&db, &batch).await, vec![event]);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_appservice_and_bad_prev_and_batch() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        shitpost_data::repo::auth::add_access_token_to_user(
+            &db,
+            "@as:example.org",
+            "user-token",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ctx = test_ctx(db.clone()).await;
+
+        let error = call(&ctx, "", "user-token", body()).await.unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+
+        let uri = format!("/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id=$nope");
+        let error = batch_send(&ctx, request(&uri, Some("as-token"), Some(body())))
+            .await
+            .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+
+        let uri = format!(
+            "/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={PREV}&batch_id=nope"
+        );
+        let error = batch_send(&ctx, request(&uri, Some("as-token"), Some(body())))
+            .await
+            .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+    }
+}

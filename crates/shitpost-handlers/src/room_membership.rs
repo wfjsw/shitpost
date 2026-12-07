@@ -42,7 +42,7 @@ use crate::message::{self, ClientEventRequest};
 /// `Auth.get_user_by_req`). The route table has already required a token; this
 /// is the authority that says *whose* — the `access_tokens` join in
 /// `repo::auth`, never process memory.
-async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+pub(crate) async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
     if let Some(session) = crate::internal::session(ctx, request).await? {
         return Ok(session);
     }
@@ -723,6 +723,16 @@ pub async fn get_joined_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     respond(joined_rooms::v3::Response::new(joined_rooms))
 }
 
+/// Fold the `third_party_invite` fragment into a join event's content.
+fn merge_invite_fragment(content: &mut Value, fragment: Value) {
+    let object = content.as_object_mut().expect("join content is an object");
+    if let Some(fragment) = fragment.as_object() {
+        for (key, value) in fragment {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// `POST /_matrix/client/v3/join/{roomIdOrAlias}` — joinRoom
 ///
 /// Synapse: synapse/rest/client/room.py:JoinRoomAliasServlet +
@@ -734,18 +744,25 @@ pub async fn join_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respons
         "/_matrix/client/v3/join/{roomIdOrAlias}",
     )?;
 
-    if request.third_party_signed.is_some() {
-        // Redeeming a 3pid invite is the federation `exchange_third_party_invite`
-        // path — a seam, not a fake success.
-        return Err(bad_request("third_party_signed is not supported"));
-    }
     let room_id = resolve_room_identifier(ctx, request.room_id_or_alias.as_str()).await?;
     if session.is_guest && !guest_can_join(ctx, room_id.as_str()).await? {
         // Guests are a local concept (Synapse `_can_guest_join`).
         return Err(ApiError::forbidden("Guest access not allowed"));
     }
 
-    let event_content = request_body_content(&request.reason, None);
+    let mut event_content = request_body_content(&request.reason, None);
+    if let Some(signed) = &request.third_party_signed {
+        let signed =
+            serde_json::to_value(signed).map_err(|error| ApiError::bad_json(error.to_string()))?;
+        let fragment = crate::federation_third_party::redeem_signed_invite(
+            ctx,
+            room_id.as_str(),
+            session.user_id.as_str(),
+            &signed,
+        )
+        .await?;
+        merge_invite_fragment(&mut event_content, fragment);
+    }
     let (_, _) = update_membership(
         ctx,
         &MembershipRequest {
@@ -811,14 +828,23 @@ pub async fn join_room_by_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         "/_matrix/client/v3/rooms/{roomId}/join",
     )?;
 
-    if request.third_party_signed.is_some() {
-        return Err(bad_request("third_party_signed is not supported"));
-    }
     let room_id = request.room_id;
     if session.is_guest && !guest_can_join(ctx, room_id.as_str()).await? {
         return Err(ApiError::forbidden("Guest access not allowed"));
     }
-    let event_content = request_body_content(&request.reason, None);
+    let mut event_content = request_body_content(&request.reason, None);
+    if let Some(signed) = &request.third_party_signed {
+        let signed =
+            serde_json::to_value(signed).map_err(|error| ApiError::bad_json(error.to_string()))?;
+        let fragment = crate::federation_third_party::redeem_signed_invite(
+            ctx,
+            room_id.as_str(),
+            session.user_id.as_str(),
+            &signed,
+        )
+        .await?;
+        merge_invite_fragment(&mut event_content, fragment);
+    }
     let (_, _) = update_membership(
         ctx,
         &MembershipRequest {
@@ -917,10 +943,60 @@ pub async fn invite_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 /// `POST /_matrix/client/v3/rooms/{roomId}/invite` — inviteBy3PID
 ///
 /// Synapse: synapse/rest/client/room.py:RoomMembershipRestServlet's 3PID
+/// The current content of one state event, or `None` when the room has none.
+async fn current_state_content(
+    ctx: &Ctx,
+    room_id: &str,
+    event_type: &str,
+    state_key: &str,
+) -> Result<Option<Value>> {
+    let Some(event_id) = shitpost_data::repo::state::get_current_state_event_id(
+        &ctx.database,
+        room_id,
+        event_type,
+        state_key,
+    )
+    .await
+    .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let Some(body) = shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let event: Value = serde_json::from_str(&body)
+        .map_err(|error| ApiError::internal_error(format!("stored event: {error}")))?;
+    Ok(event.get("content").cloned())
+}
+
+/// One string field of a state event's content, when it is a string.
+async fn state_string(
+    ctx: &Ctx,
+    room_id: &str,
+    event_type: &str,
+    state_key: &str,
+    field: &str,
+) -> Result<Option<String>> {
+    Ok(current_state_content(ctx, room_id, event_type, state_key)
+        .await?
+        .and_then(|content| {
+            content
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }))
+}
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/invite` — inviteBy3PID
+///
+/// Synapse: synapse/rest/client/room.py:RoomMembershipRestServlet's 3PID
 /// branch + handlers/room_member.py:do_3pid_invite + handlers/identity.py.
-/// The 3pid → mxid lookup is an outbound identity-server call; this
-/// homeserver never contacts one, so the request ends at the network seam
-/// (`docs/design/impl-plan.json` network-seams) with Synapse's shape.
+/// The identity server is asked to `store-invite`; the returned keys become an
+/// `m.room.third_party_invite` state event that the eventual join redeems
+/// (`federation_third_party.rs`). Identity errors keep their status/errcode.
 pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     if session.is_guest {
@@ -928,9 +1004,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     }
     let path = request.uri().path().to_owned();
     let args = path_args("/_matrix/client/v3/rooms/{roomId}/invite", &path)?;
-    // The room id is only consulted once the identity lookup would happen,
-    // which is the seam below.
-    let _room_id = args
+    let room_id = args
         .first()
         .cloned()
         .ok_or_else(|| ApiError::internal_error("missing roomId path arg"))?;
@@ -938,19 +1012,23 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     let body: Value = serde_json::from_slice(body.as_ref())
         .map_err(|error| ApiError::bad_json(format!("request body: {error}")))?;
 
-    if body.get("medium").and_then(|v| v.as_str()).is_none()
-        || body.get("address").and_then(|v| v.as_str()).is_none()
-    {
-        return Err(ApiError::bad_json(
-            "Body should contain 'medium' and 'address' for 3pid invite",
-        ));
-    }
-    if body.get("id_server").is_none() || body.get("id_access_token").is_none() {
+    let medium = body.get("medium").and_then(Value::as_str).ok_or_else(|| {
+        ApiError::bad_json("Body should contain 'medium' and 'address' for 3pid invite")
+    })?;
+    let address = body.get("address").and_then(Value::as_str).ok_or_else(|| {
+        ApiError::bad_json("Body should contain 'medium' and 'address' for 3pid invite")
+    })?;
+    let (Some(id_server), Some(id_access_token)) = (
+        body.get("id_server").and_then(Value::as_str),
+        body.get("id_access_token").and_then(Value::as_str),
+    ) else {
         // Synapse RoomMembershipRestServlet: 400 M_MISSING_PARAM.
         return Err(ApiError::missing_param(
             "`id_server` and `id_access_token` are required when doing 3pid invite",
         ));
-    }
+    };
+    crate::threepid::validate_id_server(id_server)?;
+    ctx.ensure_room(&room_id).await?;
 
     // Rate limit before anything else would go out (Synapse do_3pid_invite).
     rate_limit(
@@ -973,10 +1051,80 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         return respond(invite_user::v3::Response::new());
     }
 
-    // The identity-server lookup is an outbound network call we never make
-    // (network-seams): with no identity server configured the request ends
-    // here, in Synapse's shape.
-    Err(bad_request("No identity server is configured"))
+    // The cosmetic fields the IS copies into the invite mail. Only state that
+    // exists is sent; `room_alias` is the canonical alias, never a bare path.
+    let mut invite = serde_json::Map::new();
+    invite.insert("address".to_owned(), json!(address));
+    invite.insert("medium".to_owned(), json!(medium));
+    invite.insert("room_id".to_owned(), json!(room_id));
+    invite.insert("sender".to_owned(), json!(session.user_id.as_str()));
+    if let Some(alias) = state_string(ctx, &room_id, "m.room.canonical_alias", "", "alias").await? {
+        invite.insert("room_alias".to_owned(), json!(alias));
+    }
+    if let Some(avatar) = state_string(ctx, &room_id, "m.room.avatar", "", "url").await? {
+        invite.insert("room_avatar_url".to_owned(), json!(avatar));
+    }
+    if let Some(rules) = state_string(ctx, &room_id, "m.room.join_rules", "", "join_rule").await? {
+        invite.insert("room_join_rules".to_owned(), json!(rules));
+    }
+    if let Some(name) = state_string(ctx, &room_id, "m.room.name", "", "name").await? {
+        invite.insert("room_name".to_owned(), json!(name));
+    }
+    if let Some(kind) = state_string(ctx, &room_id, "m.room.create", "", "type").await? {
+        invite.insert("room_type".to_owned(), json!(kind));
+    }
+    if let Some(display_name) = shitpost_data::repo::accounts::get_profile_displayname(
+        &ctx.database,
+        session.user_id.as_str(),
+    )
+    .await?
+    {
+        invite.insert("sender_display_name".to_owned(), json!(display_name));
+    }
+    if let Some(avatar_url) = shitpost_data::repo::accounts::get_profile_avatar_url(
+        &ctx.database,
+        session.user_id.as_str(),
+    )
+    .await?
+    {
+        invite.insert("sender_avatar_url".to_owned(), json!(avatar_url));
+    }
+
+    let stored =
+        crate::threepid::store_invite(ctx, id_server, id_access_token, &Value::Object(invite))
+            .await?;
+
+    // Synapse stores the first key at the top level for older clients and the
+    // whole set in `public_keys`; redemption verifies against the set.
+    let mut content = serde_json::Map::new();
+    content.insert("display_name".to_owned(), json!(stored.display_name));
+    if let Some(key) = stored.public_keys.first() {
+        content.insert(
+            "public_key".to_owned(),
+            key.get("public_key").cloned().unwrap_or(Value::Null),
+        );
+        content.insert(
+            "key_validity_url".to_owned(),
+            key.get("key_validity_url").cloned().unwrap_or(Value::Null),
+        );
+    }
+    content.insert("public_keys".to_owned(), Value::Array(stored.public_keys));
+    message::create_and_send_nonmember_event(
+        ctx,
+        &ClientEventRequest {
+            room_id,
+            sender: session.user_id.to_string(),
+            device_id: session.device_id.as_ref().map(ToString::to_string),
+            event_type: "m.room.third_party_invite".to_owned(),
+            state_key: Some(stored.token),
+            content: Value::Object(content),
+            txn_id: None,
+            origin_server_ts: None,
+            redacts: None,
+        },
+    )
+    .await?;
+    respond(invite_user::v3::Response::new())
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/kick` — kick

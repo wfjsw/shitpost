@@ -175,7 +175,7 @@ fn strip_signature_envelope(object: &JsonDict) -> JsonDict {
 
 /// Synapse `verify_signed_json`: verify the one signature `signer` made with
 /// `key_id` over the canonical form of `object`.
-fn verify_signed_json(
+pub(crate) fn verify_signed_json(
     object: &JsonDict,
     signer: &str,
     key_id: &str,
@@ -207,7 +207,7 @@ fn verify_signed_json(
 
 /// Synapse `get_verify_key_from_cross_signing_key`: the single entry of
 /// `keys` is `ed25519:<unpadded base64 pubkey>`.
-fn cross_signing_verify_key(key: &JsonDict) -> Result<(String, Vec<u8>)> {
+pub(crate) fn cross_signing_verify_key(key: &JsonDict) -> Result<(String, Vec<u8>)> {
     let invalid = || ApiError::invalid_param("Invalid cross-signing key");
     let keys = key
         .get("keys")
@@ -658,7 +658,7 @@ pub async fn upload_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 }
 
 /// Split an `algorithm:key_id` name the way Synapse does (`split(":")`).
-fn split_key_id(full_key_id: &str) -> Result<(String, String)> {
+pub(crate) fn split_key_id(full_key_id: &str) -> Result<(String, String)> {
     let mut parts = full_key_id.splitn(2, ':');
     match (parts.next(), parts.next()) {
         (Some(algorithm), Some(key_id)) if !algorithm.is_empty() && !key_id.is_empty() => {
@@ -2345,10 +2345,18 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
         ] {
@@ -2425,6 +2433,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         let ctx = Ctx::new(config, db.clone()).await.unwrap();
 

@@ -172,10 +172,10 @@ async fn expire_url_cache(
     Ok(())
 }
 
-/// Synapse `MediaRepository._apply_media_retention_rules`: purge media past
-/// the configured lifetimes. The remote half is a no-op in this tree — remote
-/// media is a 404 seam and `remote_media_cache*` is never written — but the
-/// pass runs so a future federation seam inherits the loop.
+/// Synapse `MediaRepository._apply_media_retention_rules`: purge media metadata
+/// and URL-cache rows past the configured lifetimes. Content-addressed objects
+/// are left in the shared store; a remote row may have shared them with local
+/// media or another cache hit.
 async fn apply_media_retention_rules(
     config: &Config,
     database: &DatabaseConnection,

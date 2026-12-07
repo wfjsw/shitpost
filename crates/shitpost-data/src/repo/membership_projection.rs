@@ -122,6 +122,46 @@ pub async fn joined_rooms(db: &impl ConnectionTrait, user_id: &str) -> Result<Ve
         .collect()
 }
 
+/// Rooms whose newest projection for `user_id` is one of `memberships`.
+pub async fn rooms_where_membership_is(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    memberships: &[String],
+) -> Result<Vec<String>, DbErr> {
+    if memberships.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = memberships
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT p.room_id FROM membership_projection p \
+         WHERE p.user_id = ? AND p.membership IN ({placeholders}) \
+           AND p.stream_ordering = (SELECT MAX(q.stream_ordering) \
+                FROM membership_projection q \
+                WHERE q.user_id = p.user_id AND q.room_id = p.room_id) \
+           AND p.projection_position = (SELECT MAX(q.projection_position) \
+                FROM membership_projection q \
+                WHERE q.user_id = p.user_id AND q.room_id = p.room_id \
+                  AND q.stream_ordering = p.stream_ordering) \
+         ORDER BY p.room_id"
+    );
+    let mut args: Vec<sea_orm::Value> = vec![user_id.into()];
+    args.extend(
+        memberships
+            .iter()
+            .map(|membership| membership.clone().into()),
+    );
+    let rows = db
+        .query_all_raw(crate::repo::sql_stmt(db.get_database_backend(), sql, args))
+        .await?;
+    rows.into_iter()
+        .map(|row| row.try_get("", "room_id"))
+        .collect()
+}
+
 /// Users whose newest projection in `room_id` is `join`.
 pub async fn joined_users(db: &impl ConnectionTrait, room_id: &str) -> Result<Vec<String>, DbErr> {
     let rows = db

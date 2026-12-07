@@ -12,6 +12,7 @@
 pub mod cluster;
 pub mod config;
 pub mod error;
+pub mod room_version;
 pub mod token;
 pub mod types;
 

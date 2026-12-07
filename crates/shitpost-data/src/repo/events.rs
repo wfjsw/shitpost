@@ -1088,16 +1088,32 @@ fn event_search_clauses(
     (where_sql, args, rank_sql, words)
 }
 
-/// Load the hits' events, dropping redacted and missing ones (Synapse
-/// `get_events_as_list` with `redact_behaviour=block`).
+/// Load the hits' events, dropping redacted, missing, rejected, outlier and
+/// soft-failed ones (Synapse `get_events_as_list` with `redact_behaviour=block`
+/// and the `/messages` event filters).
 async fn load_search_hits(
     db: &impl ConnectionTrait,
     rows: Vec<(f64, String, String, i64, i64)>,
 ) -> Result<Vec<SearchHit>, DbErr> {
     let mut out = Vec::with_capacity(rows.len());
     for (rank, _room_id, event_id, origin_server_ts, stream_ordering) in rows {
-        let redacted = get_redaction_for_event(db, &event_id).await?.is_some();
-        if redacted {
+        if get_redaction_for_event(db, &event_id).await?.is_some() {
+            continue;
+        }
+        let flags = db
+            .query_all_raw(stmt(
+                db,
+                "SELECT outlier, rejection_reason, soft_failed FROM events WHERE event_id = ?",
+                vec![event_id.clone().into()],
+            ))
+            .await?;
+        let Some(flags) = flags.first() else {
+            continue;
+        };
+        let outlier: bool = flags.try_get_by_index(0).unwrap_or(false);
+        let rejection: Option<String> = flags.try_get_by_index(1).unwrap_or(None);
+        let soft_failed: bool = flags.try_get_by_index(2).unwrap_or(false);
+        if outlier || rejection.is_some() || soft_failed {
             continue;
         }
         let Some(event) = get_event(db, &event_id).await? else {
@@ -1110,6 +1126,45 @@ async fn load_search_hits(
         });
     }
     Ok(out)
+}
+
+/// The SQL room filter is skipped at 500+ rooms (SQLite placeholder limits),
+/// so the caller drops other rooms from the fetched rows. Returns whether the
+/// rows still need that post-filter.
+fn needs_room_post_filter(room_ids: &[String]) -> bool {
+    room_ids.len() >= 500
+}
+
+/// Count matching events. Past the SQL room-filter cutoff the count is grouped
+/// by room and only searched rooms are summed (Synapse `count_clauses`).
+async fn search_count(
+    db: &impl ConnectionTrait,
+    room_ids: &[String],
+    where_sql: &str,
+    args: Vec<sea_orm::Value>,
+) -> Result<u32, DbErr> {
+    if !needs_room_post_filter(room_ids) {
+        let count_sql = format!("SELECT COUNT(*) FROM event_search WHERE {where_sql}");
+        let rows = db.query_all_raw(stmt(db, &count_sql, args)).await?;
+        let count: i64 = rows
+            .first()
+            .map(|row| row.try_get_by_index(0).unwrap_or(0))
+            .unwrap_or(0);
+        return Ok(count.max(0) as u32);
+    }
+    let count_sql =
+        format!("SELECT room_id, COUNT(*) FROM event_search WHERE {where_sql} GROUP BY room_id");
+    let rows = db.query_all_raw(stmt(db, &count_sql, args)).await?;
+    let wanted: std::collections::HashSet<&str> = room_ids.iter().map(String::as_str).collect();
+    let mut count: u64 = 0;
+    for row in rows {
+        let room_id: String = row.try_get_by_index(0)?;
+        let room_count: i64 = row.try_get_by_index(1).unwrap_or(0);
+        if wanted.contains(room_id.as_str()) {
+            count = count.saturating_add(room_count.max(0) as u64);
+        }
+    }
+    Ok(count.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Synapse `SearchStore.search_msgs`: rank-ordered full-text hits across
@@ -1136,6 +1191,8 @@ pub async fn search_msgs(
     let mut query_args = rank_args.clone();
     query_args.extend(args.clone());
     let rows = db.query_all_raw(stmt(db, &sql, query_args)).await?;
+    let wanted: HashSet<&str> = room_ids.iter().map(String::as_str).collect();
+    let post_filter = needs_room_post_filter(room_ids);
     let mut hits = Vec::new();
     for row in rows {
         // The rank column is an integer sum of `CASE WHEN` terms on SQLite and
@@ -1145,27 +1202,25 @@ pub async fn search_msgs(
             .map(|rank| rank as f64)
             .or_else(|_| row.try_get_by_index::<f64>(0))
             .unwrap_or(0.0);
+        let room_id: String = row.try_get_by_index(1)?;
+        if post_filter && !wanted.contains(room_id.as_str()) {
+            continue;
+        }
         hits.push((
             rank,
-            row.try_get_by_index::<String>(1)?,
+            room_id,
             row.try_get_by_index::<String>(2)?,
             row.try_get_by_index::<i64>(3).unwrap_or(0),
             row.try_get_by_index::<i64>(4).unwrap_or(0),
         ));
     }
     let results = load_search_hits(db, hits).await?;
-
-    let count_sql = format!("SELECT COUNT(*) FROM event_search WHERE {where_sql}");
-    let count_rows = db.query_all_raw(stmt(db, &count_sql, args)).await?;
-    let count: i64 = count_rows
-        .first()
-        .map(|row| row.try_get_by_index(0).unwrap_or(0))
-        .unwrap_or(0);
+    let count = search_count(db, room_ids, &where_sql, args).await?;
 
     Ok(SearchIndexResult {
         results,
         highlights: words,
-        count: count.max(0) as u32,
+        count,
     })
 }
 
@@ -1189,12 +1244,7 @@ pub async fn search_rooms(
     }
 
     // The count clause keeps the base filter only (Synapse's `count_clauses`).
-    let count_sql = format!("SELECT COUNT(*) FROM event_search WHERE {where_sql}");
-    let count_rows = db.query_all_raw(stmt(db, &count_sql, args.clone())).await?;
-    let count: i64 = count_rows
-        .first()
-        .map(|row| row.try_get_by_index(0).unwrap_or(0))
-        .unwrap_or(0);
+    let count = search_count(db, room_ids, &where_sql, args.clone()).await?;
 
     let mut where_sql = where_sql;
     if let Some(token) = pagination_token {
@@ -1219,6 +1269,8 @@ pub async fn search_rooms(
     query_args.extend(args);
     query_args.push(sea_orm::Value::from(i64::from(limit)));
     let rows = db.query_all_raw(stmt(db, &sql, query_args)).await?;
+    let wanted: HashSet<&str> = room_ids.iter().map(String::as_str).collect();
+    let post_filter = needs_room_post_filter(room_ids);
     let mut hits = Vec::new();
     for row in rows {
         let rank = row
@@ -1226,9 +1278,13 @@ pub async fn search_rooms(
             .map(|rank| rank as f64)
             .or_else(|_| row.try_get_by_index::<f64>(0))
             .unwrap_or(0.0);
+        let room_id: String = row.try_get_by_index(1)?;
+        if post_filter && !wanted.contains(room_id.as_str()) {
+            continue;
+        }
         hits.push((
             rank,
-            row.try_get_by_index::<String>(1)?,
+            room_id,
             row.try_get_by_index::<String>(2)?,
             row.try_get_by_index::<i64>(3).unwrap_or(0),
             row.try_get_by_index::<i64>(4).unwrap_or(0),
@@ -1239,7 +1295,7 @@ pub async fn search_rooms(
     Ok(SearchIndexResult {
         results,
         highlights: words,
-        count: count.max(0) as u32,
+        count,
     })
 }
 
@@ -1266,6 +1322,69 @@ pub async fn admin_room_events(
     rows.iter()
         .map(|row| row.try_get::<String>("", "event_id"))
         .collect()
+}
+
+/// Every state event body ever stored in a room, oldest first (MSC4242
+/// `/send_join`'s `state_dag`).
+pub async fn get_state_event_jsons_for_room(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            "SELECT j.json FROM event_json AS j INNER JOIN events AS e USING (event_id) \
+             WHERE e.room_id = ? AND e.state_key IS NOT NULL \
+             ORDER BY e.depth, e.event_id",
+            vec![room_id.into()],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get_by_index(0)?);
+    }
+    Ok(out)
+}
+
+/// The most recent event bodies in a room, newest first.
+pub async fn get_recent_event_jsons_for_room(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+    limit: usize,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            "SELECT j.json FROM event_json AS j INNER JOIN events AS e USING (event_id) \
+             WHERE e.room_id = ? AND e.soft_failed = FALSE \
+             ORDER BY e.depth DESC, e.event_id DESC LIMIT ?",
+            vec![room_id.into(), sea_orm::Value::from(limit as i64)],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get_by_index(0)?);
+    }
+    Ok(out)
+}
+
+/// The calculated auth events of one event (direct rows, no chain walk).
+pub async fn get_auth_events_for_event(
+    db: &impl ConnectionTrait,
+    event_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            "SELECT auth_id FROM event_auth WHERE event_id = ? ORDER BY auth_id",
+            vec![event_id.into()],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get_by_index(0)?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

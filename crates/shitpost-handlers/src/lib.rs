@@ -25,7 +25,10 @@ pub mod account;
 pub mod appservice;
 pub mod auth;
 pub mod authentication;
+pub mod batch_send;
 pub mod cluster_gc;
+pub mod dehydrated_devices;
+pub mod delayed_events;
 pub mod directory;
 pub mod discovery;
 pub mod event_auth;
@@ -52,8 +55,10 @@ pub mod room_events;
 pub mod room_membership;
 pub mod room_migration;
 pub mod rooms;
+pub mod sliding_sync;
 pub mod sync;
 pub mod third_party;
+pub mod thread_subscriptions;
 pub mod threepid;
 pub mod user_migration;
 pub mod user_migration_copy;
@@ -190,7 +195,10 @@ impl Ctx {
                 temp,
                 notify,
                 cache,
-                http: reqwest::Client::new(),
+                http: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(60))
+                    .build()
+                    .expect("HTTP client"),
                 cluster,
                 internal,
                 signer,

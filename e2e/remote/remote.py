@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from urllib.parse import parse_qs, unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAME = os.environ.get("REMOTE_NAME", "remote:8448")
@@ -110,15 +111,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_bytes(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/_matrix/key/v2/server":
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query)
+        if parsed.path == "/_matrix/key/v2/server":
             self.send_json(200, DOCUMENT)
-        elif self.path == "/health":
+        elif parsed.path == "/health":
             self.send_json(200, {"ok": True})
-        elif self.path == "/received":
+        elif parsed.path == "/received":
             self.send_json(200, {"pdus": RECEIVED})
-        elif self.path == "/received/edus":
+        elif parsed.path == "/received/edus":
             self.send_json(200, {"edus": RECEIVED_EDUS})
+        elif parsed.path == "/_matrix/federation/v1/query/profile":
+            user = query.get("user_id", [""])[0]
+            if user == "@remote:remote:8448":
+                self.send_json(200, {"displayname": "Remote Dave", "avatar_url": "mxc://remote:8448/avatar"})
+            else:
+                self.send_json(404, {"errcode": "M_NOT_FOUND"})
+        elif parsed.path == "/_matrix/federation/v1/query/directory":
+            alias = query.get("room_alias", [""])[0]
+            if alias == "#remote:remote:8448":
+                self.send_json(200, {"room_id": "!remote:remote:8448", "servers": [NAME]})
+            else:
+                self.send_json(404, {"errcode": "M_NOT_FOUND"})
+        elif parsed.path == "/_matrix/federation/v1/publicRooms":
+            self.send_json(200, {"chunk": [{"room_id": "!remote:remote:8448", "name": "Remote room", "num_joined_members": 1, "world_readable": True, "guest_can_join": False}], "total_room_count_estimate": 1})
+        elif parsed.path.startswith("/_matrix/federation/v1/hierarchy/"):
+            room = unquote(parsed.path.rsplit("/", 1)[-1])
+            self.send_json(200, {"room": {"room_id": room, "name": "Remote child", "num_joined_members": 1, "world_readable": True, "guest_can_join": False, "join_rule": "invite", "children_state": []}, "children_state": []})
+        elif parsed.path.startswith("/_matrix/federation/v1/media/download/"):
+            png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082")
+            boundary = "BOUND"
+            body = (b"--BOUND\r\nContent-Type: application/json\r\n\r\n{}\r\n--BOUND\r\n"
+                    b"Content-Type: image/png\r\nContent-Disposition: inline; filename=remote.png\r\n\r\n" + png + b"\r\n--BOUND--\r\n")
+            self.send_bytes(200, f"multipart/mixed; boundary={boundary}", body)
         else:
             self.send_json(404, {"errcode": "M_NOT_FOUND"})
 
@@ -128,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             value = json.loads(self.rfile.read(length))
         except Exception:
             return self.send_json(400, {"errcode": "M_NOT_JSON"})
+        if self.path == "/_matrix/federation/v1/publicRooms":
+            return self.send_json(200, {"chunk": [{"room_id": "!remote:remote:8448", "name": "Remote room", "num_joined_members": 1, "world_readable": True, "guest_can_join": False}], "total_room_count_estimate": 1})
         if self.path.startswith("/_matrix/federation/v1/send/"):
             header = self.headers.get("Authorization", "")
             match = re.fullmatch(r'X-Matrix origin="([^"]+)",destination="([^"]+)",key="([^"]+)",sig="([^"]+)"', header)

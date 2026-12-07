@@ -25,11 +25,13 @@ use crate::push::evaluator::{PushRuleEvaluator, flatten_dict};
 
 /// The evaluation result for one event.
 pub struct EventPushActions {
-    /// `user_id -> actions` for every user who must be notified (Synapse
-    /// filters `dont_notify`/`coalesce` out; users with no matching rule are
-    /// absent unless `count_as_unread`).
-    pub user_actions: Vec<(String, Vec<Value>)>,
-    /// MSC2654 count-as-unread for the event (same for every user).
+    /// `(user_id, actions, count_as_unread)` for every user who must be
+    /// notified or counted unread (Synapse filters `dont_notify`/`coalesce`
+    /// out; users with no matching rule are absent unless `count_as_unread`).
+    /// The unread flag is per user because an unsubscribed thread suppresses
+    /// it (MSC4306), while the event-global flag stays on `count_as_unread`.
+    pub user_actions: Vec<(String, Vec<Value>, bool)>,
+    /// MSC2654 count-as-unread for the event (before thread sub suppression).
     pub count_as_unread: bool,
     /// The event's thread id: the `m.thread` parent, the walked-up thread
     /// root, or `"main"`.
@@ -169,7 +171,10 @@ async fn rules_by_user(
             shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
                 .await
                 .map_err(db_err)?;
-        out.insert(user_id.clone(), base_rules::merged_rules(&rows, &enabled));
+        out.insert(
+            user_id.clone(),
+            base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled),
+        );
     }
     Ok(out)
 }
@@ -296,9 +301,26 @@ pub async fn evaluate_for_event(
         .to_owned();
     let has_mentions = event.content.get("m.mentions").is_some();
 
+    // Thread subscriptions (MSC4306): one query for every candidate, only for
+    // events inside a thread and with the flag on. No row is the default
+    // unsubscribed state.
+    let in_thread = thread_id != "main";
+    let subscribed_users = if in_thread && ctx.config.msc4306_enabled {
+        shitpost_data::repo::thread_subscriptions::subscribed_users(
+            &ctx.database,
+            &event.room_id,
+            &thread_id,
+            &candidates,
+        )
+        .await
+        .map_err(db_err)?
+    } else {
+        HashMap::new()
+    };
+
     // MSC3664 (related_event_match) and MSC3931 (room_version_supports) are
-    // experimental in Synapse and default to off; thread subscriptions
-    // (MSC4306) are out of scope entirely. Synapse's defaults, applied here.
+    // experimental in Synapse and default to off. Synapse's defaults, applied
+    // here.
     let evaluator = PushRuleEvaluator {
         flattened_keys,
         body,
@@ -311,9 +333,12 @@ pub async fn evaluate_for_event(
         room_version_feature_flags: Vec::new(),
         msc3931_enabled: false,
         msc4210_enabled: false,
+        msc4306_enabled: ctx.config.msc4306_enabled,
+        in_thread,
+        thread_subscription: None,
     };
 
-    let mut user_actions: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut user_actions: Vec<(String, Vec<Value>, bool)> = Vec::new();
     for user_id in &candidates {
         // Synapse: "We never notify a user about their own actions."
         if user_id == &event.sender {
@@ -346,13 +371,20 @@ pub async fn evaluate_for_event(
                 }
             });
 
+        let mut evaluator = evaluator.clone();
+        evaluator.thread_subscription = subscribed_users.get(user_id).copied();
         let actions = evaluator.run(rules, Some(user_id), display_name.as_deref());
+        // An unsubscribed thread produces no activity at all: mentions still
+        // notify (their row exists), but they do not count as unread.
+        let thread_managed = in_thread && ctx.config.msc4306_enabled;
+        let count_as_unread =
+            count_as_unread && (!thread_managed || subscribed_users.contains_key(user_id));
         if actions.iter().any(|action| action == &json_str("notify")) {
-            user_actions.push((user_id.clone(), actions));
+            user_actions.push((user_id.clone(), actions, count_as_unread));
         } else if count_as_unread {
             // Synapse seeds an empty actions list so the row still lands in
             // `event_push_actions` with `unread = 1`.
-            user_actions.push((user_id.clone(), Vec::new()));
+            user_actions.push((user_id.clone(), Vec::new(), count_as_unread));
         }
     }
 
@@ -464,10 +496,18 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
@@ -526,6 +566,9 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+            msc4306_enabled: true,
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }
@@ -602,11 +645,11 @@ mod tests {
             evaluated
                 .user_actions
                 .iter()
-                .all(|(user_id, _)| user_id == "@bob:example.org"),
+                .all(|(user_id, _, _)| user_id == "@bob:example.org"),
             "unexpected recipients: {:?}",
             evaluated.user_actions
         );
-        let (_, bob_actions) = &evaluated.user_actions[0];
+        let (_, bob_actions, _) = &evaluated.user_actions[0];
         assert!(
             bob_actions.iter().any(|action| action == &json!("notify")),
             "bob's actions: {bob_actions:?}"
@@ -668,6 +711,110 @@ mod tests {
         .await
         .unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_subscription_rule_controls_notification_and_unread() {
+        let ctx = test_ctx().await;
+        let db = &ctx.database;
+        let room = "!r:example.org";
+        db.execute_unprepared(&format!(
+            "INSERT INTO rooms (room_id, creator, room_version) VALUES ('{room}', '@alice:example.org', '10')"
+        ))
+        .await
+        .unwrap();
+        for user in ["@alice:example.org", "@bob:example.org"] {
+            shitpost_data::repo::accounts::register_user(
+                db, user, None, false, false, None, None, false,
+            )
+            .await
+            .unwrap();
+        }
+        join(db, room, "@alice:example.org", "Alice").await;
+        join(db, room, "@bob:example.org", "Bob").await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO threads (room_id, thread_id, latest_event_id, topological_ordering, \
+             stream_ordering) VALUES ('{room}', '$root', '$tip', 1, 1)"
+        ))
+        .await
+        .unwrap();
+
+        let mut state_before = std::collections::BTreeMap::new();
+        for user in ["@alice:example.org", "@bob:example.org"] {
+            state_before.insert(
+                ("m.room.member".to_owned(), user.to_owned()),
+                format!("$join-{user}"),
+            );
+        }
+        let context = UnpersistedEventContext {
+            state_group: None,
+            state_before,
+            app_service_requests: Vec::new(),
+        };
+        let reply = |body: &str| {
+            event(
+                "m.room.message",
+                None,
+                json!({
+                    "msgtype": "m.text",
+                    "body": body,
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+                }),
+            )
+        };
+
+        // Default state is unsubscribed: the empty `.m.rule.unsubscribed_thread`
+        // wins before room rules, so no row and no unread.
+        let evaluated = evaluate_for_event(&ctx, &reply("hello"), &context)
+            .await
+            .unwrap();
+        assert!(
+            evaluated.user_actions.is_empty(),
+            "{:?}",
+            evaluated.user_actions
+        );
+        assert!(evaluated.count_as_unread);
+
+        // Subscribed: always notify, and count the event unread.
+        let txn = db.begin().await.unwrap();
+        shitpost_data::repo::thread_subscriptions::put(
+            &txn,
+            "@bob:example.org",
+            room,
+            "$root",
+            None,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let evaluated = evaluate_for_event(&ctx, &reply("hello"), &context)
+            .await
+            .unwrap();
+        let bob = evaluated
+            .user_actions
+            .iter()
+            .find(|(user, _, _)| user == "@bob:example.org")
+            .expect("subscribed bob notified");
+        assert!(bob.1.iter().any(|action| action == &json!("notify")));
+        assert!(bob.2, "subscribed thread counts unread");
+
+        // Mention beats the unsubscribed rule but the event still does not
+        // become activity: notification row, unread suppressed.
+        let txn = db.begin().await.unwrap();
+        shitpost_data::repo::thread_subscriptions::delete(&txn, "@bob:example.org", room, "$root")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let evaluated = evaluate_for_event(&ctx, &reply("bob hi"), &context)
+            .await
+            .unwrap();
+        let bob = evaluated
+            .user_actions
+            .iter()
+            .find(|(user, _, _)| user == "@bob:example.org")
+            .expect("mention still notifies in an unsubscribed thread");
+        assert!(bob.1.iter().any(|action| action == &json!("notify")));
+        assert!(!bob.2, "unsubscribed thread suppresses unread");
     }
 
     #[tokio::test]
@@ -737,7 +884,7 @@ mod tests {
         let recipients: Vec<&str> = evaluated
             .user_actions
             .iter()
-            .map(|(user_id, _)| user_id.as_str())
+            .map(|(user_id, _, _)| user_id.as_str())
             .collect();
         assert_eq!(recipients, ["@carol:example.org"], "invitee only");
         assert!(

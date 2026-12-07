@@ -14,13 +14,17 @@
 //!   `3pid/bind` / `3pid/unbind` calls and their `{sid, client_secret, mxid}`
 //!   bodies.
 //!
-//! The gateway is the Synapse "delegate": a medium is disabled while its URL is
-//! unset, and the requestToken handlers keep their old refusal messages. A
-//! gateway failure is `M_THREEPID_SEND_FAILURE` and leaves no session row.
+//! The JSON gateway is the Synapse "delegate": a medium is disabled while
+//! neither its gateway URL nor (for email) an SMTP relay is configured, and the
+//! requestToken handlers keep their old refusal messages. Email prefers the
+//! configured SMTP relay and falls back to the gateway; a failure is
+//! `M_THREEPID_SEND_FAILURE` and leaves no session row.
 
 use std::time::Duration;
 
-use http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use http::{Request as HttpRequest, StatusCode};
 use ruma::api::error::ErrorKind;
 use serde_json::{Value, json};
 use shitpost_core::{ApiError, Result};
@@ -189,7 +193,10 @@ pub fn canonicalise_msisdn(country: &str, phone_number: &str) -> Result<String> 
 /// Synapse `rest/client/account.py:assert_valid_next_link`: the scheme must be
 /// http(s), `file` and friends are refused as `M_INVALID_PARAM`.
 pub fn assert_valid_next_link(next_link: &str) -> Result<()> {
-    if next_link.starts_with("http://") || next_link.starts_with("https://") {
+    let parsed = reqwest::Url::parse(next_link).map_err(|_| {
+        ApiError::invalid_param("'next_link' domain not included in whitelist, or not http(s)")
+    })?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() {
         Ok(())
     } else {
         Err(ApiError::invalid_param(
@@ -275,18 +282,29 @@ fn submit_url(
         (Purpose::ResetPassword, _) => "account/password/msisdn".to_owned(),
         (Purpose::AddThreepid, _) => format!("account/{}/{medium}", purpose.stem()),
     };
+    let base = ctx
+        .config
+        .public_base_url
+        .as_deref()
+        .map(|base| base.trim_end_matches('/'))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("https://{}", ctx.config.server_name));
     format!(
-        "https://{}/_matrix/client/v3/{path}/submitToken?client_secret={}&sid={}&token={}",
-        ctx.config.server_name,
+        "{base}/_matrix/client/v3/{path}/submitToken?client_secret={}&sid={}&token={}",
         percent_encode(client_secret),
         sid,
         token
     )
 }
 
-/// The JSON body a gateway receives. Email carries the `validation_email`
-/// template class; SMS carries the bare code.
-fn gateway_body(ctx: &Ctx, request: &ValidationRequest<'_>, token: &str, sid: &str) -> Value {
+/// The link a client appends the token to, and the optional `next_link` tail
+/// carried after the code.
+fn link_and_next(
+    ctx: &Ctx,
+    request: &ValidationRequest<'_>,
+    token: &str,
+    sid: &str,
+) -> (String, String) {
     let link = submit_url(
         ctx,
         request.medium,
@@ -301,24 +319,77 @@ fn gateway_body(ctx: &Ctx, request: &ValidationRequest<'_>, token: &str, sid: &s
             if next.contains('?') { "&" } else { "?" }
         )
     });
-    let next = next.as_deref().unwrap_or("");
+    (link, next.unwrap_or_default())
+}
+
+/// One rendered email, before a transport turns it into wire bytes.
+struct RenderedEmail {
+    subject: &'static str,
+    text: String,
+    html: String,
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_email(
+    ctx: &Ctx,
+    request: &ValidationRequest<'_>,
+    token: &str,
+    sid: &str,
+) -> RenderedEmail {
+    let (link, next) = link_and_next(ctx, request, token, sid);
+    RenderedEmail {
+        subject: request.purpose.subject(),
+        text: format!("{}\n\n{link}\n{next}", request.purpose.intro()),
+        html: format!(
+            "<p>{}</p><p><a href=\"{}\" rel=\"noopener\">{}</a></p><p>{}</p>",
+            request.purpose.intro(),
+            escape_html(&link),
+            escape_html(&link),
+            escape_html(&next),
+        ),
+    }
+}
+
+fn render_sms(ctx: &Ctx, request: &ValidationRequest<'_>, token: &str, sid: &str) -> String {
+    let (_, next) = link_and_next(ctx, request, token, sid);
+    format!("Your Matrix validation code is {token}. {next}")
+}
+
+/// The JSON body a gateway receives. Email carries the `validation_email`
+/// template class; SMS carries the bare code.
+fn gateway_body(ctx: &Ctx, request: &ValidationRequest<'_>, token: &str, sid: &str) -> Value {
     if request.medium == "email" {
+        let mail = render_email(ctx, request, token, sid);
         json!({
             "to": request.address,
             "from": ctx.config.threepid.email_from,
-            "subject": request.purpose.subject(),
-            "html": format!(
-                "<p>{}</p><p><a href=\"{link}\">{link}</a></p><p>{next}</p>",
-                request.purpose.intro()
-            ),
-            "text": format!("{}\n\n{link}\n{next}", request.purpose.intro()),
+            "subject": mail.subject,
+            "html": mail.html,
+            "text": mail.text,
         })
     } else {
         json!({
             "to": request.address,
             "from": ctx.config.threepid.sms_from,
-            "message": format!("Your Matrix validation code is {token}. {next}"),
+            "message": render_sms(ctx, request, token, sid),
         })
+    }
+}
+
+/// Whether `requestToken` can deliver on this medium: a configured SMTP relay
+/// or email gateway for email, an SMS gateway for msisdn.
+pub fn medium_available(ctx: &Ctx, medium: &str) -> bool {
+    if medium == "email" {
+        ctx.config.smtp.is_enabled() || ctx.config.threepid.email_gateway_url.is_some()
+    } else {
+        ctx.config.threepid.sms_gateway_url.is_some()
     }
 }
 
@@ -340,6 +411,102 @@ async fn post_to_gateway(ctx: &Ctx, url: &str, body: &Value, medium: &str) -> Re
     }
 }
 
+/// Deliver one email through the configured SMTP relay. This is the primary
+/// path; [`send_validation`] falls back to the JSON gateway only when SMTP is
+/// unset.
+async fn send_email_smtp(
+    ctx: &Ctx,
+    request: &ValidationRequest<'_>,
+    token: &str,
+    sid: &str,
+) -> Result<(), ApiError> {
+    use lettre::AsyncTransport as _;
+    use lettre::message::{Mailbox, Message, MultiPart};
+
+    let url = ctx
+        .config
+        .smtp
+        .url
+        .as_deref()
+        .ok_or_else(|| send_failure("email"))?;
+    let mail = render_email(ctx, request, token, sid);
+    let from: Mailbox = ctx
+        .config
+        .smtp
+        .from
+        .as_deref()
+        .unwrap_or(&ctx.config.threepid.email_from)
+        .parse()
+        .map_err(|_| send_failure("email"))?;
+    let to: Mailbox = request.address.parse().map_err(|_| send_failure("email"))?;
+    let message = Message::builder()
+        .from(from)
+        .to(to)
+        .subject(mail.subject)
+        .multipart(MultiPart::alternative_plain_html(mail.text, mail.html))
+        .map_err(|_| send_failure("email"))?;
+
+    let mut builder = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::from_url(url)
+        .map_err(|error| {
+            tracing::warn!(%error, "configured SMTP URL is not usable");
+            send_failure("email")
+        })?
+        .timeout(Some(GATEWAY_TIMEOUT));
+    if let (Some(username), Some(password)) = (
+        ctx.config.smtp.username.as_deref(),
+        ctx.config.smtp.password.as_deref(),
+    ) {
+        builder = builder.credentials(lettre::transport::smtp::authentication::Credentials::new(
+            username.to_owned(),
+            password.to_owned(),
+        ));
+    }
+    builder
+        .build()
+        .send(message)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(%error, "SMTP delivery failed");
+            send_failure("email")
+        })
+}
+
+/// Hand the rendered message to the transport for its medium.
+async fn deliver(
+    ctx: &Ctx,
+    request: &ValidationRequest<'_>,
+    token: &str,
+    sid: &str,
+) -> Result<(), ApiError> {
+    let gateway = match request.medium {
+        "email" => ctx.config.threepid.email_gateway_url.as_deref(),
+        _ => ctx.config.threepid.sms_gateway_url.as_deref(),
+    };
+    if request.medium == "email" && ctx.config.smtp.is_enabled() {
+        let smtp = send_email_smtp(ctx, request, token, sid).await;
+        if smtp.is_ok() {
+            return smtp;
+        }
+        // A broken relay must not lose the validation: the gateway is the
+        // fallback, and only both failing is a send failure.
+        if let Some(url) = gateway {
+            let body = gateway_body(ctx, request, token, sid);
+            return post_to_gateway(ctx, url, &body, request.medium).await;
+        }
+        return smtp;
+    }
+    let Some(url) = gateway else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidMediumNotSupported,
+            "The validation medium is not configured",
+        ));
+    };
+    let body = gateway_body(ctx, request, token, sid);
+    post_to_gateway(ctx, url, &body, request.medium).await
+}
+
 /// `send_threepid_validation`: reuse or open a session, apply the
 /// `send_attempt` and attempt-cap rules, send, then commit the token.
 ///
@@ -350,17 +517,13 @@ pub async fn send_validation(
     ctx: &Ctx,
     request: &ValidationRequest<'_>,
 ) -> Result<String, ApiError> {
-    let gateway_url = match request.medium {
-        "email" => ctx.config.threepid.email_gateway_url.as_deref(),
-        _ => ctx.config.threepid.sms_gateway_url.as_deref(),
-    }
-    .ok_or_else(|| {
-        ApiError::new(
+    if !medium_available(ctx, request.medium) {
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ErrorKind::ThreepidMediumNotSupported,
             "The validation medium is not configured",
-        )
-    })?;
+        ));
+    }
 
     let now = now_ms();
     let existing = accounts::get_threepid_validation_session(
@@ -400,8 +563,7 @@ pub async fn send_validation(
         .next_link
         .map(|next| append_next_link(next, &session_id, request.client_secret));
     let token = random_token()?;
-    let body = gateway_body(ctx, request, &token, &session_id);
-    post_to_gateway(ctx, gateway_url, &body, request.medium).await?;
+    deliver(ctx, request, &token, &session_id).await?;
 
     let token_expires =
         now.saturating_add(ctx.config.threepid.validation_token_lifetime.as_millis() as i64);
@@ -449,6 +611,77 @@ fn identity_url(id_server: &str, path: &str) -> String {
     }
 }
 
+/// Validate an `id_server` before building its URL. A client names a Matrix
+/// server; a configured (and some client) value may carry the `http(s)://`
+/// scheme a local test double needs, so both are accepted — but never a path.
+pub fn validate_id_server(id_server: &str) -> Result<()> {
+    let id_server = id_server.trim();
+    if id_server.is_empty() {
+        return Err(ApiError::missing_param("Missing id_server"));
+    }
+    let host = id_server
+        .strip_prefix("https://")
+        .or_else(|| id_server.strip_prefix("http://"))
+        .map(|host| host.trim_end_matches('/'))
+        .unwrap_or(id_server);
+    if host.is_empty() || host.contains('/') {
+        return Err(ApiError::invalid_param("Invalid id_server"));
+    }
+    host.parse::<ruma::OwnedServerName>()
+        .map_err(|_| ApiError::invalid_param("Invalid id_server"))?;
+    Ok(())
+}
+
+/// Turn an identity-server error response into the client-facing error, keeping
+/// its status and `errcode` (`M_SESSION_NOT_VALIDATED`, `M_TERMS_NOT_SIGNED`,
+/// …) instead of collapsing every failure to a 500.
+pub fn proxy_matrix_error(status: StatusCode, body: &[u8]) -> ApiError {
+    let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let message = payload
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("Identity server error");
+    match payload.get("errcode").and_then(Value::as_str) {
+        Some(errcode) => ApiError::new(status, custom_kind(errcode), message),
+        None => ApiError::new(status, ErrorKind::Unknown, message),
+    }
+}
+
+/// A 2xx identity response body, or the proxied error.
+async fn identity_ok(response: reqwest::Response) -> Result<Value, ApiError> {
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| ApiError::internal_error("Failed to read the identity server response"))?;
+    if !status.is_success() {
+        return Err(proxy_matrix_error(status, &body));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ApiError::internal_error("Identity server returned malformed JSON"))
+}
+
+/// One identity API call with the bearer token; transport failures stay 500.
+async fn identity_call(
+    ctx: &Ctx,
+    id_server: &str,
+    path: &str,
+    body: &Value,
+    bearer: &str,
+) -> Result<Value, ApiError> {
+    let url = identity_url(id_server, path);
+    let response = ctx
+        .http
+        .post(&url)
+        .timeout(GATEWAY_TIMEOUT)
+        .bearer_auth(bearer)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| ApiError::internal_error("Failed to contact the identity server"))?;
+    identity_ok(response).await
+}
+
 /// `bind_threepid`: ask the identity server to bind, then record the threepid
 /// and the bind. Nothing is written when the IS call fails.
 pub async fn bind_threepid(
@@ -459,27 +692,16 @@ pub async fn bind_threepid(
     client_secret: &str,
     id_access_token: &str,
 ) -> Result<(), ApiError> {
-    let url = identity_url(id_server, "/_matrix/identity/v2/3pid/bind");
+    validate_id_server(id_server)?;
     let body = json!({ "sid": sid, "client_secret": client_secret, "mxid": user_id });
-    let response = ctx
-        .http
-        .post(&url)
-        .timeout(GATEWAY_TIMEOUT)
-        .bearer_auth(id_access_token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| ApiError::internal_error("Failed to contact the identity server"))?;
-    if !response.status().is_success() {
-        return Err(ApiError::internal_error(format!(
-            "Identity server returned {}",
-            response.status()
-        )));
-    }
-    let data: Value = response
-        .json()
-        .await
-        .map_err(|_| ApiError::internal_error("Identity server returned malformed JSON"))?;
+    let data = identity_call(
+        ctx,
+        id_server,
+        "/_matrix/identity/v2/3pid/bind",
+        &body,
+        id_access_token,
+    )
+    .await?;
     let medium = data["medium"]
         .as_str()
         .ok_or_else(|| ApiError::internal_error("Identity server did not return a medium"))?;
@@ -491,6 +713,116 @@ pub async fn bind_threepid(
     accounts::user_add_threepid(&ctx.database, user_id, medium, address, validated_at, now).await?;
     accounts::add_user_bound_threepid(&ctx.database, user_id, medium, address, id_server).await?;
     Ok(())
+}
+
+/// The fields `store-invite` accepted: the invite token, the address's display
+/// name, and the keys the eventual `m.room.third_party_invite` carries.
+pub struct StoredInvite {
+    pub token: String,
+    pub display_name: String,
+    pub public_keys: Vec<Value>,
+}
+
+/// `POST /_matrix/identity/v2/store-invite` (Synapse
+/// `handlers/identity.py:IdentityHandler.store_invite`). Returns the token and
+/// public keys the caller puts into `m.room.third_party_invite`; IS errors are
+/// proxied with their status and errcode.
+pub async fn store_invite(
+    ctx: &Ctx,
+    id_server: &str,
+    id_access_token: &str,
+    body: &Value,
+) -> Result<StoredInvite, ApiError> {
+    validate_id_server(id_server)?;
+    let data = identity_call(
+        ctx,
+        id_server,
+        "/_matrix/identity/v2/store-invite",
+        body,
+        id_access_token,
+    )
+    .await?;
+    let token = data["token"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal_error("Identity server did not return a token"))?
+        .to_owned();
+    let display_name = data["display_name"].as_str().unwrap_or("").to_owned();
+    let public_keys = data["public_keys"]
+        .as_array()
+        .map(|keys| keys.iter().filter(|key| key.is_object()).cloned().collect())
+        .unwrap_or_default();
+    Ok(StoredInvite {
+        token,
+        display_name,
+        public_keys,
+    })
+}
+
+/// Validate a `submitToken` POST against the stored session and answer the
+/// `next_link` that was attached when the session was opened (`None` when the
+/// client should stay put). All check ordering lives in the repo helper.
+pub async fn validate_submit_token(
+    ctx: &Ctx,
+    sid: &str,
+    client_secret: &str,
+    token: &str,
+) -> Result<Option<String>, ApiError> {
+    accounts::validate_threepid_session(&ctx.database, sid, client_secret, token, now_ms()).await
+}
+
+/// `POST .../submitToken` for every medium and purpose: validate the stored
+/// session and answer its `next_link` as a `302`, or `{}` when there is none.
+pub async fn submit_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let body: Value = serde_json::from_slice(request.body())
+        .map_err(|error| ApiError::bad_json(format!("request body: {error}")))?;
+    let client_secret = body
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing client_secret"))?;
+    let sid = body
+        .get("sid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing sid"))?;
+    if ctx.temp.is_available() {
+        let outcome = ctx
+            .temp
+            .rate_limit(
+                &format!("threepid_submit:{sid}"),
+                shitpost_ephemeral::RateLimit {
+                    burst_count: 20,
+                    rate_hz: 0.33,
+                },
+                1,
+                true,
+            )
+            .await
+            .map_err(|error| ApiError::internal_error(format!("rate limit: {error}")))?;
+        if !outcome.allowed {
+            return Err(ApiError::limit_exceeded(
+                outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+            ));
+        }
+    }
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing token"))?;
+    match validate_submit_token(ctx, sid, client_secret, token).await? {
+        Some(next_link) => {
+            let parsed = reqwest::Url::parse(&next_link)
+                .map_err(|_| ApiError::internal_error("stored next_link is not a valid URL"))?;
+            let mut response = Response::new(axum::body::Body::empty());
+            *response.status_mut() = StatusCode::FOUND;
+            let location = http::HeaderValue::from_str(parsed.as_str()).map_err(|_| {
+                ApiError::internal_error("stored next_link is not a valid header value")
+            })?;
+            response
+                .headers_mut()
+                .insert(http::header::LOCATION, location);
+            Ok(response)
+        }
+        None => Ok(axum::Json(json!({})).into_response()),
+    }
 }
 
 /// `try_unbind_threepid`: unbind from the named server, or from every server
@@ -692,6 +1024,8 @@ mod tests {
                 validation_session_lifetime: Duration::from_secs(24 * 60 * 60),
                 validation_max_attempts: attempts,
             },
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }
@@ -1094,6 +1428,147 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn id_server_accepts_a_name_or_base_url_but_not_a_path() {
+        assert!(validate_id_server("is.example.org").is_ok());
+        assert!(validate_id_server("is.example.org:8448").is_ok());
+        assert!(validate_id_server("https://is.example.org").is_ok());
+        assert!(validate_id_server("is.example.org/path").is_err());
+        assert!(validate_id_server("").is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_proxies_the_identity_servers_status_and_errcode() {
+        let identity = spawn_mock().await;
+        identity.answer(
+            400,
+            json!({ "errcode": "M_SESSION_NOT_VALIDATED", "error": "Session not validated" }),
+        );
+        let ctx = test_ctx(&identity, Some(identity.base.clone()), 5).await;
+        seed_user(&ctx).await;
+        let error = bind_threepid(&ctx, USER, &identity.base, "sid-1", "asecret", "id-token")
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_SESSION_NOT_VALIDATED");
+        assert_eq!(
+            user_threepids::Entity::find()
+                .all(&ctx.database)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    async fn seed_validated_session(ctx: &Ctx, sid: &str, secret: &str, next: Option<&str>) {
+        accounts::start_or_continue_validation_session(
+            &ctx.database,
+            "email",
+            "alice@example.org",
+            sid,
+            secret,
+            1,
+            next,
+            "123456",
+            now_ms() + 60_000,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_token_redirects_to_the_stored_next_link() {
+        let gateway = spawn_mock().await;
+        let ctx = test_ctx(&gateway, None, 5).await;
+        let next = "https://client.example/done?sid=sid-1&client_secret=asecret";
+        seed_validated_session(&ctx, "sid-1", "asecret", Some(next)).await;
+
+        let response = submit_token(
+            &ctx,
+            post_request(
+                "/_matrix/client/v3/register/email/submitToken",
+                None,
+                json!({ "client_secret": "asecret", "sid": "sid-1", "token": "123456" }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::FOUND);
+        assert_eq!(response.headers()[http::header::LOCATION], next);
+    }
+
+    #[tokio::test]
+    async fn submit_token_answers_empty_json_without_a_next_link() {
+        let gateway = spawn_mock().await;
+        let ctx = test_ctx(&gateway, None, 5).await;
+        seed_validated_session(&ctx, "sid-2", "asecret", None).await;
+        let (status, body) = response_json(
+            submit_token(
+                &ctx,
+                post_request(
+                    "/_matrix/client/v3/account/3pid/email/submitToken",
+                    None,
+                    json!({ "client_secret": "asecret", "sid": "sid-2", "token": "123456" }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({}));
+    }
+
+    #[tokio::test]
+    async fn submit_token_rejects_a_wrong_token() {
+        let gateway = spawn_mock().await;
+        let ctx = test_ctx(&gateway, None, 5).await;
+        seed_validated_session(&ctx, "sid-3", "asecret", None).await;
+        let error = submit_token(
+            &ctx,
+            post_request(
+                "/_matrix/client/v3/account/password/email/submitToken",
+                None,
+                json!({ "client_secret": "asecret", "sid": "sid-3", "token": "000000" }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_THREEPID_AUTH_FAILED");
+    }
+
+    #[tokio::test]
+    async fn store_invite_returns_the_token_and_public_keys() {
+        let identity = spawn_mock().await;
+        identity.answer(
+            200,
+            json!({
+                "token": "invite-token",
+                "display_name": "al***@example.org",
+                "public_keys": [{ "public_key": "abcd", "key_validity_url": "https://is/valid" }],
+            }),
+        );
+        let ctx = test_ctx(&identity, Some(identity.base.clone()), 5).await;
+        let stored = store_invite(
+            &ctx,
+            &identity.base,
+            "id-token",
+            &json!({ "address": "alice@example.org", "medium": "email" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.token, "invite-token");
+        assert_eq!(stored.display_name, "al***@example.org");
+        assert_eq!(stored.public_keys.len(), 1);
+        let requests = identity.requests();
+        assert_eq!(
+            requests[0].0.get(http::header::AUTHORIZATION).unwrap(),
+            "Bearer id-token"
         );
     }
 }

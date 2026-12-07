@@ -2,9 +2,9 @@
 
 Decision record. One section per blocker / major finding. The tie-breaker is
 SYNAPSE WINS (`/d/tmp/synapse-reference/synapse`) when a design artifact and
-Synapse disagree; scope bans (federation, sliding sync, delayed events,
-dehydrated devices, thread_subscriptions) win over Synapse features and leave a
-seam that returns the correct "not supported" error.
+Synapse disagree; the former scope bans are lifted and implemented:
+federation, sliding sync, delayed events, dehydrated devices and thread
+subscriptions. Missing MSC keys remain the capability signal for unlisted work.
 
 The machine-readable companion is `docs/design/impl-plan.json` (17 domains,
 110 tables, 9 shared types, 166 handler placements, 18 blocker resolutions).
@@ -400,22 +400,21 @@ counter under a live token and asserts the token still compares `<=` next_batch.
 
 **Decision:** Keep the crate's **14-field** `StreamToken` layout
 (crates/shitpost-core/src/token.rs) — the architecture's 8-field sketch is
-documentation only; clients treat tokens as opaque. Out-of-scope slots ALWAYS
-encode as 0: `groups_key` (Synapse-obsolete), `un_partial_stated_rooms_key`
-(federation faster-joins), `thread_subscriptions_key` (BANNED),
-`sticky_events_key` (BANNED). `profile_updates_key` is **live** (profile writes
-bump it) and `quarantined_media_key` is **live** (media quarantine stream).
-Decode: non-zero values in banned slots are accepted but ignored (treated as 0),
-so old or foreign tokens parse; they never gate a comparison. Parse errors map to
+documentation only; clients treat tokens as opaque. Reserved slots always encode
+as 0: `groups_key` (Synapse-obsolete), `un_partial_stated_rooms_key`
+(federation faster-joins), `sticky_events_key`. `thread_subscriptions_key`,
+`profile_updates_key` and `quarantined_media_key` are **live**. Decode accepts
+non-zero reserved values and ignores them, so old or foreign tokens parse; they
+never gate a comparison. Parse errors map to
 400 `M_INVALID_PARAM` at the dispatch edge.
 
 **Synapse source:** types/__init__.py:StreamToken (:1143-1200; groups_key "now
 unused"; thread_subscriptions_key / sticky_events_key / un_partial_stated_rooms_key
 are reserved slots); crates/shitpost-core/src/token.rs (14 fields).
 
-**Consequence:** token encode/decode tests pin the 14-slot wire string; no stream
-work for thread_subscriptions/sticky/un_partial; sync code must not read those
-slots.
+**Consequence:** token encode/decode tests pin the 14-slot wire string;
+thread-subscription writes advance their stream, and sticky/un_partial stay
+reserved.
 
 ---
 
@@ -447,26 +446,21 @@ bullet is dead; integration tests cover the flag on/off matrix.
 
 ### network-seams
 
-**Decision:** Outbound network that is not federation is either real or an
-explicit seam with Synapse-shaped errors — never faked.
+**Decision:** Outbound network is real; only an entirely unconfigured provider
+is an explicit seam with Synapse-shaped errors — never faked.
 
-1. Identity-server 3pid lookup (`inviteBy3PID`, `bind3PID` IS bind,
-   `unbind3pidFromAccount` IS unbind): with no `id_server` configured return
-   `ApiError::bad_request("No identity server is configured")` (Synapse's 400
-   shape); with one configured the lookup/bind is a real HTTP call via
-   shitpost-http. `third_party_signed` redemption on join is **federation** ->
-   `ApiError::bad_request("third_party_signed is not supported")`.
-2. Email/SMS `requestToken*`: no gateway configured ->
-   `ApiError::bad_request("No email server is configured")` (and the MSISDN
-   equivalent); `threepid_validation_token` rows remain the durable session.
+1. Identity-server 3PID invite/bind/unbind call the configured IS. With no
+   `id_server` configured, the existing 400 shape remains. `third_party_signed`
+   redemption exchanges the signed invite through federation and completes the
+   local join.
+2. Email/SMS `requestToken*` deliver through SMTP or the configured SMS gateway;
+   an unconfigured medium is `M_THREEPID_MEDIUM_NOT_SUPPORTED`.
 3. URL preview: `url_preview_enabled=false` -> 404; enabled -> real HTTP fetch
    via shitpost-http, cached in `local_media_repository_url_cache`.
-4. Remote media (`mxc://otherServer/...`): `ApiError::not_found()` /
-   M_NOT_FOUND "Remote media is not supported"; `remote_media_cache*` never
-   written.
+4. Remote media (`mxc://otherServer/...`) is fetched and cached in
+   `remote_media_cache*` through signed federation; an origin failure is 502/504.
 5. SSO/CAS/SAML/OAuth stages: `ApiError::bad_request("No SSO provider
-   configured")`; only password / m.login.token / guest / registration-token UIAA
-   stages exist.
+   configured")` when unset; configured providers run the real flow.
 
 **Synapse source:** handlers/identity.py ("No identity server is configured");
 handlers/send_email.py; rest/media/preview_url_resource.py;
@@ -571,10 +565,10 @@ PUT-safe; a retried transaction returns the stored response.
 | --- | --- |
 | federation outbound (outbox, sender, device-list pokes) | implemented: signed/hashed enqueue, leased sender, retries, pokes; inbound S2S complete |
 | room placement migration | implemented: fenced snapshot copy, id remap, verification, switch/finish/rollback and gap record (`adr-room-migration.md`) |
-| sliding sync | no tables, no routes; `/sync` only |
-| delayed events | no tables, no routes |
-| dehydrated devices | no tables, no routes |
-| thread_subscriptions | no tables; `thread_subscriptions_key` token slot always 0 |
+| sliding sync | implemented: `/v4/sync`, connection state and feature flag |
+| delayed events | implemented: durable user-shard rows, worker, capability and endpoints |
+| dehydrated devices | implemented: device/key storage, event read and deletion cascade |
+| thread_subscriptions | implemented: state machine, `postcontent` rules and token stream |
 
 ## Machine-consumable outputs
 

@@ -86,6 +86,19 @@ pub async fn put_json(
     send_json(client, "PUT", endpoint, hs_token, body).await
 }
 
+/// `GET {endpoint}` with `Authorization: Bearer {hs_token}` and no body.
+///
+/// Synapse `SimpleHttpClient.get_json` — used for
+/// `query_room_alias_exists` (`GET /_matrix/app/v1/rooms/{roomAlias}`), where
+/// only the status carries meaning.
+pub async fn get_json(
+    client: &reqwest::Client,
+    endpoint: &str,
+    hs_token: &str,
+) -> Result<AsReply, AsError> {
+    send(client, "GET", endpoint, hs_token, None).await
+}
+
 /// One JSON request/response round trip against the AS.
 async fn send_json(
     client: &reqwest::Client,
@@ -94,23 +107,34 @@ async fn send_json(
     hs_token: &str,
     body: &Value,
 ) -> Result<AsReply, AsError> {
+    send(client, method, endpoint, hs_token, Some(body)).await
+}
+
+async fn send(
+    client: &reqwest::Client,
+    method: &str,
+    endpoint: &str,
+    hs_token: &str,
+    body: Option<&Value>,
+) -> Result<AsReply, AsError> {
     let request = match method {
         "PUT" => client.put(endpoint),
+        "GET" => client.get(endpoint),
         _ => client.post(endpoint),
     };
-    let response = request
+    let mut request = request
         .timeout(REQUEST_TIMEOUT)
-        .header(http::header::AUTHORIZATION, format!("Bearer {hs_token}"))
-        .json(body)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                AsError::Timeout(error.to_string())
-            } else {
-                AsError::Failed(error.to_string())
-            }
-        })?;
+        .header(http::header::AUTHORIZATION, format!("Bearer {hs_token}"));
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            AsError::Timeout(error.to_string())
+        } else {
+            AsError::Failed(error.to_string())
+        }
+    })?;
     let status = response.status();
     let body = response
         .text()
@@ -217,6 +241,41 @@ mod tests {
         }
         let request = rx.recv().unwrap();
         assert!(request.starts_with("PUT /_matrix/app/v1/transactions/7 HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn get_json_sends_bearer_and_no_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if n == 0 || buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tx.send(String::from_utf8_lossy(&buf).into_owned()).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let url = format!("http://{addr}/_matrix/app/v1/rooms/%23alias%3Aexample.org");
+        assert!(matches!(
+            get_json(&reqwest::Client::new(), &url, "hs").await.unwrap(),
+            AsReply::Ok
+        ));
+        let request = rx.recv().unwrap();
+        assert!(request.starts_with("GET /_matrix/app/v1/rooms/%23alias%3Aexample.org HTTP/1.1"));
+        assert!(request.contains("authorization: Bearer hs"));
+        assert!(!request.to_ascii_lowercase().contains("content-length: 2"));
     }
 
     #[tokio::test]

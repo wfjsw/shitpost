@@ -13,8 +13,8 @@
 //! `pattern` or the `pattern_type` user forms), `event_property_is`,
 //! `event_property_contains`, `contains_display_name`, `room_member_count`,
 //! `sender_notification_permission`, and the experimental
-//! `related_event_match` / `room_version_supports`. `io.element.msc4306.*`
-//! (thread subscriptions) is out of scope and never matches.
+//! `related_event_match` / `room_version_supports`, and (MSC4306, behind the
+//! config flag) `io.element.msc4306.thread_subscription`.
 //!
 //! Glob semantics are Synapse's `utils.rs`: `*` / `?` wildcards,
 //! case-insensitive; `content.body` is matched per *word*
@@ -197,6 +197,7 @@ fn localpart_from_id(user_id: &str) -> Option<&str> {
 
 /// Synapse `PushRuleEvaluator`: everything about the event that conditions can
 /// see, computed once per event.
+#[derive(Clone)]
 pub struct PushRuleEvaluator {
     /// The flattened event (Synapse `flattened_keys`).
     pub flattened_keys: BTreeMap<String, Value>,
@@ -220,6 +221,13 @@ pub struct PushRuleEvaluator {
     pub msc3931_enabled: bool,
     /// MSC4210 "remove legacy mentions" (off by default in Synapse).
     pub msc4210_enabled: bool,
+    /// MSC4306 master switch (config flag).
+    pub msc4306_enabled: bool,
+    /// Whether the event belongs to a thread (thread id is not `main`).
+    pub in_thread: bool,
+    /// The evaluating user's subscription state in that thread; `None` is the
+    /// default (unsubscribed).
+    pub thread_subscription: Option<bool>,
 }
 
 impl PushRuleEvaluator {
@@ -393,8 +401,16 @@ impl PushRuleEvaluator {
                         .iter()
                         .any(|flag| flag == feature)
             }
-            // `io.element.msc4306.thread_subscription` (thread subscriptions)
-            // is out of scope and unknown kinds fail their rule.
+            "io.element.msc4306.thread_subscription" => {
+                if !self.msc4306_enabled || !self.in_thread {
+                    return false;
+                }
+                let Some(subscribed) = condition.get("subscribed").and_then(Value::as_bool) else {
+                    return false;
+                };
+                subscribed == self.thread_subscription.unwrap_or(false)
+            }
+            // Unknown kinds fail their rule.
             _ => false,
         }
     }
@@ -516,6 +532,9 @@ mod tests {
             room_version_feature_flags: Vec::new(),
             msc3931_enabled: false,
             msc4210_enabled: false,
+            msc4306_enabled: false,
+            in_thread: false,
+            thread_subscription: None,
         }
     }
 
@@ -724,5 +743,59 @@ mod tests {
         // …but an event carrying m.mentions drops it (Synapse run()).
         evaluator.has_mentions = true;
         assert!(evaluator.run(&rules, None, Some("alice")).is_empty());
+    }
+
+    #[test]
+    fn thread_subscription_condition_needs_flag_thread_and_exact_state() {
+        let condition = |subscribed: bool| {
+            json!({
+                "kind": "io.element.msc4306.thread_subscription",
+                "subscribed": subscribed,
+            })
+        };
+        let mut evaluator = evaluator_with_body("hi");
+        assert!(!evaluator.match_condition(&condition(false), None, None));
+
+        evaluator.msc4306_enabled = true;
+        // Outside a thread the condition never matches.
+        assert!(!evaluator.match_condition(&condition(false), None, None));
+
+        evaluator.in_thread = true;
+        // No row is the default unsubscribed state.
+        assert!(evaluator.match_condition(&condition(false), None, None));
+        assert!(!evaluator.match_condition(&condition(true), None, None));
+
+        evaluator.thread_subscription = Some(true);
+        assert!(evaluator.match_condition(&condition(true), None, None));
+        assert!(!evaluator.match_condition(&condition(false), None, None));
+
+        evaluator.thread_subscription = Some(false);
+        assert!(evaluator.match_condition(&condition(false), None, None));
+        assert!(!evaluator.match_condition(&condition(true), None, None));
+    }
+
+    #[test]
+    fn postcontent_rule_stops_with_empty_actions() {
+        let mut evaluator = evaluator_with_body("hi");
+        evaluator.msc4306_enabled = true;
+        evaluator.in_thread = true;
+        let rules = vec![
+            rule(
+                "global/postcontent/.m.rule.unsubscribed_thread",
+                json!([{
+                    "kind": "io.element.msc4306.thread_subscription",
+                    "subscribed": false,
+                }]),
+                json!([]),
+            ),
+            rule(
+                "global/underride/.m.rule.message",
+                json!([{ "kind": "event_match", "key": "type", "pattern": "m.room.message" }]),
+                json!(["notify"]),
+            ),
+        ];
+        // First match wins: the empty postcontent rule suppresses the
+        // underride notify for an unsubscribed thread.
+        assert!(evaluator.run(&rules, None, None).is_empty());
     }
 }

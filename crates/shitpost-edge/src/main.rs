@@ -633,10 +633,9 @@ async fn route(
         }
         other => other,
     };
-    let incoming_hop = headers
-        .get("x-shitpost-hop")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u8>().ok());
+    // The edge is the external boundary: a client-supplied hop must not skip
+    // the user-home hop. Internal callers reach region ingress directly.
+    let incoming_hop: Option<u8> = None;
     let placement = match &room_id {
         Some(room_id) => match edge.placements.room(room_id).await {
             Ok(placement) => placement,
@@ -1397,12 +1396,10 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     if let Some(value) = fence.and_then(|fence| HeaderValue::from_str(&fence.to_string()).ok()) {
         headers.insert(HeaderName::from_static("x-shitpost-fence"), value);
     }
-    if !headers.contains_key("x-shitpost-hop") {
-        headers.insert(
-            HeaderName::from_static("x-shitpost-hop"),
-            HeaderValue::from_static("0"),
-        );
-    }
+    headers.insert(
+        HeaderName::from_static("x-shitpost-hop"),
+        HeaderValue::from_static("0"),
+    );
     if !headers.contains_key("x-shitpost-origin-node")
         && let Some(node) = edge.cluster.config().node_id()
         && let Ok(value) = HeaderValue::from_str(node)

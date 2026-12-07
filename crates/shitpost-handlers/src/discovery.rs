@@ -64,7 +64,7 @@ fn supported_versions() -> Vec<String> {
     [
         "r0.0.1", "r0.1.0", "r0.2.0", "r0.3.0", "r0.4.0", "r0.5.0", "r0.6.0", "r0.6.1", "v1.1",
         "v1.2", "v1.3", "v1.4", "v1.5", "v1.6", "v1.7", "v1.8", "v1.9", "v1.10", "v1.11", "v1.12",
-        "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19",
+        "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19", "v1.20",
     ]
     .iter()
     .map(|version| (*version).to_owned())
@@ -76,10 +76,9 @@ fn supported_versions() -> Vec<String> {
 ///
 /// Only the features this tree implements are advertised; a key a client does
 /// not see is "unsupported" (spec: `versions.yaml`), which is what we want for
-/// everything not on this list. Synapse's scope-banned entries —
-/// `org.matrix.msc4140` (delayed events), `org.matrix.simplified_msc3575`
-/// (sliding sync) and `org.matrix.msc4306` (thread subscriptions) — are
-/// omitted on purpose and must stay omitted.
+/// everything not on this list. Delayed events and sliding sync are
+/// advertised only while their config knob is on; `org.matrix.msc4306`
+/// (thread subscriptions) stays opt-in.
 async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<String, bool>> {
     // The entries Synapse sets unconditionally whose feature this tree's
     // operation catalog carries (evidence noted per row).
@@ -110,10 +109,27 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
         // MSC4133 arbitrary profile fields (stable name): `getProfileField` /
         // `setProfileField` / `deleteProfileField`.
         ("uk.tcpip.msc4133.stable", true),
+        // MSC3814 dehydrated devices.
+        ("org.matrix.msc3814", true),
+        // MSC2716 historical batch import.
+        ("org.matrix.msc2716", true),
+        // MSC4242 state DAG room version support.
+        ("org.matrix.msc4242", true),
     ]
     .into_iter()
     .map(|(name, enabled)| (name.to_owned(), enabled))
     .collect();
+
+    if ctx.config.delayed_events.enabled {
+        features.insert("org.matrix.msc4140".to_owned(), true);
+        features.insert("org.matrix.msc4140.stable".to_owned(), true);
+    }
+    if ctx.config.sliding_sync.enabled {
+        features.insert("org.matrix.simplified_msc3575".to_owned(), true);
+    }
+    if ctx.config.msc4306_enabled {
+        features.insert("org.matrix.msc4306".to_owned(), true);
+    }
 
     // Per-user overrides (Synapse: the `per_user_experimental_features` table,
     // `storage/databases/main/experimental_features.py`). The overlay is SQL
@@ -209,16 +225,15 @@ fn well_known_document(config: &shitpost_core::Config) -> Option<JsonValue> {
         );
     }
     for (key, value) in extra_well_known_client_content(config) {
+        // `entry().or_insert` keeps the reserved keys ours even if the extras
+        // carry them (startup validation also rejects that overlap).
         document.entry(key).or_insert(value);
     }
     Some(JsonValue::Object(document))
 }
 
 /// Synapse `config.server.public_baseurl` / `serve_client_wellknown`
-/// (`config/server.py:447-470`).
-///
-/// `Config` does not carry either knob yet — the cross-file seam named in the
-/// findings (`shitpost-core`). With none configured this is Synapse's
+/// (`config/server.py:447-470`). With none configured this is Synapse's
 /// `serve_client_wellknown = False`, so the endpoint answers the spec's 404.
 fn public_baseurl(config: &shitpost_core::Config) -> Option<String> {
     config.public_base_url.clone()
@@ -226,14 +241,24 @@ fn public_baseurl(config: &shitpost_core::Config) -> Option<String> {
 
 /// Synapse `config.registration.default_identity_server`
 /// (`config/registration.py:92`), absent by default.
-fn default_identity_server(_config: &shitpost_core::Config) -> Option<String> {
-    None
+fn default_identity_server(config: &shitpost_core::Config) -> Option<String> {
+    config.well_known.identity_server.clone()
 }
 
 /// Synapse `config.server.extra_well_known_client_content`
 /// (`config/server.py:498-503`), empty by default.
-fn extra_well_known_client_content(_config: &shitpost_core::Config) -> Vec<(String, JsonValue)> {
-    Vec::new()
+fn extra_well_known_client_content(config: &shitpost_core::Config) -> Vec<(String, JsonValue)> {
+    config
+        .well_known
+        .extra_client
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -244,19 +269,17 @@ fn extra_well_known_client_content(_config: &shitpost_core::Config) -> Vec<(Stri
 ///
 /// `specs/matrix-client-server/v1.19/policy_server.yaml` (x-addedInMatrixVersion
 /// 1.18): 200 with `public_keys.ed25519` when this host *is* a policy server,
-/// 404 "No policy server information available" when it is not. Synapse does
-/// not serve this URI at all (`rest/well_known.py` registers only `matrix/server`
-/// and `matrix/client`), so the spec text and the impl-plan ("Config-served
-/// policy document or 404") are the reference. Serving the keys is config-only;
-/// *using* a policy server (m.room.policy signing over federation) stays out of
-/// scope and is not faked here.
+/// 404 "No policy server information available" when it is not. The published
+/// key is the ed25519 key the `/_matrix/policy/v1/sign` endpoint signs with
+/// (`ed25519:policy_server`, `federation_policy.rs`), read from the process
+/// signer; no signer means no policy document.
 pub async fn get_wellknown_policy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (parts, body) = request.into_parts();
     let _request = discover_policy_server::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
-    let Some(document) = policy_server_document(&ctx.config) else {
+    let Some(document) = policy_server_document(ctx).await else {
         return Err(ApiError::not_found(
             "No policy server information available",
         ));
@@ -264,13 +287,27 @@ pub async fn get_wellknown_policy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
     json_ok(document)
 }
 
-/// The policy-server keys this host publishes, or `None` when it is not a
-/// policy server.
-fn policy_server_document(_config: &shitpost_core::Config) -> Option<JsonValue> {
-    // No policy-server signing key is configured anywhere in `Config` yet
-    // (cross-file seam in `shitpost-core`); a homeserver that is not a policy
-    // server is the normal state, and the spec's answer is 404.
-    None
+/// The policy-server keys this host publishes, or `None` when it has no
+/// signer (Synapse does not serve this URI at all; the spec text is the
+/// reference).
+async fn policy_server_document(ctx: &Ctx) -> Option<JsonValue> {
+    use base64::Engine as _;
+    let signer = ctx.signer.as_ref()?;
+    // The sign endpoint always labels its signature `ed25519:policy_server`,
+    // so a verify key carrying that id is the authoritative published key. A
+    // signer that only exposes its current key is used when no such id is
+    // listed (the single-key backend).
+    let signature_key = signer
+        .verify_keys()
+        .into_iter()
+        .find(|key| key.key_id == "ed25519:policy_server")
+        .map(|key| key.public_key);
+    let key = match signature_key {
+        Some(key) => key,
+        None => signer.public_key().await.ok()?,
+    };
+    let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(key);
+    Some(json!({ "public_keys": { "ed25519": encoded } }))
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +332,7 @@ pub(crate) const AVAILABLE_ROOM_VERSIONS: &[(&str, &str)] = &[
     ("10", "stable"),
     ("11", "stable"),
     ("12", "stable"),
+    ("org.matrix.msc4242", "unstable"),
 ];
 
 /// Synapse `DEFAULT_ROOM_VERSION` (`config/server.py:179`): what
@@ -388,6 +426,17 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     capabilities.insert(
         "m.profile_fields".to_owned(),
         JsonValue::Object(profile_fields),
+    );
+    capabilities.insert(
+        "m.delayed_events".to_owned(),
+        if ctx.config.delayed_events.enabled {
+            json!({
+                "max_delay_ms": ctx.config.delayed_events.max_delay_ms,
+                "max_scheduled": ctx.config.delayed_events.max_scheduled,
+            })
+        } else {
+            json!({ "max_delay_ms": 0, "max_scheduled": 0 })
+        },
     );
     if is_admin {
         capabilities.insert(
@@ -485,6 +534,7 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+            ..Default::default()
         }
     }
 
@@ -586,6 +636,7 @@ mod tests {
                 "r0.0.1", "r0.1.0", "r0.2.0", "r0.3.0", "r0.4.0", "r0.5.0", "r0.6.0", "r0.6.1",
                 "v1.1", "v1.2", "v1.3", "v1.4", "v1.5", "v1.6", "v1.7", "v1.8", "v1.9", "v1.10",
                 "v1.11", "v1.12", "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19",
+                "v1.20",
             ])
         );
     }
@@ -605,9 +656,10 @@ mod tests {
         assert_eq!(features["org.matrix.msc3882"], json!(true));
         assert_eq!(features["fi.mau.msc2659.stable"], json!(true));
         assert_eq!(features["uk.tcpip.msc4133.stable"], json!(true));
-        // Scope bans: delayed events, sliding sync, thread subscriptions.
-        assert!(!features.contains_key("org.matrix.msc4140"));
-        assert!(!features.contains_key("org.matrix.simplified_msc3575"));
+        // Config-gated features are on at their defaults; thread subscriptions
+        // stay opt-in.
+        assert_eq!(features["org.matrix.msc4140"], json!(true));
+        assert_eq!(features["org.matrix.simplified_msc3575"], json!(true));
         assert!(!features.contains_key("org.matrix.msc4306"));
     }
 
@@ -724,6 +776,10 @@ mod tests {
         assert_eq!(room_versions["default"], json!(DEFAULT_ROOM_VERSION));
         assert_eq!(room_versions["available"]["6"], json!("stable"));
         assert_eq!(room_versions["available"]["11"], json!("stable"));
+        assert_eq!(
+            room_versions["available"]["org.matrix.msc4242"],
+            json!("unstable")
+        );
         assert!(room_versions["available"].get("5").is_none());
         assert!(room_versions["available"].get("1").is_none());
         // Not an admin: `m.account_moderation` is omitted (spec: the property
@@ -735,7 +791,11 @@ mod tests {
     async fn get_capabilities_names_the_room_versions_we_allow() {
         let versions: Vec<&str> = AVAILABLE_ROOM_VERSIONS.iter().map(|(v, _)| *v).collect();
         // The impl-plan allowlist is 6+ (state-res v1 is absent).
-        assert!(versions.iter().all(|v| v.parse::<u8>().unwrap() >= 6));
+        assert!(
+            versions.iter().all(|v| {
+                shitpost_core::room_version::numeric_version(v).is_some_and(|n| n >= 6)
+            })
+        );
         assert!(versions.contains(&DEFAULT_ROOM_VERSION));
     }
 
@@ -771,5 +831,82 @@ mod tests {
         }
         assert_eq!(capabilities["m.change_password"]["enabled"], json!(true));
         assert_eq!(capabilities["m.get_login_token"]["enabled"], json!(true));
+    }
+
+    struct PolicySigner;
+
+    #[async_trait::async_trait]
+    impl shitpost_cluster::signer::FederationSigner for PolicySigner {
+        fn key_id(&self) -> String {
+            "policy_server".to_owned()
+        }
+
+        async fn sign(&self, _: &[u8]) -> anyhow::Result<shitpost_cluster::signer::Signature> {
+            anyhow::bail!("not needed")
+        }
+
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![7u8; 32])
+        }
+
+        fn verify_keys(&self) -> Vec<shitpost_cluster::signer::KeyMaterial> {
+            vec![shitpost_cluster::signer::KeyMaterial {
+                key_id: "ed25519:policy_server".to_owned(),
+                public_key: vec![7u8; 32],
+            }]
+        }
+
+        async fn rotate(&self) -> anyhow::Result<shitpost_cluster::signer::KeyMaterial> {
+            anyhow::bail!("not needed")
+        }
+
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn old_keys(&self) -> Vec<shitpost_cluster::signer::OldKey> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn get_wellknown_adds_identity_and_extras_without_overriding() {
+        let mut ctx = anonymous_ctx().await;
+        ctx.config.public_base_url = Some("https://hs.example.org".to_owned());
+        ctx.config.well_known.identity_server = Some("https://is.example.org".to_owned());
+        ctx.config.well_known.extra_client = json!({
+            "org.example.custom": { "a": 1 },
+            "m.homeserver": { "base_url": "https://wrong.example.org" },
+        });
+        let body = json_body(
+            get_wellknown(&ctx, request("/.well-known/matrix/client", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["m.homeserver"]["base_url"],
+            json!("https://hs.example.org")
+        );
+        assert_eq!(
+            body["m.identity_server"]["base_url"],
+            json!("https://is.example.org")
+        );
+        assert_eq!(body["org.example.custom"], json!({ "a": 1 }));
+    }
+
+    #[tokio::test]
+    async fn get_wellknown_policy_publishes_the_signer_ed25519_key() {
+        use base64::Engine as _;
+        let mut ctx = anonymous_ctx().await;
+        ctx.signer = Some(std::sync::Arc::new(PolicySigner));
+        let body = json_body(
+            get_wellknown_policy(&ctx, request("/.well-known/matrix/policy_server", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let expected = base64::engine::general_purpose::STANDARD_NO_PAD.encode([7u8; 32]);
+        assert_eq!(body["public_keys"]["ed25519"], json!(expected));
     }
 }

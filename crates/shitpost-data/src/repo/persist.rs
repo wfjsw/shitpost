@@ -44,6 +44,10 @@ pub struct EventToPersist {
     pub context: UnpersistedEventContext,
     pub prev_events: Vec<String>,
     pub auth_events: Vec<String>,
+    /// MSC4242 `prev_state_events`: `Some` exactly for state-DAG rooms, the
+    /// list (empty for create) the state DAG and the derived auth state are
+    /// built from. `None` leaves versions 1-12 on the `auth_events` path.
+    pub prev_state_events: Option<Vec<String>>,
     pub depth: i64,
     /// Top-level `redacts` (room versions before 11). v11+ carries the target
     /// in `content.redacts` instead; both are on the PDU JSON regardless.
@@ -263,13 +267,44 @@ pub async fn persist_events_txn_region(
             .filter(|e| e.event.room_id == *room_id)
             .map(|e| e.event.event_id.clone())
             .collect();
+        // A room is on the state-DAG path when its events carry the field.
+        let state_dag = events_and_contexts
+            .iter()
+            .any(|e| e.event.room_id == *room_id && e.prev_state_events.is_some());
+        // State events are always tips in a state DAG (MSC4242 soft failure);
+        // elsewhere every soft event stays off the tips.
+        let mut state_ids: HashSet<String> = events_and_contexts
+            .iter()
+            .filter(|e| e.event.room_id == *room_id && e.event.state_key.is_some())
+            .map(|e| e.event.event_id.clone())
+            .collect();
+        if state_dag {
+            state_ids.extend(
+                txn.query_all_raw(stmt(
+                    txn,
+                    "SELECT event_id FROM events WHERE room_id = ? AND state_key IS NOT NULL",
+                    vec![room_id.into()],
+                ))
+                .await?
+                .into_iter()
+                .filter_map(|row| row.try_get_by_index::<String>(0).ok()),
+            );
+        }
+        let holds_tip = |item: &EventToPersist| {
+            if item.soft_failed {
+                state_dag && item.event.state_key.is_some()
+            } else {
+                true
+            }
+        };
         // A soft-failed event is not a tip and does not consume one; its
         // predecessors stay current until a valid successor arrives.
         let soft_ids = soft_before.get(room_id).cloned().unwrap_or_default();
+        let is_soft_tip = |id: &String| soft_ids.contains(id) && !state_ids.contains(id);
         let mut referenced: HashSet<String> = HashSet::new();
         for item in events_and_contexts
             .iter()
-            .filter(|e| e.event.room_id == *room_id && !e.soft_failed)
+            .filter(|e| e.event.room_id == *room_id && holds_tip(e))
         {
             for prev in &item.prev_events {
                 referenced.insert(prev.clone());
@@ -280,7 +315,7 @@ pub async fn persist_events_txn_region(
         let mut superseded: HashSet<String> = HashSet::new();
         let mut stack: Vec<String> = referenced
             .iter()
-            .filter(|prev| soft_ids.contains(*prev))
+            .filter(|prev| is_soft_tip(prev))
             .cloned()
             .collect();
         while let Some(id) = stack.pop() {
@@ -298,7 +333,7 @@ pub async fn persist_events_txn_region(
                 .filter_map(|row| row.try_get_by_index::<String>(0).ok())
                 .collect();
             for prev in prevs {
-                if soft_ids.contains(&prev) {
+                if is_soft_tip(&prev) {
                     stack.push(prev);
                 } else {
                     superseded.insert(prev);
@@ -310,12 +345,16 @@ pub async fn persist_events_txn_region(
             .filter(|id| {
                 !batch_ids.contains(id)
                     && !referenced.contains(id)
-                    && !soft_ids.contains(id)
+                    && !is_soft_tip(id)
                     && !superseded.contains(id)
             })
             .collect();
-        for id in &batch_ids {
-            if !referenced.contains(id) && !soft_ids.contains(id) {
+        for item in events_and_contexts
+            .iter()
+            .filter(|e| e.event.room_id == *room_id)
+        {
+            let id = &item.event.event_id;
+            if holds_tip(item) && !referenced.contains(id) && !is_soft_tip(id) {
                 new_tips.insert(id.clone());
             }
         }
@@ -412,6 +451,27 @@ async fn persist_one(
         })
         .collect();
     crate::repo::rooms::insert_event_edges(txn, &edges).await?;
+
+    // MSC4242 state-DAG edges. The event JSON also carries
+    // `prev_state_events`; this table is the walkable form.
+    if let Some(prev_state) = &item.prev_state_events {
+        let state_edges: Vec<(String, String, String)> = prev_state
+            .iter()
+            .map(|prev| (event.event_id.clone(), event.room_id.clone(), prev.clone()))
+            .collect();
+        crate::repo::rooms::insert_event_prev_state(txn, &state_edges).await?;
+        // A state event supersedes the extremities it names; a non-state
+        // event leaves the state DAG where it is.
+        if is_state {
+            crate::repo::rooms::update_state_extremities(
+                txn,
+                &event.room_id,
+                prev_state,
+                Some(&event.event_id),
+            )
+            .await?;
+        }
+    }
 
     // Auth edges.
     let auth_edges: Vec<(String, String, String)> = item
@@ -703,7 +763,14 @@ pub fn redact_event_json(
         serde_json::from_value(redaction_stub.clone()).ok()?;
     let redacted_because = ruma::canonical_json::RedactedBecause::from_json(stub);
     let rules = redaction_rules(room_version);
-    let censored = ruma::canonical_json::redact(canonical, &rules, Some(redacted_because)).ok()?;
+    let keep_state = pdu.get("prev_state_events").cloned();
+    let mut censored =
+        ruma::canonical_json::redact(canonical, &rules, Some(redacted_because)).ok()?;
+    if let Some(keep) = keep_state
+        && let Ok(keep) = serde_json::from_value::<ruma::canonical_json::CanonicalJsonValue>(keep)
+    {
+        censored.insert("prev_state_events".to_owned(), keep);
+    }
     serde_json::to_string(&censored).ok()
 }
 
@@ -720,7 +787,7 @@ pub fn redaction_rules(room_version: &str) -> ruma::room_version_rules::Redactio
         "8" => V::V8.redaction,
         "9" => V::V9.redaction,
         "11" => V::V11.redaction,
-        "12" => V::V12.redaction,
+        "12" | "org.matrix.msc4242" => V::V12.redaction,
         // 10 and anything unknown: the current stable rules.
         _ => V::V10.redaction,
     }
@@ -768,12 +835,12 @@ pub async fn store_state_deltas_for_batched(
 pub async fn add_push_actions_to_staging<C: ConnectionTrait>(
     db: &C,
     event_id: &str,
-    user_id_actions: &[(String, Vec<serde_json::Value>)],
+    user_id_actions: &[(String, Vec<serde_json::Value>, bool)],
     count_as_unread: bool,
     thread_id: &str,
     inserted_ts: i64,
 ) -> Result<(), DbErr> {
-    for (user_id, actions) in user_id_actions {
+    for (user_id, actions, user_count_as_unread) in user_id_actions {
         let actions_json = serde_json::to_string(actions)
             .map_err(|e| DbErr::Custom(format!("push actions: {e}")))?;
         // Synapse `add_push_actions_to_staging._gen_entry`
@@ -804,7 +871,7 @@ pub async fn add_push_actions_to_staging<C: ConnectionTrait>(
             thread_id: Set(thread_id.to_owned()),
             notif: Set(i16::from(notif)),
             highlight: Set(i16::from(highlight)),
-            unread: Set(Some(i16::from(count_as_unread))),
+            unread: Set(Some(i16::from(count_as_unread && *user_count_as_unread))),
             inserted_ts: Set(Some(inserted_ts)),
         })
         .exec(db)
@@ -993,6 +1060,7 @@ mod tests {
             include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/1300_push.sql"),
             include_str!("../migrations/1700_threads.sql"),
+            include_str!("../migrations/3000_state_dags.sql"),
         ] {
             for statement in split_sql(file) {
                 db.execute_unprepared(&statement).await.expect("migration");
@@ -1069,11 +1137,106 @@ mod tests {
             context: fresh_context(),
             prev_events: Vec::new(),
             auth_events: Vec::new(),
+            prev_state_events: None,
             depth,
             redacts: None,
             pdu_json,
             soft_failed: false,
         }
+    }
+
+    fn state_dag_item(event: EventBase, prev_state: Vec<String>, depth: i64) -> EventToPersist {
+        let mut item = to_persist(event, depth);
+        item.prev_state_events = Some(prev_state);
+        item
+    }
+
+    /// MSC4242: state events move the state DAG, messages do not; a
+    /// soft-failed state event stays a tip while a soft-failed message does
+    /// not.
+    #[tokio::test]
+    async fn state_dag_extremities_follow_state_events_only() {
+        let db = test_db().await;
+        // One connection: commit between batches so the reads below do not
+        // queue behind the transaction.
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(
+            &txn,
+            &[state_dag_item(
+                event_base("$create", "!r:test", "m.room.create", Some(""), json!({})),
+                Vec::new(),
+                1,
+            )],
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(
+            &txn,
+            &[state_dag_item(
+                event_base("$topic", "!r:test", "m.room.topic", Some(""), json!({})),
+                vec!["$create".to_owned()],
+                2,
+            )],
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let state_tips = rooms_repo::get_state_forward_extremities_for_room(&db, "!r:test")
+            .await
+            .unwrap();
+        assert_eq!(state_tips, vec!["$topic".to_owned()]);
+        assert!(
+            rooms_repo::get_prev_state_events_for_event(&db, "$topic")
+                .await
+                .unwrap()
+                .contains(&"$create".to_owned())
+        );
+
+        // A soft-failed message names the state tip but does not move it.
+        let mut msg = state_dag_item(
+            event_base("$msg", "!r:test", "m.room.message", None, json!({})),
+            vec!["$topic".to_owned()],
+            3,
+        );
+        msg.soft_failed = true;
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(&txn, &[msg]).await.unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(
+            rooms_repo::get_state_forward_extremities_for_room(&db, "!r:test")
+                .await
+                .unwrap(),
+            vec!["$topic".to_owned()]
+        );
+        let forward = rooms_repo::get_forward_extremities_for_room(&db, "!r:test")
+            .await
+            .unwrap();
+        assert!(!forward.contains(&"$msg".to_owned()));
+
+        // A soft-failed state event supersedes the tip and stays one.
+        let mut soft_state = state_dag_item(
+            event_base("$name", "!r:test", "m.room.name", Some(""), json!({})),
+            vec!["$topic".to_owned()],
+            4,
+        );
+        soft_state.soft_failed = true;
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(&txn, &[soft_state]).await.unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(
+            rooms_repo::get_state_forward_extremities_for_room(&db, "!r:test")
+                .await
+                .unwrap(),
+            vec!["$name".to_owned()]
+        );
+        assert!(
+            rooms_repo::get_forward_extremities_for_room(&db, "!r:test")
+                .await
+                .unwrap()
+                .contains(&"$name".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -2084,15 +2247,18 @@ mod tests {
                 (
                     "@alice:test".to_owned(),
                     vec![json!("notify"), json!({"set_tweak": "highlight"})],
+                    true,
                 ),
-                ("@bob:test".to_owned(), vec![json!("dont_notify")]),
+                ("@bob:test".to_owned(), vec![json!("dont_notify")], true),
                 (
                     "@carol:test".to_owned(),
                     vec![json!({"set_tweak": "highlight", "value": false})],
+                    true,
                 ),
                 (
                     "@dan:test".to_owned(),
                     vec![json!({"set_tweak": "sound", "value": "default"})],
+                    true,
                 ),
             ],
             true,
@@ -2164,7 +2330,7 @@ mod tests {
         add_push_actions_to_staging(
             &db,
             "$other",
-            &[("@alice:test".to_owned(), vec![json!("notify")])],
+            &[("@alice:test".to_owned(), vec![json!("notify")], true)],
             false,
             "$root",
             1,

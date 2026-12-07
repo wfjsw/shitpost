@@ -393,6 +393,8 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(120),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         let dir = Arc::new(MemoryDirectory::default());
         use ed25519_dalek::pkcs8::EncodePrivateKey;

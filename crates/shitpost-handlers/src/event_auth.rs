@@ -36,24 +36,7 @@ use crate::Ctx;
 /// a client-visible 400 rather than a silent default, because silently
 /// applying the wrong auth rules is worse than refusing.
 pub fn room_version_rules(room_version: &str) -> Result<RoomVersionRules> {
-    Ok(match room_version {
-        "1" | "2" => RoomVersionRules::V1,
-        "3" => RoomVersionRules::V3,
-        "4" => RoomVersionRules::V4,
-        "5" => RoomVersionRules::V5,
-        "6" => RoomVersionRules::V6,
-        "7" => RoomVersionRules::V7,
-        "8" => RoomVersionRules::V8,
-        "9" => RoomVersionRules::V9,
-        "10" => RoomVersionRules::V10,
-        "11" => RoomVersionRules::V11,
-        "12" => RoomVersionRules::V12,
-        other => {
-            return Err(ApiError::invalid_param(format!(
-                "unknown room version {other:?}"
-            )));
-        }
-    })
+    shitpost_core::room_version::rules(room_version)
 }
 
 /// Synapse `EventAuthHandler.compute_auth_events` (event_auth.py): the subset
@@ -1153,6 +1136,19 @@ fn signing_payloads(pdu: &serde_json::Value, rules: &RoomVersionRules) -> Result
         .rules(&rules.redaction)
         .serialize(&canonical)
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    // The redaction keep-list predates MSC4242; `prev_state_events` rides on
+    // both the event and the payload the sender signs.
+    let redacted = match canonical.get("prev_state_events") {
+        Some(keep) => {
+            let mut parsed: ruma::canonical_json::CanonicalJsonObject =
+                serde_json::from_str(&redacted)
+                    .map_err(|error| ApiError::bad_json(error.to_string()))?;
+            parsed.insert("prev_state_events".to_owned(), keep.clone());
+            ruma::signatures::to_canonical_json_string_for_signing(&parsed)
+                .map_err(|error| ApiError::bad_json(error.to_string()))?
+        }
+        None => redacted,
+    };
     let full = ruma::signatures::to_canonical_json_string_for_signing(&canonical)
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
     Ok(vec![redacted.as_bytes().to_vec(), full.as_bytes().to_vec()])

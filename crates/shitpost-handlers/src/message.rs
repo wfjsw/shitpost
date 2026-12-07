@@ -61,6 +61,8 @@ pub struct ClientEventRequest {
 struct BuiltPdu {
     prev_events: Vec<String>,
     auth_events: Vec<String>,
+    /// MSC4242 `prev_state_events`; `Some` only for state-DAG rooms.
+    prev_state_events: Option<Vec<String>>,
     depth: i64,
     pdu_json: serde_json::Value,
 }
@@ -291,7 +293,8 @@ pub async fn plan_client_event(ctx: &Ctx, request: &ClientEventRequest) -> Resul
         return Ok(ClientEventPlan::Done(replayed(existing)));
     }
 
-    let (event, context, built) = build_client_event(ctx, request, &rules).await?;
+    let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
+    let (event, context, built) = build_client_event(ctx, request, &rules, state_dag).await?;
 
     validate_event_relation(ctx, &event).await?;
 
@@ -357,7 +360,8 @@ pub async fn handle_new_client_event(
 
     // The membership path builds its own PDU; rebuild the DAG fields from the
     // live tips so the persisted body is self-consistent.
-    let built = build_pdu_fields(ctx, &event, &rules, request_redacts(&event)).await?;
+    let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
+    let built = build_pdu_fields(ctx, &event, &rules, state_dag, request_redacts(&event)).await?;
     let request = ClientEventRequest {
         room_id: event.room_id.clone(),
         sender: event.sender.clone(),
@@ -438,7 +442,8 @@ pub async fn create_and_send_member_event(
         });
     }
 
-    let (event, context, built) = build_client_event(ctx, request, &rules).await?;
+    let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
+    let (event, context, built) = build_client_event(ctx, request, &rules, state_dag).await?;
     validate_event_relation(ctx, &event).await?;
     if event.state_key.is_some()
         && let Some(existing) = deduplicate_state_event(ctx, &event).await?
@@ -524,6 +529,7 @@ async fn build_client_event(
     ctx: &Ctx,
     request: &ClientEventRequest,
     rules: &RoomVersionRules,
+    state_dag: bool,
 ) -> Result<(EventBase, UnpersistedEventContext, BuiltPdu)> {
     let now = request.origin_server_ts.unwrap_or_else(now_ms);
 
@@ -547,10 +553,35 @@ async fn build_client_event(
         }
     }
 
+    // MSC4242: the event names the state DAG's forward extremities. Its auth
+    // state and room state are derived from those, never from `prev_events`.
+    let prev_state_events = if state_dag {
+        Some(if is_create {
+            Vec::new()
+        } else {
+            let tips = shitpost_data::repo::rooms::get_state_forward_extremities_for_room(
+                &ctx.database,
+                &request.room_id,
+            )
+            .await
+            .map_err(db)?;
+            if tips.is_empty() {
+                return Err(ApiError::forbidden(format!(
+                    "Room {} has no state extremities to build on",
+                    request.room_id
+                )));
+            }
+            tips
+        })
+    } else {
+        None
+    };
+
     // The state before the event is the state at its prev events: one shared
     // state group when the tips agree, state resolution across the tips when
     // they fork (Synapse `state.calculate_context_info`).
-    let (current_state, state_group) = state_before_at_tips(ctx, rules, &prev_events).await?;
+    let state_tips = prev_state_events.as_deref().unwrap_or(&prev_events);
+    let (current_state, state_group) = state_before_at_tips(ctx, rules, state_tips).await?;
     let auth_event_ids = event_auth::compute_auth_events(
         rules,
         &TimelineEventType::from(request.event_type.clone()),
@@ -572,8 +603,24 @@ async fn build_client_event(
     }
     let depth = depth.saturating_add(1);
 
-    let event_id = mint_event_id(rules, request, &prev_events, &auth_event_ids, depth, now)?;
-    let pdu_json = build_pdu_json(request, &prev_events, &auth_event_ids, depth, now, rules)?;
+    let event_id = mint_event_id(
+        rules,
+        request,
+        &prev_events,
+        prev_state_events.as_deref(),
+        &auth_event_ids,
+        depth,
+        now,
+    )?;
+    let pdu_json = build_pdu_json(
+        request,
+        &prev_events,
+        prev_state_events.as_deref(),
+        &auth_event_ids,
+        depth,
+        now,
+        rules,
+    )?;
 
     let event = EventBase {
         event_id,
@@ -600,6 +647,7 @@ async fn build_client_event(
         BuiltPdu {
             prev_events,
             auth_events: auth_event_ids,
+            prev_state_events,
             depth,
             pdu_json,
         },
@@ -611,6 +659,7 @@ async fn build_pdu_fields(
     ctx: &Ctx,
     event: &EventBase,
     rules: &RoomVersionRules,
+    state_dag: bool,
     redacts: Option<String>,
 ) -> Result<BuiltPdu> {
     let is_create = event.event_type == "m.room.create" && event.state_key.as_deref() == Some("");
@@ -630,7 +679,28 @@ async fn build_pdu_fields(
         depth = depth.max(topo);
     }
     let depth = depth.saturating_add(1);
-    let (current_state, _state_group) = state_before_at_tips(ctx, rules, &prev_events).await?;
+    // MSC4242: state comes from the state DAG's extremities, and an
+    // out-of-band leave also names the target membership it supersedes.
+    let mut prev_state_events = if state_dag {
+        let tips = if is_create {
+            Vec::new()
+        } else {
+            shitpost_data::repo::rooms::get_state_forward_extremities_for_room(
+                &ctx.database,
+                &event.room_id,
+            )
+            .await
+            .map_err(db)?
+        };
+        Some(tips)
+    } else {
+        None
+    };
+    let state_tips = prev_state_events.as_deref().unwrap_or(&prev_events);
+    let (current_state, _state_group) = state_before_at_tips(ctx, rules, state_tips).await?;
+    if let Some(prev_state) = &mut prev_state_events {
+        add_out_of_band_membership(ctx, event, &current_state, prev_state).await?;
+    }
     let auth_event_ids = event_auth::compute_auth_events(
         rules,
         &TimelineEventType::from(event.event_type.clone()),
@@ -653,6 +723,7 @@ async fn build_pdu_fields(
     let pdu_json = build_pdu_json(
         &request,
         &prev_events,
+        prev_state_events.as_deref(),
         &auth_event_ids,
         depth,
         event.origin_server_ts,
@@ -661,9 +732,56 @@ async fn build_pdu_fields(
     Ok(BuiltPdu {
         prev_events,
         auth_events: auth_event_ids,
+        prev_state_events,
         depth,
         pdu_json,
     })
+}
+
+/// MSC4242 out-of-band leave: a leave from a user whose server is not in the
+/// room must name the target's current membership, the only way the receiving
+/// server can tell the event supersedes it. Other membership events only add
+/// it when it is already a state extremity.
+async fn add_out_of_band_membership(
+    ctx: &Ctx,
+    event: &EventBase,
+    state: &StateMap<String>,
+    prev_state: &mut Vec<String>,
+) -> Result<()> {
+    if event.event_type != "m.room.member"
+        || event.content.get("membership").and_then(Value::as_str) != Some("leave")
+        || event.state_key.as_deref() != Some(event.sender.as_str())
+    {
+        return Ok(());
+    }
+    let Ok(sender) = event.sender.parse::<ruma::OwnedUserId>() else {
+        return Ok(());
+    };
+    let sender_server = sender.server_name();
+    let server_in_room = state
+        .iter()
+        .filter(|((ty, _), _)| ty == "m.room.member")
+        .any(|((_, key), id)| {
+            let _ = id;
+            key.parse::<ruma::OwnedUserId>()
+                .is_ok_and(|user| user.server_name() == sender_server)
+        });
+    if server_in_room {
+        return Ok(());
+    }
+    if let Some(membership) = shitpost_data::repo::state::get_current_state_event_id(
+        &ctx.database,
+        &event.room_id,
+        "m.room.member",
+        &event.sender,
+    )
+    .await
+    .map_err(db)?
+        && !prev_state.contains(&membership.to_string())
+    {
+        prev_state.push(membership.to_string());
+    }
+    Ok(())
 }
 
 /// The PDU body: the exact fields the reference hash covers, with `redacts`
@@ -671,6 +789,7 @@ async fn build_pdu_fields(
 fn build_pdu_json(
     request: &ClientEventRequest,
     prev_events: &[String],
+    prev_state_events: Option<&[String]>,
     auth_event_ids: &[String],
     depth: i64,
     origin_server_ts: i64,
@@ -690,15 +809,29 @@ fn build_pdu_json(
         "prev_events".to_owned(),
         json!(prev_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
     );
-    pdu.insert(
-        "auth_events".to_owned(),
-        json!(
-            auth_event_ids
-                .iter()
-                .map(|id| json!(id))
-                .collect::<Vec<_>>()
-        ),
-    );
+    if let Some(prev_state_events) = prev_state_events {
+        // MSC4242: the calculated auth set is not on the wire; the state DAG
+        // edges are.
+        pdu.insert(
+            "prev_state_events".to_owned(),
+            json!(
+                prev_state_events
+                    .iter()
+                    .map(|id| json!(id))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    } else {
+        pdu.insert(
+            "auth_events".to_owned(),
+            json!(
+                auth_event_ids
+                    .iter()
+                    .map(|id| json!(id))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
     if let Some(state_key) = &request.state_key {
         pdu.insert("state_key".to_owned(), json!(state_key));
     }
@@ -749,6 +882,7 @@ fn mint_event_id(
     rules: &RoomVersionRules,
     request: &ClientEventRequest,
     prev_events: &[String],
+    prev_state_events: Option<&[String]>,
     auth_event_ids: &[String],
     depth: i64,
     origin_server_ts: i64,
@@ -756,6 +890,7 @@ fn mint_event_id(
     let pdu = build_pdu_json(
         request,
         prev_events,
+        prev_state_events,
         auth_event_ids,
         depth,
         origin_server_ts,
@@ -786,6 +921,7 @@ pub fn create_room_id(
     content: &Value,
     origin_server_ts: i64,
     rules: &RoomVersionRules,
+    state_dag: bool,
 ) -> Result<ruma::OwnedRoomId> {
     let request = ClientEventRequest {
         room_id: "!placeholder:example.org".to_owned(),
@@ -798,7 +934,15 @@ pub fn create_room_id(
         origin_server_ts: Some(origin_server_ts),
         redacts: None,
     };
-    let pdu = build_pdu_json(&request, &[], &[], 1, origin_server_ts, rules)?;
+    let pdu = build_pdu_json(
+        &request,
+        &[],
+        state_dag.then(Vec::new).as_deref(),
+        &[],
+        1,
+        origin_server_ts,
+        rules,
+    )?;
     let hash = reference_hash_for_pdu(&pdu, rules)?;
     ruma::RoomId::new_v2(&hash).map_err(|error| {
         ApiError::internal_error(format!("v12 room id from reference hash: {error}"))
@@ -1011,6 +1155,7 @@ async fn prepare_client_event(
         context: context.clone(),
         prev_events: built.prev_events.clone(),
         auth_events: built.auth_events.clone(),
+        prev_state_events: built.prev_state_events.clone(),
         depth: built.depth,
         redacts: request.redacts.clone(),
         pdu_json,
@@ -1665,7 +1810,8 @@ pub async fn create_and_send_new_client_events(
             return Err(ApiError::invalid_param("Cannot resend m.room.create event"));
         }
 
-        let (event, context, built) = build_client_event(ctx, &request, &rules).await?;
+        let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
+        let (event, context, built) = build_client_event(ctx, &request, &rules, state_dag).await?;
         validate_event_relation(ctx, &event).await?;
         let result = persist_client_event(ctx, &event, &context, &built, None, &request).await?;
         max_stream_id = max_stream_id.max(result.max_stream_id);
@@ -2020,8 +2166,18 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -2067,6 +2223,8 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
     }
@@ -2659,6 +2817,7 @@ mod tests {
         let pdu = build_pdu_json(
             &request(content.clone(), None),
             &prev,
+            None,
             &auth,
             2,
             1000,
@@ -2673,6 +2832,7 @@ mod tests {
         let pdu = build_pdu_json(
             &request(content.clone(), None),
             &prev,
+            None,
             &auth,
             2,
             1000,
@@ -2686,7 +2846,7 @@ mod tests {
         // Synapse only normalises `EventTypes.Redaction`.
         let mut message = request(json!({"redacts": "$target", "body": "hi"}), None);
         message.event_type = "m.room.message".to_owned();
-        let pdu = build_pdu_json(&message, &prev, &auth, 2, 1000, &legacy).unwrap();
+        let pdu = build_pdu_json(&message, &prev, None, &auth, 2, 1000, &legacy).unwrap();
         assert!(pdu.get("redacts").is_none());
         assert_eq!(pdu["content"]["redacts"], json!("$target"));
     }
@@ -2706,14 +2866,68 @@ mod tests {
             redacts: None,
         };
         let rules = event_auth::room_version_rules("12").unwrap();
-        let pdu = build_pdu_json(&request, &[], &[], 1, 1000, &rules).unwrap();
+        let pdu = build_pdu_json(&request, &[], None, &[], 1, 1000, &rules).unwrap();
         assert!(pdu.get("room_id").is_none());
-        let room_id = create_room_id(&request.sender, &request.content, 1000, &rules).unwrap();
-        let event_id = mint_event_id(&rules, &request, &[], &[], 1, 1000).unwrap();
+        let room_id =
+            create_room_id(&request.sender, &request.content, 1000, &rules, false).unwrap();
+        let event_id = mint_event_id(&rules, &request, &[], None, &[], 1, 1000).unwrap();
         assert_eq!(format!("!{}", &event_id[1..]), room_id.as_str());
 
         let v11 = event_auth::room_version_rules("11").unwrap();
-        let pdu = build_pdu_json(&request, &[], &[], 1, 1000, &v11).unwrap();
+        let pdu = build_pdu_json(&request, &[], None, &[], 1, 1000, &v11).unwrap();
         assert_eq!(pdu["room_id"], json!("!placeholder:example.org"));
+    }
+
+    /// MSC4242: the calculated auth set is not on the wire, the state DAG
+    /// edges are — including on a create (empty), which also has no
+    /// `auth_events`.
+    #[test]
+    fn state_dag_pdu_carries_prev_state_events_and_no_auth_events() {
+        let legacy = event_auth::room_version_rules("12").unwrap();
+        let request = |event_type: &str, state_key: Option<&str>| ClientEventRequest {
+            room_id: "!room:example.org".to_owned(),
+            sender: "@alice:example.org".to_owned(),
+            device_id: None,
+            event_type: event_type.to_owned(),
+            state_key: state_key.map(str::to_owned),
+            content: json!({"body": "hi"}),
+            txn_id: None,
+            origin_server_ts: Some(1000),
+            redacts: None,
+        };
+        let prev_state = ["$state".to_owned()];
+
+        let pdu = build_pdu_json(
+            &request("m.room.message", None),
+            &["$prev".to_owned()],
+            Some(&prev_state),
+            &["$auth".to_owned()],
+            2,
+            1000,
+            &legacy,
+        )
+        .unwrap();
+        assert_eq!(pdu["prev_state_events"], json!(["$state"]));
+        assert!(pdu.get("auth_events").is_none());
+        assert_eq!(pdu["prev_events"], json!(["$prev"]));
+
+        // A create names no state before it.
+        let create = request("m.room.create", Some(""));
+        let pdu = build_pdu_json(&create, &[], Some(&[]), &[], 1, 1000, &legacy).unwrap();
+        assert_eq!(pdu["prev_state_events"], json!([]));
+        assert!(pdu.get("auth_events").is_none());
+    }
+
+    /// The state-DAG version is advertised as stateful, version 12 keeps the
+    /// old wire shape.
+    #[test]
+    fn state_dag_version_and_legacy_version_split() {
+        assert!(shitpost_core::room_version::is_state_dag(
+            shitpost_core::room_version::MSC4242
+        ));
+        assert!(!shitpost_core::room_version::is_state_dag("12"));
+        let rules = event_auth::room_version_rules(shitpost_core::room_version::MSC4242).unwrap();
+        assert!(!rules.event_format.require_room_create_room_id);
+        assert!(event_auth::room_version_rules("13").is_err());
     }
 }

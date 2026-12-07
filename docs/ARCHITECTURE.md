@@ -1,21 +1,20 @@
 # Architecture
 
-`shitpost` implements the Matrix Client-Server API v1.19. The surface is the 166 OpenAPI operations in
-`specs/matrix-client-server/v1.19`; the structure follows Synapse, the reference homeserver.
+`shitpost` implements the Matrix Client-Server API v1.19 and Server-Server API v1.19. The C/S surface is
+the 166 OpenAPI operations in `specs/matrix-client-server/v1.19`; the structure follows Synapse, the
+reference homeserver. Federation is first-class, and the selected MSC surfaces below are in scope.
 
 This document is the contract between layers. Anything not derivable from the code is recorded here.
 
 ## Scope
 
-In scope: the 166 client-server operations in the v1.19 catalog. One homeserver, many processes.
+In scope: the 166 client-server operations, the server-server API, and these MSC surfaces:
+simplified sliding sync (MSC4186), delayed events (MSC4140), dehydrated devices (MSC3814), thread
+subscriptions (MSC4306), historical batch import (MSC2716), and state DAGs (MSC4242). One homeserver,
+many processes.
 
-Out of scope (and therefore must not be half-present in the code):
-
-- **Federation.** The workspace ships only `specs/matrix-client-server`. Operations whose spec text says
-  "via" work against local state; remote servers are not contacted. The seam is left open rather than
-  faked.
-- **Anything not in the 166.** No sliding sync, no delayed events, no dehydrated devices, no
-  `thread_subscriptions`. They are not in the catalog.
+Out of scope: unlisted MSCs, Matrix 2.0 identity-model work, and future extensions with no implemented
+surface. A missing key in `/versions` is the capability signal.
 
 ## The service decomposition
 
@@ -48,9 +47,9 @@ What that means concretely:
 - **A binary may not call another binary.** There is no service-to-service RPC, no in-process "call the
   sync handler from the send handler". If an operation needs something another group knows, it reads
   the shared database. Anything else is a hidden shared-memory dependency wearing a socket. The one
-  exception is the cluster ingress of `docs/design/clustering.md`: a request whose home is another
-  region is forwarded verbatim over mTLS, because a shared database cannot span regions at useful
-  latency.
+  internal exception is the cluster ingress of `docs/design/clustering.md`: a request whose home is
+  another region is forwarded verbatim over mTLS. C/S handlers may also make signed outbound federation
+  requests; those leave the cluster rather than calling a sibling binary.
 - **The three stores are the whole interconnect.** SQL is durable, Redis is temporary, memcached is a
   cache. All three are shared across every process, which is exactly why nothing in process memory is
   allowed to be load-bearing — see [The stateless contract](#the-stateless-contract).

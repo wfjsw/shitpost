@@ -1007,6 +1007,8 @@ mod tests {
                 typing_timeout: std::time::Duration::from_secs(120),
                 presence_timeout: std::time::Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         let dir = Arc::new(MemoryDirectory::default());
         dir.put_health("b", "n1", true).await.unwrap();

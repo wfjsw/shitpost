@@ -255,7 +255,7 @@ async fn global_ruleset(ctx: &Ctx, session: &Session) -> Result<Value> {
     let enabled = repo::push::get_push_rules_enabled_for_user(&ctx.database, &user_id)
         .await
         .map_err(db_err)?;
-    let merged = base_rules::merged_rules(&rows, &enabled);
+    let merged = base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled);
     let formatted =
         clientformat::format_push_rules_for_user(&user_id, session.user_id.localpart(), &merged);
     Ok(formatted["global"].clone())
@@ -409,7 +409,7 @@ fn check_rule_limits(namespaced: &str, conditions: &Value, actions: &Value) -> R
 ///
 /// The list endpoints cannot go through ruma's typed responses: ruma's
 /// `Ruleset` has `skip_serializing_if = "IndexSet::is_empty"` on every kind
-/// and no `postcontent` field at all (MSC4306 feature-gated), so a
+/// and no `postcontent` field at all when MSC4306 is off, so a
 /// round-trip silently drops the empty `room` / `sender` / `postcontent`
 /// arrays Synapse always emits (`clientformat._add_empty_priority_class_arrays`
 /// over `PRIORITY_CLASS_MAP.keys()`). The wire shape is the formatted JSON.
@@ -555,8 +555,8 @@ pub async fn set_push_rule(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
     let (parts, body) = request.into_parts();
     let session = authenticate(ctx, &parts.headers, parts.uri.query()).await?;
     let (kind, rule_id) = rule_path_args(parts.uri.path())?;
-    // Synapse rejects the MSC4306 `postcontent` template explicitly; thread
-    // subscriptions are out of scope here, so the seam is this error.
+    // Synapse rejects the MSC4306 `postcontent` template explicitly: client
+    // rules cannot use that kind.
     if kind == "postcontent" {
         return Err(ApiError::invalid_param(
             "user-defined rules using `postcontent` are not accepted",
@@ -1204,10 +1204,18 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
@@ -1275,6 +1283,9 @@ mod tests {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
             },
+            msc4306_enabled: true,
+
+            ..Default::default()
         };
         Ctx::new(config, test_db().await).await.unwrap()
     }
@@ -1457,7 +1468,24 @@ mod tests {
         }
         assert_eq!(global["room"], json!([]));
         assert_eq!(global["sender"], json!([]));
-        assert_eq!(global["postcontent"], json!([]));
+        // MSC4306 default rules, in order and with the documented actions.
+        assert_eq!(
+            global["postcontent"][0]["rule_id"],
+            json!(".m.rule.unsubscribed_thread")
+        );
+        assert_eq!(global["postcontent"][0]["actions"], json!([]));
+        assert_eq!(
+            global["postcontent"][0]["conditions"],
+            json!([{ "kind": "io.element.msc4306.thread_subscription", "subscribed": false }])
+        );
+        assert_eq!(
+            global["postcontent"][1]["rule_id"],
+            json!(".m.rule.subscribed_thread")
+        );
+        assert_eq!(
+            global["postcontent"][1]["actions"],
+            json!(["notify", { "set_tweak": "sound", "value": "default" }])
+        );
     }
 
     #[tokio::test]

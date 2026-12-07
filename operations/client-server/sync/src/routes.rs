@@ -1,6 +1,7 @@
-//! Routes generated from Matrix OpenAPI service `sync`.
+//! Routes generated from Matrix OpenAPI service `sync`, plus the
+//! hand-written MSC4186 sliding sync endpoints.
 
-use axum::{Router, routing};
+use axum::{Router, extract::State, response::Response, routing};
 use shitpost_server::ServiceState;
 
 use super::endpoints;
@@ -17,6 +18,30 @@ pub fn routes() -> Router<ServiceState> {
         .route("/_matrix/client/v3/rooms/{roomId}/typing/{userId}", routing::put(endpoints::v3::put_matrix_client_rooms_room_id_typing_user_id::handle))
         .route("/_matrix/client/v3/sendToDevice/{eventType}/{txnId}", routing::put(endpoints::v3::put_matrix_client_send_to_device_event_type_txn_id::handle))
         .route("/_matrix/client/v3/sync", routing::get(endpoints::v3::get_matrix_client_sync::handle))
+        .route("/_matrix/client/v4/sync", routing::post(post_sync))
+        .route(
+            "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
+            routing::post(post_sync),
+        )
         .route("/_matrix/client/v3/user/{userId}/filter", routing::post(endpoints::v3::post_matrix_client_user_user_id_filter::handle))
         .route("/_matrix/client/v3/user/{userId}/filter/{filterId}", routing::get(endpoints::v3::get_matrix_client_user_user_id_filter_filter_id::handle))
+}
+
+/// Axum adapter for [`shitpost_handlers::sliding_sync::sync`].
+async fn post_sync(State(state): State<ServiceState>, request: axum::extract::Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let limit = state.ctx().config.media.max_upload_size as usize;
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(body) => body,
+        Err(error) => {
+            return shitpost_http::error_response(shitpost_core::ApiError::bad_json(
+                error.to_string(),
+            ));
+        }
+    };
+    let request = http::Request::from_parts(parts, body);
+    match shitpost_handlers::sliding_sync::sync(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
 }

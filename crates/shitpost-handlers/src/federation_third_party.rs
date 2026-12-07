@@ -18,7 +18,9 @@
 
 use std::collections::BTreeMap;
 
+use http::StatusCode;
 use ruma::SigningKeyAlgorithm;
+use ruma::api::error::ErrorKind;
 use ruma::{OwnedRoomId, OwnedUserId};
 use serde_json::{Value, json};
 use shitpost_core::{ApiError, Result};
@@ -32,6 +34,10 @@ type PublicKeys = Vec<ruma::third_party_invite::IdentityServerBase64PublicKey>;
 
 fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
     ApiError::internal_error(error.to_string())
+}
+
+fn custom_kind(errcode: &str) -> ErrorKind {
+    serde_json::from_value(json!({ "errcode": errcode })).unwrap_or(ErrorKind::Unknown)
 }
 
 fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -126,6 +132,74 @@ fn verify_signed(signed: &Value, keys: &PublicKeys) -> bool {
         }
     }
     false
+}
+
+/// Client-side redemption: validate a `third_party_signed` object a joining
+/// user submitted and answer the `third_party_invite` fragment of the join
+/// event content.
+///
+/// Synapse `handlers/room_member.py:_check_third_party_invite`: the token must
+/// name a live `m.room.third_party_invite` state event, the signed sender must
+/// be that event's sender, the signed mxid must be the joining user, and any
+/// signature must verify against the event's public keys. Unknown token and a
+/// failed signature are both `400 M_EXPIRED`; a sender mismatch is `403`.
+pub async fn redeem_signed_invite(
+    ctx: &Ctx,
+    room_id: &str,
+    target: &str,
+    signed: &Value,
+) -> Result<Value> {
+    let signed_object = signed
+        .as_object()
+        .ok_or_else(|| ApiError::bad_json("third_party_signed must be an object"))?;
+    let token = signed_object
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing `third_party_signed.token`"))?;
+    let signed_mxid = signed_object
+        .get("mxid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing `third_party_signed.mxid`"))?;
+    let sender = signed_object
+        .get("sender")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing `third_party_signed.sender`"))?;
+    if signed_mxid != target {
+        return Err(ApiError::bad_json(
+            "signed.mxid does not match the joining user",
+        ));
+    }
+
+    let invite_event = third_party_invite_content(ctx, room_id, token)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                custom_kind("M_EXPIRED"),
+                "Could not find a third-party invite for this token",
+            )
+        })?;
+    if invite_event.get("sender").and_then(Value::as_str) != Some(sender) {
+        return Err(ApiError::forbidden(
+            "Sender does not match the third-party invite",
+        ));
+    }
+    let invite_content = invite_event.get("content").cloned().unwrap_or(Value::Null);
+    let keys = public_keys(&invite_content);
+    if keys.is_empty() || !verify_signed(signed, &keys) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            custom_kind("M_EXPIRED"),
+            "Couldn't verify signature on third-party invite",
+        ));
+    }
+
+    let mut fragment = serde_json::Map::new();
+    fragment.insert("signed".to_owned(), signed.clone());
+    if let Some(display_name) = invite_content.get("display_name") {
+        fragment.insert("display_name".to_owned(), display_name.clone());
+    }
+    Ok(json!({ "third_party_invite": fragment }))
 }
 
 fn base64_decode(value: &str) -> Option<Vec<u8>> {
@@ -408,6 +482,16 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
         ] {
@@ -447,6 +531,8 @@ mod tests {
                 typing_timeout: Duration::from_secs(60),
                 presence_timeout: Duration::from_secs(60),
             },
+
+            ..Default::default()
         };
         Ctx::new(config, database).await.unwrap()
     }

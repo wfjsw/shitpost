@@ -194,6 +194,17 @@ fn scale(source: &DynamicImage, width: u32, height: u32) -> DynamicImage {
 /// `None` when the bytes are not a decodable image or the source is above
 /// `MAX_PIXELS` — Synapse logs and returns `None` in exactly these cases, and
 /// the caller answers 404.
+pub(crate) fn header_within_pixel_limit(bytes: &[u8]) -> bool {
+    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+    else {
+        return false;
+    };
+    let Ok((width, height)) = reader.into_dimensions() else {
+        return false;
+    };
+    u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
+
 pub fn generate(
     bytes: &[u8],
     width: u32,
@@ -201,6 +212,9 @@ pub fn generate(
     method: &str,
     desired_type: &str,
 ) -> Option<Vec<u8>> {
+    if !header_within_pixel_limit(bytes) {
+        return None;
+    }
     let source = image::load_from_memory(bytes).ok()?;
     let (src_w, src_h) = source.dimensions();
     if u64::from(src_w) * u64::from(src_h) > MAX_PIXELS {
