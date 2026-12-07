@@ -1,12 +1,11 @@
 //! Routes generated from Matrix OpenAPI service `keys`.
 
-use axum::{
-    Router,
-    extract::{Request, State},
-    response::Response,
-    routing,
-};
+use axum::{Router, routing};
 use shitpost_server::ServiceState;
+// BEGIN HAND imports
+use axum::extract::{Request, State};
+use axum::response::Response;
+// END HAND imports
 
 use super::endpoints;
 
@@ -67,6 +66,7 @@ pub fn routes() -> Router<ServiceState> {
                 .put(endpoints::v3::put_matrix_client_room_keys_version_version::handle)
                 .delete(endpoints::v3::delete_matrix_client_room_keys_version_version::handle),
         )
+        // BEGIN HAND routes
         .route(
             DEHYDRATED,
             routing::put(put_dehydrated_device)
@@ -87,8 +87,9 @@ pub fn routes() -> Router<ServiceState> {
             DEHYDRATED_EVENTS_UNSTABLE,
             routing::get(get_dehydrated_events).post(get_dehydrated_events),
         )
+    // END HAND routes
 }
-
+// BEGIN HAND helpers
 // MSC3814 dehydrated devices. The endpoints are hand-written (not in the
 // generated OpenAPI service) and called straight through this adapter.
 const DEHYDRATED: &str = "/_matrix/client/v3/dehydrated_device";
@@ -139,3 +140,4 @@ async fn get_dehydrated_events(State(state): State<ServiceState>, request: Reque
         Err(error) => shitpost_http::error_response(error),
     }
 }
+// END HAND helpers

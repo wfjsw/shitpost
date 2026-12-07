@@ -1,5 +1,9 @@
 //! Generated from Matrix OpenAPI service `sync`.
 
+use shitpost_client_server_sync::{SERVICE, routes};
+use shitpost_core::Config;
+use shitpost_server::{Ctx, OperationServer, ServiceState};
+// BEGIN HAND imports
 use std::collections::HashMap;
 
 use axum::{
@@ -8,9 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use shitpost_client_server_sync::{SERVICE, routes};
-use shitpost_core::Config;
-use shitpost_server::{Ctx, OperationServer, ServiceState};
+// END HAND imports
 
 fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
@@ -19,7 +21,7 @@ fn main() -> anyhow::Result<()> {
         .build()?
         .block_on(run())
 }
-
+// BEGIN HAND helpers
 async fn internal_sync_room(
     State(state): State<ServiceState>,
     Path(room_id): Path<String>,
@@ -128,15 +130,19 @@ async fn internal_wakeups(
     }
 }
 
+// END HAND helpers
+
 async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_SYNC_BIND", "127.0.0.1:18013")?;
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
+    // BEGIN HAND startup
     let router: Router<ServiceState> = routes()
         .route("/_internal/sync/room/{room_id}", get(internal_sync_room))
         .route("/_internal/wakeups/{room_id}", get(internal_wakeups))
         .route("/_internal/projection/{room_id}", get(internal_projection));
+    // END HAND startup
     OperationServer::new(SERVICE).serve(state, router).await
 }

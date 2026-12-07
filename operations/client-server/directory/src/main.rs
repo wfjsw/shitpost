@@ -1,5 +1,9 @@
 //! Generated from Matrix OpenAPI service `directory`.
 
+use shitpost_client_server_directory::{SERVICE, routes};
+use shitpost_core::Config;
+use shitpost_server::{Ctx, OperationServer, ServiceState};
+// BEGIN HAND imports
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
@@ -8,10 +12,16 @@ use axum::{
 };
 use http::StatusCode;
 use ruma::directory::{Filter, RoomNetwork};
-use shitpost_client_server_directory::{SERVICE, routes};
-use shitpost_core::Config;
-use shitpost_server::{Ctx, OperationServer, ServiceState};
+// END HAND imports
 
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+// BEGIN HAND helpers
 async fn delayed_request(request: Request) -> shitpost_core::Result<http::Request<bytes::Bytes>> {
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, 1024 * 1024)
@@ -46,15 +56,8 @@ async fn delayed_get(State(state): State<ServiceState>, request: Request) -> Res
         shitpost_handlers::delayed_events::get_delayed_event(state.ctx(), request).await,
     )
 }
-
-fn main() -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(16 * 1024 * 1024)
-        .enable_all()
-        .build()?
-        .block_on(run())
-}
-
+// END HAND helpers
+// BEGIN HAND helpers2
 async fn internal_user_snapshot(
     State(state): State<ServiceState>,
     Path(user_id): Path<String>,
@@ -1091,12 +1094,15 @@ async fn internal_room_import(
     }
 }
 
+// END HAND helpers2
+
 async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_DIRECTORY_BIND", "127.0.0.1:18003")?;
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
+    // BEGIN HAND startup
     tokio::spawn(shitpost_handlers::cluster_gc::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::federation_outbox::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::delayed_events::spawn(state.shared()));
@@ -1276,5 +1282,6 @@ async fn run() -> anyhow::Result<()> {
         .route("/_internal/migration/queue", post(internal_move_queue))
         .route("/_internal/migration/activity", post(internal_activity))
         .method_not_allowed_fallback(method_not_allowed);
+    // END HAND startup
     OperationServer::new(SERVICE).serve(state, router).await
 }

@@ -242,25 +242,21 @@ pub async fn put_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
     let device_keys_value = JsonValue::Object(device_keys);
 
     let txn = ctx.database.begin().await.map_err(db_error)?;
-    // Snapshot first: if the replacement reuses the device id, the old backlog
-    // must not leak into the fresh device.
-    let to_device_stream_id = to_device::get_to_device_stream_token(&txn)
-        .await
-        .map_err(db_error)?;
-    let mut old_device = None;
+    // The replacement gets fresh keys, so every pending to-device message
+    // encrypted for the old device is undecryptable. Delete the whole old
+    // backlog rather than carrying it onto the new device.
     if let Some(old) = dehydrated_repo::get_dehydrated_device(&txn, &session.user_id)
         .await
         .map_err(db_error)?
     {
         let old_id = OwnedDeviceId::from(old.device_id.as_str());
-        old_device = Some(old_id.clone());
         devices::delete_devices(&txn, &session.user_id, std::slice::from_ref(&old_id))
             .await
             .map_err(db_error)?;
         keys_repo::delete_e2e_keys_by_device(&txn, session.user_id.as_str(), old_id.as_str())
             .await
             .map_err(db_error)?;
-        to_device::delete_messages_for_device(&txn, &session.user_id, &old_id, to_device_stream_id)
+        to_device::delete_messages_for_device(&txn, &session.user_id, &old_id, i64::MAX)
             .await
             .map_err(db_error)?;
         crate::keys::notify_device_update(ctx, &txn, &session.user_id, &[old_id]).await?;
@@ -274,17 +270,6 @@ pub async fn put_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
     )
     .await
     .map_err(db_error)?;
-    if let Some(old_id) = &old_device {
-        to_device::move_messages_for_device(
-            &txn,
-            &session.user_id,
-            old_id,
-            &OwnedDeviceId::from(device_id.as_str()),
-            to_device_stream_id,
-        )
-        .await
-        .map_err(db_error)?;
-    }
 
     keys_repo::set_e2e_device_keys(
         &txn,

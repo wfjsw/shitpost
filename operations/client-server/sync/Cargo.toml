@@ -62,10 +62,7 @@ title = "Matrix Client-Server Typing API"
 operations = 1
 
 [dependencies]
-shitpost-handlers.workspace = true
-bytes.workspace = true
 anyhow.workspace = true
-http.workspace = true
 axum.workspace = true
 serde_json.workspace = true
 shitpost-core.workspace = true
@@ -73,6 +70,11 @@ shitpost-data.workspace = true
 shitpost-http.workspace = true
 shitpost-server.workspace = true
 tokio.workspace = true
+# BEGIN HAND dependencies
+shitpost-handlers.workspace = true
+bytes.workspace = true
+http.workspace = true
+# END HAND dependencies
 
 [lints]
 workspace = true

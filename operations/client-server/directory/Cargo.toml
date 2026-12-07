@@ -38,19 +38,21 @@ operations = 1
 
 [dependencies]
 anyhow.workspace = true
-http.workspace = true
-bytes.workspace = true
 axum.workspace = true
 serde_json.workspace = true
-ruma.workspace = true
-percent-encoding.workspace = true
 shitpost-core.workspace = true
 shitpost-data.workspace = true
-shitpost-cluster.workspace = true
-shitpost-handlers.workspace = true
 shitpost-http.workspace = true
 shitpost-server.workspace = true
 tokio.workspace = true
+# BEGIN HAND dependencies
+shitpost-handlers.workspace = true
+bytes.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+ruma.workspace = true
+shitpost-cluster.workspace = true
+# END HAND dependencies
 
 [lints]
 workspace = true

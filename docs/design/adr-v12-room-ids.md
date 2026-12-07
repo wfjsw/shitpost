@@ -77,8 +77,9 @@ create. Client serialization returns stored create PDUs verbatim.
   `X-Shitpost-Region`. The home refreshes the directory and retries once;
   another failure becomes `502 M_UNKNOWN`.
 - `X-Shitpost-Hop` is added on the second hop; a request that arrives with a
-  hop already set is not proxied again. Origin node and request id are added
-  by the edge for tracing.
+  hop already set is not proxied again. The external front strips a
+  client-supplied hop before the edge so only internal re-entry uses this
+  branch. Origin node and request id are added by the edge for tracing.
 - Retries are limited to idempotent verbs and txn-ID requests; bodies already
   collected at the service boundary are reused.
 

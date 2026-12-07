@@ -1,25 +1,16 @@
 //! Routes generated from Matrix OpenAPI service `rooms`.
 
-use axum::{
-    Router,
-    extract::{Path, Request, State},
-    response::Response,
-    routing,
-};
+use axum::{Router, routing};
 use shitpost_server::ServiceState;
+// BEGIN HAND imports
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+// END HAND imports
 
 use super::endpoints;
 
 pub fn routes() -> Router<ServiceState> {
     Router::new()
-        .route(
-            "/_matrix/client/v1/rooms/{roomId}/batch_send",
-            routing::post(post_batch_send),
-        )
-        .route(
-            "/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send",
-            routing::post(post_batch_send),
-        )
         .route(
             "/_matrix/client/v1/room_summary/{roomIdOrAlias}",
             routing::get(endpoints::v1::get_matrix_client_room_summary_room_id_or_alias::handle),
@@ -45,10 +36,6 @@ pub fn routes() -> Router<ServiceState> {
             routing::get(endpoints::v3::get_matrix_client_rooms_room_id_state::handle),
         )
         .route(
-            "/_matrix/client/v3/rooms/{roomId}/state/{eventType}",
-            routing::put(put_state_no_key).get(get_state_no_key),
-        )
-        .route(
             "/_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}",
             routing::put(
                 endpoints::v3::put_matrix_client_rooms_room_id_state_event_type_state_key::handle,
@@ -59,8 +46,22 @@ pub fn routes() -> Router<ServiceState> {
             "/_matrix/client/v3/rooms/{roomId}/upgrade",
             routing::post(endpoints::v3::post_matrix_client_rooms_room_id_upgrade::handle),
         )
+        // BEGIN HAND routes
+        .route(
+            "/_matrix/client/v3/rooms/{roomId}/state/{eventType}",
+            routing::put(put_state_no_key).get(get_state_no_key),
+        )
+        .route(
+            "/_matrix/client/v1/rooms/{roomId}/batch_send",
+            routing::post(post_batch_send),
+        )
+        .route(
+            "/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send",
+            routing::post(post_batch_send),
+        )
+    // END HAND routes
 }
-
+// BEGIN HAND helpers
 async fn put_state_no_key(
     State(state): State<ServiceState>,
     Path(mut path): Path<std::collections::HashMap<String, String>>,
@@ -106,3 +107,4 @@ async fn post_batch_send(State(state): State<ServiceState>, request: Request) ->
         Err(error) => shitpost_http::error_response(error),
     }
 }
+// END HAND helpers

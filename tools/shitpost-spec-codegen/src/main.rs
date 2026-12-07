@@ -204,7 +204,9 @@ fn run() -> anyhow::Result<()> {
     }
 
     let realm_dir = arguments.output_dir.join(&arguments.realm);
+    let mut existing_files = BTreeMap::new();
     if realm_dir.exists() {
+        snapshot(&realm_dir, &mut existing_files)?;
         fs::remove_dir_all(&realm_dir)
             .with_context(|| format!("cannot clear {}", realm_dir.display()))?;
     }
@@ -217,9 +219,11 @@ fn run() -> anyhow::Result<()> {
             &realm_dir,
             category,
             FIRST_SERVICE_PORT + index as u16,
+            &existing_files,
         )?;
     }
-    generate_nginx(&realm_dir, &categories)?;
+    generate_nginx(&realm_dir, &categories, &existing_files)?;
+    format_generated(&realm_dir)?;
 
     let operations: usize = categories.iter().map(|category| category.operations).sum();
     println!(
@@ -229,6 +233,162 @@ fn run() -> anyhow::Result<()> {
         operations,
         arguments.spec_dir.display()
     );
+    Ok(())
+}
+
+/// Extract `// BEGIN HAND <name>` / `// END HAND <name>` (or `#` in nginx)
+/// blocks so a rerun keeps hand-written adapters, routes and wiring.
+fn hand_blocks(existing: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut blocks = BTreeMap::new();
+    let mut open: Option<(String, String, String, String)> = None;
+
+    for line in existing.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim_start();
+        let (prefix, rest) = if let Some(rest) = trimmed.strip_prefix("// BEGIN HAND ") {
+            ("//", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("# BEGIN HAND ") {
+            ("#", rest)
+        } else if let Some((name, begin, prefix, indent)) = open.as_mut() {
+            let end = format!("{prefix} END HAND {name}");
+            if trimmed == end {
+                let mut block = begin.clone();
+                block.push_str(line);
+                let mut normalized = String::with_capacity(block.len());
+                for block_line in block.split_inclusive('\n') {
+                    normalized.push_str(
+                        block_line
+                            .strip_prefix(indent.as_str())
+                            .unwrap_or(block_line),
+                    );
+                }
+                ensure!(
+                    blocks.insert(name.clone(), normalized).is_none(),
+                    "duplicate hand block `{name}`"
+                );
+                open = None;
+            } else {
+                begin.push_str(line);
+                if !begin.ends_with('\n') {
+                    begin.push('\n');
+                }
+            }
+            continue;
+        } else {
+            continue;
+        };
+
+        let name = rest.trim();
+        ensure!(!name.is_empty(), "empty hand block name");
+        let indent = &content[..content.len() - trimmed.len()];
+        let mut begin = line.to_string();
+        if !begin.ends_with('\n') {
+            begin.push('\n');
+        }
+        open = Some((
+            name.to_string(),
+            begin,
+            prefix.to_string(),
+            indent.to_string(),
+        ));
+    }
+
+    bail_if_open(open)?;
+    Ok(blocks)
+}
+
+fn bail_if_open(open: Option<(String, String, String, String)>) -> anyhow::Result<()> {
+    if let Some((name, _, _, _)) = open {
+        bail!("hand block `{name}` has no end marker");
+    }
+    Ok(())
+}
+
+fn snapshot(directory: &Path, files: &mut BTreeMap<PathBuf, String>) -> anyhow::Result<()> {
+    for entry in
+        fs::read_dir(directory).with_context(|| format!("cannot list {}", directory.display()))?
+    {
+        let path = entry?.path();
+        if path.is_dir() {
+            snapshot(&path, files)?;
+        } else if path
+            .extension()
+            .is_some_and(|extension| matches!(extension.to_str(), Some("rs" | "toml" | "conf")))
+        {
+            files.insert(
+                path.clone(),
+                fs::read_to_string(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_generated(
+    path: &Path,
+    content: &str,
+    existing_files: &BTreeMap<PathBuf, String>,
+) -> anyhow::Result<()> {
+    if let Some(existing) = existing_files.get(path) {
+        let blocks = hand_blocks(existing).with_context(|| path.display().to_string())?;
+        let mut used = BTreeSet::new();
+        let mut preserved = String::with_capacity(content.len());
+
+        for line in content.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("@@HAND:")
+                && let Some(name) = rest.strip_suffix("@@")
+            {
+                if let Some(block) = blocks.get(name) {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    for block_line in block.split_inclusive('\n') {
+                        if block_line.trim_end().is_empty() {
+                            preserved.push('\n');
+                        } else {
+                            preserved.push_str(indent);
+                            preserved.push_str(block_line);
+                        }
+                    }
+                    used.insert(name);
+                }
+                continue;
+            }
+            preserved.push_str(line);
+        }
+
+        for name in blocks.keys() {
+            ensure!(
+                used.contains(name.as_str()),
+                "{}: hand block `{name}` has no @@HAND:{name}@@ placeholder",
+                path.display()
+            );
+        }
+        fs::write(path, preserved).with_context(|| format!("cannot write {}", path.display()))
+    } else {
+        fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))
+    }
+}
+
+fn format_generated(directory: &Path) -> anyhow::Result<()> {
+    for entry in
+        fs::read_dir(directory).with_context(|| format!("cannot list {}", directory.display()))?
+    {
+        let path = entry?.path();
+        if path.is_dir() {
+            format_generated(&path)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let status = std::process::Command::new("rustfmt")
+                .arg("--edition")
+                .arg("2024")
+                .arg("--style-edition")
+                .arg("2024")
+                .arg(&path)
+                .status()
+                .context("cannot run rustfmt")?;
+            ensure!(status.success(), "rustfmt failed for {}", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -762,6 +922,7 @@ fn generate_category(
     realm_dir: &Path,
     category: &Category,
     port: u16,
+    existing_files: &BTreeMap<PathBuf, String>,
 ) -> anyhow::Result<()> {
     let category_dir = realm_dir.join(&category.name);
     let src_dir = category_dir.join("src");
@@ -786,15 +947,21 @@ fn generate_category(
         .keys()
         .map(|endpoint_version| format!("pub mod {endpoint_version};\n"))
         .collect::<String>();
-    fs::write(endpoints_dir.join("mod.rs"), endpoint_modules)
-        .with_context(|| format!("cannot write {}", endpoints_dir.join("mod.rs").display()))?;
+    write_generated(
+        &endpoints_dir.join("mod.rs"),
+        &endpoint_modules,
+        existing_files,
+    )?;
 
     for (endpoint_version, endpoint_modules) in version_modules {
         let version_dir = endpoints_dir.join(&endpoint_version);
         fs::create_dir_all(&version_dir)
             .with_context(|| format!("cannot create {}", version_dir.display()))?;
-        fs::write(version_dir.join("mod.rs"), endpoint_modules)
-            .with_context(|| format!("cannot write {}", version_dir.join("mod.rs").display()))?;
+        write_generated(
+            &version_dir.join("mod.rs"),
+            &endpoint_modules,
+            existing_files,
+        )?;
     }
 
     for endpoint in &category.endpoints {
@@ -802,18 +969,13 @@ fn generate_category(
         let endpoint_path = endpoints_dir
             .join(&endpoint_version)
             .join(format!("{}.rs", endpoint.endpoint_name));
-        fs::write(&endpoint_path, endpoint_source(endpoint))
-            .with_context(|| format!("cannot write {}", endpoint_path.display()))?;
+        write_generated(&endpoint_path, &endpoint_source(endpoint), existing_files)?;
     }
 
-    fs::write(category_dir.join("Cargo.toml"), cargo)
-        .with_context(|| format!("cannot write {}", category_dir.join("Cargo.toml").display()))?;
-    fs::write(src_dir.join("lib.rs"), library)
-        .with_context(|| format!("cannot write {}", src_dir.join("lib.rs").display()))?;
-    fs::write(src_dir.join("routes.rs"), routes)
-        .with_context(|| format!("cannot write {}", src_dir.join("routes.rs").display()))?;
-    fs::write(src_dir.join("main.rs"), binary)
-        .with_context(|| format!("cannot write {}", src_dir.join("main.rs").display()))?;
+    write_generated(&category_dir.join("Cargo.toml"), &cargo, existing_files)?;
+    write_generated(&src_dir.join("lib.rs"), &library, existing_files)?;
+    write_generated(&src_dir.join("routes.rs"), &routes, existing_files)?;
+    write_generated(&src_dir.join("main.rs"), &binary, existing_files)?;
 
     Ok(())
 }
@@ -823,7 +985,11 @@ struct RouteTarget {
     upstream: String,
 }
 
-fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<()> {
+fn generate_nginx(
+    realm_dir: &Path,
+    categories: &[Category],
+    existing_files: &BTreeMap<PathBuf, String>,
+) -> anyhow::Result<()> {
     let mut upstreams = String::new();
     let mut routes: BTreeMap<String, RouteTarget> = BTreeMap::new();
 
@@ -856,9 +1022,11 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
     let mut config = String::new();
     let mut server = String::new();
     config.push_str("# Generated by shitpost-spec-codegen.\n\n");
-    config.push_str("worker_processes auto;\n\nevents {}\n\nhttp {\n");
+    config.push_str("worker_processes auto;\n\nevents {}\n\nhttp {\n    @@HAND:http@@\n");
     config.push_str(&upstreams);
-    config.push_str("server {\n    listen 8080;\n    client_max_body_size 0;\n\n");
+    config.push_str(
+        "server {\n    listen 8080;\n    client_max_body_size 0;\n\n    @@HAND:server@@\n",
+    );
 
     for (route_path, target) in routes {
         let _ = writeln!(
@@ -903,6 +1071,7 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
     config.push_str("        types { application/javascript js; text/css css; }\n");
     config.push_str(UI_HEADERS);
     config.push_str("        expires 1h;\n    }\n\n");
+    config.push_str("    @@HAND:locations@@\n");
     config.push_str("    location /_shitpost/ {\n        proxy_pass http://shitpost_client_server_authentication;\n");
     config.push_str("        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n");
     config.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
@@ -921,7 +1090,7 @@ fn generate_nginx(realm_dir: &Path, categories: &[Category]) -> anyhow::Result<(
     config.push_str("    location / {\n        return 404;\n    }\n}\n}\n");
 
     let nginx_path = realm_dir.join("nginx.conf");
-    fs::write(&nginx_path, config).with_context(|| format!("cannot write {}", nginx_path.display()))
+    write_generated(&nginx_path, &config, existing_files)
 }
 
 fn nginx_regex_path(path: &str) -> String {
@@ -983,6 +1152,7 @@ shitpost-data.workspace = true
 shitpost-http.workspace = true
 shitpost-server.workspace = true
 tokio.workspace = true
+@@HAND:dependencies@@
 
 [lints]
 workspace = true
@@ -1007,10 +1177,10 @@ fn binary_source(category: &Category, port: u16) -> String {
     // The console's admin and SSO-callback routers live outside the catalog
     // (in `shitpost_server::console`) and are merged into the authentication
     // service only.
-    let routes = if category.name == "authentication" {
-        "routes().merge(shitpost_server::console::routes())"
-    } else {
-        "routes()"
+    let routes = match category.name.as_str() {
+        "authentication" => "routes().merge(shitpost_server::console::routes())",
+        "directory" | "sync" => "router",
+        _ => "routes()",
     };
     format!(
         r#"//! Generated from Matrix OpenAPI service `{}`.
@@ -1018,14 +1188,25 @@ fn binary_source(category: &Category, port: u16) -> String {
 use {}::{{routes, SERVICE}};
 use shitpost_core::Config;
 use shitpost_server::{{Ctx, OperationServer, ServiceState}};
+@@HAND:imports@@
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}}
+@@HAND:helpers@@
+@@HAND:helpers2@@
+
+async fn run() -> anyhow::Result<()> {{
     shitpost_http::init_tracing()?;
     let config = Config::from_env("{}", "{}")?;
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
+@@HAND:startup@@
     OperationServer::new(SERVICE)
         .serve(state, {})
         .await
@@ -1061,9 +1242,11 @@ pub const SOURCE_CATEGORIES: &[&str] = &[
 fn routes_source(category: &Category) -> String {
     let mut source = format!(
         r#"//! Routes generated from Matrix OpenAPI service `{}`.
+@@HAND:docs@@
 
 use axum::{{Router, routing}};
 use shitpost_server::ServiceState;
+@@HAND:imports@@
 
 use super::endpoints;
 
@@ -1104,7 +1287,7 @@ pub fn routes() -> Router<ServiceState> {{
         );
     }
 
-    source.push_str("}\n");
+    source.push_str("@@HAND:routes@@\n}\n@@HAND:helpers@@\n");
     source
 }
 
@@ -1726,12 +1909,13 @@ mod tests {
                 .count(),
             0
         );
+        // 134 catalog routes plus 24 hand-written locations kept by HAND blocks.
         assert_eq!(
             nginx
                 .lines()
                 .filter(|line| line.starts_with("    location ~ "))
                 .count(),
-            134
+            158
         );
         assert!(!nginx.contains("X-Shitpost-Category"));
         assert!(!nginx.contains("$route_"));
@@ -1742,5 +1926,14 @@ mod tests {
             .expect("nginx server block");
         assert!(listen < first_location);
         assert_eq!(nginx.matches('{').count(), nginx.matches('}').count());
+    }
+
+    #[test]
+    fn extracts_multiple_hand_blocks() {
+        let text = "a\n// BEGIN HAND one\nx\n// END HAND one\nb\n// BEGIN HAND two\ny\n// END HAND two\nc\n";
+        let blocks = hand_blocks(text).unwrap();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks["one"], "// BEGIN HAND one\nx\n// END HAND one\n");
+        assert_eq!(blocks["two"], "// BEGIN HAND two\ny\n// END HAND two\n");
     }
 }

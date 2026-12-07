@@ -213,49 +213,6 @@ pub async fn get_messages_for_device(
     Ok((messages, last_processed_stream_pos))
 }
 
-/// Move messages for a replaced dehydrated device above the snapshot to the
-/// new device id. Rows at or below the snapshot were already delivered/deleted.
-pub async fn move_messages_for_device(
-    txn: &DatabaseTransaction,
-    user_id: &UserId,
-    old_device: &DeviceId,
-    new_device: &DeviceId,
-    from_stream_id: i64,
-) -> Result<u64, DbErr> {
-    if old_device == new_device {
-        return Ok(0);
-    }
-    txn.execute_raw(stmt(
-        txn,
-        "INSERT INTO device_inbox (user_id, device_id, stream_id, message_json, instance_name) \
-         SELECT user_id, ?, stream_id, message_json, instance_name FROM device_inbox AS old \
-         WHERE user_id = ? AND device_id = ? AND stream_id > ? \
-           AND NOT EXISTS (SELECT 1 FROM device_inbox AS new \
-                           WHERE new.user_id = old.user_id AND new.device_id = ? \
-                             AND new.stream_id = old.stream_id)",
-        vec![
-            new_device.as_str().into(),
-            user_id.as_str().into(),
-            old_device.as_str().into(),
-            from_stream_id.into(),
-            new_device.as_str().into(),
-        ],
-    ))
-    .await?;
-    let result = txn
-        .execute_raw(stmt(
-            txn,
-            "DELETE FROM device_inbox WHERE user_id = ? AND device_id = ? AND stream_id > ?",
-            vec![
-                user_id.as_str().into(),
-                old_device.as_str().into(),
-                from_stream_id.into(),
-            ],
-        ))
-        .await?;
-    Ok(result.rows_affected())
-}
-
 /// Delete acked to-device rows for (user, device) with stream_id <=
 /// `up_to_stream_id` (Synapse `delete_messages_for_device`, batched through
 /// [`delete_messages_for_device_between`] with no process-local

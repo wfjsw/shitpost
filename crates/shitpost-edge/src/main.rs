@@ -633,9 +633,12 @@ async fn route(
         }
         other => other,
     };
-    // The edge is the external boundary: a client-supplied hop must not skip
-    // the user-home hop. Internal callers reach region ingress directly.
-    let incoming_hop: Option<u8> = None;
+    // Hop and origin survive re-entry; the external front strips a
+    // client-supplied hop before the edge.
+    let incoming_hop = headers
+        .get("x-shitpost-hop")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u8>().ok());
     let placement = match &room_id {
         Some(room_id) => match edge.placements.room(room_id).await {
             Ok(placement) => placement,
@@ -1396,10 +1399,12 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     if let Some(value) = fence.and_then(|fence| HeaderValue::from_str(&fence.to_string()).ok()) {
         headers.insert(HeaderName::from_static("x-shitpost-fence"), value);
     }
-    headers.insert(
-        HeaderName::from_static("x-shitpost-hop"),
-        HeaderValue::from_static("0"),
-    );
+    if !headers.contains_key("x-shitpost-hop") {
+        headers.insert(
+            HeaderName::from_static("x-shitpost-hop"),
+            HeaderValue::from_static("0"),
+        );
+    }
     if !headers.contains_key("x-shitpost-origin-node")
         && let Some(node) = edge.cluster.config().node_id()
         && let Ok(value) = HeaderValue::from_str(node)
@@ -1844,6 +1849,33 @@ mod tests {
         let bytes: AxBody = body_collect(response).await;
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["region"], "b");
+    }
+
+    #[tokio::test]
+    async fn reentering_hop_routes_straight_to_placement() {
+        let a = upstream().await;
+        let b = upstream().await;
+        let edge = edge_with(BTreeMap::from([("a".into(), a), ("b".into(), b)])).await;
+        edge.cluster
+            .directory()
+            .create_room("!r:example.org", "b")
+            .await
+            .unwrap();
+        let response = app(Some(edge))
+            .oneshot(
+                AxRequest::builder()
+                    .uri("/_matrix/client/v3/rooms/%21r%3Aexample.org/joined_members")
+                    .header("authorization", "Bearer syt_a_abc")
+                    .header("x-shitpost-hop", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["region"], "b");
+        assert_eq!(json["fence"], "1");
     }
 
     #[tokio::test]
