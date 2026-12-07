@@ -1648,6 +1648,48 @@ mod tests {
             .collect()
     }
 
+    /// Empty state keys are addressable without a trailing path segment.
+    /// Both handlers must parse that shape and substitute an empty key.
+    #[test]
+    fn state_path_without_a_key_parses_an_empty_key() {
+        let base = "/_matrix/client/v3/rooms/!r:example.org/state/m.room.topic";
+        let get = HttpRequest::builder()
+            .method("GET")
+            .uri(base)
+            .body(Bytes::new())
+            .unwrap();
+        assert!(!state_path_has_key(&get));
+        let mut parsed = parse_request::<
+            ruma::api::client::state::get_state_event_for_key::v3::Request,
+        >(get, "/_matrix/client/v3/rooms/{room_id}/state/{event_type}")
+        .unwrap();
+        parsed.state_key = String::new();
+        assert_eq!(parsed.event_type.to_string(), "m.room.topic");
+        assert_eq!(parsed.state_key, String::new());
+
+        let put = HttpRequest::builder()
+            .method("PUT")
+            .uri(base)
+            .header("content-type", "application/json")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap();
+        let mut parsed = parse_request::<ruma::api::client::state::send_state_event::v3::Request>(
+            put,
+            "/_matrix/client/v3/rooms/{room_id}/state/{event_type}",
+        )
+        .unwrap();
+        parsed.state_key = String::new();
+        assert_eq!(parsed.event_type.to_string(), "m.room.topic");
+        assert_eq!(parsed.state_key, String::new());
+
+        let keyed = HttpRequest::builder()
+            .method("PUT")
+            .uri("/_matrix/client/v3/rooms/!r:example.org/state/m.room.topic/x")
+            .body(Bytes::new())
+            .unwrap();
+        assert!(state_path_has_key(&keyed));
+    }
+
     /// The fixture `send_message`/`redact_event` persist through: accounts,
     /// auth, rooms, events, state, streams and the fan-out tables.
     async fn test_db() -> DatabaseConnection {
