@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, DbErr};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, IsolationLevel,
+    TransactionTrait,
+};
 use serde_json::{Map, Value, json};
 
 use crate::repo::events::EVENTS_STREAM_SEQ;
@@ -14,7 +17,7 @@ use crate::repo::streams::allocate_ids;
 use crate::repo::sql_stmt;
 
 /// Table order matters: parents before children, outbox last.
-const TABLES: &[(&str, &str)] = &[
+pub const TABLES: &[(&str, &str)] = &[
     ("rooms", "room_id = ?"),
     ("room_aliases", "room_id = ?"),
     ("blocked_rooms", "room_id = ?"),
@@ -94,12 +97,31 @@ pub async fn max_stream(db: &impl ConnectionTrait, room_id: &str) -> Result<i64,
     .await
 }
 
-pub async fn dump(db: &impl ConnectionTrait, room_id: &str) -> Result<Value, DbErr> {
+pub async fn dump(db: &DatabaseConnection, room_id: &str) -> Result<Value, DbErr> {
     if db.get_database_backend() != DbBackend::Postgres {
         return Err(DbErr::Custom(
             "room export currently requires PostgreSQL".to_owned(),
         ));
     }
+    // One repeatable-read transaction for every table and watermark, so a
+    // concurrent writer cannot land between the rows and the sequences.
+    let txn = db
+        .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+        .await?;
+    let result = dump_txn(&txn, room_id).await;
+    match result {
+        Ok(snapshot) => {
+            txn.commit().await?;
+            Ok(snapshot)
+        }
+        Err(error) => {
+            let _ = txn.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+async fn dump_txn(db: &DatabaseTransaction, room_id: &str) -> Result<Value, DbErr> {
     let mut tables = Map::new();
     for (table, filter) in TABLES {
         let sql = format!("SELECT to_jsonb(t) FROM {table} t WHERE {filter}");
@@ -123,12 +145,18 @@ pub async fn dump(db: &impl ConnectionTrait, room_id: &str) -> Result<Value, DbE
         .into_iter()
         .map(|row| row.try_get_by_index::<String>(0).map(Value::String))
         .collect::<Result<Vec<_>, _>>()?;
+    let max_stream = max_i64(
+        db,
+        "SELECT COALESCE(MAX(stream_ordering), 0) FROM events WHERE room_id = ?",
+        room_id,
+    )
+    .await?;
     Ok(json!({
         "room_id": room_id,
         "state_ids": state_ids,
-        "max_stream": max_i64(db, "SELECT COALESCE(MAX(stream_ordering), 0) FROM events WHERE room_id = ?", room_id).await?,
+        "max_stream": max_stream,
         "sequences": {
-            "events_stream_seq": max_i64(db, "SELECT COALESCE(MAX(stream_ordering), 0) FROM events WHERE room_id = ?", room_id).await?,
+            "events_stream_seq": max_stream,
             "state_group_id_seq": max_i64(db, "SELECT COALESCE(MAX(id), 0) FROM state_groups WHERE room_id = ?", room_id).await?,
             "membership_projection_id_seq": max_i64(db, "SELECT COALESCE(MAX(projection_position), 0) FROM membership_projection WHERE room_id = ?", room_id).await?,
         },
@@ -344,7 +372,31 @@ pub async fn restore(
     target: &str,
     snapshot: &Value,
 ) -> Result<(), DbErr> {
-    delete_room(db, room_id).await?;
+    restore_impl(db, room_id, target, snapshot, true).await
+}
+
+/// Merge a snapshot into the existing room instead of deleting it first.
+/// Existing rows win (`ON CONFLICT DO NOTHING`), so target writes that landed
+/// after the snapshot the gap was measured against survive.
+pub async fn merge(
+    db: &DatabaseTransaction,
+    room_id: &str,
+    target: &str,
+    snapshot: &Value,
+) -> Result<(), DbErr> {
+    restore_impl(db, room_id, target, snapshot, false).await
+}
+
+async fn restore_impl(
+    db: &DatabaseTransaction,
+    room_id: &str,
+    target: &str,
+    snapshot: &Value,
+    replace: bool,
+) -> Result<(), DbErr> {
+    if replace {
+        delete_room(db, room_id).await?;
+    }
     let mut snapshot = snapshot.clone();
     let remapped_position = remap_ids(db, &mut snapshot).await?;
     let Some(tables) = snapshot["tables"].as_object() else {

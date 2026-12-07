@@ -148,7 +148,7 @@ pub async fn event_is_reportable(
         .query_one_raw(stmt(
             conn,
             "SELECT 1 FROM events WHERE event_id = ? AND room_id = ? \
-             AND NOT outlier AND rejection_reason IS NULL",
+             AND NOT outlier AND rejection_reason IS NULL AND NOT soft_failed",
             vec![event_id.into(), room_id.into()],
         ))
         .await?;
@@ -338,6 +338,7 @@ mod tests {
         for file in [
             include_str!("../migrations/0100_accounts.sql"),
             include_str!("../migrations/0500_events.sql"),
+            include_str!("../migrations/2400_event_soft_failed.sql"),
             include_str!("../migrations/0700_streams.sql"),
             include_str!("../migrations/1900_membership_projection.sql"),
             include_str!("../migrations/1600_moderation.sql"),

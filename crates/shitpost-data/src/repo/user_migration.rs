@@ -87,6 +87,19 @@ pub async fn set_state(
     Ok(())
 }
 
+/// Move the journal fence to the one consumed by the drain CAS without
+/// refreshing `updated_ts`, so a failed replay retries against the same fence
+/// on the next pass instead of skipping.
+pub async fn set_fence(db: &impl ConnectionTrait, user_id: &str, fence: i64) -> Result<(), DbErr> {
+    db.execute_raw(crate::repo::sql_stmt(
+        db.get_database_backend(),
+        "UPDATE user_migration SET fence = ? WHERE user_id = ?",
+        vec![fence.into(), user_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 pub async fn delete(db: &impl ConnectionTrait, user_id: &str) -> Result<(), DbErr> {
     db.execute_raw(crate::repo::sql_stmt(
         db.get_database_backend(),
@@ -128,6 +141,95 @@ pub async fn enqueue(
     ))
     .await?;
     Ok(seq)
+}
+
+/// Insert only while the source journal still accepts post-switch writes.
+/// `gcing` closes the queue before GC deletes rows, so the empty check and the
+/// delete cannot race a late in-flight request.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_if_source(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    source: &str,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+    status: i32,
+    authorization: &str,
+    max: i64,
+) -> Result<bool, DbErr> {
+    let seq = allocate_ids(db, "user_move_queue_seq", 1, true).await?[0];
+    let rows = db
+        .execute_raw(crate::repo::sql_stmt(
+            db.get_database_backend(),
+            "INSERT INTO user_move_queue \
+             (user_id, seq, request_id, method, path, body, status, auth_header, created_ts) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? \
+             WHERE EXISTS (SELECT 1 FROM user_migration WHERE user_id = ? AND source = ? \
+                           AND state IN ('draining', 'settled')) \
+               AND (SELECT COUNT(*) FROM user_move_queue WHERE user_id = ?) < ? \
+             ON CONFLICT (request_id) DO NOTHING",
+            vec![
+                user_id.into(),
+                seq.into(),
+                request_id.into(),
+                method.into(),
+                path.into(),
+                body.into(),
+                status.into(),
+                authorization.into(),
+                now_ms().into(),
+                user_id.into(),
+                source.into(),
+                user_id.into(),
+                max.into(),
+            ],
+        ))
+        .await?;
+    Ok(rows.rows_affected() > 0)
+}
+
+pub async fn claim_gc(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    target: &str,
+    fence: i64,
+) -> Result<bool, DbErr> {
+    let rows = db
+        .execute_raw(crate::repo::sql_stmt(
+            db.get_database_backend(),
+            "UPDATE user_migration SET state = 'gcing' \
+             WHERE user_id = ? AND target = ? AND fence <= ? \
+               AND state IN ('draining', 'settled', 'gcing')",
+            vec![user_id.into(), target.into(), fence.into()],
+        ))
+        .await?;
+    Ok(rows.rows_affected() > 0)
+}
+
+pub async fn set_updated_ts(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    updated_ts: i64,
+) -> Result<(), DbErr> {
+    db.execute_raw(crate::repo::sql_stmt(
+        db.get_database_backend(),
+        "UPDATE user_migration SET updated_ts = ? WHERE user_id = ?",
+        vec![updated_ts.into(), user_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+pub async fn restore_gc(db: &impl ConnectionTrait, user_id: &str) -> Result<(), DbErr> {
+    db.execute_raw(crate::repo::sql_stmt(
+        db.get_database_backend(),
+        "UPDATE user_migration SET state = 'settled' WHERE user_id = ? AND state = 'gcing'",
+        [user_id.into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 pub async fn queue_after(
@@ -205,7 +307,7 @@ pub async fn draining_before(
     let rows = db
         .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
-            "SELECT user_id, target, fence, updated_ts FROM user_migration              WHERE state IN ('draining', 'settled') AND updated_ts <= ?",
+            "SELECT user_id, target, fence, updated_ts FROM user_migration              WHERE state IN ('draining', 'settled', 'gcing') AND updated_ts <= ?",
             [before_ts.into()],
         ))
         .await?;

@@ -1,18 +1,16 @@
 # Clustering foundation
 
-Status: **foundation implemented**. With no cluster region the build behaves
+Status: **implemented for v1**. With no cluster region the build behaves
 exactly as the single-region contract in `docs/ARCHITECTURE.md`; when enabled,
-`shitpost-cluster` holds the etcd placements, signer backends and health map,
-and `shitpost-edge` serves discovery, the key document and the verbatim mTLS
-proxy. Token minting prefixes the user's home region, and registration, guest,
-appservice, SCIM, IdP and admin-created accounts are homed locally; room
-creation, invite, join and upgrade record a placement.
-
-Still open before calling multi-region complete: sync fan-out and the
-membership projection, global registration/appservice tables, media object
-storage, the outbound federation queue, migration, and room copy/import. The
-edge routes federation paths it receives, but the app's federation table is a
-later phase.
+`shitpost-cluster` holds the etcd placements, signer backends, health map,
+placement cache and shared rate limiter, and `shitpost-edge` serves discovery,
+the key document and the verbatim mTLS proxy. Token minting prefixes the user's
+home region, and registration, guest, appservice, SCIM, IdP and admin-created
+accounts are homed locally; room creation, invite, join and upgrade record a
+placement. Sync fan-out and the membership projection, global
+registration/appservice tables, media object storage, the outbound federation
+queue, user migration and room copy/import are in the tree. Federation is
+complete through v1.19, with no standby/promotion in v1.
 
 ## Decision summary
 
@@ -438,9 +436,12 @@ State machine: `settled → moving → draining → settled(new)`.
    writes append to the queue after copy starts).
 3. Copy token rows, devices/keys/OTKs, to-device, account data, push
    rules/pushers, filters, receipts, profile, 3PIDs, external IDs, IdP groups,
-   membership projection and sync positions to the target shard.
+   membership projection, sync positions and media placements to the target
+   shard. Media placement switches move the directory index and restore the
+   token index on rollback.
 4. Replay the queue, set the directory pointer and node hint to the target,
-   bump the fence, state `draining`.
+   bump the fence, state `draining`. If replay fails the source rows are kept;
+   GC never deletes them on the strength of the pointer alone.
 5. Old home keeps answering fence-stale requests with a redirect for one
    token lifetime; target is now the placement.
 6. After the drain window the old rows are deleted and state is `settled`.
@@ -478,29 +479,35 @@ cannot guarantee full DAG history. The reliable operation is our own copy from
 the current placement; S2S is verification/repair, and the only bootstrap if
 the old placement is lost.
 
-State machine: `settled → moving → copying → draining → settled(new)`.
-Events are immutable and already signed by their origins, so a copy never
+State machine: `settled → moving → copying → draining → settled(new)`;
+re-running a move is allowed, and a rollback after `draining` returns it to
+the source. Events are immutable and already signed by their origins, so a copy never
 re-signs an event except for local events created after the switch.
 
 1. Directory sets `moving` and bumps the fence. The old placement keeps
    serving C/S and S2S; every write appends to a delta outbox.
 2. Export, in a repeatable-read transaction: room row/version, every event,
    current state, extremities, auth chains, room stats, federation outbox and
-   stream positions. Internal page API, not SQL access.
+   stream positions. Internal page API, not SQL access; one snapshot per move
+   so pages cannot mix generations.
 3. Import and verify: recompute event hashes/IDs, verify every origin
    signature, take `state_ids` at the latest event from the old placement or a
    resident and compare the state set; repair missing prev/auth events with
    `get_missing_events`/`state`/`event_auth`/`backfill`. Record any irreparable
-   history gap in room metadata.
-4. Replay the outbox, set the directory pointer, bump the fence, state
-   `draining`. The old placement proxies C/S and forwards any S2S that still
-   arrives; remote servers never change their target because only the domain
-   is federated.
+   history gap in room metadata. The gap is repairable through the internal
+   repair route: `state_ids`/`state`/`event_auth` from a resident, then
+   backfill, without claiming completeness until the missing set closes.
+4. Replay the outbox, compare the switch CAS on the observed fence, set the
+   directory pointer, bump the fence, state `draining`. The old placement
+   proxies C/S and forwards any S2S that still arrives; remote servers never
+   change their target because only the domain is federated. Finish is
+   idempotent, so a retried switch does not double-bump.
 5. Drain, then GC the old copy. The GC skips any placement in `moving` or
    `draining`.
 
-Rollback before step 4 clears the target and bumps the fence again. If the old
-placement is lost, bootstrap from a resident via `state_ids`/`state`/
+Rollback before step 4 clears the target and bumps the fence again; rollback
+after a partial done transition re-opens the source with the incremented
+fence. If the old placement is lost, bootstrap from a resident via `state_ids`/`state`/
 `event_auth` plus backfill: current state and auth chain are exact where a
 resident has them, history may be partial, and the gap is recorded rather than
 claimed complete. Room placement moves are load/rebalance/operator-driven, not
@@ -511,7 +518,7 @@ a consequence of user migration.
 | Failure | Behavior |
 | --- | --- |
 | one node down | region rendezvous remaps its users/rooms to healthy nodes; same shard |
-| directory quorum unavailable | reads use cached placements within the 5 s TTL (then serve local homes only); remote writes fail closed |
+| directory quorum unavailable | reads use the bounded placement cache while fresh, then its stale value; newly placed writes fail closed |
 | user home / room placement region down | requests fail `502 M_UNKNOWN` until the region returns; no standby/promotion in v1. The e2e stops the target edge/directory and asserts the other region plus recovery |
 | region partition from directory | minority region serves local traffic but cannot write placements; majority continues; no fence takeover in v1 |
 | edge down | well-known/TTL and DNS shift traffic; in-flight requests and clients/remotes with a cached edge fail until retry |
@@ -530,7 +537,8 @@ shape already allow it.
   authorization.
 - Token prefix is a hint; only the token row decides identity.
 - Fences stop a partitioned old home from committing after a move (and from v2,
-  a failover).
+  a failover). Health lease writes are fenced and only transitions are
+  persisted, so an expired lease cannot be revived by a stale owner.
 - The federation identity is one key set for the domain behind the signer;
   `/key/v2/server` is served identically by every edge (multiple hosts for one
   name is permitted but not discussed by the spec). `valid_until_ts` is capped
@@ -580,10 +588,11 @@ shape already allow it.
    homes, room placements, sync fan-out, membership projection and object store.
 2. **User migration** — done: state machine, queue/replay, fences, operator
    tool.
-3. **Federation** — inbound is in the tree: verification, keys/notary, version,
-   transactions with dedupe/fan-out, state/backfill, joins/invites/knocks,
-   media, allowlists, rate limits and S2S e2e. The outbound outbox/sender and
-   remote device-list pokes remain.
+3. **Federation** — done: v1.19 inbound and outbound contracts, verification,
+   keys/notary, discovery, transactions with dedupe/fan-out and limits,
+   state/backfill, joins/invites/leaves/knocks, ACL/policy, media, public
+   rooms/hierarchy/OpenID/third-party, allowlists, shared rate limits, outbox,
+   remote device-list pokes and S2S e2e.
 4. **Room placement migration** — done: fenced start/copy/switch/finish/
    rollback, id-remapping internal snapshot, state/signature verification and
    `history_gap`; see `adr-room-migration.md`.
@@ -615,10 +624,8 @@ shape already allow it.
 ## Open questions
 
 - Region set stability and rebalancing weights (jump hash vs explicit table).
-- Exact `FederationSigner` API and rotation state machine across three backends.
 - Health hysteresis thresholds and probe sources beyond leases.
-- Room export page size/format, verification policy for irreparable gaps,
-  migration trigger and concurrency limits.
+- Room export page size and migration concurrency limits.
 - etcd member placement across regions and quorum size.
 - Key-document cache TTL versus rotation window.
 - v2 failover topology and RPO target.

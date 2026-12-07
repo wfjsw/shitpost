@@ -1,6 +1,11 @@
 //! Routes generated from Matrix OpenAPI service `rooms`.
 
-use axum::{Router, routing};
+use axum::{
+    Router,
+    extract::{Path, Request, State},
+    response::Response,
+    routing,
+};
 use shitpost_server::ServiceState;
 
 use super::endpoints;
@@ -32,6 +37,10 @@ pub fn routes() -> Router<ServiceState> {
             routing::get(endpoints::v3::get_matrix_client_rooms_room_id_state::handle),
         )
         .route(
+            "/_matrix/client/v3/rooms/{roomId}/state/{eventType}",
+            routing::put(put_state_no_key).get(get_state_no_key),
+        )
+        .route(
             "/_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}",
             routing::put(
                 endpoints::v3::put_matrix_client_rooms_room_id_state_event_type_state_key::handle,
@@ -42,4 +51,32 @@ pub fn routes() -> Router<ServiceState> {
             "/_matrix/client/v3/rooms/{roomId}/upgrade",
             routing::post(endpoints::v3::post_matrix_client_rooms_room_id_upgrade::handle),
         )
+}
+
+async fn put_state_no_key(
+    State(state): State<ServiceState>,
+    Path(mut path): Path<std::collections::HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    path.insert("stateKey".to_owned(), String::new());
+    endpoints::v3::put_matrix_client_rooms_room_id_state_event_type_state_key::handle(
+        State(state),
+        Path(path),
+        request,
+    )
+    .await
+}
+
+async fn get_state_no_key(
+    State(state): State<ServiceState>,
+    Path(mut path): Path<std::collections::HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    path.insert("stateKey".to_owned(), String::new());
+    endpoints::v3::get_matrix_client_rooms_room_id_state_event_type_state_key::handle(
+        State(state),
+        Path(path),
+        request,
+    )
+    .await
 }

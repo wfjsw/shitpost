@@ -50,6 +50,8 @@ pub struct EventToPersist {
     pub redacts: Option<String>,
     /// The full PDU body to store in `event_json.json`.
     pub pdu_json: serde_json::Value,
+    /// Stored but not relayed/visible until a valid successor arrives.
+    pub soft_failed: bool,
 }
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
@@ -190,6 +192,42 @@ pub async fn persist_events_txn_region(
     for (item, stream_ordering) in events_and_contexts.iter().zip(&stream_orderings) {
         persist_one(txn, item, *stream_ordering, received_ts, projection_region).await?;
     }
+    // Capture the soft set before release: released predecessors must still
+    // be treated as soft while rebuilding extremities.
+    let mut soft_before: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    for room_id in &room_ids {
+        let set = txn
+            .query_all_raw(stmt(
+                txn,
+                "SELECT event_id FROM events WHERE room_id = ? AND soft_failed",
+                vec![room_id.into()],
+            ))
+            .await?
+            .into_iter()
+            .filter_map(|row| row.try_get_by_index::<String>(0).ok())
+            .collect();
+        soft_before.insert(room_id.clone(), set);
+    }
+    // A valid event proves its soft-failed predecessors can be released.
+    let mut released: Vec<String> = events_and_contexts
+        .iter()
+        .filter(|item| !item.soft_failed)
+        .flat_map(|item| item.prev_events.iter().cloned())
+        .collect();
+    released.sort();
+    released.dedup();
+    for chunk in released.chunks(500) {
+        let marks = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        txn.execute_raw(stmt(
+            txn,
+            &format!("UPDATE events SET soft_failed = FALSE WHERE event_id IN ({marks})"),
+            chunk.iter().map(Value::from).collect(),
+        ))
+        .await?;
+    }
 
     // Chain cover is calculated per room over the whole batch so links
     // between batched events resolve (Synapse batches the same way).
@@ -225,21 +263,59 @@ pub async fn persist_events_txn_region(
             .filter(|e| e.event.room_id == *room_id)
             .map(|e| e.event.event_id.clone())
             .collect();
+        // A soft-failed event is not a tip and does not consume one; its
+        // predecessors stay current until a valid successor arrives.
+        let soft_ids = soft_before.get(room_id).cloned().unwrap_or_default();
         let mut referenced: HashSet<String> = HashSet::new();
         for item in events_and_contexts
             .iter()
-            .filter(|e| e.event.room_id == *room_id)
+            .filter(|e| e.event.room_id == *room_id && !e.soft_failed)
         {
             for prev in &item.prev_events {
                 referenced.insert(prev.clone());
             }
         }
+        // A released soft chain replaced its pre-soft ancestors: walk past
+        // every soft event and drop the first non-soft boundary too.
+        let mut superseded: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = referenced
+            .iter()
+            .filter(|prev| soft_ids.contains(*prev))
+            .cloned()
+            .collect();
+        while let Some(id) = stack.pop() {
+            if !superseded.insert(id.clone()) {
+                continue;
+            }
+            let prevs: Vec<String> = txn
+                .query_all_raw(stmt(
+                    txn,
+                    "SELECT prev_event_id FROM event_edges WHERE event_id = ?",
+                    vec![id.into()],
+                ))
+                .await?
+                .into_iter()
+                .filter_map(|row| row.try_get_by_index::<String>(0).ok())
+                .collect();
+            for prev in prevs {
+                if soft_ids.contains(&prev) {
+                    stack.push(prev);
+                } else {
+                    superseded.insert(prev);
+                }
+            }
+        }
         let mut new_tips: HashSet<String> = existing
             .into_iter()
-            .filter(|id| !batch_ids.contains(id) && !referenced.contains(id))
+            .filter(|id| {
+                !batch_ids.contains(id)
+                    && !referenced.contains(id)
+                    && !soft_ids.contains(id)
+                    && !superseded.contains(id)
+            })
             .collect();
         for id in &batch_ids {
-            if !referenced.contains(id) {
+            if !referenced.contains(id) && !soft_ids.contains(id) {
                 new_tips.insert(id.clone());
             }
         }
@@ -279,8 +355,8 @@ async fn persist_one(
     let sql = "INSERT INTO events \
          (topological_ordering, event_id, type, room_id, outlier, depth, \
           origin_server_ts, received_ts, sender, contains_url, instance_name, \
-          stream_ordering, state_key, rejection_reason) \
-         VALUES (?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, NULL)";
+          stream_ordering, state_key, rejection_reason, soft_failed) \
+         VALUES (?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)";
     txn.execute_raw(stmt(
         txn,
         sql,
@@ -300,6 +376,7 @@ async fn persist_one(
                 .state_key
                 .as_deref()
                 .map_or_else(|| Value::from(None::<String>), Value::from),
+            Value::from(item.soft_failed),
         ],
     ))
     .await?;
@@ -910,6 +987,7 @@ mod tests {
         for file in [
             include_str!("../migrations/0400_rooms.sql"),
             include_str!("../migrations/0500_events.sql"),
+            include_str!("../migrations/2400_event_soft_failed.sql"),
             include_str!("../migrations/0600_state.sql"),
             include_str!("../migrations/0700_streams.sql"),
             include_str!("../migrations/1900_membership_projection.sql"),
@@ -994,6 +1072,7 @@ mod tests {
             depth,
             redacts: None,
             pdu_json,
+            soft_failed: false,
         }
     }
 
@@ -2495,6 +2574,7 @@ mod tests {
             let db = Database::connect(options).await.expect("connect");
             for file in [
                 include_str!("../migrations/0500_events.sql"),
+                include_str!("../migrations/2400_event_soft_failed.sql"),
                 include_str!("../migrations/1300_push.sql"),
             ] {
                 for statement in split_sql(file) {

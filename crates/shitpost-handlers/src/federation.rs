@@ -1,20 +1,25 @@
 //! Inbound server-server handlers. The edge verifies `X-Matrix`; these run on
 //! the owning shard and re-verify PDUs cheaply.
+//!
+//! Spec: server-server API v1.19. Every room-scoped endpoint runs the
+//! `m.room.server_acl` gate first ([`federation_acl`]), then the membership
+//! gate. PDUs are verified over the room version's redaction, content-hashed,
+//! auth-checked, and only then persisted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-
 use ruma::api::Direction;
 use ruma::api::error::ErrorKind;
+use ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId};
 use serde_json::{Map, Value, json};
 use shitpost_cluster::federation::{FederationVerifier, VerifyError};
-use shitpost_core::types::{EventBase, StateFilter, StateMap, UnpersistedEventContext};
+use shitpost_core::types::{EventBase, JsonDict, StateFilter, StateMap, UnpersistedEventContext};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
 
-use crate::{Ctx, event_auth, message};
+use crate::{Ctx, event_auth, federation_acl, message};
 
 fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
     ApiError::internal_error(error.to_string())
@@ -30,6 +35,34 @@ fn verify(error: VerifyError) -> ApiError {
         VerifyError::NotAllowed(value) => ApiError::forbidden(format!("origin {value}")),
         VerifyError::Upstream(value) => ApiError::internal_error(value),
     }
+}
+
+fn invalid_param(message: impl Into<String>) -> ApiError {
+    event_auth::custom_code_error(
+        axum::http::StatusCode::BAD_REQUEST,
+        "M_INVALID_PARAM",
+        message,
+    )
+}
+
+fn missing_param(message: impl Into<String>) -> ApiError {
+    event_auth::custom_code_error(
+        axum::http::StatusCode::BAD_REQUEST,
+        "M_MISSING_PARAM",
+        message,
+    )
+}
+
+fn incompatible_room_version(version: &str) -> ApiError {
+    let body = json!({
+        "errcode": "M_INCOMPATIBLE_ROOM_VERSION",
+        "error": "Your homeserver does not support the features required for this room",
+        "room_version": version,
+    });
+    ApiError(ruma::api::error::Error::new(
+        axum::http::StatusCode::BAD_REQUEST,
+        ruma::api::error::ErrorBody::Json(body),
+    ))
 }
 
 pub async fn authenticate(ctx: &Ctx, request: &http::Request<bytes::Bytes>) -> Result<String> {
@@ -93,9 +126,9 @@ pub(crate) async fn sign_pdu(
         .sign(payload.as_bytes())
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    pdu["signatures"]
-        .as_object_mut()
-        .ok_or_else(|| ApiError::bad_json("signatures"))?;
+    if !pdu["signatures"].is_object() {
+        pdu["signatures"] = json!({});
+    }
     let signatures = pdu["signatures"].as_object_mut().unwrap();
     let entity = signatures
         .entry(ctx.config.server_name.to_string())
@@ -106,40 +139,71 @@ pub(crate) async fn sign_pdu(
     Ok(())
 }
 
-async fn stripped_room_state(ctx: &Ctx, room_id: &str) -> Result<Vec<Value>> {
-    const TYPES: &[&str] = &[
-        "m.room.create",
-        "m.room.name",
-        "m.room.avatar",
-        "m.room.topic",
-        "m.room.join_rules",
-        "m.room.canonical_alias",
-        "m.room.encryption",
-    ];
-    let state = repo::state::get_current_state_ids(&ctx.database, room_id, StateFilter::default())
+fn sender_server(pdu: &Value) -> Option<String> {
+    pdu["sender"]
+        .as_str()
+        .and_then(|sender| sender.parse::<OwnedUserId>().ok())
+        .map(|user| user.server_name().to_string())
+}
+
+async fn room_version(ctx: &Ctx, room_id: &str) -> Result<String> {
+    repo::rooms::get_room_version(&ctx.database, room_id)
         .await
-        .map_err(db)?;
-    let ids = state
-        .into_iter()
-        .filter(|(key, _)| TYPES.contains(&key.0.as_str()))
-        .map(|(_, id)| id.to_string())
-        .collect::<Vec<_>>();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(body) = repo::events::get_event_json(&ctx.database, &id)
-            .await
-            .map_err(db)?
-            && let Ok(value) = serde_json::from_str::<Value>(&body)
-        {
-            out.push(json!({
-                "type": value["type"],
-                "state_key": value["state_key"],
-                "sender": value["sender"],
-                "content": value["content"],
-            }));
-        }
+        .map_err(db)?
+        .ok_or_else(|| ApiError::not_found("Unknown room"))
+}
+
+/// The sender/state_key/membership/room/event-id validation the membership
+/// endpoints MUST apply (`M_INVALID_PARAM`, `M_MISSING_PARAM`).
+fn check_stored_id(room_version: &str, stored: &str, event_id: &str) -> Result<()> {
+    if room_version.parse::<u8>().is_ok_and(|version| version >= 4) || stored == event_id {
+        Ok(())
+    } else {
+        Err(invalid_param("event_id does not match the event"))
     }
-    Ok(out)
+}
+
+fn validate_membership(
+    pdu: &Value,
+    room_id: &str,
+    event_id: &str,
+    origin: &str,
+    membership: &str,
+    state_key_is_sender: bool,
+) -> Result<()> {
+    if event_id.is_empty() {
+        return Err(missing_param("event_id"));
+    }
+    if pdu["event_id"].as_str().is_some_and(|id| id != event_id) {
+        return Err(invalid_param("event_id differs from the URL"));
+    }
+    match pdu["room_id"].as_str() {
+        Some(room) if room == room_id => {}
+        _ => return Err(invalid_param("room_id differs from the URL")),
+    }
+    if pdu["type"].as_str() != Some("m.room.member") {
+        return Err(invalid_param("not a membership event"));
+    }
+    if pdu["content"]["membership"].as_str() != Some(membership) {
+        return Err(invalid_param(format!("not a {membership} event")));
+    }
+    let Some(sender) = pdu["sender"]
+        .as_str()
+        .and_then(|sender| sender.parse::<OwnedUserId>().ok())
+    else {
+        return Err(invalid_param("missing sender"));
+    };
+    if sender.server_name() != origin {
+        return Err(invalid_param("sender is not on the origin server"));
+    }
+    if state_key_is_sender {
+        if pdu["state_key"].as_str() != Some(sender.as_str()) {
+            return Err(invalid_param("state_key differs from sender"));
+        }
+    } else if pdu["state_key"].as_str().is_none_or(|key| key.is_empty()) {
+        return Err(invalid_param("missing state_key"));
+    }
+    Ok(())
 }
 
 async fn process_pdu(
@@ -178,12 +242,12 @@ async fn process_pdu(
         let room = pdu["room_id"]
             .as_str()
             .ok_or_else(|| ApiError::bad_json("missing room_id"))?;
-        repo::rooms::get_room_version(&ctx.database, room)
-            .await
-            .map_err(db)?
-            .ok_or_else(|| ApiError::not_found("Unknown room"))?
+        room_version(ctx, room).await?
     };
     let rules = event_auth::room_version_rules(&room_version)?;
+    if !create {
+        federation_acl::enforce_pdu(ctx, &pdu).await?;
+    }
     verifier(ctx)?
         .verify_event(&pdu, &sender_server, &rules)
         .await
@@ -227,6 +291,9 @@ async fn process_pdu(
             expected
         }
         Some(room) => room.to_owned(),
+        None if v12_create => {
+            return Err(ApiError::bad_json("v12 create event has no room_id"));
+        }
         None if create => format!("!{}", event_id.trim_start_matches('$')),
         None => return Err(ApiError::bad_json("missing room_id")),
     };
@@ -236,6 +303,20 @@ async fn process_pdu(
         .is_some()
     {
         return Ok(event_id);
+    }
+
+    // The room row must exist before auth: `check_auth_rules_for_event` reads
+    // the room version from it, and the create's own bootstrap needs the row.
+    let bootstrap = create || forced_version.is_some();
+    if bootstrap
+        && repo::rooms::get_room(&ctx.database, &room_id)
+            .await
+            .map_err(db)?
+            .is_none()
+    {
+        repo::rooms::store_room(&ctx.database, &room_id, &sender, false, &room_version)
+            .await
+            .map_err(db)?;
     }
 
     if let Some(cluster) = &ctx.cluster {
@@ -285,6 +366,10 @@ async fn process_pdu(
         )
         .await?;
     }
+    let soft_failed = !event_auth::policy_accepts(ctx, &pdu, &rules).await?;
+    if soft_failed {
+        tracing::debug!(%event_id, "PDU soft-failed: no valid policy-server signature");
+    }
     let auth_events = pdu["auth_events"]
         .as_array()
         .into_iter()
@@ -292,8 +377,8 @@ async fn process_pdu(
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
     let txn = ctx.database.begin().await.map_err(db)?;
-    if (create || forced_version.is_some())
-        && repo::rooms::get_room(&ctx.database, &room_id)
+    if bootstrap
+        && repo::rooms::get_room(&txn, &room_id)
             .await
             .map_err(db)?
             .is_none()
@@ -314,6 +399,7 @@ async fn process_pdu(
         depth: pdu["depth"].as_i64().unwrap_or(0),
         redacts,
         pdu_json: pdu,
+        soft_failed,
     };
     let region = ctx.cluster.as_ref().map(|cluster| cluster.self_region());
     repo::persist::persist_events_txn_region(&txn, &[item], region)
@@ -323,16 +409,22 @@ async fn process_pdu(
     Ok(event_id)
 }
 
-async fn pdu_response_key(ctx: &Ctx, pdu: &Value) -> Option<String> {
-    let room = pdu["room_id"].as_str()?;
-    let version = repo::rooms::get_room_version(&ctx.database, room)
-        .await
-        .ok()??;
-    let rules = event_auth::room_version_rules(&version).ok()?;
-    Some(format!(
-        "${}",
-        message::reference_hash_for_pdu(pdu, &rules).ok()?
-    ))
+async fn pdu_response_key(ctx: &Ctx, pdu: &Value, index: usize) -> String {
+    if let Some(id) = pdu["event_id"].as_str() {
+        return id.to_owned();
+    }
+    let Some(room) = pdu["room_id"].as_str() else {
+        return index.to_string();
+    };
+    let Ok(Some(version)) = repo::rooms::get_room_version(&ctx.database, room).await else {
+        return index.to_string();
+    };
+    let Ok(rules) = event_auth::room_version_rules(&version) else {
+        return index.to_string();
+    };
+    message::reference_hash_for_pdu(pdu, &rules)
+        .map(|hash| format!("${hash}"))
+        .unwrap_or_else(|_| index.to_string())
 }
 
 pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result<(u16, Value)> {
@@ -350,7 +442,9 @@ pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result
             return Ok(replay(status, &response));
         }
         repo::federation::Claim::Existing(_, _) => {
-            // Another request won the claim; give it time to finish.
+            // Another request won the claim; give it time to finish. If it
+            // never does (crashed worker), fall through and process afresh.
+            let mut done = None;
             for _ in 0..100 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 if let Some((status, response)) =
@@ -359,15 +453,91 @@ pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result
                         .map_err(db)?
                     && status != 0
                 {
-                    return Ok(replay(status, &response));
+                    done = Some((status, response));
+                    break;
                 }
+            }
+            if let Some((status, response)) = done {
+                return Ok(replay(status, &response));
             }
         }
         repo::federation::Claim::New => {}
     }
-    let Some(pdus) = body["pdus"].as_array() else {
-        return Ok((400, json!({"errcode": "M_NOT_JSON", "error": "pdus"})));
+
+    let error = |code: &str, message: &str| json!({"errcode": code, "error": message});
+    async fn finish(
+        ctx: &Ctx,
+        origin: &str,
+        txn_id: &str,
+        status: u16,
+        response: Value,
+    ) -> (u16, Value) {
+        if let Ok(text) = serde_json::to_string(&response) {
+            let _ = repo::federation::complete_transaction(
+                &ctx.database,
+                origin,
+                txn_id,
+                i32::from(status),
+                &text,
+            )
+            .await;
+        }
+        (status, response)
+    }
+    let Some(transaction_origin) = body["origin"].as_str() else {
+        return Ok(finish(ctx, origin, txn_id, 400, error("M_MISSING_PARAM", "origin")).await);
     };
+    if transaction_origin != origin {
+        return Ok(finish(
+            ctx,
+            origin,
+            txn_id,
+            400,
+            error("M_INVALID_PARAM", "origin differs from X-Matrix"),
+        )
+        .await);
+    }
+    if body["origin_server_ts"].as_i64().is_none() {
+        return Ok(finish(
+            ctx,
+            origin,
+            txn_id,
+            400,
+            error("M_MISSING_PARAM", "origin_server_ts"),
+        )
+        .await);
+    }
+    let Some(pdus) = body["pdus"].as_array() else {
+        return Ok(finish(ctx, origin, txn_id, 400, error("M_NOT_JSON", "pdus")).await);
+    };
+    if pdus.len() > 50 {
+        return Ok(finish(
+            ctx,
+            origin,
+            txn_id,
+            400,
+            error("M_TOO_LARGE", "more than 50 PDUs"),
+        )
+        .await);
+    }
+    let edus = match body.get("edus") {
+        Some(Value::Array(edus)) => edus.as_slice(),
+        Some(_) => {
+            return Ok(finish(ctx, origin, txn_id, 400, error("M_NOT_JSON", "edus")).await);
+        }
+        None => &[],
+    };
+    if edus.len() > 100 {
+        return Ok(finish(
+            ctx,
+            origin,
+            txn_id,
+            400,
+            error("M_TOO_LARGE", "more than 100 EDUs"),
+        )
+        .await);
+    }
+
     let mut results = Map::new();
     for (index, pdu) in pdus.iter().enumerate() {
         match process_pdu(ctx, pdu.clone(), None, false).await {
@@ -375,29 +545,17 @@ pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result
                 results.insert(event_id, json!({}));
             }
             Err(error) => {
-                let key = match pdu["event_id"].as_str() {
-                    Some(id) => id.to_owned(),
-                    None => pdu_response_key(ctx, pdu)
-                        .await
-                        .unwrap_or_else(|| index.to_string()),
-                };
+                let key = pdu_response_key(ctx, pdu, index).await;
                 results.insert(key, json!({"error": error.to_string()}));
             }
         }
     }
-    if let Some(edus) = body["edus"].as_array() {
-        for edu in edus {
-            if let Err(error) = handle_edu(ctx, origin, edu).await {
-                tracing::debug!(%error, "federation EDU");
-            }
+    for edu in edus {
+        if let Err(error) = handle_edu(ctx, origin, edu).await {
+            tracing::debug!(%error, "federation EDU");
         }
     }
-    let response = json!({"pdus": results});
-    if let Ok(text) = serde_json::to_string(&response) {
-        let _ =
-            repo::federation::complete_transaction(&ctx.database, origin, txn_id, 200, &text).await;
-    }
-    Ok((200, response))
+    Ok(finish(ctx, origin, txn_id, 200, json!({"pdus": results})).await)
 }
 
 pub async fn require_server_in_room(ctx: &Ctx, origin: &str, room_id: &str) -> Result<()> {
@@ -420,11 +578,7 @@ pub async fn require_server_in_room(ctx: &Ctx, origin: &str, room_id: &str) -> R
         if value["content"]["membership"].as_str() != Some("join") {
             continue;
         }
-        if let Some(sender) = value["sender"]
-            .as_str()
-            .and_then(|sender| sender.parse::<ruma::OwnedUserId>().ok())
-            && sender.server_name() == origin
-        {
+        if sender_server(&value).as_deref() == Some(origin) {
             return Ok(());
         }
     }
@@ -441,54 +595,293 @@ pub async fn require_server_in_room(ctx: &Ctx, origin: &str, room_id: &str) -> R
     Err(ApiError::forbidden("Server is not in the room"))
 }
 
+/// Run the two room gates shared by every room-scoped read: ACL then origin
+/// membership.
+async fn room_read_gate(ctx: &Ctx, origin: &str, room_id: &str) -> Result<()> {
+    federation_acl::enforce(ctx, origin, room_id).await?;
+    require_server_in_room(ctx, origin, room_id).await
+}
+
 async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
-    if edu["edu_type"].as_str() != Some("m.device_list_update") {
-        return Ok(());
-    }
-    let content = edu["content"].clone();
-    let user: ruma::OwnedUserId = content["user_id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()
-        .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
-    if user.server_name() != origin {
-        return Err(ApiError::forbidden("Device-list user is not the origin"));
-    }
-    let device = content["device_id"]
-        .as_str()
-        .filter(|device| !device.is_empty())
-        .map(ruma::OwnedDeviceId::from)
-        .ok_or_else(|| ApiError::bad_json("EDU missing device_id"))?;
-    let stream = content["stream_id"]
-        .as_i64()
-        .or_else(|| content["stream_id"].as_str().and_then(|v| v.parse().ok()))
-        .ok_or_else(|| ApiError::bad_json("EDU missing stream_id"))?;
-    let content: shitpost_core::types::JsonDict = content
-        .as_object()
-        .cloned()
-        .ok_or_else(|| ApiError::bad_json("EDU content"))?;
-    let txn = ctx.database.begin().await.map_err(db)?;
-    if let Some(previous) =
-        shitpost_data::repo::devices::get_device_list_last_stream_id_for_remote(&txn, &user)
+    let Some(kind) = edu["edu_type"].as_str() else {
+        return Err(ApiError::bad_json("EDU without edu_type"));
+    };
+    let content = &edu["content"];
+    match kind {
+        "m.device_list_update" => {
+            let user: OwnedUserId = content["user_id"]
+                .as_str()
+                .unwrap_or("")
+                .parse()
+                .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
+            if user.server_name() != origin {
+                return Err(ApiError::forbidden("Device-list user is not the origin"));
+            }
+            let device = content["device_id"]
+                .as_str()
+                .filter(|device| !device.is_empty())
+                .map(OwnedDeviceId::from)
+                .ok_or_else(|| ApiError::bad_json("EDU missing device_id"))?;
+            let stream = content["stream_id"]
+                .as_i64()
+                .or_else(|| content["stream_id"].as_str().and_then(|v| v.parse().ok()))
+                .ok_or_else(|| ApiError::bad_json("EDU missing stream_id"))?;
+            let content: JsonDict = content
+                .as_object()
+                .cloned()
+                .ok_or_else(|| ApiError::bad_json("EDU content"))?;
+            let txn = ctx.database.begin().await.map_err(db)?;
+            if let Some(previous) =
+                repo::devices::get_device_list_last_stream_id_for_remote(&txn, &user)
+                    .await
+                    .map_err(db)?
+                    .and_then(|value| value.parse::<i64>().ok())
+                && previous >= stream
+            {
+                txn.commit().await.map_err(db)?;
+                return Ok(());
+            }
+            repo::devices::update_remote_device_list_cache_entry(
+                &txn,
+                &user,
+                &device,
+                &content,
+                &stream.to_string(),
+            )
             .await
-            .map_err(db)?
-            .and_then(|value| value.parse::<i64>().ok())
-        && previous >= stream
-    {
-        txn.commit().await.map_err(db)?;
-        return Ok(());
+            .map_err(db)?;
+            txn.commit().await.map_err(db)?;
+            Ok(())
+        }
+        "m.direct_to_device" => {
+            let sender: OwnedUserId = content["sender"]
+                .as_str()
+                .unwrap_or("")
+                .parse()
+                .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
+            if sender.server_name() != origin {
+                return Err(ApiError::forbidden("To-device sender is not the origin"));
+            }
+            let event_type = content["type"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_json("EDU missing type"))?;
+            let Some(messages) = content["messages"].as_object() else {
+                return Ok(());
+            };
+            let mut by_user: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, JsonDict>> =
+                BTreeMap::new();
+            for (user, devices) in messages {
+                let Ok(user) = user.parse::<OwnedUserId>() else {
+                    continue;
+                };
+                if user.server_name().as_str() != ctx.config.server_name.as_str() {
+                    continue;
+                }
+                let Some(devices) = devices.as_object() else {
+                    continue;
+                };
+                for (device, body) in devices {
+                    let message = json!({
+                        "type": event_type,
+                        "sender": sender.as_str(),
+                        "content": body,
+                    });
+                    let Some(message) = message.as_object().cloned() else {
+                        continue;
+                    };
+                    by_user
+                        .entry(user.clone())
+                        .or_default()
+                        .insert(OwnedDeviceId::from(device.as_str()), message);
+                }
+            }
+            if by_user.is_empty() {
+                return Ok(());
+            }
+            let txn = ctx.database.begin().await.map_err(db)?;
+            repo::to_device::add_local_messages_from_client_to_device_inbox(
+                &txn,
+                &by_user,
+                ctx.config.server_name.as_str(),
+            )
+            .await
+            .map_err(db)?;
+            txn.commit().await.map_err(db)?;
+            ctx.notify.publish("to_device");
+            Ok(())
+        }
+        "m.receipt" => {
+            let Some(rooms) = content.as_object() else {
+                return Ok(());
+            };
+            for (room_id, types) in rooms {
+                let Ok(room) = room_id.parse::<OwnedRoomId>() else {
+                    continue;
+                };
+                // A denied room ignores all its receipts.
+                if federation_acl::enforce(ctx, origin, room_id).await.is_err() {
+                    continue;
+                }
+                let Some(types) = types.as_object() else {
+                    continue;
+                };
+                for (receipt_type, events) in types {
+                    let Some(events) = events.as_object() else {
+                        continue;
+                    };
+                    for (event_id, users) in events {
+                        let Ok(event) = event_id.parse::<OwnedEventId>() else {
+                            continue;
+                        };
+                        let Some(users) = users.as_object() else {
+                            continue;
+                        };
+                        for (user, data) in users {
+                            let Ok(user) = user.parse::<OwnedUserId>() else {
+                                continue;
+                            };
+                            if user.server_name() != origin {
+                                continue;
+                            }
+                            let thread = data["thread_id"].as_str();
+                            let txn = ctx.database.begin().await.map_err(db)?;
+                            repo::ephemeral::insert_receipt_txn(
+                                &txn,
+                                &room,
+                                receipt_type,
+                                &user,
+                                std::slice::from_ref(&event),
+                                thread,
+                                data.clone(),
+                            )
+                            .await
+                            .map_err(db)?;
+                            txn.commit().await.map_err(db)?;
+                        }
+                    }
+                }
+            }
+            ctx.notify.publish("receipts");
+            Ok(())
+        }
+        "m.typing" => {
+            let Some(room_id) = content["room_id"].as_str() else {
+                return Ok(());
+            };
+            if federation_acl::enforce(ctx, origin, room_id).await.is_err() {
+                return Ok(());
+            }
+            let typing = content["typing"].as_bool().unwrap_or(false);
+            let Some(users) = content["user_ids"].as_array() else {
+                return Ok(());
+            };
+            for user in users.iter().filter_map(Value::as_str) {
+                let Ok(user) = user.parse::<OwnedUserId>() else {
+                    continue;
+                };
+                if user.server_name() != origin {
+                    continue;
+                }
+                let result = if typing {
+                    ctx.temp
+                        .set_typing(room_id, user.as_str(), std::time::Duration::from_secs(30))
+                        .await
+                } else {
+                    ctx.temp.clear_typing(room_id, user.as_str()).await
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%error, "typing EDU");
+                }
+            }
+            ctx.notify.publish("typing");
+            Ok(())
+        }
+        "m.presence" => {
+            let Some(push) = content["push"].as_array() else {
+                return Ok(());
+            };
+            let now = repo::auth::now_ms();
+            let mut states = Vec::new();
+            for entry in push {
+                let Ok(user) = entry["user_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .parse::<OwnedUserId>()
+                else {
+                    continue;
+                };
+                if user.server_name() != origin {
+                    continue;
+                }
+                let Some(presence) = entry["presence"].as_str() else {
+                    continue;
+                };
+                let last_active_ago = entry["last_active_ago"].as_i64().unwrap_or(0);
+                states.push(shitpost_core::types::UserPresenceState {
+                    user_id: user.to_string(),
+                    state: presence.to_owned(),
+                    last_active_ts: now.saturating_sub(last_active_ago),
+                    last_user_sync_ts: 0,
+                    status_msg: entry["status_msg"].as_str().map(str::to_owned),
+                    currently_active: entry["currently_active"].as_bool().unwrap_or(false),
+                });
+            }
+            if states.is_empty() {
+                return Ok(());
+            }
+            repo::ephemeral::update_presence(&ctx.database, &states)
+                .await
+                .map_err(db)?;
+            ctx.notify.publish("presence");
+            Ok(())
+        }
+        "m.signing_key_update" => {
+            let Ok(user) = content["user_id"]
+                .as_str()
+                .unwrap_or("")
+                .parse::<OwnedUserId>()
+            else {
+                return Ok(());
+            };
+            if user.server_name() != origin {
+                return Ok(());
+            }
+            let txn = ctx.database.begin().await.map_err(db)?;
+            let mut changed = false;
+            for (field, key_type) in [
+                ("master_key", "master"),
+                ("self_signing_key", "self_signing"),
+            ] {
+                let Some(key) = content[field].as_object() else {
+                    continue;
+                };
+                let stream_id = repo::streams::stream_id_alloc::allocate_stream_ids(
+                    &txn,
+                    repo::devices::DEVICE_LISTS_STREAM,
+                    1,
+                )
+                .await
+                .map_err(db)?[0];
+                repo::keys::set_e2e_cross_signing_key_with_instance(
+                    &txn,
+                    user.as_str(),
+                    key_type,
+                    key,
+                    stream_id,
+                    None,
+                )
+                .await
+                .map_err(db)?;
+                changed = true;
+            }
+            txn.commit().await.map_err(db)?;
+            if changed {
+                ctx.notify.publish("device_lists");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    shitpost_data::repo::devices::update_remote_device_list_cache_entry(
-        &txn,
-        &user,
-        &device,
-        &content,
-        &stream.to_string(),
-    )
-    .await
-    .map_err(db)?;
-    txn.commit().await.map_err(db)?;
-    Ok(())
 }
 
 async fn state_ids_for(ctx: &Ctx, room_id: &str, event_id: Option<&str>) -> Result<Vec<String>> {
@@ -510,14 +903,48 @@ async fn state_ids_for(ctx: &Ctx, room_id: &str, event_id: Option<&str>) -> Resu
     Ok(ids)
 }
 
+/// The state at `event_id` (or current) and its transitive auth chain.
+async fn state_snapshot(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let pdu_ids = state_ids_for(ctx, room_id, event_id).await?;
+    let auth_chain_ids = event_auth::auth_chain(ctx, &pdu_ids, false).await?;
+    Ok((auth_chain_ids, pdu_ids))
+}
+
+/// An `event_id` query parameter must name a known event in this room
+/// (`404 M_NOT_FOUND` otherwise; spec `/state`/`/state_ids`).
+async fn require_event_in_room(ctx: &Ctx, room_id: &str, event_id: &str) -> Result<()> {
+    if event_id.is_empty() {
+        return Err(missing_param("event_id"));
+    }
+    let Some(body) = repo::events::get_event_json(&ctx.database, event_id)
+        .await
+        .map_err(db)?
+    else {
+        return Err(ApiError::not_found("Unknown event"));
+    };
+    let value: Value =
+        serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    if value["room_id"].as_str() != Some(room_id) {
+        return Err(ApiError::not_found("Event is not in the room"));
+    }
+    Ok(())
+}
+
 pub async fn state_ids(
     ctx: &Ctx,
     room_id: &str,
     event_id: Option<&str>,
     origin: &str,
 ) -> Result<Value> {
-    require_server_in_room(ctx, origin, room_id).await?;
-    Ok(json!({"pdus": state_ids_for(ctx, room_id, event_id).await?}))
+    room_read_gate(ctx, origin, room_id).await?;
+    let event_id = event_id.ok_or_else(|| missing_param("event_id"))?;
+    require_event_in_room(ctx, room_id, event_id).await?;
+    let (auth_chain_ids, pdu_ids) = state_snapshot(ctx, room_id, Some(event_id)).await?;
+    Ok(json!({"auth_chain_ids": auth_chain_ids, "pdu_ids": pdu_ids}))
 }
 
 pub async fn state(
@@ -525,95 +952,90 @@ pub async fn state(
     room_id: &str,
     event_id: Option<&str>,
     origin: &str,
-) -> Result<Vec<Value>> {
-    require_server_in_room(ctx, origin, room_id).await?;
-    let ids = state_ids_for(ctx, room_id, event_id).await?;
-    let mut out: Vec<Value> = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(body) = repo::events::get_event_json(&ctx.database, &id)
-            .await
-            .map_err(db)?
-            && let Ok(value) = serde_json::from_str(&body)
-        {
-            out.push(value);
-        }
-    }
-    Ok(out)
+) -> Result<Value> {
+    room_read_gate(ctx, origin, room_id).await?;
+    let event_id = event_id.ok_or_else(|| missing_param("event_id"))?;
+    require_event_in_room(ctx, room_id, event_id).await?;
+    let (auth_chain_ids, pdu_ids) = state_snapshot(ctx, room_id, Some(event_id)).await?;
+    Ok(json!({
+        "auth_chain": pdu_list(ctx, auth_chain_ids).await?,
+        "pdus": pdu_list(ctx, pdu_ids).await?,
+    }))
 }
 
 pub async fn event(ctx: &Ctx, event_id: &str, origin: &str) -> Result<Value> {
-    let body = repo::events::get_event_json(&ctx.database, event_id)
+    if event_id.is_empty() {
+        return Err(missing_param("event_id"));
+    }
+    let Some(body) = repo::events::get_event_json(&ctx.database, event_id)
         .await
         .map_err(db)?
-        .ok_or_else(|| ApiError::not_found("Event not found"))?;
+    else {
+        return Err(ApiError::not_found("Event not found"));
+    };
     let value: Value =
         serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
     if let Some(room) = value["room_id"].as_str() {
-        require_server_in_room(ctx, origin, room).await?;
+        room_read_gate(ctx, origin, room).await?;
     }
-    Ok(value)
+    Ok(json!({
+        "origin": ctx.config.server_name.as_str(),
+        "origin_server_ts": repo::auth::now_ms(),
+        "pdus": [value],
+    }))
 }
 
-pub async fn event_auth(ctx: &Ctx, event_id: &str, origin: &str) -> Result<Value> {
-    let body = repo::events::get_event_json(&ctx.database, event_id)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::not_found("Event not found"))?;
-    let event: Value =
-        serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let room = event["room_id"]
-        .as_str()
-        .ok_or_else(|| ApiError::not_found("Event not found"))?;
-    require_server_in_room(ctx, origin, room).await?;
-    let ids = repo::rooms::get_auth_event_ids_for_event(&ctx.database, event_id)
-        .await
-        .map_err(db)?;
-    let mut out: Vec<Value> = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(body) = repo::events::get_event_json(&ctx.database, &id)
-            .await
-            .map_err(db)?
-            && let Ok(value) = serde_json::from_str(&body)
-        {
-            out.push(value);
-        }
-    }
-    Ok(json!({"auth_chain": out}))
+pub async fn event_auth(ctx: &Ctx, room_id: &str, event_id: &str, origin: &str) -> Result<Value> {
+    room_read_gate(ctx, origin, room_id).await?;
+    require_event_in_room(ctx, room_id, event_id).await?;
+    let ids = event_auth::auth_chain(ctx, &[event_id.to_owned()], false).await?;
+    Ok(json!({"auth_chain": pdu_list(ctx, ids).await?}))
 }
 
 pub async fn backfill(
     ctx: &Ctx,
     room_id: &str,
-    from: &str,
+    v: &[String],
     limit: u32,
     origin: &str,
 ) -> Result<Value> {
-    require_server_in_room(ctx, origin, room_id).await?;
-    let (_, stream) = repo::events::get_event_ordering(&ctx.database, from, room_id)
-        .await
-        .map_err(db)?;
-    let rows = ctx
-        .database
-        .query_all_raw(repo::sql_stmt(
-            ctx.database.get_database_backend(),
-            "SELECT j.json FROM events e JOIN event_json j ON j.event_id = e.event_id \
-             WHERE e.room_id = ? AND e.stream_ordering < ? ORDER BY e.stream_ordering DESC LIMIT ?",
-            vec![
-                room_id.into(),
-                stream.into(),
-                (limit.min(100) as i64).into(),
-            ],
-        ))
-        .await
-        .map_err(db)?;
-    let mut pdus: Vec<Value> = Vec::new();
-    for row in rows {
-        let body: String = row.try_get_by_index(0).map_err(db)?;
-        if let Ok(value) = serde_json::from_str(&body) {
-            pdus.push(value);
+    room_read_gate(ctx, origin, room_id).await?;
+    let limit = limit.min(100) as usize;
+    let mut out: Vec<Value> = Vec::with_capacity(limit);
+    let mut seen = BTreeSet::new();
+    let mut queue: Vec<String> = v.to_vec();
+    queue.reverse();
+    while let Some(id) = queue.pop() {
+        if out.len() >= limit || !seen.insert(id.clone()) {
+            continue;
         }
+        let Some(body) = repo::events::get_event_json(&ctx.database, &id)
+            .await
+            .map_err(db)?
+        else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        if value["room_id"].as_str() != Some(room_id) {
+            continue;
+        }
+        let mut prev = value["prev_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        prev.reverse();
+        queue.extend(prev);
+        out.push(value);
     }
-    Ok(json!({"origin": ctx.config.server_name.as_str(), "pdus": pdus}))
+    Ok(json!({
+        "origin": ctx.config.server_name.as_str(),
+        "origin_server_ts": repo::auth::now_ms(),
+        "pdus": out,
+    }))
 }
 
 pub async fn get_missing_events(
@@ -622,7 +1044,10 @@ pub async fn get_missing_events(
     earliest: &[String],
     latest: &[String],
     limit: u32,
+    min_depth: u32,
+    origin: &str,
 ) -> Result<Value> {
+    room_read_gate(ctx, origin, room_id).await?;
     let earliest: BTreeSet<&str> = earliest.iter().map(String::as_str).collect();
     let mut queue = latest.to_vec();
     let mut seen = BTreeSet::new();
@@ -645,6 +1070,7 @@ pub async fn get_missing_events(
         if value["room_id"].as_str() != Some(room_id) {
             continue;
         }
+        let depth = value["depth"].as_i64().unwrap_or(0);
         queue.extend(
             value["prev_events"]
                 .as_array()
@@ -652,12 +1078,21 @@ pub async fn get_missing_events(
                 .flatten()
                 .filter_map(|v| v.as_str().map(str::to_owned)),
         );
-        out.push(value);
+        if depth >= i64::from(min_depth) {
+            out.push(value);
+        }
     }
     Ok(json!({"events": out}))
 }
 
-pub async fn timestamp_to_event(ctx: &Ctx, room_id: &str, ts: i64, dir: &str) -> Result<Value> {
+pub async fn timestamp_to_event(
+    ctx: &Ctx,
+    room_id: &str,
+    ts: i64,
+    dir: &str,
+    origin: &str,
+) -> Result<Value> {
+    room_read_gate(ctx, origin, room_id).await?;
     let direction = if dir == "f" {
         Direction::Forward
     } else {
@@ -681,21 +1116,48 @@ pub async fn query_directory(ctx: &Ctx, alias: &str) -> Result<Value> {
         .await
         .map_err(db)?
         .ok_or_else(|| ApiError::not_found("Alias not found"))?;
-    Ok(json!({"room_id": room.room_id, "servers": [ctx.config.server_name.as_str()]}))
+    let mut servers = BTreeSet::new();
+    for user in repo::rooms::get_users_in_room(&ctx.database, &room.room_id)
+        .await
+        .map_err(db)?
+    {
+        if let Ok(user) = user.parse::<OwnedUserId>() {
+            servers.insert(user.server_name().to_string());
+        }
+    }
+    if servers.is_empty() {
+        servers.insert(ctx.config.server_name.to_string());
+    }
+    Ok(json!({"room_id": room.room_id, "servers": servers}))
 }
 
-pub async fn query_profile(ctx: &Ctx, user_id: &str) -> Result<Value> {
-    if repo::accounts::get_user_by_id(&ctx.database, user_id)
-        .await?
-        .is_none()
+pub async fn query_profile(ctx: &Ctx, user_id: &str, field: Option<&str>) -> Result<Value> {
+    let user: OwnedUserId = user_id
+        .parse()
+        .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
+    if user.server_name().as_str() != ctx.config.server_name.as_str()
+        || repo::accounts::get_user_by_id(&ctx.database, user_id)
+            .await?
+            .is_none()
     {
         return Err(ApiError::not_found("User not found"));
     }
     let profile = repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
-    Ok(json!({
-        "displayname": profile.display_name,
-        "avatar_url": profile.avatar_url,
-    }))
+    let Some(field) = field else {
+        return Ok(json!({
+            "displayname": profile.display_name,
+            "avatar_url": profile.avatar_url,
+        }));
+    };
+    let value = match field {
+        "displayname" => profile.display_name.map(Value::String),
+        "avatar_url" => profile.avatar_url.map(Value::String),
+        _ => return Err(ApiError::not_found("Unknown profile field")),
+    };
+    match value {
+        Some(value) => Ok(json!({field: value})),
+        None => Ok(json!({})),
+    }
 }
 
 fn nest_device_keys(
@@ -711,13 +1173,27 @@ fn nest_device_keys(
     Value::Object(out)
 }
 
-pub async fn query_keys(ctx: &Ctx, users: &[String]) -> Result<Value> {
-    let rows = repo::keys::get_e2e_device_keys_for_cs_api(
-        &ctx.database,
-        users.iter().map(|user| (user.clone(), None)),
-    )
-    .await
-    .map_err(db)?;
+pub async fn query_keys(ctx: &Ctx, body: &Value) -> Result<Value> {
+    let mut query: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(users) = body["device_keys"].as_object() {
+        for (user, devices) in users {
+            let devices = devices.as_array();
+            if devices.is_none_or(|devices| devices.is_empty()) {
+                query.push((user.clone(), None));
+            } else {
+                for device in devices.into_iter().flatten().filter_map(Value::as_str) {
+                    query.push((user.clone(), Some(device.to_owned())));
+                }
+            }
+        }
+    }
+    let rows = repo::keys::get_e2e_device_keys_for_cs_api(&ctx.database, query.clone())
+        .await
+        .map_err(db)?;
+    let users = query
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect::<Vec<_>>();
     let cross = repo::keys::get_e2e_cross_signing_keys_bulk(
         &ctx.database,
         users.iter().map(String::as_str),
@@ -744,7 +1220,7 @@ pub async fn query_keys(ctx: &Ctx, users: &[String]) -> Result<Value> {
 }
 
 pub async fn user_keys(ctx: &Ctx, user: &str) -> Result<Value> {
-    let mut value = query_keys(ctx, &[user.to_owned()]).await?;
+    let mut value = query_keys(ctx, &json!({"device_keys": {user: []}})).await?;
     if let Some(device_keys) = value["device_keys"].as_object_mut()
         && let Some(user_keys) = device_keys.get_mut(user)
     {
@@ -838,7 +1314,7 @@ pub async fn claim_keys(ctx: &Ctx, value: &Value) -> Result<Value> {
 }
 
 pub async fn user_devices(ctx: &Ctx, user: &str) -> Result<Value> {
-    let user_id: ruma::OwnedUserId = user
+    let user_id: OwnedUserId = user
         .parse()
         .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
     let devices = repo::devices::get_devices_by_user(&ctx.database, &user_id)
@@ -864,25 +1340,77 @@ pub async fn user_devices(ctx: &Ctx, user: &str) -> Result<Value> {
             "device_display_name": device.display_name,
         }));
     }
-    Ok(json!({"user_id": user, "devices": out}))
+    let stream_id = repo::streams::stream_positions::get_current_token(
+        &ctx.database,
+        repo::devices::DEVICE_LISTS_STREAM,
+    )
+    .await
+    .map_err(db)?
+    .max(0) as u64;
+    let cross = repo::keys::get_e2e_cross_signing_keys_bulk(&ctx.database, [user])
+        .await
+        .map_err(db)?;
+    let mut master = None;
+    let mut self_signing = None;
+    for (_, keys) in cross {
+        for (kind, key) in keys {
+            if kind == "master" {
+                master = Some(Value::Object(key));
+            } else if kind == "self_signing" {
+                self_signing = Some(Value::Object(key));
+            }
+        }
+    }
+    let mut response = json!({
+        "user_id": user,
+        "stream_id": stream_id,
+        "devices": out,
+    });
+    if let Some(master) = master {
+        response["master_key"] = master;
+    }
+    if let Some(self_signing) = self_signing {
+        response["self_signing_key"] = self_signing;
+    }
+    Ok(response)
 }
 
+/// Current membership string for `user` in `room` (remote members included).
+async fn current_membership(ctx: &Ctx, room_id: &str, user: &str) -> Result<Option<String>> {
+    let Some(event_id) =
+        repo::state::get_current_state_event_id(&ctx.database, room_id, "m.room.member", user)
+            .await
+            .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let Some(body) = repo::events::get_event_json(&ctx.database, event_id.as_str())
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value["content"]["membership"].as_str().map(str::to_owned)))
+}
+
+/// Build an unsigned membership template: state-before auth events, current
+/// forward extremities, and the next depth.
 async fn membership_template(
     ctx: &Ctx,
     room_id: &str,
     user: &str,
     membership: &str,
+    content: Value,
+    authoriser: Option<&str>,
 ) -> Result<Value> {
-    let room_version = repo::rooms::get_room_version(&ctx.database, room_id)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::not_found("Unknown room"))?;
+    let room_version = room_version(ctx, room_id).await?;
     let rules = event_auth::room_version_rules(&room_version)
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let sender: ruma::OwnedUserId = user
+    let sender: OwnedUserId = user
         .parse()
         .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
-    let content = json!({"membership": membership});
     let raw = ruma::serde::Raw::new(&content)
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
     let state_before =
@@ -891,7 +1419,7 @@ async fn membership_template(
             .map_err(db)?
             .into_iter()
             .map(|(key, id)| (key, id.to_string()))
-            .collect();
+            .collect::<StateMap<String>>();
     let auth_events = event_auth::compute_auth_events(
         &rules,
         &ruma::events::TimelineEventType::RoomMember,
@@ -914,28 +1442,197 @@ async fn membership_template(
         .map_err(db)?
         .ok_or_else(|| ApiError::internal_error("depth"))?;
     let depth: i64 = row.try_get_by_index(0).map_err(db)?;
-    Ok(json!({
-        "room_version": room_version,
-        "event": {
-            "type": "m.room.member",
-            "room_id": room_id,
-            "sender": sender.as_str(),
-            "state_key": sender.as_str(),
-            "content": content,
-            "origin_server_ts": shitpost_data::repo::auth::now_ms(),
-            "depth": depth,
-            "prev_events": prev_events,
-            "auth_events": auth_events,
+    let mut event = json!({
+        "type": "m.room.member",
+        "room_id": room_id,
+        "sender": sender.as_str(),
+        "state_key": sender.as_str(),
+        "content": content,
+        "origin": ctx.config.server_name.as_str(),
+        "origin_server_ts": repo::auth::now_ms(),
+        "depth": depth,
+        "prev_events": prev_events,
+        "auth_events": auth_events,
+    });
+    if let Some(authoriser) = authoriser {
+        event["content"]["join_authorised_via_users_server"] = json!(authoriser);
+    }
+    let _ = membership;
+    Ok(json!({"room_version": room_version, "event": event}))
+}
+
+fn negotiate(version: &str, ver: &[String]) -> Result<()> {
+    if ver.is_empty() {
+        // Spec default is `[1]`; only a v1 room can be assumed supported.
+        return if version == "1" {
+            Ok(())
+        } else {
+            Err(incompatible_room_version(version))
+        };
+    }
+    if ver.iter().any(|candidate| candidate == version) {
+        Ok(())
+    } else {
+        Err(incompatible_room_version(version))
+    }
+}
+
+fn hash_event(rules: &ruma::room_version_rules::RoomVersionRules, pdu: &Value) -> Result<String> {
+    message::reference_hash_for_pdu(pdu, rules).map(|hash| format!("${hash}"))
+}
+
+/// Check that `user` may send a `membership` event in the room under `rules`.
+async fn auth_preview(
+    ctx: &Ctx,
+    room_id: &str,
+    user: &str,
+    membership: &str,
+    content: &Value,
+) -> Result<()> {
+    let version = room_version(ctx, room_id).await?;
+    let rules = event_auth::room_version_rules(&version)?;
+    let state_before =
+        repo::state::get_current_state_ids(&ctx.database, room_id, StateFilter::default())
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|(key, id)| (key, id.to_string()))
+            .collect::<StateMap<String>>();
+    let event = EventBase {
+        event_id: String::new(),
+        room_id: room_id.to_owned(),
+        sender: user.to_owned(),
+        event_type: "m.room.member".to_owned(),
+        state_key: Some(user.to_owned()),
+        content: content.clone(),
+        origin_server_ts: repo::auth::now_ms(),
+    };
+    let auth_state = event_auth::filter_auth_state(&rules, &event, &state_before)?;
+    let prev = repo::rooms::get_forward_extremities_for_room(&ctx.database, room_id)
+        .await
+        .map_err(db)?;
+    let mut event = event;
+    event.event_id = hash_event(&rules, content).unwrap_or_else(|_| "$preview".to_owned());
+    let _ = membership;
+    event_auth::check_auth_rules_for_event(ctx, &event, &auth_state, &prev, None).await
+}
+
+async fn make_membership(
+    ctx: &Ctx,
+    room_id: &str,
+    user: &str,
+    membership: &str,
+    ver: &[String],
+    origin: &str,
+) -> Result<Value> {
+    let version = room_version(ctx, room_id).await?;
+    negotiate(&version, ver)?;
+    let user_id: OwnedUserId = user
+        .parse()
+        .map_err(|error: ruma::IdParseError| invalid_param(format!("user_id: {error}")))?;
+    if user_id.server_name() != origin {
+        return Err(ApiError::forbidden("user is not on the origin server"));
+    }
+    let rules = event_auth::room_version_rules(&version)?;
+
+    let previous = current_membership(ctx, room_id, user).await?;
+    if membership == "knock" {
+        let join_rule = repo::state::get_current_state_event_id(
+            &ctx.database,
+            room_id,
+            "m.room.join_rules",
+            "",
+        )
+        .await
+        .map_err(db)?;
+        let mut rule = None;
+        if let Some(id) = join_rule
+            && let Some(body) = repo::events::get_event_json(&ctx.database, id.as_str())
+                .await
+                .map_err(db)?
+        {
+            rule = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value["content"]["join_rule"].as_str().map(str::to_owned));
         }
-    }))
+        if !matches!(rule.as_deref(), Some("knock") | Some("knock_restricted")) {
+            return Err(ApiError::forbidden("Room does not allow knocking"));
+        }
+    }
+
+    let mut content = json!({"membership": membership});
+    let state_ids =
+        repo::state::get_current_state_ids(&ctx.database, room_id, StateFilter::default())
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|(key, id)| (key, id.to_string()))
+            .collect::<StateMap<String>>();
+
+    // Restricted join: the user must satisfy an `allow` room and the event
+    // needs a resident authoriser. A knock only needs the knock join rule; it
+    // gets the template and is authorised later when it joins.
+    if membership == "join" {
+        event_auth::check_restricted_join_rules(ctx, &state_ids, &rules, user, previous.as_deref())
+            .await?;
+        let restricted = event_auth::has_restricted_join_rules(ctx, &state_ids, &rules).await?;
+        let needs_authoriser =
+            restricted && !matches!(previous.as_deref(), Some("join") | Some("invite"));
+        if needs_authoriser {
+            let authoriser =
+                event_auth::get_user_which_could_invite(ctx, room_id, &state_ids).await?;
+            content["join_authorised_via_users_server"] = json!(authoriser);
+        }
+    }
+
+    auth_preview(ctx, room_id, user, membership, &content).await?;
+    membership_template(ctx, room_id, user, membership, content, None).await
 }
 
-pub async fn make_join(ctx: &Ctx, room_id: &str, user: &str) -> Result<Value> {
-    membership_template(ctx, room_id, user, "join").await
+pub async fn make_join(
+    ctx: &Ctx,
+    room_id: &str,
+    user: &str,
+    ver: &[String],
+    origin: &str,
+) -> Result<Value> {
+    federation_acl::enforce(ctx, origin, room_id).await?;
+    make_membership(ctx, room_id, user, "join", ver, origin).await
 }
 
-pub async fn make_knock(ctx: &Ctx, room_id: &str, user: &str) -> Result<Value> {
-    membership_template(ctx, room_id, user, "knock").await
+pub async fn make_knock(
+    ctx: &Ctx,
+    room_id: &str,
+    user: &str,
+    ver: &[String],
+    origin: &str,
+) -> Result<Value> {
+    federation_acl::enforce(ctx, origin, room_id).await?;
+    make_membership(ctx, room_id, user, "knock", ver, origin).await
+}
+
+pub async fn make_leave(ctx: &Ctx, room_id: &str, user: &str, origin: &str) -> Result<Value> {
+    federation_acl::enforce(ctx, origin, room_id).await?;
+    room_version(ctx, room_id).await?;
+    let user_id: OwnedUserId = user
+        .parse()
+        .map_err(|error: ruma::IdParseError| invalid_param(format!("user_id: {error}")))?;
+    if user_id.server_name() != origin {
+        return Err(ApiError::forbidden("user is not on the origin server"));
+    }
+    match current_membership(ctx, room_id, user).await? {
+        Some(membership) if matches!(membership.as_str(), "join" | "invite" | "knock") => {}
+        _ => return Err(ApiError::forbidden("User is not in the room")),
+    }
+    membership_template(
+        ctx,
+        room_id,
+        user,
+        "leave",
+        json!({"membership": "leave"}),
+        None,
+    )
+    .await
 }
 
 async fn pdu_list(ctx: &Ctx, ids: Vec<String>) -> Result<Vec<Value>> {
@@ -952,102 +1649,302 @@ async fn pdu_list(ctx: &Ctx, ids: Vec<String>) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-async fn state_and_auth(
-    ctx: &Ctx,
-    room_id: &str,
-    event_id: &str,
-) -> Result<(Vec<Value>, Vec<Value>)> {
-    let state = state_ids_for(ctx, room_id, Some(event_id)).await?;
-    let auth = repo::rooms::get_auth_event_ids_for_event(&ctx.database, event_id)
-        .await
-        .map_err(db)?;
-    Ok((pdu_list(ctx, state).await?, pdu_list(ctx, auth).await?))
-}
-
 fn check_room(room_id: &str, pdu: &Value) -> Result<()> {
     match pdu["room_id"].as_str() {
         Some(room) if room == room_id => Ok(()),
-        Some(_) => Err(ApiError::bad_json("PDU room_id differs from the URL")),
-        None => Err(ApiError::bad_json("PDU has no room_id")),
+        Some(_) => Err(invalid_param("PDU room_id differs from the URL")),
+        None => Err(invalid_param("PDU has no room_id")),
     }
 }
 
-pub async fn send_join(ctx: &Ctx, room_id: &str, _event_id: &str, mut pdu: Value) -> Result<Value> {
+/// State before `event_id` and the transitive auth chain of that state plus
+/// the event. Membership events returned in `state` are dropped from distinct
+/// ids when the caller accepted `omit_members`.
+/// Resolved state *prior to* the join: the state at the join's own
+/// `prev_events` (the state group of the event itself already includes the
+/// join's membership update).
+async fn send_join_bodies(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: &str,
+    prev_events: &[String],
+    omit_members: bool,
+) -> Result<(Vec<Value>, Vec<Value>, bool, Option<Vec<String>>)> {
+    let rules = event_auth::room_version_rules(&room_version(ctx, room_id).await?)?;
+    let state_map: StateMap<String> = if prev_events.is_empty() {
+        repo::state::get_current_state_ids(&ctx.database, room_id, StateFilter::default())
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|(key, id)| (key, id.to_string()))
+            .collect()
+    } else {
+        message::state_before_at_tips(ctx, &rules, prev_events)
+            .await?
+            .0
+    };
+    let mut state_ids: Vec<String> = state_map.values().map(ToString::to_string).collect();
+    state_ids.sort();
+    let member_ids: Vec<String> = state_map
+        .iter()
+        .filter(|((event_type, _), _)| event_type == "m.room.member")
+        .map(|(_, id)| id.to_string())
+        .collect();
+    let mut servers_in_room = BTreeSet::new();
+    for (event_type, state_key) in state_map.keys() {
+        if event_type != "m.room.member" {
+            continue;
+        }
+        if let Ok(user) = state_key.parse::<OwnedUserId>() {
+            servers_in_room.insert(user.server_name().to_string());
+        }
+    }
+    let servers_in_room: Vec<String> = servers_in_room.into_iter().collect();
+    let named = repo::state::get_current_state_event_id(&ctx.database, room_id, "m.room.name", "")
+        .await
+        .map_err(db)?
+        .is_some()
+        || repo::state::get_current_state_event_id(
+            &ctx.database,
+            room_id,
+            "m.room.canonical_alias",
+            "",
+        )
+        .await
+        .map_err(db)?
+        .is_some();
+    let members_omitted = omit_members && named;
+
+    let mut chain_ids = event_auth::auth_chain(
+        ctx,
+        &{
+            let mut ids = state_ids.clone();
+            ids.push(event_id.to_owned());
+            ids
+        },
+        false,
+    )
+    .await?;
+    if members_omitted {
+        let keys: BTreeSet<String> = member_ids.into_iter().collect();
+        state_ids.retain(|id| !keys.contains(id));
+        let state_set: BTreeSet<String> = state_ids.iter().cloned().collect();
+        chain_ids.retain(|id| !state_set.contains(id));
+    }
+    Ok((
+        pdu_list(ctx, chain_ids).await?,
+        pdu_list(ctx, state_ids).await?,
+        members_omitted,
+        members_omitted.then_some(servers_in_room),
+    ))
+}
+
+pub async fn send_join(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: &str,
+    mut pdu: Value,
+    omit_members: bool,
+) -> Result<Value> {
     check_room(room_id, &pdu)?;
+    validate_membership(
+        &pdu,
+        room_id,
+        event_id,
+        &sender_server(&pdu).unwrap_or_default(),
+        "join",
+        true,
+    )?;
+    let origin = sender_server(&pdu).unwrap_or_default();
+    federation_acl::enforce(ctx, &origin, room_id).await?;
+    let rules = event_auth::room_version_rules(&room_version(ctx, room_id).await?)?;
+    let prev_events = pdu["prev_events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
     let stored = process_pdu(ctx, pdu.clone(), None, false).await?;
+    check_stored_id(&room_version(ctx, room_id).await?, &stored, event_id)?;
+    let (auth_chain, state, members_omitted, servers_in_room) =
+        send_join_bodies(ctx, room_id, &stored, &prev_events, omit_members).await?;
     pdu["event_id"] = json!(stored);
-    let (state, auth_chain) = state_and_auth(ctx, room_id, &stored).await?;
-    Ok(json!({"state": state, "auth_chain": auth_chain, "event": pdu}))
+    sign_pdu(ctx, &mut pdu, &rules).await?;
+    let mut response = json!({
+        "auth_chain": auth_chain,
+        "state": state,
+        "event": pdu,
+        "members_omitted": members_omitted,
+    });
+    if let Some(servers) = servers_in_room {
+        response["servers_in_room"] = json!(servers);
+    }
+    Ok(response)
 }
 
-pub async fn send_knock(ctx: &Ctx, room_id: &str, _event_id: &str, pdu: Value) -> Result<Value> {
-    check_room(room_id, &pdu)?;
-    process_pdu(ctx, pdu.clone(), None, false).await?;
-    let state = stripped_room_state(ctx, room_id).await?;
-    Ok(json!({"knock_room_state": state}))
+/// Legacy v1 `send_join`: the response is the `[state, auth_chain]` array.
+pub async fn send_join_v1(ctx: &Ctx, room_id: &str, event_id: &str, pdu: Value) -> Result<Value> {
+    let response = send_join(ctx, room_id, event_id, pdu, false).await?;
+    Ok(json!([response["state"], response["auth_chain"]]))
 }
 
-pub async fn send_leave(ctx: &Ctx, room_id: &str, _event_id: &str, pdu: Value) -> Result<Value> {
+pub async fn send_knock(ctx: &Ctx, room_id: &str, event_id: &str, pdu: Value) -> Result<Value> {
     check_room(room_id, &pdu)?;
-    process_pdu(ctx, pdu, None, false).await?;
+    validate_membership(
+        &pdu,
+        room_id,
+        event_id,
+        &sender_server(&pdu).unwrap_or_default(),
+        "knock",
+        true,
+    )?;
+    let origin = sender_server(&pdu).unwrap_or_default();
+    federation_acl::enforce(ctx, &origin, room_id).await?;
+    let stored = process_pdu(ctx, pdu, None, false).await?;
+    check_stored_id(&room_version(ctx, room_id).await?, &stored, event_id)?;
+    Ok(json!({"knock_room_state": knock_room_state(ctx, room_id).await?}))
+}
+
+/// Public room metadata for a knock, formatted per the room version. The
+/// create event is always present and first.
+async fn knock_room_state(ctx: &Ctx, room_id: &str) -> Result<Vec<Value>> {
+    const TYPES: &[&str] = &[
+        "m.room.create",
+        "m.room.name",
+        "m.room.avatar",
+        "m.room.topic",
+        "m.room.join_rules",
+        "m.room.canonical_alias",
+        "m.room.encryption",
+        "m.room.server_acl",
+        "m.room.policy",
+    ];
+    let state = repo::state::get_current_state_ids(&ctx.database, room_id, StateFilter::default())
+        .await
+        .map_err(db)?;
+    let mut out = Vec::new();
+    for event_type in TYPES {
+        for ((kind, _), id) in &state {
+            if kind != event_type {
+                continue;
+            }
+            if let Some(body) = repo::events::get_event_json(&ctx.database, id.as_str())
+                .await
+                .map_err(db)?
+                && let Ok(value) = serde_json::from_str::<Value>(&body)
+            {
+                out.push(value);
+            }
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub async fn send_leave(ctx: &Ctx, room_id: &str, event_id: &str, pdu: Value) -> Result<Value> {
+    check_room(room_id, &pdu)?;
+    validate_membership(
+        &pdu,
+        room_id,
+        event_id,
+        &sender_server(&pdu).unwrap_or_default(),
+        "leave",
+        true,
+    )?;
+    if pdu["depth"].as_i64().is_none() {
+        return Err(missing_param("depth"));
+    }
+    let origin = sender_server(&pdu).unwrap_or_default();
+    federation_acl::enforce(ctx, &origin, room_id).await?;
+    let stored = process_pdu(ctx, pdu, None, false).await?;
+    check_stored_id(&room_version(ctx, room_id).await?, &stored, event_id)?;
     Ok(json!({}))
 }
 
+/// Legacy v1 `send_leave`: the response is the `[{}]` array.
+pub async fn send_leave_v1(ctx: &Ctx, room_id: &str, event_id: &str, pdu: Value) -> Result<Value> {
+    send_leave(ctx, room_id, event_id, pdu).await?;
+    Ok(json!([{}]))
+}
+
+/// `PUT /invite/{roomId}/{eventId}` (v1 body is the event, v2 is the
+/// `{room_version, event, invite_room_state}` wrapper).
 pub async fn invite(
     ctx: &Ctx,
     room_id: &str,
-    _event_id: &str,
+    event_id: &str,
     body: Value,
     origin: &str,
+    v2: bool,
 ) -> Result<Value> {
-    let wrapper = body.get("event").is_some();
+    if event_id.is_empty() {
+        return Err(missing_param("event_id"));
+    }
+    let wrapper = v2 || body.get("event").is_some();
     let mut pdu = if wrapper {
         body["event"].clone()
     } else {
         body.clone()
     };
+    if !pdu.is_object() {
+        return Err(ApiError::bad_json("event"));
+    }
     check_room(room_id, &pdu)?;
-    if pdu["type"].as_str() != Some("m.room.member")
-        || pdu["content"]["membership"].as_str() != Some("invite")
-        || pdu["state_key"].as_str().is_none()
-    {
-        return Err(ApiError::bad_json(
-            "invite must carry an invite membership event",
-        ));
-    }
-    let sender: ruma::OwnedUserId = pdu["sender"]
+    validate_membership(&pdu, room_id, event_id, origin, "invite", false)?;
+    let invitee: OwnedUserId = pdu["state_key"]
         .as_str()
         .unwrap_or("")
         .parse()
-        .map_err(|error: ruma::IdParseError| ApiError::bad_json(format!("sender: {error}")))?;
-    if sender.server_name() != origin {
-        return Err(ApiError::forbidden("Invite sender is not the origin"));
-    }
-    let invitee: ruma::OwnedUserId = pdu["state_key"]
-        .as_str()
-        .unwrap_or("")
-        .parse()
-        .map_err(|error: ruma::IdParseError| ApiError::bad_json(format!("state_key: {error}")))?;
-    if invitee.server_name() != ctx.config.server_name {
+        .map_err(|error: ruma::IdParseError| invalid_param(format!("state_key: {error}")))?;
+    if invitee.server_name().as_str() != ctx.config.server_name.as_str() {
         return Err(ApiError::forbidden("Invitee is not local"));
     }
+    federation_acl::enforce(ctx, origin, room_id).await?;
+
     let local_version = repo::rooms::get_room_version(&ctx.database, room_id)
         .await
         .map_err(db)?;
-    let version = local_version.clone().unwrap_or_else(|| {
+    let version = if let Some(local) = &local_version {
+        if v2 {
+            let supplied = body["room_version"]
+                .as_str()
+                .ok_or_else(|| missing_param("room_version"))?;
+            if supplied != local {
+                return Err(invalid_param("room_version does not match the room"));
+            }
+        }
+        local.clone()
+    } else if v2 {
         body["room_version"]
             .as_str()
-            .or_else(|| {
-                body["invite_room_state"]
-                    .as_array()?
-                    .iter()
-                    .find(|event| event["type"].as_str() == Some("m.room.create"))
-                    .and_then(|event| event["content"]["room_version"].as_str())
-            })
-            .unwrap_or("1")
+            .ok_or_else(|| missing_param("room_version"))?
             .to_owned()
-    });
+    } else {
+        body["unsigned"]["invite_room_state"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|event| event["type"].as_str() == Some("m.room.create"))
+            .and_then(|event| event["content"]["room_version"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "2".to_owned())
+    };
     let rules = event_auth::room_version_rules(&version)?;
+
+    let invite_room_state = if v2 {
+        Some(
+            body["invite_room_state"]
+                .as_array()
+                .ok_or_else(|| missing_param("invite_room_state"))?
+                .clone(),
+        )
+    } else {
+        pdu["unsigned"]["invite_room_state"].as_array().cloned()
+    };
+    if let Some(state) = &invite_room_state {
+        validate_invite_room_state(ctx, room_id, &version, state).await?;
+    }
+
     let unknown = local_version.is_none();
     let stored = process_pdu(
         ctx,
@@ -1056,8 +1953,924 @@ pub async fn invite(
         unknown,
     )
     .await?;
+    check_stored_id(&room_version(ctx, room_id).await?, &stored, event_id)?;
     pdu["event_id"] = json!(stored);
     sign_pdu(ctx, &mut pdu, &rules).await?;
-    let _ = wrapper;
     Ok(json!({"event": pdu}))
+}
+
+pub async fn invite_v1(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: &str,
+    body: Value,
+    origin: &str,
+) -> Result<Value> {
+    invite(ctx, room_id, event_id, body, origin, false).await
+}
+
+pub async fn invite_v2(
+    ctx: &Ctx,
+    room_id: &str,
+    event_id: &str,
+    body: Value,
+    origin: &str,
+) -> Result<Value> {
+    invite(ctx, room_id, event_id, body, origin, true).await
+}
+
+/// `invite_room_state` validation (spec: create required, same room,
+/// room-version formatting, signatures checked when present).
+async fn validate_invite_room_state(
+    ctx: &Ctx,
+    room_id: &str,
+    version: &str,
+    state: &[Value],
+) -> Result<()> {
+    let rules = event_auth::room_version_rules(version)?;
+    let mut create_seen = false;
+    for event in state {
+        if !event.is_object() {
+            return Err(invalid_param("invite_room_state entry"));
+        }
+        for field in ["type", "sender", "content"] {
+            if event.get(field).is_none() {
+                return Err(invalid_param(format!(
+                    "invite_room_state entry missing {field}"
+                )));
+            }
+        }
+        let room_ok = event["room_id"].as_str().is_none_or(|room| room == room_id);
+        if !room_ok {
+            return Err(invalid_param("invite_room_state entry from another room"));
+        }
+        if event["type"].as_str() == Some("m.room.create")
+            && event["state_key"].as_str() == Some("")
+        {
+            create_seen = true;
+            let declared = event["content"]["room_version"].as_str().unwrap_or("1");
+            if declared != version {
+                return Err(invalid_param("invite_room_state room_version mismatch"));
+            }
+        }
+        if let (Some(server), Some(signatures)) =
+            (sender_server(event), event["signatures"].as_object())
+            && !signatures.is_empty()
+        {
+            verifier(ctx)?
+                .verify_event(event, &server, &rules)
+                .await
+                .map_err(|_| invalid_param("invite_room_state signature"))?;
+        }
+    }
+    if !create_seen {
+        return Err(invalid_param("invite_room_state without m.room.create"));
+    }
+    Ok(())
+}
+
+pub async fn version(_ctx: &Ctx) -> Value {
+    json!({
+        "server": {
+            "name": "shitpost",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    })
+}
+
+/// `GET /_matrix/federation/v1/openid/userinfo`: exchange an OpenID access
+/// token for the user id.
+pub async fn openid_userinfo(ctx: &Ctx, access_token: Option<&str>) -> Result<Value> {
+    let token = access_token.ok_or_else(|| missing_param("access_token"))?;
+    let found = repo::auth::get_user_by_access_token(&ctx.database, token)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| {
+            event_auth::custom_code_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "M_UNKNOWN_TOKEN",
+                "Unrecognised access token",
+            )
+        })?;
+    if found
+        .valid_until_ms
+        .is_some_and(|until| until < repo::auth::now_ms())
+    {
+        return Err(event_auth::custom_code_error(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "M_UNKNOWN_TOKEN",
+            "Access token expired",
+        ));
+    }
+    Ok(json!({"sub": found.user_id}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
+    use shitpost_cluster::{Cluster, Directory};
+    use shitpost_data::sea_orm::{ConnectOptions, Database, DatabaseConnection};
+
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use super::*;
+
+    static STREAM: AtomicI64 = AtomicI64::new(1);
+    static GROUPS: AtomicI64 = AtomicI64::new(1);
+
+    fn wire_errcode(error: &ApiError) -> String {
+        match &error.0.body {
+            ruma::api::error::ErrorBody::Json(value) => {
+                value["errcode"].as_str().unwrap_or("").to_owned()
+            }
+            ruma::api::error::ErrorBody::Standard(body) => body.kind.errcode().as_str().to_owned(),
+            ruma::api::error::ErrorBody::NotJson { .. } => String::new(),
+        }
+    }
+
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(idx) => stripped.push_str(&line[..idx]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn test_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect sqlite");
+        for file in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
+            include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
+            include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2100_federation.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
+        }
+        db
+    }
+
+    fn config() -> shitpost_core::Config {
+        shitpost_core::Config {
+            public_base_url: None,
+            ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
+            idp: shitpost_core::config::IdpConfig::default(),
+            threepid: shitpost_core::config::ThreepidConfig::default(),
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: shitpost_core::config::MediaConfig::default(),
+            registration: shitpost_core::config::RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: false,
+                enable_3pid_changes: true,
+                registration_shared_secret: None,
+                registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
+            },
+            turn: shitpost_core::config::TurnConfig::default(),
+            ephemeral: shitpost_core::config::EphemeralConfig {
+                typing_timeout: std::time::Duration::from_secs(2 * 60),
+                presence_timeout: std::time::Duration::from_secs(60),
+            },
+        }
+    }
+
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            let signature = self.0.sign(bytes);
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    async fn test_ctx(db: DatabaseConnection) -> (Ctx, Arc<TestSigner>) {
+        let signer = Arc::new(TestSigner::new());
+        let directory = Arc::new(MemoryDirectory::default());
+        let doc = json!({
+            "server_name": "origin.org",
+            "valid_until_ts": repo::auth::now_ms() + 3_600_000,
+            "verify_keys": { "ed25519:test": { "key": base64::engine::general_purpose::STANDARD_NO_PAD.encode(signer.public()) } },
+        });
+        directory
+            .put_remote_key(
+                "origin.org",
+                doc.clone(),
+                std::time::Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+        let mut doc = doc;
+        doc["server_name"] = json!("example.org");
+        directory
+            .put_remote_key("example.org", doc, std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        let mut ctx = Ctx::new(config(), db).await.unwrap();
+        ctx.cluster = Some(Cluster::from_directory(
+            shitpost_core::config::ClusterConfig::default(),
+            directory,
+        ));
+        ctx.signer = Some(signer.clone());
+        (ctx, signer)
+    }
+
+    async fn seed_room(ctx: &Ctx, room_id: &str, version: &str) {
+        repo::rooms::store_room(
+            &ctx.database,
+            room_id,
+            "@creator:example.org",
+            true,
+            version,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn seed_state(
+        ctx: &Ctx,
+        room_id: &str,
+        event_id: &str,
+        sender: &str,
+        event_type: &str,
+        state_key: &str,
+        content: Value,
+    ) {
+        let ordering = STREAM.fetch_add(1, Ordering::Relaxed);
+        let json = json!({
+            "event_id": event_id,
+            "room_id": room_id,
+            "sender": sender,
+            "type": event_type,
+            "state_key": state_key,
+            "origin_server_ts": 1_000,
+            "depth": 1,
+            "prev_events": [],
+            "auth_events": [],
+            "content": content,
+        });
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, origin_server_ts, sender, stream_ordering, state_key) VALUES ({ordering}, '{event_id}', '{event_type}', '{room_id}', 0, 1, 1000, '{sender}', {ordering}, '{state_key}')"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json) VALUES ('{event_id}', '{room_id}', '{{}}', '{}')",
+                json.to_string().replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+        let membership = json["content"]["membership"].as_str();
+        let membership = match membership {
+            Some(m) => format!("'{m}'"),
+            None => "NULL".to_owned(),
+        };
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT OR REPLACE INTO current_state_events (event_id, room_id, type, state_key, membership, event_stream_ordering) VALUES ('{event_id}', '{room_id}', '{event_type}', '{state_key}', {membership}, {ordering})"
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// State snapshot on `anchor`'s own group, containing `(type, state_key,
+    /// event_id)` rows.
+    async fn seed_snapshot(ctx: &Ctx, anchor: &str, room_id: &str, rows: &[(&str, &str, &str)]) {
+        let group = GROUPS.fetch_add(1, Ordering::Relaxed);
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO state_groups (id, room_id, event_id) VALUES ({group}, '{room_id}', '{anchor}')"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_to_state_groups (event_id, state_group) VALUES ('{anchor}', {group})"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT OR REPLACE INTO event_forward_extremities (event_id, room_id) VALUES ('{anchor}', '{room_id}')"
+            ))
+            .await
+            .unwrap();
+        for (event_type, state_key, event_id) in rows {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) VALUES ({group}, '{room_id}', '{event_type}', '{state_key}', '{event_id}')"
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn seed_member(ctx: &Ctx, room_id: &str, user: &str, event_id: &str) {
+        seed_state(
+            ctx,
+            room_id,
+            event_id,
+            user,
+            "m.room.member",
+            user,
+            json!({"membership": "join"}),
+        )
+        .await;
+        let txn = ctx.database.begin().await.unwrap();
+        repo::rooms::upsert_local_current_membership(
+            &txn,
+            room_id,
+            user,
+            event_id,
+            "join",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    /// A full public room owned by the local server with one resident member
+    /// and `m.room.server_acl` optional.
+    async fn seed_public_room(ctx: &Ctx, room_id: &str, anchor: &str) {
+        seed_room(ctx, room_id, "10").await;
+        seed_state(
+            ctx,
+            room_id,
+            "$create",
+            "@creator:example.org",
+            "m.room.create",
+            "",
+            json!({"room_version": "10", "creator": "@creator:example.org"}),
+        )
+        .await;
+        seed_state(
+            ctx,
+            room_id,
+            "$join",
+            "@creator:example.org",
+            "m.room.join_rules",
+            "",
+            json!({"join_rule": "public"}),
+        )
+        .await;
+        seed_state(
+            ctx,
+            room_id,
+            "$pl",
+            "@creator:example.org",
+            "m.room.power_levels",
+            "",
+            json!({"users_default": 0, "invite": 0}),
+        )
+        .await;
+        seed_member(ctx, room_id, "@resident:origin.org", "$resident").await;
+        seed_state(
+            ctx,
+            room_id,
+            anchor,
+            "@resident:origin.org",
+            "m.room.topic",
+            "",
+            json!({"topic": "hi"}),
+        )
+        .await;
+        seed_snapshot(
+            ctx,
+            anchor,
+            room_id,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.join_rules", "", "$join"),
+                ("m.room.power_levels", "", "$pl"),
+                ("m.room.member", "@resident:origin.org", "$resident"),
+            ],
+        )
+        .await;
+    }
+
+    async fn signed_join(ctx: &Ctx, room_id: &str, user: &str) -> (String, Value) {
+        let template = make_join(ctx, room_id, user, &["10".to_owned()], "example.org")
+            .await
+            .unwrap();
+        let mut pdu = template["event"].clone();
+        let rules = event_auth::room_version_rules("10").unwrap();
+        let canonical: ruma::canonical_json::CanonicalJsonObject =
+            serde_json::from_value(pdu.clone()).unwrap();
+        let hash = ruma::signatures::content_hash(&canonical).unwrap();
+        pdu["hashes"] = json!({"sha256": base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash.as_bytes())});
+        let event_id = format!(
+            "${}",
+            message::reference_hash_for_pdu(&pdu, &rules).unwrap()
+        );
+        sign_pdu(ctx, &mut pdu, &rules).await.unwrap();
+        (event_id, pdu)
+    }
+
+    #[tokio::test]
+    async fn state_shapes_and_event_auth_shapes() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        let ids = state_ids(&ctx, "!r:example.org", Some("$anchor"), "origin.org")
+            .await
+            .unwrap();
+        assert!(ids["pdu_ids"].as_array().unwrap().len() >= 4);
+        assert!(ids["auth_chain_ids"].as_array().is_some());
+        let full = state(&ctx, "!r:example.org", Some("$anchor"), "origin.org")
+            .await
+            .unwrap();
+        assert!(full["pdus"].as_array().is_some());
+        assert!(full["auth_chain"].as_array().is_some());
+        let event = event(&ctx, "$anchor", "origin.org").await.unwrap();
+        assert_eq!(event["origin"], "example.org");
+        assert!(event["origin_server_ts"].as_i64().is_some());
+        assert_eq!(event["pdus"].as_array().unwrap().len(), 1);
+        let auth = event_auth(&ctx, "!r:example.org", "$anchor", "origin.org")
+            .await
+            .unwrap();
+        assert!(auth["auth_chain"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn state_ids_requires_event_in_the_room() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        seed_room(&ctx, "!other:example.org", "10").await;
+        assert!(
+            state_ids(&ctx, "!r:example.org", None, "origin.org")
+                .await
+                .is_err()
+        );
+        assert!(
+            state_ids(&ctx, "!r:example.org", Some("$nope"), "origin.org")
+                .await
+                .is_err()
+        );
+        assert!(event(&ctx, "$nope", "origin.org").await.is_err());
+        assert!(
+            state_ids(&ctx, "!other:example.org", Some("$anchor"), "origin.org")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn server_acl_denies_reads() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$acl",
+            "@creator:example.org",
+            "m.room.server_acl",
+            "",
+            json!({"allow": ["*.example.org"], "deny": ["origin.org"]}),
+        )
+        .await;
+        let error = state_ids(&ctx, "!r:example.org", Some("$anchor"), "origin.org")
+            .await
+            .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+        assert!(
+            state_ids(&ctx, "!r:example.org", Some("$anchor"), "other.example.org")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_transaction_shape_and_replay() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let (status, body) = send(&ctx, "origin.org", "t1", &json!({"pdus": []}))
+            .await
+            .unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["errcode"], "M_MISSING_PARAM");
+        let (status, body) = send(&ctx, "origin.org", "t1", &json!({"pdus": []}))
+            .await
+            .unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["errcode"], "M_MISSING_PARAM");
+        let too_many =
+            json!({"origin": "origin.org", "origin_server_ts": 1, "pdus": vec![json!({}); 51]});
+        let (status, body) = send(&ctx, "origin.org", "t2", &too_many).await.unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["errcode"], "M_TOO_LARGE");
+        let too_many_edus = json!({"origin": "origin.org", "origin_server_ts": 1, "pdus": [], "edus": vec![json!({}); 101]});
+        let (status, body) = send(&ctx, "origin.org", "t3", &too_many_edus)
+            .await
+            .unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["errcode"], "M_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn send_join_returns_pre_join_state_and_signature() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        let (event_id, pdu) = signed_join(&ctx, "!r:example.org", "@new:example.org").await;
+        let original = pdu.clone();
+        let response = send_join(&ctx, "!r:example.org", &event_id, pdu, false)
+            .await
+            .unwrap();
+        assert!(response["auth_chain"].as_array().is_some());
+        assert!(response["state"].as_array().is_some());
+        assert!(response["event"]["signatures"]["example.org"].is_object());
+        assert_eq!(response["members_omitted"], false);
+        // The join itself is not in the pre-join state.
+        let state = response["state"].as_array().unwrap();
+        assert!(!state.iter().any(|e| e["state_key"] == "@new:example.org"));
+        // Re-sending the same event is idempotent.
+        let again = send_join(&ctx, "!r:example.org", &event_id, original, false)
+            .await
+            .unwrap();
+        assert!(again["state"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn send_join_omits_members_and_lists_servers() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$name",
+            "@creator:example.org",
+            "m.room.name",
+            "",
+            json!({"name": "R"}),
+        )
+        .await;
+        let (event_id, pdu) = signed_join(&ctx, "!r:example.org", "@new:example.org").await;
+        let response = send_join(&ctx, "!r:example.org", &event_id, pdu, true)
+            .await
+            .unwrap();
+        assert_eq!(response["members_omitted"], true);
+        assert_eq!(response["servers_in_room"], json!(["origin.org"]));
+        assert!(
+            response["state"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["type"] != "m.room.member")
+        );
+    }
+
+    #[tokio::test]
+    async fn make_join_negotiates_and_checks_origin() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        let template = make_join(
+            &ctx,
+            "!r:example.org",
+            "@u:origin.org",
+            &["10".to_owned()],
+            "origin.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(template["room_version"], "10");
+        assert_eq!(template["event"]["content"]["membership"], "join");
+        let error = make_join(
+            &ctx,
+            "!r:example.org",
+            "@u:origin.org",
+            &["9".to_owned()],
+            "origin.org",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wire_errcode(&error), "M_INCOMPATIBLE_ROOM_VERSION");
+        let error = make_join(
+            &ctx,
+            "!r:example.org",
+            "@u:other.org",
+            &["10".to_owned()],
+            "origin.org",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+        assert!(
+            make_join(
+                &ctx,
+                "!missing:example.org",
+                "@u:origin.org",
+                &["10".to_owned()],
+                "origin.org"
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_join_gets_an_authoriser() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!allow:example.org", "$allow_anchor").await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$r_create",
+            "@creator:example.org",
+            "m.room.create",
+            "",
+            json!({"room_version": "10", "creator": "@creator:example.org"}),
+        )
+        .await;
+        seed_state(&ctx, "!r:example.org", "$r_join", "@creator:example.org", "m.room.join_rules", "", json!({"join_rule": "restricted", "allow": [{"type": "m.room_membership", "room_id": "!allow:example.org"}]})).await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$r_pl",
+            "@creator:example.org",
+            "m.room.power_levels",
+            "",
+            json!({"users_default": 0, "invite": 0}),
+        )
+        .await;
+        seed_member(
+            &ctx,
+            "!r:example.org",
+            "@resident:origin.org",
+            "$r_resident",
+        )
+        .await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$anchor",
+            "@resident:origin.org",
+            "m.room.topic",
+            "",
+            json!({"topic": "x"}),
+        )
+        .await;
+        seed_snapshot(
+            &ctx,
+            "$anchor",
+            "!r:example.org",
+            &[
+                ("m.room.create", "", "$r_create"),
+                ("m.room.join_rules", "", "$r_join"),
+                ("m.room.power_levels", "", "$r_pl"),
+                ("m.room.member", "@resident:origin.org", "$r_resident"),
+            ],
+        )
+        .await;
+        // The joining user is a member of the allow room.
+        let txn = ctx.database.begin().await.unwrap();
+        repo::rooms::upsert_local_current_membership(
+            &txn,
+            "!allow:example.org",
+            "@u:origin.org",
+            "$in_allow",
+            "join",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let template = make_join(
+            &ctx,
+            "!r:example.org",
+            "@u:origin.org",
+            &["10".to_owned()],
+            "origin.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            template["event"]["content"]["join_authorised_via_users_server"],
+            "@resident:origin.org"
+        );
+    }
+
+    #[tokio::test]
+    async fn make_leave_requires_membership() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        assert!(
+            make_leave(&ctx, "!r:example.org", "@u:origin.org", "origin.org")
+                .await
+                .is_err()
+        );
+        let template = make_leave(&ctx, "!r:example.org", "@resident:origin.org", "origin.org")
+            .await
+            .unwrap();
+        assert_eq!(template["event"]["content"]["membership"], "leave");
+    }
+
+    #[tokio::test]
+    async fn query_keys_filters_devices() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let mut keys_a = JsonDict::new();
+        keys_a.insert("user_id".to_owned(), json!("@u:example.org"));
+        keys_a.insert("device_id".to_owned(), json!("A"));
+        keys_a.insert("keys".to_owned(), json!({"ed25519:A": "aaa"}));
+        let mut keys_b = keys_a.clone();
+        keys_b.insert("device_id".to_owned(), json!("B"));
+        let mut query = Vec::new();
+        for (device, keys) in [("A", &keys_a), ("B", &keys_b)] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO devices (user_id, device_id, display_name, hidden, last_seen) VALUES ('@u:example.org', '{device}', NULL, 0, NULL)"
+                ))
+                .await
+                .unwrap();
+            query.push((device.to_owned(), keys));
+        }
+        for (device, keys) in query {
+            repo::keys::set_e2e_device_keys(&ctx.database, "@u:example.org", &device, 1, keys)
+                .await
+                .unwrap();
+        }
+        let response = query_keys(&ctx, &json!({"device_keys": {"@u:example.org": ["A"]}}))
+            .await
+            .unwrap();
+        let devices = response["device_keys"]["@u:example.org"]
+            .as_object()
+            .unwrap();
+        assert!(devices.contains_key("A"));
+        assert!(!devices.contains_key("B"));
+    }
+
+    #[tokio::test]
+    async fn query_profile_field_and_non_local() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        repo::accounts::register_user(
+            &ctx.database,
+            "@u:example.org",
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        repo::accounts::set_profile_displayname(&ctx.database, "@u:example.org", Some("U"))
+            .await
+            .unwrap();
+        let response = query_profile(&ctx, "@u:example.org", Some("displayname"))
+            .await
+            .unwrap();
+        assert_eq!(response["displayname"], "U");
+        assert!(
+            query_profile(&ctx, "@u:example.org", Some("nope"))
+                .await
+                .is_err()
+        );
+        assert!(query_profile(&ctx, "@v:example.org", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn backfill_includes_anchor_and_timestamp() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        let response = backfill(
+            &ctx,
+            "!r:example.org",
+            &["$anchor".to_owned()],
+            10,
+            "origin.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["origin"], "example.org");
+        assert!(response["origin_server_ts"].as_i64().is_some());
+        assert!(
+            response["pdus"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event_id"] == "$anchor")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_missing_honours_min_depth() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_public_room(&ctx, "!r:example.org", "$anchor").await;
+        let response = get_missing_events(
+            &ctx,
+            "!r:example.org",
+            &[],
+            &["$anchor".to_owned()],
+            10,
+            2,
+            "origin.org",
+        )
+        .await
+        .unwrap();
+        assert!(response["events"].as_array().unwrap().is_empty());
+        let response = get_missing_events(
+            &ctx,
+            "!r:example.org",
+            &[],
+            &["$anchor".to_owned()],
+            10,
+            0,
+            "origin.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["events"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invite_v2_requires_version_and_create() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+        let event = json!({
+            "type": "m.room.member",
+            "room_id": "!r:example.org",
+            "sender": "@sender:origin.org",
+            "state_key": "@invitee:example.org",
+            "content": {"membership": "invite"},
+            "origin_server_ts": 1,
+            "depth": 1,
+            "prev_events": [],
+            "auth_events": [],
+        });
+        let no_version = json!({"event": event, "invite_room_state": []});
+        let error = invite_v2(&ctx, "!r:example.org", "$i", no_version, "origin.org")
+            .await
+            .unwrap_err();
+        assert_eq!(wire_errcode(&error), "M_MISSING_PARAM");
+        let no_create = json!({"room_version": "10", "event": event, "invite_room_state": []});
+        let error = invite_v2(&ctx, "!r:example.org", "$i", no_create, "origin.org")
+            .await
+            .unwrap_err();
+        assert_eq!(wire_errcode(&error), "M_INVALID_PARAM");
+    }
 }

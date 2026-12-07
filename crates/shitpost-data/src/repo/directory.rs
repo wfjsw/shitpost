@@ -1034,19 +1034,19 @@ pub async fn count_public_rooms(
     let (published, mut args) = published_sql(&network_tuple);
     let mut sql = format!(
         "SELECT COUNT(*) FROM ({published}) AS published \
-         INNER JOIN room_stats_state AS s ON s.room_id = published.room_id \
-         INNER JOIN room_stats_current AS c ON c.room_id = published.room_id \
-         WHERE (s.join_rules = 'public' OR s.join_rules = 'knock' \
+         LEFT JOIN room_stats_state AS s ON s.room_id = published.room_id \
+         LEFT JOIN room_stats_current AS c ON c.room_id = published.room_id \
+         WHERE (s.room_id IS NULL OR s.join_rules = 'public' OR s.join_rules = 'knock' \
                 OR s.join_rules = 'knock_restricted' \
                 OR s.history_visibility = 'world_readable') \
-         AND c.joined_members > 0"
+         AND (c.room_id IS NULL OR c.joined_members > 0)"
     );
     let (types_sql, types_args) = room_type_clause(search_filter);
     sql.push_str(&types_sql);
     args.extend(types_args);
     if ignore_non_federatable {
         // Synapse appends bare `is_federatable`; NULL is not federatable.
-        sql.push_str(" AND s.is_federatable");
+        sql.push_str(" AND COALESCE(s.is_federatable, TRUE)");
     }
 
     let row = db.query_one_raw(stmt(db, &sql, args)).await?;
@@ -1077,15 +1077,15 @@ pub async fn get_largest_public_rooms(
     let (published, mut args) = published_sql(&network_tuple);
     let mut sql = format!(
         "SELECT published.room_id, s.name, s.topic, s.canonical_alias, \
-                CAST(c.joined_members AS BIGINT), s.avatar, s.history_visibility, \
+                CAST(COALESCE(c.joined_members, 0) AS BIGINT), s.avatar, s.history_visibility, \
                 s.guest_access, s.join_rules, s.room_type \
          FROM ({published}) AS published \
-         INNER JOIN room_stats_state AS s ON s.room_id = published.room_id \
-         INNER JOIN room_stats_current AS c ON c.room_id = published.room_id \
-         WHERE (s.join_rules = 'public' OR s.join_rules = 'knock' \
+         LEFT JOIN room_stats_state AS s ON s.room_id = published.room_id \
+         LEFT JOIN room_stats_current AS c ON c.room_id = published.room_id \
+         WHERE (s.room_id IS NULL OR s.join_rules = 'public' OR s.join_rules = 'knock' \
                 OR s.join_rules = 'knock_restricted' \
                 OR s.history_visibility = 'world_readable') \
-         AND c.joined_members > 0"
+         AND (c.room_id IS NULL OR c.joined_members > 0)"
     );
 
     if let Some((last_joined_members, last_room_id)) = &bounds {
@@ -1095,11 +1095,11 @@ pub async fn get_largest_public_rooms(
         // Both forms exclude the bound row itself.
         if forwards {
             sql.push_str(
-                " AND c.joined_members <= ? AND (c.joined_members < ? OR published.room_id < ?)",
+                " AND COALESCE(c.joined_members, 0) <= ? AND (COALESCE(c.joined_members, 0) < ? OR published.room_id < ?)",
             );
         } else {
             sql.push_str(
-                " AND c.joined_members >= ? AND (c.joined_members > ? OR published.room_id > ?)",
+                " AND COALESCE(c.joined_members, 0) >= ? AND (COALESCE(c.joined_members, 0) > ? OR published.room_id > ?)",
             );
         }
         args.push(Value::from(*last_joined_members as i64));
@@ -1108,7 +1108,7 @@ pub async fn get_largest_public_rooms(
     }
 
     if ignore_non_federatable {
-        sql.push_str(" AND s.is_federatable");
+        sql.push_str(" AND COALESCE(s.is_federatable, TRUE)");
     }
 
     if let Some(filter) = search_filter
@@ -1131,7 +1131,7 @@ pub async fn get_largest_public_rooms(
 
     let dir = if forwards { "DESC" } else { "ASC" };
     sql.push_str(&format!(
-        " ORDER BY c.joined_members {dir}, published.room_id {dir}"
+        " ORDER BY COALESCE(c.joined_members, 0) {dir}, published.room_id {dir}"
     ));
     if let Some(limit) = limit {
         sql.push_str(" LIMIT ?");

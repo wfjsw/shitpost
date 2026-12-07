@@ -1014,6 +1014,7 @@ async fn prepare_client_event(
         depth: built.depth,
         redacts: request.redacts.clone(),
         pdu_json,
+        soft_failed: false,
     };
 
     // Push rule evaluation (Synapse `BulkPushRuleEvaluator`): which users get
@@ -2019,6 +2020,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
         ] {
             let body: String = file

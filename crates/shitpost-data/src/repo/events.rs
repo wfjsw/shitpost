@@ -394,7 +394,7 @@ pub async fn get_event_id_for_timestamp(
          WHERE room_id = ?
            AND origin_server_ts {comparison} ?
            AND NOT outlier
-           AND rejection_reason IS NULL
+           AND rejection_reason IS NULL AND NOT soft_failed
          ORDER BY origin_server_ts {order}, depth {order}, stream_ordering {order}
          LIMIT 1"
     );
@@ -712,7 +712,11 @@ pub async fn paginate_room_events_by_stream_ordering(
         Direction::Backward => ("DESC", Some(token_max(from_key)), to_key.map(|t| t.stream)),
     };
 
-    let mut where_clauses = vec!["room_id = ?".to_owned(), "NOT outlier".to_owned()];
+    let mut where_clauses = vec![
+        "room_id = ?".to_owned(),
+        "NOT outlier".to_owned(),
+        "NOT soft_failed".to_owned(),
+    ];
     let mut values = vec![sea_orm::Value::from(room_id)];
     if let Some(from_bound) = from_bound {
         // Synapse `generate_pagination_where_clause`: the token is on the left
@@ -1251,7 +1255,7 @@ pub async fn admin_room_events(
         .query_all_raw(crate::repo::sql_stmt(
             db.get_database_backend(),
             "SELECT event_id FROM events WHERE room_id = ? AND NOT outlier \
-             AND rejection_reason IS NULL ORDER BY stream_ordering DESC LIMIT ? OFFSET ?",
+             AND rejection_reason IS NULL AND NOT soft_failed ORDER BY stream_ordering DESC LIMIT ? OFFSET ?",
             vec![
                 room_id.into(),
                 (limit as i64).into(),
@@ -1279,6 +1283,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../migrations/0500_events.sql"),
+            include_str!("../migrations/2400_event_soft_failed.sql"),
             include_str!("../migrations/0700_streams.sql"),
             include_str!("../migrations/1900_membership_projection.sql"),
         ] {

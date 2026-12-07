@@ -6,6 +6,8 @@
 pub mod directory;
 pub mod federation;
 pub mod health;
+pub mod placement_cache;
+pub mod rate_limit;
 pub mod signer;
 pub mod token;
 

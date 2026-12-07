@@ -3977,6 +3977,8 @@ dependencies = [
  "axum",
  "bytes",
  "http 1.5.0",
+ "percent-encoding",
+ "ruma",
  "serde_json",
  "shitpost-cluster",
  "shitpost-core",

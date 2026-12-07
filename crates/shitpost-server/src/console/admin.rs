@@ -151,6 +151,10 @@ pub fn routes() -> Router<ServiceState> {
             "/_shitpost/admin/rooms/{roomId}/move/finish",
             axum::routing::post(room_move_finish),
         )
+        .route(
+            "/_shitpost/admin/rooms/{roomId}/move/repair",
+            axum::routing::post(room_move_repair),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +347,29 @@ async fn room_move_finish(
             .get("roomId")
             .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
         shitpost_handlers::room_migration::finish(state.ctx(), room_id).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn room_move_repair(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let room_id = path
+            .get("roomId")
+            .ok_or_else(|| ApiError::invalid_param("missing roomId"))?;
+        shitpost_handlers::room_migration::repair(state.ctx(), room_id).await
     }
     .await
     {

@@ -150,6 +150,48 @@ pub async fn rollback(ctx: &Ctx, user_id: &str) -> Result<Value> {
         .as_str()
         .ok_or_else(|| ApiError::internal_error("journal target"))?;
     crate::internal::call_delete_user(ctx, target, user_id, placement.fence).await?;
+    let source = cluster.self_region().to_owned();
+    let mut tokens = repo::auth::user_access_tokens(&ctx.database, user_id)
+        .await
+        .map_err(db)?;
+    tokens.extend(
+        repo::auth::user_refresh_tokens(&ctx.database, user_id)
+            .await
+            .map_err(db)?,
+    );
+    for token in tokens {
+        cluster
+            .directory()
+            .set_token_region(&shitpost_cluster::token::hash(&token), &source)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    }
+    for media_id in repo::media::get_local_media_ids_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db)?
+    {
+        let Some(media) = cluster
+            .media_placement(&media_id)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?
+        else {
+            continue;
+        };
+        if media.region == source {
+            continue;
+        }
+        let updated = cluster
+            .update_media(&media_id, media.fence, &source, PlacementState::Settled)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if updated.region != source {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                ErrorKind::Unknown,
+                "Media placement changed; retry.",
+            ));
+        }
+    }
     let updated = cluster
         .update_user(
             user_id,
@@ -193,6 +235,32 @@ pub async fn switch(ctx: &Ctx, user_id: &str) -> Result<Value> {
         return Err(ApiError::invalid_param("Switch on the moving source."));
     }
     crate::internal::call_replay(ctx, target, user_id, placement.fence).await?;
+    for media_id in repo::media::get_local_media_ids_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db)?
+    {
+        let Some(media) = cluster
+            .media_placement(&media_id)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?
+        else {
+            continue;
+        };
+        if media.region == target {
+            continue;
+        }
+        let updated = cluster
+            .update_media(&media_id, media.fence, target, PlacementState::Settled)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if updated.region != target {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                ErrorKind::Unknown,
+                "Media placement changed; retry.",
+            ));
+        }
+    }
     for token in repo::auth::user_access_tokens(&ctx.database, user_id)
         .await
         .map_err(db)?
@@ -339,6 +407,30 @@ pub async fn enqueue(
         _ => false,
     };
     if !active {
+        return Ok(());
+    }
+    if placement.state != PlacementState::Moving {
+        let inserted = repo::user_migration::enqueue_if_source(
+            &ctx.database,
+            user_id,
+            cluster.self_region(),
+            request_id,
+            method,
+            path,
+            body,
+            status,
+            authorization,
+            MAX_QUEUE,
+        )
+        .await
+        .map_err(db)?;
+        if !inserted {
+            return Err(ApiError::new(
+                axum::http::StatusCode::INSUFFICIENT_STORAGE,
+                ErrorKind::Unknown,
+                "User move queue is full.",
+            ));
+        }
         return Ok(());
     }
     if repo::user_migration::queue_len(&ctx.database, user_id)
@@ -671,6 +763,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/2000_user_migration.sql"),
+            include_str!("../../shitpost-data/src/migrations/1200_media.sql"),
         ] {
             for statement in split(file) {
                 database.execute_unprepared(&statement).await.unwrap();
@@ -842,6 +935,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rollback_restores_token_regions_and_media_placements() {
+        let ctx = ctx().await;
+        let token = "syt_a_alice";
+        repo::auth::add_access_token_to_user(
+            &ctx.database,
+            "@alice:example.org",
+            token,
+            Some("D"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        repo::auth::add_refresh_token_to_user(
+            &ctx.database,
+            "@alice:example.org",
+            "D",
+            "syr_a_refresh",
+            None,
+            Some(9999999999999),
+        )
+        .await
+        .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO local_media_repository (media_id, created_ts, user_id) \
+                 VALUES ('m1', 1, '@alice:example.org')",
+            )
+            .await
+            .unwrap();
+        start(&ctx, "@alice:example.org", "b", true).await.unwrap();
+        let cluster = ctx.cluster.as_ref().unwrap();
+        // A switch that rewrote indices and fenced media but lost its CAS.
+        cluster
+            .directory()
+            .set_token_region(&shitpost_cluster::token::hash(token), "b")
+            .await
+            .unwrap();
+        cluster
+            .directory()
+            .set_token_region(&shitpost_cluster::token::hash("syr_a_refresh"), "b")
+            .await
+            .unwrap();
+        let media = cluster.directory().create_media("m1", "a").await.unwrap();
+        cluster
+            .directory()
+            .update_media("m1", media.fence, "b", PlacementState::Settled)
+            .await
+            .unwrap();
+
+        rollback(&ctx, "@alice:example.org").await.unwrap();
+
+        for token in [token, "syr_a_refresh"] {
+            assert_eq!(
+                cluster
+                    .directory()
+                    .get_token_region(&shitpost_cluster::token::hash(token))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("a")
+            );
+        }
+        let media = cluster.media_placement("m1").await.unwrap().unwrap();
+        assert_eq!(media.region, "a");
+        assert_eq!(media.state, PlacementState::Settled);
+        assert_eq!(media.fence, 3);
+    }
+
+    #[tokio::test]
     async fn switch_rewrites_access_and_refresh_indices() {
         let ctx = ctx().await;
         let token = "syt_a_alice";
@@ -866,10 +1030,27 @@ mod tests {
         )
         .await
         .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO local_media_repository (media_id, created_ts, user_id) \
+                 VALUES ('m1', 1, '@alice:example.org')",
+            )
+            .await
+            .unwrap();
+        ctx.cluster
+            .as_ref()
+            .unwrap()
+            .directory()
+            .create_media("m1", "a")
+            .await
+            .unwrap();
         start(&ctx, "@alice:example.org", "b", true).await.unwrap();
         let value = switch(&ctx, "@alice:example.org").await.unwrap();
         assert_eq!(value["state"], "draining");
         let cluster = ctx.cluster.as_ref().unwrap();
+        let media = cluster.media_placement("m1").await.unwrap().unwrap();
+        assert_eq!(media.region, "b");
+        assert_eq!(media.fence, 2);
         assert_eq!(
             cluster
                 .directory()

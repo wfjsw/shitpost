@@ -82,7 +82,7 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
     }
 
     let _ = repo::federation::delete_before(&ctx.database, now - 7 * 24 * 3600 * 1000).await;
-    for (user_id, target, fence, _) in
+    for (user_id, target, fence, previous_updated_ts) in
         repo::user_migration::draining_before(&ctx.database, now - 3_600_000)
             .await
             .map_err(|error| ApiError::internal_error(error.to_string()))?
@@ -99,7 +99,7 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
             continue;
         };
         if placement.region != target
-            || placement.fence != fence
+            || placement.fence < fence
             || !matches!(
                 placement.state,
                 shitpost_cluster::PlacementState::Draining
@@ -125,10 +125,33 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
             if updated.fence != placement.fence + 1 {
                 continue;
             }
+            if let Err(error) =
+                repo::user_migration::set_fence(&ctx.database, &user_id, updated.fence).await
+            {
+                tracing::warn!(%error, %user_id, "gc user fence");
+                continue;
+            }
+            // Keep the aging clock from being reset by the fence write, so a
+            // failed pass can retry on the next interval.
+            if let Err(error) =
+                repo::user_migration::set_updated_ts(&ctx.database, &user_id, previous_updated_ts)
+                    .await
+            {
+                tracing::warn!(%error, %user_id, "gc user timestamp");
+                continue;
+            }
             updated.fence
         } else {
             placement.fence
         };
+        match repo::user_migration::claim_gc(&ctx.database, &user_id, &target, fence).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%error, %user_id, "gc user claim");
+                continue;
+            }
+        }
         let mut tokens = repo::auth::user_access_tokens(&ctx.database, &user_id)
             .await
             .map_err(|error| ApiError::internal_error(error.to_string()))?;
@@ -150,24 +173,29 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
         }
         if let Some(error) = token_error {
             tracing::warn!(%error, %user_id, "gc user token index");
+            let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
             continue;
         }
         let mut head = match repo::user_migration::queue_head(&ctx.database, &user_id).await {
             Ok(head) => head.unwrap_or(0),
             Err(error) => {
                 tracing::warn!(%error, %user_id, "gc user queue head");
+                let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
                 continue;
             }
         };
+        let mut replay_failed = false;
         loop {
             if let Err(error) = crate::internal::call_replay(ctx, &target, &user_id, fence).await {
                 tracing::warn!(%error, %user_id, "gc user replay");
+                replay_failed = true;
                 break;
             }
             let next = match repo::user_migration::queue_head(&ctx.database, &user_id).await {
                 Ok(next) => next.unwrap_or(0),
                 Err(error) => {
                     tracing::warn!(%error, %user_id, "gc user queue head");
+                    replay_failed = true;
                     break;
                 }
             };
@@ -177,20 +205,40 @@ pub async fn gc_once(ctx: &Ctx) -> Result<(usize, usize)> {
             }
             head = next;
         }
+        // A failed replay or a queue row that landed after the last replay
+        // keeps the source rows (and their ack) for the next pass.
+        if replay_failed {
+            let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
+            continue;
+        }
+        match repo::user_migration::queue_len(&ctx.database, &user_id).await {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, %user_id, "gc user queue len");
+                let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
+                continue;
+            }
+        }
+        if let Err(error) = crate::user_migration_copy::delete_rows(ctx, &user_id).await {
+            tracing::warn!(%error, %user_id, "gc user rows");
+            let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
+            continue;
+        }
         if let Err(error) =
             repo::user_migration::ack_queue_through(&ctx.database, &user_id, head).await
         {
             tracing::warn!(%error, %user_id, "gc user queue ack");
+            let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
             continue;
         }
-        if let Err(error) = crate::user_migration_copy::delete_rows(ctx, &user_id).await {
-            tracing::warn!(%error, %user_id, "gc user rows");
-            continue;
+        if let Err(error) = repo::user_migration::delete(&ctx.database, &user_id).await {
+            let _ = repo::user_migration::restore_gc(&ctx.database, &user_id).await;
+            return Err(ApiError::internal_error(error.to_string()));
         }
-        let _ = repo::user_migration::ack_queue_through(&ctx.database, &user_id, head).await;
-        repo::user_migration::delete(&ctx.database, &user_id)
-            .await
-            .map_err(|error| ApiError::internal_error(error.to_string()))?;
         users += 1;
     }
 
@@ -254,10 +302,13 @@ pub fn spawn(ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
     use super::*;
-    use shitpost_cluster::MemoryDirectory;
+    use shitpost_cluster::{MemoryDirectory, PlacementState};
     use shitpost_core::Config;
-    use shitpost_core::cluster::ClusterConfig;
+    use shitpost_core::cluster::{ClusterConfig, SignerConfig, SignerKind};
     use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
 
     fn split_sql(sql: &str) -> Vec<String> {
@@ -273,11 +324,16 @@ mod tests {
     }
 
     async fn ctx() -> Ctx {
+        ctx_with_mock().await.0
+    }
+
+    async fn ctx_with_mock() -> (Ctx, Arc<AtomicU16>) {
         let mut options = ConnectOptions::new("sqlite::memory:");
         options.max_connections(1).sqlx_logging(false);
         let database = Database::connect(options).await.unwrap();
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
@@ -288,9 +344,28 @@ mod tests {
                 database.execute_unprepared(&statement).await.unwrap();
             }
         }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(AtomicU16::new(200));
+        let reply_status = status.clone();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let status = reply_status.clone();
+                async move {
+                    let code = http::StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap();
+                    (code, axum::Json(serde_json::json!({"replayed": 0})))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
         let cluster = ClusterConfig {
             region: Some("a".into()),
-            region_urls: [("a".into(), "http://a.invalid".into())].into(),
+            node_id: Some("n1".into()),
+            region_urls: [
+                ("a".into(), "http://a.invalid".into()),
+                ("b".into(), format!("http://{addr}")),
+            ]
+            .into(),
             room_gc_retention: std::time::Duration::ZERO,
             ..Default::default()
         };
@@ -320,20 +395,47 @@ mod tests {
             },
         };
         let dir = Arc::new(MemoryDirectory::default());
-        Ctx {
-            objects: std::sync::Arc::new(crate::media::store::LocalStore::new(
-                config.media.media_store_path.clone(),
-            )),
-            config,
-            database,
-            temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
-            notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),
-            cache: shitpost_ephemeral::Cache::connect(None).await.unwrap(),
-            http: reqwest::Client::new(),
-            internal: reqwest::Client::new(),
-            cluster: Some(shitpost_cluster::Cluster::from_directory(cluster, dir)),
-            signer: None,
-        }
+        use ed25519_dalek::pkcs8::EncodePrivateKey;
+        let key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let path = std::env::temp_dir().join(format!(
+            "gc-key-{}-{}.pem",
+            std::process::id(),
+            shitpost_data::repo::auth::now_ms()
+        ));
+        std::fs::write(
+            &path,
+            key.to_pkcs8_pem(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let signer = shitpost_cluster::signer::build_signer(
+            &SignerConfig {
+                kind: Some(SignerKind::File),
+                file: Some(path),
+                key_id: "1".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        (
+            Ctx {
+                objects: std::sync::Arc::new(crate::media::store::LocalStore::new(
+                    config.media.media_store_path.clone(),
+                )),
+                config,
+                database,
+                temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
+                notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),
+                cache: shitpost_ephemeral::Cache::connect(None).await.unwrap(),
+                http: reqwest::Client::new(),
+                internal: reqwest::Client::new(),
+                cluster: Some(shitpost_cluster::Cluster::from_directory(cluster, dir)),
+                signer: Some(signer),
+            },
+            status,
+        )
     }
 
     #[tokio::test]
@@ -411,5 +513,113 @@ mod tests {
                 .is_some()
         );
         assert!(cluster.directory().get_media("m1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_user_keeps_rows_and_queue_when_replay_fails() {
+        let (ctx, status) = ctx_with_mock().await;
+        let cluster = ctx.cluster.as_ref().unwrap();
+        let created = cluster
+            .directory()
+            .create_user("@bob:example.org", "a")
+            .await
+            .unwrap();
+        cluster
+            .update_user(
+                "@bob:example.org",
+                created.fence,
+                "b",
+                PlacementState::Draining,
+            )
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO users (name, creation_ts) VALUES ('@bob:example.org', 1)",
+            )
+            .await
+            .unwrap();
+        repo::user_migration::begin(
+            &ctx.database,
+            "move-1",
+            "@bob:example.org",
+            "a",
+            "b",
+            created.fence + 1,
+        )
+        .await
+        .unwrap();
+        repo::user_migration::set_state(
+            &ctx.database,
+            "@bob:example.org",
+            "draining",
+            created.fence + 1,
+            None,
+        )
+        .await
+        .unwrap();
+        ctx.database
+            .execute_unprepared("UPDATE user_migration SET updated_ts = 1")
+            .await
+            .unwrap();
+        repo::user_migration::enqueue(
+            &ctx.database,
+            "@bob:example.org",
+            "r1",
+            "PUT",
+            "/x",
+            "",
+            200,
+            "Bearer t",
+        )
+        .await
+        .unwrap();
+
+        status.store(500, Ordering::SeqCst);
+        assert_eq!(gc_once(&ctx).await.unwrap(), (0, 0));
+        assert!(
+            repo::user_migration::get(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            repo::user_migration::queue_len(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            repo::accounts::get_user_by_id(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        status.store(200, Ordering::SeqCst);
+        // The real target acks the source queue as it replays; the mock only
+        // returns 200, so clear the applied row here.
+        repo::user_migration::clear_queue(&ctx.database, "@bob:example.org")
+            .await
+            .unwrap();
+        gc_once(&ctx).await.unwrap();
+        assert!(
+            repo::user_migration::get(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            repo::user_migration::queue_len(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            repo::accounts::get_user_by_id(&ctx.database, "@bob:example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

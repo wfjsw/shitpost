@@ -1176,7 +1176,7 @@ async fn test_db() -> DatabaseConnection {
     for ddl in [
         "CREATE TABLE stream_sequences (stream_name TEXT PRIMARY KEY, last_id BIGINT NOT NULL)",
         "CREATE TABLE stream_positions (stream_name TEXT NOT NULL, instance_name TEXT NOT NULL, stream_id BIGINT NOT NULL, PRIMARY KEY (stream_name, instance_name))",
-        "CREATE TABLE events (topological_ordering BIGINT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL, received_ts BIGINT, stream_ordering BIGINT NOT NULL)",
+        "CREATE TABLE events (topological_ordering BIGINT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL, received_ts BIGINT, soft_failed BOOLEAN NOT NULL DEFAULT false, stream_ordering BIGINT NOT NULL)",
     ] {
         db.execute_unprepared(ddl).await.expect("shared ddl");
     }

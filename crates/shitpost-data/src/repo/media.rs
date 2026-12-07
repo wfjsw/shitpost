@@ -510,6 +510,29 @@ pub async fn get_media_uploaded_size_for_user(
     Ok(total)
 }
 
+/// Local media ids uploaded by `user_id`, oldest first. Used by user
+/// migration to fence the uploader's media placements before the source rows
+/// are collected.
+pub async fn get_local_media_ids_for_user(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let sql = "SELECT media_id FROM local_media_repository WHERE user_id = ? \
+               ORDER BY created_ts, media_id";
+    let rows = db
+        .query_all_raw(raw(
+            db.get_database_backend(),
+            sql,
+            vec![Value::from(user_id)],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get_by_index(0)?);
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Thumbnails (local)
 // ---------------------------------------------------------------------------

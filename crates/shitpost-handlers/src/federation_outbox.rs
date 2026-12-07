@@ -173,7 +173,7 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
             };
-            match verifier.post(&url, &header, body).await {
+            match verifier.put(&url, &header, body).await {
                 Ok((status, bytes)) if (200..300).contains(&status) => {
                     let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
                     for row in &rows {

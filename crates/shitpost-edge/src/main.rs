@@ -29,6 +29,8 @@ use rustls::server::WebPkiClientVerifier;
 use serde_json::{Value, json};
 use shitpost_cluster::federation::{FederationVerifier, VerifyError, request_uri};
 use shitpost_cluster::health::HealthMap;
+use shitpost_cluster::placement_cache::{PlacementCache, PlacementSource};
+use shitpost_cluster::rate_limit::OriginRateLimit;
 use shitpost_cluster::signer::{FederationSigner, build_signer, key_document};
 use shitpost_cluster::{Cluster, token};
 use shitpost_core::Config;
@@ -50,7 +52,8 @@ struct Edge {
     signer: Arc<dyn FederationSigner>,
     upstream: reqwest::Client,
     federation: FederationVerifier,
-    rate: Mutex<BTreeMap<String, (i64, u32)>>,
+    placements: Arc<PlacementCache>,
+    rate: Arc<OriginRateLimit>,
     key_cache: Mutex<Option<(serde_json::Value, i64)>>,
 }
 
@@ -101,6 +104,12 @@ impl Edge {
             cluster_config.federation_allowlist.clone(),
             cluster_config.federation_insecure,
         );
+        let placements =
+            PlacementCache::new(Arc::new(cluster.directory().clone()) as Arc<dyn PlacementSource>);
+        let rate = OriginRateLimit::per_minute(
+            cluster.directory().clone(),
+            cluster_config.federation_rate_limit_per_min,
+        );
 
         Ok(Some(Arc::new(Self {
             server_name,
@@ -111,7 +120,8 @@ impl Edge {
             signer,
             upstream,
             federation,
-            rate: Mutex::new(BTreeMap::new()),
+            placements,
+            rate,
             key_cache: Mutex::new(None),
         })))
     }
@@ -275,9 +285,9 @@ async fn notary_sign_document(edge: &Edge, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-async fn key_query_for(edge: &Edge, requested: Vec<String>) -> Response {
+async fn key_query_for(edge: &Edge, requested: Vec<(String, Option<i64>)>) -> Response {
     let now = now_ms();
-    let local = match key_document(
+    let local_base = match key_document(
         edge.signer.as_ref(),
         edge.server_name.as_str(),
         now + 7 * 24 * 60 * 60 * 1000,
@@ -295,11 +305,19 @@ async fn key_query_for(edge: &Edge, requested: Vec<String>) -> Response {
         }
     };
     let mut keys = Vec::new();
-    for server in requested {
+    for (server, minimum) in requested {
+        let minimum = shitpost_cluster::federation::minimum_valid_until_ts(minimum, now);
         let mut document = if server == edge.server_name.as_str() {
-            local.clone()
+            match key_document(edge.signer.as_ref(), edge.server_name.as_str(), minimum).await {
+                Ok(document) => document,
+                Err(_) => local_base.clone(),
+            }
         } else {
-            match edge.federation.remote_key_doc(&server).await {
+            match edge
+                .federation
+                .remote_key_doc_until(&server, Some(minimum))
+                .await
+            {
                 Ok(document) => document,
                 Err(_) => continue,
             }
@@ -322,7 +340,7 @@ async fn key_query_server(State(state): State<EdgeState>, Path(server): Path<Str
         );
     };
     let server = percent_decode_str(&server).decode_utf8_lossy().into_owned();
-    key_query_for(&edge, vec![server]).await
+    key_query_for(&edge, vec![(server, None)]).await
 }
 
 async fn key_query(State(state): State<EdgeState>, RawQuery(query): RawQuery) -> Response {
@@ -333,17 +351,21 @@ async fn key_query(State(state): State<EdgeState>, RawQuery(query): RawQuery) ->
             "Clustering is disabled",
         );
     };
-    let mut requested = Vec::new();
+    let mut requested: Vec<(String, Option<i64>)> = Vec::new();
     for pair in query.unwrap_or_default().split('&') {
         if let Some(raw) = pair.strip_prefix("server_name=") {
             let server = percent_decode_str(raw).decode_utf8_lossy().into_owned();
             if !server.is_empty() {
-                requested.push(server);
+                requested.push((server, None));
             }
+        } else if let Some(raw) = pair.strip_prefix("minimum_valid_until_ts=")
+            && let Some(last) = requested.last_mut()
+        {
+            last.1 = raw.parse().ok();
         }
     }
     if requested.is_empty() {
-        requested.push(edge.server_name.to_string());
+        requested.push((edge.server_name.to_string(), None));
     }
     key_query_for(&edge, requested).await
 }
@@ -364,7 +386,13 @@ async fn key_query_post(State(state): State<EdgeState>, body: bytes::Bytes) -> R
     };
     let requested = value["server_keys"]
         .as_object()
-        .map(|keys| keys.keys().cloned().collect::<Vec<_>>())
+        .map(|keys| {
+            keys.iter()
+                .map(|(server, criteria)| {
+                    (server.clone(), criteria["minimum_valid_until_ts"].as_i64())
+                })
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     key_query_for(&edge, requested).await
 }
@@ -610,7 +638,7 @@ async fn route(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u8>().ok());
     let placement = match &room_id {
-        Some(room_id) => match edge.cluster.directory().get_room(room_id).await {
+        Some(room_id) => match edge.placements.room(room_id).await {
             Ok(placement) => placement,
             Err(error) => {
                 tracing::warn!(%error, %room_id, "room placement lookup");
@@ -738,24 +766,15 @@ fn verify_error_response(error: VerifyError) -> Response {
     }
 }
 
-fn rate_check(edge: &Edge, origin: &str) -> Option<u64> {
-    let limit = edge.cluster.config().federation_rate_limit_per_min;
-    if limit == 0 {
-        return None;
+async fn rate_check(edge: &Edge, origin: &str) -> Option<u64> {
+    match edge.rate.check(origin).await {
+        Ok(verdict) if !verdict.allowed => Some(
+            verdict
+                .retry_after
+                .map_or(1, |delay| delay.as_millis().max(1) as u64),
+        ),
+        _ => None,
     }
-    let now = now_ms();
-    let window = now / 60_000;
-    let mut rate = edge.rate.lock().unwrap();
-    rate.retain(|_, (entry_window, _)| *entry_window >= window);
-    let entry = rate.entry(origin.to_owned()).or_insert((window, 0));
-    if entry.0 != window {
-        *entry = (window, 0);
-    }
-    if entry.1 >= limit {
-        return Some(((window + 1) * 60_000 - now).max(1) as u64);
-    }
-    entry.1 += 1;
-    None
 }
 
 fn federation_room_from_path(uri: &Uri) -> Option<String> {
@@ -778,7 +797,10 @@ fn federation_room_from_path(uri: &Uri) -> Option<String> {
             | "send_join"
             | "send_leave"
             | "make_knock"
+            | "make_leave"
             | "send_knock"
+            | "hierarchy"
+            | "exchange_third_party_invite"
             | "state"
             | "state_ids"
             | "backfill"
@@ -804,12 +826,66 @@ fn federation_media_from_path(uri: &Uri) -> Option<String> {
         return None;
     }
     segments
-        .get(at + 3)
+        .get(at + 2)
         .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned())
 }
 
 fn query_value(uri: &Uri, name: &str) -> Option<String> {
     query_param(uri, name)
+}
+
+async fn fanout_onbind(edge: &Edge, parts: &http::request::Parts, bytes: &Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return matrix_error(StatusCode::BAD_REQUEST, "M_NOT_JSON", "Unreadable body");
+    };
+    let mut rooms = Vec::new();
+    if let Some(invites) = body["invites"].as_array() {
+        for invite in invites {
+            if let Some(room) = invite["room_id"].as_str() {
+                rooms.push(room.to_owned());
+            }
+        }
+    }
+    let user = body["mxid"]
+        .as_str()
+        .or_else(|| body["invites"][0]["mxid"].as_str())
+        .unwrap_or_default();
+    let mut regions = std::collections::BTreeSet::new();
+    if let Ok(Some(placement)) = edge.placements.user(user).await {
+        regions.insert(placement.region);
+    }
+    let mut any_room = false;
+    for room in rooms {
+        any_room = true;
+        if let Ok(placement) = edge.cluster.ensure_room(&room).await {
+            regions.insert(placement.region);
+        }
+    }
+    if regions.is_empty() {
+        if any_room {
+            return matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Unknown region");
+        }
+        regions.insert(edge.health.nearest());
+    }
+    let mut failure = None;
+    for region in regions {
+        let response = forward_federation(
+            edge,
+            &region,
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            bytes,
+        )
+        .await;
+        if !response.status().is_success() {
+            failure = Some(response);
+        }
+    }
+    match failure {
+        Some(response) => response,
+        None => json_response(StatusCode::OK, json!({}), 0),
+    }
 }
 
 async fn forward_federation(
@@ -1058,13 +1134,19 @@ async fn federation_query_keys(
     }
 }
 
-async fn federation_metrics() -> ([(axum::http::HeaderName, &'static str); 1], String) {
+async fn federation_metrics(
+    State(state): State<EdgeState>,
+) -> ([(axum::http::HeaderName, &'static str); 1], String) {
+    let region = state
+        .as_ref()
+        .map(|edge| edge.cluster.self_region().to_owned())
+        .unwrap_or_else(|| "local".to_owned());
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        shitpost_handlers::metrics::edge_metrics(),
+        shitpost_handlers::metrics::edge_metrics(&region),
     )
 }
 
@@ -1080,30 +1162,40 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
             );
         }
     };
-    let Some(auth) = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return matrix_error(
-            StatusCode::UNAUTHORIZED,
-            "M_UNAUTHORIZED",
-            "Missing X-Matrix",
-        );
-    };
     let uri = request_uri(&parts.uri);
-    let origin = match edge
-        .federation
-        .verify(parts.method.as_str(), &uri, &bytes, auth)
-        .await
-    {
-        Ok(origin) => origin,
-        Err(error) => {
-            shitpost_handlers::metrics::federation_rejected();
-            return verify_error_response(error);
+    let public = matches!(
+        parts.uri.path(),
+        "/_matrix/federation/v1/openid/userinfo" | "/_matrix/federation/v1/3pid/onbind"
+    );
+    let origin = if public {
+        None
+    } else {
+        let Some(auth) = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+        else {
+            return matrix_error(
+                StatusCode::UNAUTHORIZED,
+                "M_UNAUTHORIZED",
+                "Missing X-Matrix",
+            );
+        };
+        match edge
+            .federation
+            .verify(parts.method.as_str(), &uri, &bytes, auth)
+            .await
+        {
+            Ok(origin) => Some(origin),
+            Err(error) => {
+                shitpost_handlers::metrics::federation_rejected();
+                return verify_error_response(error);
+            }
         }
     };
-    if let Some(retry) = rate_check(&edge, &origin) {
+    if let Some(origin) = &origin
+        && let Some(retry) = rate_check(&edge, origin).await
+    {
         shitpost_handlers::metrics::federation_rate_limited();
         let mut response = json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1136,6 +1228,9 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
         return federation_query_keys(&edge, &parts.method, &parts.uri, &parts.headers, &bytes)
             .await;
     }
+    if parts.uri.path() == "/_matrix/federation/v1/3pid/onbind" {
+        return fanout_onbind(&edge, &parts, &bytes).await;
+    }
 
     let region = if let Some(rest) = parts.uri.path().strip_prefix("/_shitpost/admin/rooms/") {
         if let Some(region) = query_value(&parts.uri, "region") {
@@ -1163,7 +1258,7 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
                     .map(str::to_owned)
             })
     {
-        match edge.cluster.directory().get_user(&user).await {
+        match edge.placements.user(&user).await {
             Ok(Some(placement)) => Some(placement.region),
             _ => None,
         }
@@ -1193,14 +1288,14 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
                 .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned())
         })
     {
-        match edge.cluster.directory().get_user(&user).await {
+        match edge.placements.user(&user).await {
             Ok(Some(placement)) => Some(placement.region),
             _ => None,
         }
     } else if parts.uri.path().contains("/query/directory")
         && let Some(alias) = query_value(&parts.uri, "room_alias")
     {
-        match edge.cluster.directory().get_alias(&alias).await {
+        match edge.placements.alias(&alias).await {
             Ok(Some(room)) => match edge.cluster.ensure_room(&room).await {
                 Ok(placement) => Some(placement.region),
                 Err(_) => None,
@@ -1228,7 +1323,9 @@ async fn proxy(State(state): State<EdgeState>, request: Request) -> Response {
     };
     let (parts, body) = request.into_parts();
 
-    if parts.uri.path().starts_with("/_matrix/federation/") {
+    if parts.uri.path().starts_with("/_matrix/federation/")
+        || parts.uri.path() == "/_matrix/policy/v1/sign"
+    {
         return federation_proxy(edge, parts, body).await;
     }
 
@@ -1454,11 +1551,21 @@ fn app(state: EdgeState) -> Router {
         .route("/_matrix/key/v2/query", get(key_query).post(key_query_post))
         .route("/_matrix/key/v2/query/{server_name}", get(key_query_server))
         .route("/_matrix/federation/v1/version", get(federation_version))
+        .route("/_matrix/policy/v1/sign", post(proxy))
         .route("/_shitpost/keys/rotate", post(rotate_key))
         .route("/_shitpost/keys/activate", post(activate_key))
         .fallback(proxy)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+async fn method_not_allowed() -> Response {
+    matrix_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "M_UNRECOGNIZED",
+        "Unrecognized method",
+    )
 }
 
 async fn shutdown() {
@@ -1577,7 +1684,7 @@ mod tests {
     }
 
     async fn edge_with(regions: BTreeMap<String, String>) -> Arc<Edge> {
-        let directory = Arc::new(MemoryDirectory::default());
+        let directory: Arc<dyn shitpost_cluster::Directory> = Arc::new(MemoryDirectory::default());
         let config = ClusterConfig {
             region: Some("a".into()),
             node_id: Some("n1".into()),
@@ -1611,7 +1718,8 @@ mod tests {
                 Vec::new(),
                 true,
             ),
-            rate: Mutex::new(BTreeMap::new()),
+            placements: PlacementCache::new(Arc::new(directory.clone()) as Arc<dyn PlacementSource>),
+            rate: OriginRateLimit::per_minute(directory.clone(), 0),
             key_cache: Mutex::new(None),
         })
     }
@@ -1908,8 +2016,8 @@ mod tests {
         let rotated = app.clone().oneshot(request(SERVER_KEY)).await.unwrap();
         let rotated: serde_json::Value =
             serde_json::from_slice(&body_collect(rotated).await).unwrap();
-        assert!(!rotated["old_verify_keys"].as_object().unwrap().is_empty());
-        assert_eq!(rotated["verify_keys"].as_object().unwrap().len(), 1);
+        assert!(rotated["old_verify_keys"].as_object().unwrap().is_empty());
+        assert_eq!(rotated["verify_keys"].as_object().unwrap().len(), 2);
 
         let response = app
             .clone()
@@ -1924,6 +2032,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let activated = app.clone().oneshot(request(SERVER_KEY)).await.unwrap();
+        let activated: serde_json::Value =
+            serde_json::from_slice(&body_collect(activated).await).unwrap();
+        assert_eq!(activated["verify_keys"].as_object().unwrap().len(), 1);
+        assert!(!activated["old_verify_keys"].as_object().unwrap().is_empty());
 
         let denied = app
             .oneshot(

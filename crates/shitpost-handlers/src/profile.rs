@@ -1153,6 +1153,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
@@ -2102,6 +2103,7 @@ mod tests {
                     depth: 1,
                     redacts: None,
                     pdu_json: create_pdu,
+                    soft_failed: false,
                 },
                 EventToPersist {
                     event: EventBase {
@@ -2123,6 +2125,7 @@ mod tests {
                     depth: 2,
                     redacts: None,
                     pdu_json: pl_pdu,
+                    soft_failed: false,
                 },
                 EventToPersist {
                     event: EventBase {
@@ -2144,6 +2147,7 @@ mod tests {
                     depth: 3,
                     redacts: None,
                     pdu_json: jr_pdu,
+                    soft_failed: false,
                 },
                 EventToPersist {
                     event: EventBase {
@@ -2165,6 +2169,7 @@ mod tests {
                     depth: 4,
                     redacts: None,
                     pdu_json: join_pdu,
+                    soft_failed: false,
                 },
             ],
         )

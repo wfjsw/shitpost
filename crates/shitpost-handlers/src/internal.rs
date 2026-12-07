@@ -849,13 +849,16 @@ pub async fn session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<S
 }
 
 fn room_from_request_path(path: &str) -> Option<String> {
-    let mut segments = path.split('/');
-    while let Some(segment) = segments.next() {
-        if segment == "rooms" {
-            let raw = segments.next()?;
-            if !raw.is_empty() {
-                return Some(percent_decode_str(raw).decode_utf8_lossy().into_owned());
-            }
+    let segments: Vec<&str> = path.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let skip = match *segment {
+            "rooms" | "wakeups" | "projection" | "room-import" => 1,
+            "sync" | "search" if segments.get(index + 1) == Some(&"room") => 2,
+            _ => continue,
+        };
+        let raw = *segments.get(index + skip)?;
+        if !raw.is_empty() {
+            return Some(percent_decode_str(raw).decode_utf8_lossy().into_owned());
         }
     }
     None
@@ -907,25 +910,29 @@ pub async fn maybe_forward(
         .await
         .map_err(|e| ApiError::internal_error(e.to_string()))?;
     let observed = header_i64(request.headers())?;
-    let hop = request
+    let fresh = request
         .headers()
         .get(HOP)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u8>().ok());
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        == 0;
 
-    if let Some(fence) = observed
-        && fence < placement.fence
-        && hop.unwrap_or(0) >= 1
-    {
-        return Ok(Some(stale_response(
-            &placement.region,
-            placement.fence,
-            &placement.region,
-        )));
-    }
-
-    if hop.is_some() {
-        if hop.unwrap_or(0) >= 1 && placement.region != cluster.self_region() {
+    if fresh {
+        if placement.region == cluster.self_region() {
+            return Ok(None);
+        }
+    } else {
+        if let Some(fence) = observed
+            && fence < placement.fence
+        {
+            return Ok(Some(stale_response(
+                &placement.region,
+                placement.fence,
+                &placement.region,
+            )));
+        }
+        if placement.region != cluster.self_region() {
             let mut response = http::Response::new(axum::body::Body::from(
                 json!({"errcode":"org.shitpost.hop_loop","error":"Second hop repeated"})
                     .to_string(),
@@ -936,9 +943,6 @@ pub async fn maybe_forward(
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             return Ok(Some(response));
         }
-        return Ok(None);
-    }
-    if placement.region == cluster.self_region() {
         return Ok(None);
     }
 
@@ -1075,6 +1079,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
@@ -1351,5 +1356,160 @@ mod tests {
         assert_eq!(response.headers()[FENCE], "2");
         assert_eq!(response.headers()[REGION], "b");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    async fn token_ctx(dir: std::sync::Arc<MemoryDirectory>) -> Ctx {
+        let ctx = test_ctx(dir).await;
+        shitpost_data::repo::accounts::register_user(
+            &ctx.database,
+            "@alice:example.org",
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        shitpost_data::repo::auth::add_access_token_to_user(
+            &ctx.database,
+            "@alice:example.org",
+            "tok",
+            Some("DEV"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        ctx
+    }
+
+    #[tokio::test]
+    async fn edge_hop_zero_still_forwards_to_placement() {
+        use std::sync::atomic::Ordering;
+        let dir = std::sync::Arc::new(MemoryDirectory::default());
+        let mut ctx = token_ctx(dir.clone()).await;
+        let (url, hits) = upstream().await;
+        let mut cluster_config = ctx.cluster.as_ref().unwrap().config().clone();
+        cluster_config.region_urls.insert("b".into(), url);
+        ctx.cluster = Some(Cluster::from_directory(cluster_config, dir.clone()));
+        dir.create_room("!r:example.org", "b").await.unwrap();
+
+        let uri = "/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.room.message/t1";
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(AUTHORIZATION, "Bearer tok")
+            .header(HOP, "0")
+            .body(Bytes::from_static(b"{\"body\":\"x\"}"))
+            .unwrap();
+        let response = maybe_forward(&ctx, &endpoint(), &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(seen["hop"], "1");
+        assert_eq!(seen["fence"], "1");
+
+        // An edge-fresh request with a stale fence is repaired, not rejected.
+        dir.update_placement(
+            PlacementKind::Room,
+            "!r:example.org",
+            1,
+            "b",
+            PlacementState::Moving,
+        )
+        .await
+        .unwrap();
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(AUTHORIZATION, "Bearer tok")
+            .header(HOP, "0")
+            .header(FENCE, "1")
+            .body(Bytes::from_static(b"{\"body\":\"x\"}"))
+            .unwrap();
+        let response = maybe_forward(&ctx, &endpoint(), &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(seen["fence"], "2");
+    }
+
+    #[test]
+    fn fence_path_extraction_covers_internal_routes() {
+        for path in [
+            "/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.room.message/t1",
+            "/_internal/sync/room/%21r%3Aexample.org",
+            "/_internal/search/room/%21r%3Aexample.org",
+            "/_internal/wakeups/%21r%3Aexample.org",
+            "/_internal/projection/%21r%3Aexample.org",
+            "/_internal/room-import/%21r%3Aexample.org",
+        ] {
+            assert_eq!(
+                room_from_request_path(path).as_deref(),
+                Some("!r:example.org"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            room_from_request_path("/_internal/users/%40alice%3Aexample.org/snapshot"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_fence_checks_run_on_placement_paths() {
+        let dir = std::sync::Arc::new(MemoryDirectory::default());
+        let ctx = token_ctx(dir.clone()).await;
+        dir.create_room("!r:example.org", "a").await.unwrap();
+        dir.update_placement(
+            PlacementKind::Room,
+            "!r:example.org",
+            1,
+            "a",
+            PlacementState::Settled,
+        )
+        .await
+        .unwrap();
+
+        let user: ruma::OwnedUserId = "@alice:example.org".try_into().unwrap();
+        let session = Session::user(user, "DEV".into());
+        let uri = "/_internal/wakeups/%21r%3Aexample.org?user_id=%40alice%3Aexample.org&after=0";
+        let header = assertion(
+            &ctx,
+            &session,
+            AssertionTarget {
+                room: "!r:example.org",
+                fence: 1,
+                region: "a",
+            },
+            &Method::GET,
+            uri,
+            &[],
+        )
+        .await
+        .unwrap();
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(ASSERTION, header)
+            .body(Bytes::new())
+            .unwrap();
+        let error = super::session(&ctx, &request).await.unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::CONFLICT);
     }
 }

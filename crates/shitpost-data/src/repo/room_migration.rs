@@ -1,4 +1,7 @@
 //! Room placement move journal.
+//!
+//! [`start`] upserts so a settled room can move again: the terminal journal
+//! from the previous move is replaced atomically in one statement.
 
 use sea_orm::{ConnectionTrait, DbErr};
 use serde_json::Value;
@@ -48,8 +51,13 @@ pub async fn start(
     db.execute_raw(sql_stmt(
         db.get_database_backend(),
         "INSERT INTO room_migration \
-         (room_id, source, target, state, fence, cutoff_stream, created_ts, updated_ts) \
-         VALUES (?, ?, ?, 'moving', ?, ?, ?, ?)",
+         (room_id, source, target, state, fence, cutoff_stream, history_gap, created_ts, updated_ts, error) \
+         VALUES (?, ?, ?, 'moving', ?, ?, FALSE, ?, ?, NULL) \
+         ON CONFLICT (room_id) DO UPDATE SET \
+         source = EXCLUDED.source, target = EXCLUDED.target, state = EXCLUDED.state, \
+         fence = EXCLUDED.fence, cutoff_stream = EXCLUDED.cutoff_stream, \
+         history_gap = EXCLUDED.history_gap, created_ts = EXCLUDED.created_ts, \
+         updated_ts = EXCLUDED.updated_ts, error = NULL",
         vec![
             room_id.into(),
             source.into(),

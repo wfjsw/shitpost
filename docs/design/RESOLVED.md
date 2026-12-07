@@ -533,6 +533,38 @@ signatures; no `device_federation_*`, no `remote_media_cache` writes anywhere.
 
 ---
 
+### federation-audit-v1.19
+
+**Decision:** the cluster/federation surface is reconciled against Matrix v1.19,
+not pre-v1.19 shapes. Bodyless requests omit `content` from the signed object and
+every request signs/verifies `destination`; PUT outbound events are retried by
+method, not silently downgraded to POST. Discovery parses delegation strictly,
+keeps the original `Host` with the delegated SNI, supports IP literals and
+caches well-known/SRV for its TTL. Inbound checks the server ACL before routing;
+transactions enforce 50 PDU / 100 EDU limits and typed EDUs.
+
+Contracts use the spec shapes: `state`/`state_ids` with `auth_chain*`,
+`make_join`/`make_knock` version negotiation with `omit_members` and restricted
+join auth, `send_join` pre-state plus transitive auth and resident signatures,
+backfill `v`/anchors/origin timestamps/`min_depth`, media multipart and
+thumbnail validation, and public rooms, hierarchy, OpenID userinfo, third-party
+exchange/onbind and policy sign. `make_leave` is mounted; wrong methods return
+`405 M_UNRECOGNIZED`. Policy deny is enforced and policy failure soft-fails.
+
+Cluster correctness: repeated room moves and rollback-after-done are allowed,
+switch CAS uses the observed fence, finish is idempotent, export reads one
+repeatable snapshot and a repair route closes `history_gap`. User GC keeps
+source rows when replay fails; media placements move with the user and token
+indices are restored on rollback. Health lease writes refresh under a fence and
+persist transitions only; the placement cache is bounded with stale fallback;
+federation rate limits use the shared ephemeral store.
+
+**Consequence:** the S2S e2e covers signatures, headers, ACL, join/leave/media,
+public rooms, hierarchy, OpenID and third-party. The outbox is at-least-once and
+PUT-safe; a retried transaction returns the stored response.
+
+---
+
 ## Scope bans — seams left open (summary)
 
 | banned surface | seam |

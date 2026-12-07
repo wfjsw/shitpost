@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
 use ruma::events::TimelineEventType;
 use ruma::room_version_rules::RoomVersionRules;
 use ruma::state_res::{
@@ -1037,4 +1038,158 @@ async fn state_content_by_id(
         return Ok(None);
     };
     Ok(Some(event_content(&event.event)))
+}
+
+// ---------------------------------------------------------------------------
+// auth chains (Synapse event_federation.get_auth_chain_ids)
+// ---------------------------------------------------------------------------
+
+/// Transitive auth chain of `event_ids`, sorted for stable responses.
+///
+/// `include_given` keeps the inputs in the result; the federation endpoints
+/// (`/event_auth`, `/state`, `/state_ids`) pass `false` because the event or
+/// the state itself is returned separately.
+pub async fn auth_chain(
+    ctx: &Ctx,
+    event_ids: &[String],
+    include_given: bool,
+) -> Result<Vec<String>> {
+    let mut ids =
+        shitpost_data::repo::rooms::get_auth_chain(&ctx.database, event_ids, include_given)
+            .await
+            .map_err(db)?;
+    let mut out: Vec<String> = ids.drain().collect();
+    out.sort();
+    Ok(out)
+}
+
+/// Auth chain of every event in a state map, excluding the state events
+/// themselves (the `auth_chain` half of `/state` and `/send_join`).
+pub async fn auth_chain_for_state(ctx: &Ctx, state: &StateMap<String>) -> Result<Vec<String>> {
+    let ids: Vec<String> = state.values().cloned().collect();
+    auth_chain(ctx, &ids, false).await
+}
+
+// ---------------------------------------------------------------------------
+// policy servers (spec server-server "Policy Servers", added v1.18)
+// ---------------------------------------------------------------------------
+
+fn b64() -> base64::engine::general_purpose::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD_NO_PAD
+}
+
+/// The room's active policy server and the ed25519 key embedded in its
+/// `m.room.policy` event: `(server, base64 public key)`.
+///
+/// Active means the content is valid (`via` string, `public_keys.ed25519`
+/// string) and `via` has a joined user in current state.
+async fn policy_server(ctx: &Ctx, room_id: &str) -> Result<Option<(String, String)>> {
+    let Some(policy_id) = shitpost_data::repo::state::get_current_state_event_id(
+        &ctx.database,
+        room_id,
+        "m.room.policy",
+        "",
+    )
+    .await
+    .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let Some(stored) = shitpost_data::repo::events::get_event(&ctx.database, policy_id.as_str())
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let content = event_content(&stored.event);
+    let Some(via) = content.get("via").and_then(|value| value.as_str()) else {
+        return Ok(None);
+    };
+    let Some(key) = content
+        .get("public_keys")
+        .and_then(|keys| keys.get("ed25519"))
+        .and_then(|value| value.as_str())
+    else {
+        return Ok(None);
+    };
+    let state = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?;
+    for ((event_type, state_key), event_id) in &state {
+        if event_type != "m.room.member" {
+            continue;
+        }
+        let Some(member) = state_content_by_id(ctx, event_id.as_str()).await? else {
+            continue;
+        };
+        if member.get("membership").and_then(|value| value.as_str()) != Some("join") {
+            continue;
+        }
+        if state_key
+            .parse::<OwnedUserId>()
+            .is_ok_and(|user| user.server_name() == via)
+        {
+            return Ok(Some((via.to_owned(), key.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
+/// The sig-able payloads for one PDU: redacted for the room version and the
+/// full canonical form (the same two payloads PDU signatures accept).
+fn signing_payloads(pdu: &serde_json::Value, rules: &RoomVersionRules) -> Result<Vec<Vec<u8>>> {
+    let mut unsigned = pdu.clone();
+    if let Some(object) = unsigned.as_object_mut() {
+        object.remove("signatures");
+        object.remove("unsigned");
+    }
+    let canonical: ruma::canonical_json::CanonicalJsonObject =
+        serde_json::from_value(unsigned).map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let redacted = ruma::canonical_json::RedactingSerializer::new()
+        .rules(&rules.redaction)
+        .serialize(&canonical)
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let full = ruma::signatures::to_canonical_json_string_for_signing(&canonical)
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    Ok(vec![redacted.as_bytes().to_vec(), full.as_bytes().to_vec()])
+}
+
+/// Soft-fail hook: does this PDU carry a valid policy-server signature when
+/// the room has a policy server enabled?
+///
+/// `true` means recommended (or no policy server is active); `false` means the
+/// event should be persisted as soft-failed. `m.room.policy` with an empty
+/// state key is exempt by spec.
+pub async fn policy_accepts(
+    ctx: &Ctx,
+    pdu: &serde_json::Value,
+    rules: &RoomVersionRules,
+) -> Result<bool> {
+    if pdu["type"].as_str() == Some("m.room.policy") && pdu["state_key"].as_str() == Some("") {
+        return Ok(true);
+    }
+    let Some(room_id) = pdu["room_id"].as_str() else {
+        return Ok(true);
+    };
+    let Some((server, key)) = policy_server(ctx, room_id).await? else {
+        return Ok(true);
+    };
+    let Some(signature) = pdu["signatures"]
+        .get(&server)
+        .and_then(|signatures| signatures.get("ed25519:policy_server"))
+        .and_then(|value| value.as_str())
+    else {
+        return Ok(false);
+    };
+    let Ok(public) = b64().decode(key) else {
+        return Ok(false);
+    };
+    let payloads = signing_payloads(pdu, rules)?;
+    Ok(payloads.iter().any(|payload| {
+        shitpost_cluster::signer::verify_signature(&public, payload, signature).is_ok()
+    }))
 }

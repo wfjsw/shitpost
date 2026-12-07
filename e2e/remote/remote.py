@@ -130,8 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"errcode": "M_NOT_JSON"})
         if self.path.startswith("/_matrix/federation/v1/send/"):
             header = self.headers.get("Authorization", "")
-            match = re.fullmatch(r'X-Matrix origin="([^"]+)",key="([^"]+)",sig="([^"]+)"', header)
-            ok = bool(match) and match.group(1) == "example.org" and verify_signature(
+            match = re.fullmatch(r'X-Matrix origin="([^"]+)",destination="([^"]+)",key="([^"]+)",sig="([^"]+)"', header)
+            ok = bool(match) and match.group(1) == "example.org" and match.group(2) == NAME and verify_signature(
                 {
                     "method": "PUT",
                     "uri": self.path,
@@ -139,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                     "destination": NAME,
                     "content": value,
                 },
-                match.group(3),
+                match.group(4),
             ) if match else False
             if not ok:
                 return self.send_json(401, {"errcode": "M_UNAUTHORIZED"})
@@ -156,9 +156,12 @@ class Handler(BaseHTTPRequestHandler):
             RECEIVED_EDUS.extend(value.get("edus", []))
             return self.send_json(200, {"pdus": results})
         if self.path == "/xmatrix":
-            signature = sign(value)
+            payload = value
+            if value.get("method") == "GET" or value.get("content") == {}:
+                payload = {k: v for k, v in value.items() if k != "content"}
+            signature = sign(payload)
             header = (
-                f'X-Matrix origin="{NAME}",key="{KEY_ID}",sig="{signature}"'
+                f'X-Matrix origin="{NAME}",destination="example.org",key="{KEY_ID}",sig="{signature}"'
             )
             return self.send_json(200, {"header": header})
         if self.path == "/pdu":
@@ -170,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
             value.setdefault("signatures", {}).setdefault(NAME, {})[KEY_ID] = signature
             return self.send_json(200, value)
         self.send_json(404, {"errcode": "M_NOT_FOUND"})
+
+    do_PUT = do_POST
 
 
 ThreadingHTTPServer(("0.0.0.0", 8448), Handler).serve_forever()

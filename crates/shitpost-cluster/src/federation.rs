@@ -1,8 +1,9 @@
 //! Inbound S2S request verification and the bounded remote-key cache.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -25,7 +26,13 @@ fn now_ms() -> i64 {
 }
 
 const KEY_PREFIX: &str = "/_matrix/key/v2/server";
+const WELL_KNOWN_PATH: &str = "/.well-known/matrix/server";
+const DEFAULT_PORT: u16 = 8448;
 const DOC_CACHE: Duration = Duration::from_secs(300);
+const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHE_TTL: Duration = Duration::from_secs(48 * 3600);
+const NEGATIVE_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_NEGATIVE_BACKOFF: Duration = Duration::from_secs(3600);
 const MAX_DOC_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -33,6 +40,7 @@ const B64: base64::engine::general_purpose::GeneralPurpose =
 #[derive(Clone, Debug)]
 pub struct XMatrix {
     pub origin: String,
+    pub destination: String,
     pub key: String,
     pub sig: String,
 }
@@ -87,6 +95,7 @@ pub fn parse_x_matrix(header: &str) -> Result<XMatrix, VerifyError> {
     }
     let rest = rest.trim();
     let mut origin = None;
+    let mut destination = None;
     let mut key = None;
     let mut sig = None;
     let bytes = rest.as_bytes();
@@ -134,6 +143,7 @@ pub fn parse_x_matrix(header: &str) -> Result<XMatrix, VerifyError> {
         };
         match name.as_str() {
             "origin" => origin = Some(value),
+            "destination" => destination = Some(value),
             "key" => key = Some(value),
             "sig" => sig = Some(value),
             _ => {}
@@ -150,6 +160,8 @@ pub fn parse_x_matrix(header: &str) -> Result<XMatrix, VerifyError> {
     }
     Ok(XMatrix {
         origin: origin.ok_or_else(|| VerifyError::Malformed("missing origin".into()))?,
+        destination: destination
+            .ok_or_else(|| VerifyError::Malformed("missing destination".into()))?,
         key: key.ok_or_else(|| VerifyError::Malformed("missing key".into()))?,
         sig: sig.ok_or_else(|| VerifyError::Malformed("missing sig".into()))?,
     })
@@ -162,14 +174,158 @@ fn valid_server_name(origin: &str) -> bool {
         && ruma::ServerName::parse(origin).is_ok()
 }
 
+/// An `m.server` value is a bare server name with an optional port.
+fn valid_m_server(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("://")
+        && !value.contains('/')
+        && !value.contains('@')
+        && ruma::ServerName::parse(value).is_ok()
+}
+
+/// Split a server name into its URL host (IPv6 kept bracketed) and port.
+fn split_server(server: &str) -> (String, Option<u16>) {
+    if let Some(rest) = server.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|port| port.parse().ok());
+        return (format!("[{host}]"), port);
+    }
+    if let Some((host, port)) = server.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+        && !host.contains(':')
+    {
+        return (host.to_owned(), Some(port));
+    }
+    (server.to_owned(), None)
+}
+
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_matches(['[', ']']).to_ascii_lowercase()
+}
+
+fn cache_ttl(headers: &http::HeaderMap) -> Duration {
+    let seconds = headers
+        .get(http::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value.split(',').find_map(|part| {
+                let (name, value) = part.trim().split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("max-age")
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+        });
+    seconds
+        .map(Duration::from_secs)
+        .unwrap_or(DISCOVERY_TTL)
+        .clamp(Duration::from_secs(1), MAX_CACHE_TTL)
+}
+
+fn negative_backoff(failures: u32) -> Duration {
+    (NEGATIVE_BACKOFF * (1u32 << failures.min(6))).min(MAX_NEGATIVE_BACKOFF)
+}
+
+#[derive(Clone, Debug)]
+struct Route {
+    /// URL host; for SRV routes this is the name whose certificate is checked,
+    /// not the transport target.
+    host: String,
+    port: u16,
+    host_header: String,
+    sni: bool,
+    addrs: Vec<SocketAddr>,
+}
+
+impl Route {
+    fn fallback(server: &str) -> Self {
+        let (host, port) = split_server(server);
+        Self {
+            sni: ip_literal(&host).is_none(),
+            host,
+            port: port.unwrap_or(DEFAULT_PORT),
+            host_header: server.to_owned(),
+            addrs: Vec::new(),
+        }
+    }
+
+    fn url(&self, scheme: &str, uri: &str) -> String {
+        format!("{scheme}://{}:{}{uri}", self.host, self.port)
+    }
+
+    fn remote(&self) -> bool {
+        self.sni && !self.addrs.is_empty()
+    }
+}
+
+#[derive(Clone)]
+struct Probe<T> {
+    value: Option<T>,
+    expires: Instant,
+    failures: u32,
+}
+
+#[derive(Clone, Default)]
+struct Transport {
+    addrs: Vec<SocketAddr>,
+    host_header: String,
+    remote: bool,
+}
+
+struct DiscoveryResolver {
+    inner: Arc<TokioAsyncResolver>,
+    transports: Arc<Mutex<BTreeMap<String, Transport>>>,
+}
+
+impl reqwest::dns::Resolve for DiscoveryResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let key = normalize_host(name.as_str());
+        let transports = self.transports.clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let addrs = transports
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|transport| transport.addrs.clone());
+            if let Some(addrs) = addrs {
+                let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Ok(addrs);
+            }
+            let lookup = inner
+                .lookup_ip(key)
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addrs: Vec<SocketAddr> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 pub struct FederationVerifier {
     client: reqwest::Client,
+    discovery_client: Option<reqwest::Client>,
     directory: Arc<dyn Directory>,
     server_name: String,
     allowlist: Vec<String>,
     insecure: bool,
     locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     resolver: Option<Arc<TokioAsyncResolver>>,
+    transports: Arc<Mutex<BTreeMap<String, Transport>>>,
+    routes: Mutex<BTreeMap<String, Probe<Route>>>,
+    well_known: Mutex<BTreeMap<String, Probe<String>>>,
+    srv: Mutex<BTreeMap<String, Probe<(String, u16)>>>,
+    #[cfg(test)]
+    route_overrides: Mutex<BTreeMap<String, Route>>,
 }
 
 impl FederationVerifier {
@@ -180,45 +336,348 @@ impl FederationVerifier {
         allowlist: Vec<String>,
         insecure: bool,
     ) -> Self {
+        let resolver = TokioAsyncResolver::tokio_from_system_conf()
+            .ok()
+            .map(Arc::new);
+        let transports = Arc::new(Mutex::new(BTreeMap::new()));
+        let discovery_client = resolver.as_ref().and_then(|inner| {
+            reqwest::Client::builder()
+                .dns_resolver(Arc::new(DiscoveryResolver {
+                    inner: inner.clone(),
+                    transports: transports.clone(),
+                }))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .ok()
+        });
         Self {
             client,
+            discovery_client,
             directory,
             server_name,
             allowlist,
             insecure,
             locks: Mutex::new(BTreeMap::new()),
-            resolver: TokioAsyncResolver::tokio_from_system_conf()
-                .ok()
-                .map(Arc::new),
+            resolver,
+            transports,
+            routes: Mutex::new(BTreeMap::new()),
+            well_known: Mutex::new(BTreeMap::new()),
+            srv: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            route_overrides: Mutex::new(BTreeMap::new()),
         }
     }
 
-    async fn host(&self, origin: &str) -> Result<String> {
-        if origin.contains(':') {
-            return Ok(origin.to_owned());
-        }
-        let scheme = if self.insecure { "http" } else { "https" };
-        let url = format!("{scheme}://{origin}/.well-known/matrix/server");
-        if let Ok(response) = self.client.get(&url).send().await
-            && response.status().is_success()
-            && let Ok(value) = response.json::<Value>().await
-            && let Some(host) = value["m.server"].as_str()
+    fn remember(&self, route: &Route) {
+        self.transports.lock().unwrap().insert(
+            normalize_host(&route.host),
+            Transport {
+                addrs: route.addrs.clone(),
+                host_header: route.host_header.clone(),
+                remote: route.remote(),
+            },
+        );
+    }
+
+    /// Resolve `server` to a transport route, honouring well-known/SRV caches.
+    async fn route(&self, server: &str) -> Result<Route, VerifyError> {
+        let now = Instant::now();
         {
-            return Ok(host.to_owned());
-        }
-        if let Some(resolver) = &self.resolver {
-            for name in [
-                format!("_matrix-fed._tcp.{origin}"),
-                format!("_matrix._tcp.{origin}"),
-            ] {
-                if let Ok(lookup) = resolver.srv_lookup(name).await
-                    && let Some(record) = lookup.iter().next()
-                {
-                    return Ok(format!("{}:{}", record.target(), record.port()));
-                }
+            let routes = self.routes.lock().unwrap();
+            if let Some(entry) = routes.get(server)
+                && entry.expires > now
+            {
+                let route = entry
+                    .value
+                    .clone()
+                    .unwrap_or_else(|| Route::fallback(server));
+                self.remember(&route);
+                return Ok(route);
             }
         }
-        Ok(format!("{origin}:8448"))
+        #[cfg(test)]
+        if let Some(route) = self.route_overrides.lock().unwrap().get(server).cloned() {
+            self.remember(&route);
+            return Ok(route);
+        }
+        let failures = self
+            .routes
+            .lock()
+            .unwrap()
+            .get(server)
+            .map_or(0, |entry| entry.failures);
+        match self.discover(server).await {
+            Ok((route, ttl)) => {
+                self.remember(&route);
+                self.routes.lock().unwrap().insert(
+                    server.to_owned(),
+                    Probe {
+                        value: Some(route.clone()),
+                        expires: now + ttl.min(DISCOVERY_TTL),
+                        failures: 0,
+                    },
+                );
+                Ok(route)
+            }
+            Err(_) => {
+                let route = Route::fallback(server);
+                self.remember(&route);
+                self.routes.lock().unwrap().insert(
+                    server.to_owned(),
+                    Probe {
+                        value: None,
+                        expires: now + negative_backoff(failures),
+                        failures: failures + 1,
+                    },
+                );
+                Ok(route)
+            }
+        }
+    }
+
+    async fn discover(&self, server: &str) -> Result<(Route, Duration), VerifyError> {
+        let (host, port) = split_server(server);
+        // IP literals bypass well-known and SRV.
+        if let Some(ip) = ip_literal(&host) {
+            let port = port.unwrap_or(DEFAULT_PORT);
+            return Ok((
+                Route {
+                    host,
+                    port,
+                    host_header: server.to_owned(),
+                    sni: false,
+                    addrs: vec![SocketAddr::new(ip, port)],
+                },
+                DISCOVERY_TTL,
+            ));
+        }
+        // An explicit port resolves the host itself.
+        if let Some(port) = port {
+            let addrs = self.lookup(&host).await?;
+            return Ok((
+                Route {
+                    host,
+                    port,
+                    host_header: server.to_owned(),
+                    sni: true,
+                    addrs,
+                },
+                DISCOVERY_TTL,
+            ));
+        }
+        let (delegated, ttl) = self.well_known(server).await;
+        if let Some(delegated) = delegated {
+            let (host, port) = split_server(&delegated);
+            if let Some(ip) = ip_literal(&host) {
+                let port = port.unwrap_or(DEFAULT_PORT);
+                return Ok((
+                    Route {
+                        host,
+                        port,
+                        host_header: delegated,
+                        sni: false,
+                        addrs: vec![SocketAddr::new(ip, port)],
+                    },
+                    ttl,
+                ));
+            }
+            if let Some(port) = port {
+                let addrs = self.lookup(&host).await?;
+                return Ok((
+                    Route {
+                        host,
+                        port,
+                        host_header: delegated,
+                        sni: true,
+                        addrs,
+                    },
+                    ttl,
+                ));
+            }
+            let (route, srv_ttl) = self.srv_route(&host, &delegated).await?;
+            return Ok((route, ttl.min(srv_ttl)));
+        }
+        let (route, ttl) = self.srv_route(&host, server).await?;
+        Ok((route, ttl))
+    }
+
+    /// SRV on `name`, then plain A/AAAA with the federation default port. The
+    /// original name stays the certificate name, `Host` and SNI while the
+    /// transport connects to the SRV target.
+    async fn srv_route(
+        &self,
+        name: &str,
+        host_header: &str,
+    ) -> Result<(Route, Duration), VerifyError> {
+        let (target, port, ttl) = match self.srv(name).await {
+            Some(found) => found,
+            None => {
+                let addrs = self.lookup(name).await?;
+                return Ok((
+                    Route {
+                        host: name.to_owned(),
+                        port: DEFAULT_PORT,
+                        host_header: host_header.to_owned(),
+                        sni: true,
+                        addrs,
+                    },
+                    DISCOVERY_TTL,
+                ));
+            }
+        };
+        let addrs = self.lookup(&target).await?;
+        Ok((
+            Route {
+                host: name.to_owned(),
+                port,
+                host_header: host_header.to_owned(),
+                sni: true,
+                addrs,
+            },
+            ttl,
+        ))
+    }
+
+    async fn lookup(&self, host: &str) -> Result<Vec<SocketAddr>, VerifyError> {
+        let resolver = self
+            .resolver
+            .as_ref()
+            .ok_or_else(|| VerifyError::Upstream("no DNS resolver".into()))?;
+        let lookup = resolver
+            .lookup_ip(host.trim_matches(['[', ']']))
+            .await
+            .map_err(|error| VerifyError::Upstream(format!("resolve {host}: {error}")))?;
+        let addrs: Vec<_> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+        if addrs.is_empty() {
+            return Err(VerifyError::Upstream(format!("no address for {host}")));
+        }
+        Ok(addrs)
+    }
+
+    async fn well_known(&self, server: &str) -> (Option<String>, Duration) {
+        let now = Instant::now();
+        {
+            let cache = self.well_known.lock().unwrap();
+            if let Some(entry) = cache.get(server)
+                && entry.expires > now
+            {
+                return (
+                    entry.value.clone(),
+                    entry.expires.saturating_duration_since(now),
+                );
+            }
+        }
+        let failures = self
+            .well_known
+            .lock()
+            .unwrap()
+            .get(server)
+            .map_or(0, |entry| entry.failures);
+        match self.fetch_well_known(server).await {
+            Some((host, ttl)) => {
+                self.well_known.lock().unwrap().insert(
+                    server.to_owned(),
+                    Probe {
+                        value: Some(host.clone()),
+                        expires: now + ttl,
+                        failures: 0,
+                    },
+                );
+                (Some(host), ttl)
+            }
+            None => {
+                let backoff = negative_backoff(failures);
+                self.well_known.lock().unwrap().insert(
+                    server.to_owned(),
+                    Probe {
+                        value: None,
+                        expires: now + backoff,
+                        failures: failures + 1,
+                    },
+                );
+                (None, backoff)
+            }
+        }
+    }
+
+    async fn fetch_well_known(&self, server: &str) -> Option<(String, Duration)> {
+        let scheme = if self.insecure { "http" } else { "https" };
+        let response = self
+            .client
+            .get(format!("{scheme}://{server}{WELL_KNOWN_PATH}"))
+            .send()
+            .await
+            .ok()?;
+        let ttl = cache_ttl(response.headers());
+        if !response.status().is_success() {
+            return None;
+        }
+        let value = response.json::<Value>().await.ok()?;
+        let host = value["m.server"].as_str()?.trim().to_ascii_lowercase();
+        valid_m_server(&host).then_some((host, ttl))
+    }
+
+    async fn srv(&self, name: &str) -> Option<(String, u16, Duration)> {
+        let now = Instant::now();
+        {
+            let cache = self.srv.lock().unwrap();
+            if let Some(entry) = cache.get(name)
+                && entry.expires > now
+            {
+                return entry.value.clone().map(|(target, port)| {
+                    (target, port, entry.expires.saturating_duration_since(now))
+                });
+            }
+        }
+        let failures = self
+            .srv
+            .lock()
+            .unwrap()
+            .get(name)
+            .map_or(0, |entry| entry.failures);
+        match self.lookup_srv(name).await {
+            Some((target, port)) => {
+                self.srv.lock().unwrap().insert(
+                    name.to_owned(),
+                    Probe {
+                        value: Some((target.clone(), port)),
+                        expires: now + DISCOVERY_TTL,
+                        failures: 0,
+                    },
+                );
+                Some((target, port, DISCOVERY_TTL))
+            }
+            None => {
+                let backoff = negative_backoff(failures);
+                self.srv.lock().unwrap().insert(
+                    name.to_owned(),
+                    Probe {
+                        value: None,
+                        expires: now + backoff,
+                        failures: failures + 1,
+                    },
+                );
+                None
+            }
+        }
+    }
+
+    async fn lookup_srv(&self, name: &str) -> Option<(String, u16)> {
+        let resolver = self.resolver.as_ref()?;
+        for service in ["_matrix-fed._tcp", "_matrix._tcp"] {
+            if let Ok(lookup) = resolver.srv_lookup(format!("{service}.{name}")).await
+                && let Some(record) = lookup.iter().next()
+            {
+                let target = record
+                    .target()
+                    .to_string()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                return Some((target, record.port()));
+            }
+        }
+        None
     }
 
     pub async fn destination_url(
@@ -226,12 +685,9 @@ impl FederationVerifier {
         destination: &str,
         uri: &str,
     ) -> Result<String, VerifyError> {
-        let host = self
-            .host(destination)
-            .await
-            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let route = self.route(destination).await?;
         let scheme = if self.insecure { "http" } else { "https" };
-        Ok(format!("{scheme}://{host}{uri}"))
+        Ok(route.url(scheme, uri))
     }
 
     pub async fn post(
@@ -240,11 +696,49 @@ impl FederationVerifier {
         authorization: &str,
         body: Vec<u8>,
     ) -> Result<(u16, Vec<u8>), VerifyError> {
-        let response = self
-            .client
-            .post(url)
+        self.request(reqwest::Method::POST, url, authorization, body)
+            .await
+    }
+
+    pub async fn put(
+        &self,
+        url: &str,
+        authorization: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        self.request(reqwest::Method::PUT, url, authorization, body)
+            .await
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        authorization: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|error| VerifyError::Malformed(format!("url: {error}")))?;
+        let key = normalize_host(parsed.host_str().unwrap_or_default());
+        let (remote, host_header) = {
+            let transports = self.transports.lock().unwrap();
+            match transports.get(&key) {
+                Some(transport) => (transport.remote, Some(transport.host_header.clone())),
+                None => (false, None),
+            }
+        };
+        let client = match (&self.discovery_client, remote && ip_literal(&key).is_none()) {
+            (Some(client), true) => client,
+            _ => &self.client,
+        };
+        let mut request = client
+            .request(method, url)
             .header(http::header::AUTHORIZATION, authorization)
-            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONTENT_TYPE, "application/json");
+        if let Some(host) = host_header {
+            request = request.header(http::header::HOST, host);
+        }
+        let response = request
             .body(body)
             .send()
             .await
@@ -257,12 +751,24 @@ impl FederationVerifier {
         Ok((status, bytes.to_vec()))
     }
 
-    async fn keys(&self, origin: &str) -> Result<Value, VerifyError> {
-        if let Some(cached) = self
-            .directory
-            .get_remote_key(origin)
-            .await
-            .map_err(|error| VerifyError::Upstream(error.to_string()))?
+    async fn keys(&self, origin: &str, minimum: Option<i64>) -> Result<Value, VerifyError> {
+        self.keys_with(origin, minimum, false).await
+    }
+
+    async fn keys_with(
+        &self,
+        origin: &str,
+        minimum: Option<i64>,
+        refresh: bool,
+    ) -> Result<Value, VerifyError> {
+        if !refresh
+            && let Some(cached) = self
+                .directory
+                .get_remote_key(origin)
+                .await
+                .map_err(|error| VerifyError::Upstream(error.to_string()))?
+            && minimum
+                .is_none_or(|minimum| cached["valid_until_ts"].as_i64().unwrap_or(0) >= minimum)
         {
             return Ok(cached);
         }
@@ -274,22 +780,27 @@ impl FederationVerifier {
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone();
         let _guard = lock.lock().await;
-        if let Some(cached) = self
-            .directory
-            .get_remote_key(origin)
-            .await
-            .map_err(|error| VerifyError::Upstream(error.to_string()))?
+        if !refresh
+            && let Some(cached) = self
+                .directory
+                .get_remote_key(origin)
+                .await
+                .map_err(|error| VerifyError::Upstream(error.to_string()))?
+            && minimum
+                .is_none_or(|minimum| cached["valid_until_ts"].as_i64().unwrap_or(0) >= minimum)
         {
             return Ok(cached);
         }
-        let host = self
-            .host(origin)
-            .await
-            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let route = self.route(origin).await?;
         let scheme = if self.insecure { "http" } else { "https" };
-        let response = self
-            .client
-            .get(format!("{scheme}://{host}{KEY_PREFIX}"))
+        let client = match (&self.discovery_client, route.remote()) {
+            (Some(client), true) => client,
+            _ => &self.client,
+        };
+        let request = client
+            .get(route.url(scheme, KEY_PREFIX))
+            .header(http::header::HOST, &route.host_header);
+        let response = request
             .send()
             .await
             .map_err(|error| VerifyError::Upstream(format!("key fetch: {error}")))?;
@@ -354,7 +865,16 @@ impl FederationVerifier {
     }
 
     pub async fn remote_key_doc(&self, server: &str) -> Result<Value, VerifyError> {
-        self.keys(server).await
+        self.keys(server, None).await
+    }
+
+    /// Fetch a remote key document that stays valid at least until `minimum`.
+    pub async fn remote_key_doc_until(
+        &self,
+        server: &str,
+        minimum: Option<i64>,
+    ) -> Result<Value, VerifyError> {
+        self.keys(server, minimum).await
     }
 
     /// Verify the origin signature on a PDU over its room-version redaction.
@@ -382,37 +902,47 @@ impl FederationVerifier {
             .map_err(|error| VerifyError::Malformed(error.to_string()))?;
         let payloads = [redacted.as_bytes(), full.as_bytes()];
         let event_ts = event["origin_server_ts"].as_i64().unwrap_or(i64::MAX);
-        for (server, keys) in signatures {
-            if server != required {
-                continue;
+
+        // Room versions 1 and 2 carry a server-named event ID that is not
+        // covered by the content hash, so the event-ID domain must sign too.
+        let mut required_servers = vec![required];
+        if rules.event_id_format == ruma::room_version_rules::EventIdFormatVersion::V1 {
+            let event_id = event["event_id"]
+                .as_str()
+                .ok_or_else(|| VerifyError::Malformed("v1/v2 PDU without event_id".into()))?;
+            let domain = event_id
+                .trim_start_matches('$')
+                .split_once(':')
+                .map(|(_, domain)| domain)
+                .ok_or_else(|| VerifyError::Malformed("event_id without domain".into()))?;
+            if !valid_server_name(domain) {
+                return Err(VerifyError::Malformed("bad event_id domain".into()));
             }
-            let doc = self.keys(server).await?;
-            let Some(keys) = keys.as_object() else {
-                continue;
-            };
-            for (key_id, sig) in keys {
-                let public = doc["verify_keys"][key_id]["key"].as_str().or_else(|| {
-                    (doc["old_verify_keys"][key_id]["expired_ts"].as_i64()? >= event_ts)
-                        .then(|| doc["old_verify_keys"][key_id]["key"].as_str())?
-                });
-                let Some(public) = public else {
-                    continue;
-                };
-                let Ok(public) = B64.decode(public) else {
-                    continue;
-                };
-                if let Some(sig) = sig.as_str()
-                    && payloads
-                        .iter()
-                        .any(|payload| verify_signature(&public, payload, sig).is_ok())
-                {
-                    return Ok(());
-                }
+            if domain != required {
+                required_servers.push(domain);
             }
         }
-        Err(VerifyError::Unauthorized(format!(
-            "PDU signature from {required}"
-        )))
+
+        for required_server in required_servers {
+            let Some(keys) = signatures.get(required_server).and_then(Value::as_object) else {
+                return Err(VerifyError::Unauthorized(format!(
+                    "PDU signature from {required_server}"
+                )));
+            };
+            let mut doc = self.keys(required_server, None).await?;
+            let mut verified = verify_pdu_with_doc(&doc, keys, event_ts, rules, &payloads);
+            if !verified {
+                // The origin may have rotated after our cache was written.
+                doc = self.keys_with(required_server, None, true).await?;
+                verified = verify_pdu_with_doc(&doc, keys, event_ts, rules, &payloads);
+            }
+            if !verified {
+                return Err(VerifyError::Unauthorized(format!(
+                    "PDU signature from {required_server}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub async fn verify(
@@ -426,38 +956,95 @@ impl FederationVerifier {
         if !valid_server_name(&parsed.origin) {
             return Err(VerifyError::Malformed("bad origin".into()));
         }
+        if !valid_server_name(&parsed.destination) {
+            return Err(VerifyError::Malformed("bad destination".into()));
+        }
+        if !destination_matches(&parsed.destination, &self.server_name) {
+            return Err(VerifyError::Unauthorized(format!(
+                "destination {}",
+                parsed.destination
+            )));
+        }
         if !self.allowlist.is_empty() && !self.allowlist.iter().any(|s| s == &parsed.origin) {
             return Err(VerifyError::NotAllowed(parsed.origin));
         }
-        let content: CanonicalJsonObject = if body.is_empty() {
-            serde_json::from_value(json!({}))
-        } else {
-            serde_json::from_slice(body)
-        }
-        .map_err(|error| VerifyError::Malformed(format!("content JSON: {error}")))?;
-        let value = json!({
+        let mut value = json!({
             "method": method,
             "uri": uri,
             "origin": parsed.origin.clone(),
-            "destination": self.server_name,
-            "content": content,
+            "destination": parsed.destination.clone(),
         });
+        if !body.is_empty() {
+            let content: Value = serde_json::from_slice(body)
+                .map_err(|error| VerifyError::Malformed(format!("content JSON: {error}")))?;
+            value["content"] = content;
+        }
         let canonical: CanonicalJsonObject = serde_json::from_value(value)
             .map_err(|error| VerifyError::Malformed(error.to_string()))?;
         let payload = to_canonical_json_string_for_signing(&canonical)
             .map_err(|error| VerifyError::Malformed(error.to_string()))?
             .into_bytes();
-        let doc = self.keys(&parsed.origin).await?;
-        let public = doc["verify_keys"][&parsed.key]["key"]
-            .as_str()
-            .ok_or_else(|| VerifyError::Unauthorized("unknown key".into()))?;
-        let public = B64
-            .decode(public)
-            .map_err(|_| VerifyError::Unauthorized("bad public key".into()))?;
-        verify_signature(&public, &payload, &parsed.sig)
-            .map_err(|_| VerifyError::Unauthorized("bad signature".into()))?;
+        let mut doc = self.keys(&parsed.origin, None).await?;
+        if !verify_request_with_doc(&doc, &parsed.key, &payload, &parsed.sig) {
+            // A missing key after a rotation is not a verdict on the request.
+            doc = self.keys_with(&parsed.origin, None, true).await?;
+        }
+        if !verify_request_with_doc(&doc, &parsed.key, &payload, &parsed.sig) {
+            return Err(VerifyError::Unauthorized("bad signature".into()));
+        }
         Ok(parsed.origin)
     }
+}
+
+fn verify_request_with_doc(doc: &Value, key_id: &str, payload: &[u8], sig: &str) -> bool {
+    let Some(public) = doc["verify_keys"][key_id]["key"].as_str() else {
+        return false;
+    };
+    let Ok(public) = B64.decode(public) else {
+        return false;
+    };
+    verify_signature(&public, payload, sig).is_ok()
+}
+
+fn verify_pdu_with_doc(
+    doc: &Value,
+    keys: &serde_json::Map<String, Value>,
+    event_ts: i64,
+    rules: &RoomVersionRules,
+    payloads: &[&[u8]],
+) -> bool {
+    let valid_until = doc["valid_until_ts"]
+        .as_i64()
+        .unwrap_or(0)
+        .min(now_ms() + MAX_DOC_AGE_MS);
+    for (key_id, sig) in keys {
+        let public = if let Some(current) = doc["verify_keys"][key_id]["key"].as_str() {
+            // v1-v4 ignore valid_until_ts; later versions require the event to
+            // fall inside the key's validity window.
+            (!rules.enforce_key_validity || event_ts <= valid_until).then_some(current)
+        } else {
+            let old = &doc["old_verify_keys"][key_id];
+            match (old["key"].as_str(), old["expired_ts"].as_i64()) {
+                // The old-key boundary is strict.
+                (Some(public), Some(expired_ts)) if event_ts < expired_ts => Some(public),
+                _ => None,
+            }
+        };
+        let Some(public) = public else {
+            continue;
+        };
+        let Ok(public) = B64.decode(public) else {
+            continue;
+        };
+        if let Some(sig) = sig.as_str()
+            && payloads
+                .iter()
+                .any(|payload| verify_signature(&public, payload, sig).is_ok())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn request_uri(uri: &http::Uri) -> String {
@@ -467,7 +1054,15 @@ pub fn request_uri(uri: &http::Uri) -> String {
 }
 
 pub fn destination_matches(destination: &str, server_name: &str) -> bool {
-    destination == server_name
+    destination.eq_ignore_ascii_case(server_name)
+}
+
+/// Clamp a notary `minimum_valid_until_ts` into the window a key document may
+/// claim: not in the past, and never more than seven days ahead.
+pub fn minimum_valid_until_ts(requested: Option<i64>, now: i64) -> i64 {
+    requested
+        .unwrap_or(now + MAX_DOC_AGE_MS)
+        .clamp(now, now + MAX_DOC_AGE_MS)
 }
 
 pub fn missing_field() -> anyhow::Error {
@@ -499,10 +1094,12 @@ pub fn parent() -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
+    use axum::http::HeaderMap;
     use axum::{Json, Router};
-    use ed25519_dalek::Signer as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
     use serde_json::json;
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::directory::MemoryDirectory;
@@ -517,38 +1114,30 @@ mod tests {
             .into_bytes()
     }
 
-    fn key_doc(
-        server: &str,
-        key_id: &str,
-        signing: &ed25519_dalek::SigningKey,
-        old: bool,
-    ) -> Value {
-        let public = B64.encode(signing.verifying_key().as_bytes());
-        let mut doc = if old {
-            json!({
-                "server_name": server,
-                "valid_until_ts": now_ms() + 3_600_000,
-                "verify_keys": {},
-                "old_verify_keys": {key_id: {"key": public, "expired_ts": now_ms() - 1}},
-            })
-        } else {
-            json!({
-                "server_name": server,
-                "valid_until_ts": now_ms() + 3_600_000,
-                "verify_keys": {key_id: {"key": public}},
-                "old_verify_keys": {},
-            })
-        };
-        let payload = canonical(&doc);
-        let signature = B64.encode(signing.sign(&payload).to_bytes());
-        doc["signatures"] = json!({server: {key_id: signature}});
-        doc
+    /// Sign `value` for `entity`, replacing any signatures object.
+    fn sign_for(value: &mut Value, entity: &str, key_id: &str, signing: &SigningKey) {
+        let mut unsigned = value.clone();
+        if let Some(object) = unsigned.as_object_mut() {
+            object.remove("signatures");
+            object.remove("unsigned");
+        }
+        let signature = B64.encode(signing.sign(&canonical(&unsigned)).to_bytes());
+        value["signatures"] = json!({entity: {key_id: signature}});
     }
 
-    async fn key_server(signing: &ed25519_dalek::SigningKey, old: bool) -> String {
+    fn current_doc(key_id: &str, signing: &SigningKey, valid_until: i64) -> Value {
+        json!({
+            "valid_until_ts": valid_until,
+            "verify_keys": {key_id: {"key": B64.encode(signing.verifying_key().as_bytes())}},
+            "old_verify_keys": {},
+        })
+    }
+
+    async fn key_server(mut doc: Value, doc_key_id: &str, doc_signing: &SigningKey) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let doc = key_doc(&address, "ed25519:1", signing, old);
+        doc["server_name"] = json!(address);
+        sign_for(&mut doc, &address, doc_key_id, doc_signing);
         let app = Router::new().route(
             KEY_PREFIX,
             axum::routing::get(move || {
@@ -562,21 +1151,42 @@ mod tests {
         address
     }
 
+    fn event(event_id: &str, sender_server: &str, ts: i64) -> Value {
+        json!({
+            "event_id": event_id,
+            "type": "m.room.message",
+            "room_id": format!("!room:{sender_server}"),
+            "sender": format!("@user:{sender_server}"),
+            "origin_server_ts": ts,
+            "content": {},
+            "depth": 1,
+            "prev_events": [],
+            "auth_events": [],
+            "hashes": {"sha256": "hash"},
+            "signatures": {},
+        })
+    }
+
     fn signed_header(
         origin: &str,
         key_id: &str,
-        signing: &ed25519_dalek::SigningKey,
+        signing: &SigningKey,
         destination: &str,
+        content: Option<Value>,
     ) -> String {
-        let value = json!({
+        let mut value = json!({
             "method": "GET",
             "uri": "/_matrix/federation/v1/version",
             "origin": origin,
             "destination": destination,
-            "content": {},
         });
+        if let Some(content) = content {
+            value["content"] = content;
+        }
         let signature = B64.encode(signing.sign(&canonical(&value)).to_bytes());
-        format!("X-Matrix origin=\"{origin}\",key=\"{key_id}\",sig=\"{signature}\"")
+        format!(
+            "X-Matrix origin=\"{origin}\",destination=\"{destination}\",key=\"{key_id}\",sig=\"{signature}\""
+        )
     }
 
     fn verifier(_origin: &str, allow: Vec<String>) -> FederationVerifier {
@@ -590,14 +1200,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verifies_a_signed_request_and_caches_the_key() {
-        let signing = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
-        let origin = key_server(&signing, false).await;
+    async fn verifies_a_signed_get_without_content_and_caches_the_key() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let origin = key_server(
+            current_doc("ed25519:1", &signing, now_ms() + 3_600_000),
+            "ed25519:1",
+            &signing,
+        )
+        .await;
         let checker = verifier(&origin, Vec::new());
-        let header = signed_header(&origin, "ed25519:1", &signing, "example.org");
+        let header = signed_header(&origin, "ed25519:1", &signing, "example.org", None);
         assert_eq!(
             checker
                 .verify("GET", "/_matrix/federation/v1/version", b"", &header)
+                .await
+                .unwrap(),
+            origin
+        );
+        assert!(
+            checker
+                .directory
+                .get_remote_key(&origin)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_must_not_carry_content() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let origin = key_server(
+            current_doc("ed25519:1", &signing, now_ms() + 3_600_000),
+            "ed25519:1",
+            &signing,
+        )
+        .await;
+        let checker = verifier(&origin, Vec::new());
+        let header = signed_header(
+            &origin,
+            "ed25519:1",
+            &signing,
+            "example.org",
+            Some(json!({})),
+        );
+        assert!(matches!(
+            checker
+                .verify("GET", "/_matrix/federation/v1/version", b"", &header)
+                .await,
+            Err(VerifyError::Unauthorized(_))
+        ));
+        let header = signed_header(
+            &origin,
+            "ed25519:1",
+            &signing,
+            "example.org",
+            Some(json!({"a": 1})),
+        );
+        assert_eq!(
+            checker
+                .verify(
+                    "GET",
+                    "/_matrix/federation/v1/version",
+                    b"{\"a\":1}",
+                    &header
+                )
                 .await
                 .unwrap(),
             origin
@@ -606,20 +1273,30 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_destination_mismatch_and_old_keys() {
-        let signing = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
-        let origin = key_server(&signing, false).await;
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let origin = key_server(
+            current_doc("ed25519:1", &signing, now_ms() + 3_600_000),
+            "ed25519:1",
+            &signing,
+        )
+        .await;
         let checker = verifier(&origin, Vec::new());
-        let header = signed_header(&origin, "ed25519:1", &signing, "other.example");
+        let header = signed_header(&origin, "ed25519:1", &signing, "other.example", None);
         assert!(matches!(
             checker
                 .verify("GET", "/_matrix/federation/v1/version", b"", &header)
                 .await,
-            Err(VerifyError::Malformed(_)) | Err(VerifyError::Unauthorized(_))
+            Err(VerifyError::Unauthorized(_))
         ));
 
-        let old_origin = key_server(&signing, true).await;
+        let mut doc = current_doc("ed25519:1", &signing, now_ms() + 3_600_000);
+        doc["verify_keys"] = json!({});
+        doc["old_verify_keys"] = json!({
+            "ed25519:1": {"key": B64.encode(signing.verifying_key().as_bytes()), "expired_ts": now_ms() - 1}
+        });
+        let old_origin = key_server(doc, "ed25519:1", &signing).await;
         let old = verifier(&old_origin, Vec::new());
-        let header = signed_header(&old_origin, "ed25519:1", &signing, "example.org");
+        let header = signed_header(&old_origin, "ed25519:1", &signing, "example.org", None);
         assert!(matches!(
             old.verify("GET", "/_matrix/federation/v1/version", b"", &header)
                 .await,
@@ -628,13 +1305,254 @@ mod tests {
     }
 
     #[test]
+    fn m_server_grammar_is_enforced() {
+        assert!(valid_m_server("example.org"));
+        assert!(valid_m_server("example.org:8448"));
+        assert!(valid_m_server("127.0.0.1:8448"));
+        assert!(valid_m_server("[::1]:8448"));
+        assert!(!valid_m_server(""));
+        assert!(!valid_m_server("https://example.org"));
+        assert!(!valid_m_server("example.org/path"));
+        assert!(!valid_m_server("user@example.org"));
+        assert!(!valid_m_server("bad host"));
+    }
+
+    #[tokio::test]
+    async fn ip_literals_bypass_well_known_and_default_the_port() {
+        let checker = verifier("", Vec::new());
+        let route = checker.route("127.0.0.1").await.unwrap();
+        assert_eq!(route.host, "127.0.0.1");
+        assert_eq!(route.port, 8448);
+        assert!(!route.sni);
+        assert_eq!(route.host_header, "127.0.0.1");
+
+        let route = checker.route("[::1]:9999").await.unwrap();
+        assert_eq!(route.host, "[::1]");
+        assert_eq!(route.port, 9999);
+        assert!(!route.sni);
+    }
+
+    #[tokio::test]
+    async fn srv_transport_keeps_the_original_host_and_sni_name() {
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/x",
+            axum::routing::any(move |headers: HeaderMap| {
+                let tx = tx.clone();
+                async move {
+                    let host = headers
+                        .get(http::header::HOST)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(host.clone());
+                    }
+                    Json(json!({"host": host}))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+
+        let checker = verifier("", Vec::new());
+        // The URL carries the certificate name, not the SRV target.
+        checker.route_overrides.lock().unwrap().insert(
+            "origin.example".into(),
+            Route {
+                host: "origin.example".into(),
+                port,
+                host_header: "origin.example".into(),
+                sni: true,
+                addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+            },
+        );
+        let url = checker
+            .destination_url("origin.example", "/x")
+            .await
+            .unwrap();
+        assert_eq!(url, format!("http://origin.example:{port}/x"));
+
+        // The transport is the resolved SRV target, but Host stays original.
+        checker.route_overrides.lock().unwrap().insert(
+            "origin.example".into(),
+            Route {
+                host: "127.0.0.1".into(),
+                port,
+                host_header: "origin.example".into(),
+                sni: true,
+                addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+            },
+        );
+        let url = checker
+            .destination_url("origin.example", "/x")
+            .await
+            .unwrap();
+        checker.post(&url, "", Vec::new()).await.unwrap();
+        assert_eq!(rx.await.unwrap(), "origin.example");
+    }
+
+    #[tokio::test]
+    async fn key_validity_is_enforced_from_v5_and_ignored_for_v1() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let valid_until = now_ms() + 1_000;
+        let origin = key_server(
+            current_doc("ed25519:1", &signing, valid_until),
+            "ed25519:1",
+            &signing,
+        )
+        .await;
+        let checker = verifier(&origin, Vec::new());
+
+        let mut later = event(&format!("$a:{origin}"), &origin, valid_until + 5_000);
+        sign_for(&mut later, &origin, "ed25519:1", &signing);
+        assert!(matches!(
+            checker
+                .verify_event(&later, &origin, &RoomVersionRules::V5)
+                .await,
+            Err(VerifyError::Unauthorized(_))
+        ));
+        // Versions 1-4 ignore valid_until_ts.
+        assert!(
+            checker
+                .verify_event(&later, &origin, &RoomVersionRules::V1)
+                .await
+                .is_ok()
+        );
+        let mut earlier = event(&format!("$a:{origin}"), &origin, valid_until - 5_000);
+        sign_for(&mut earlier, &origin, "ed25519:1", &signing);
+        assert!(
+            checker
+                .verify_event(&earlier, &origin, &RoomVersionRules::V5)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn old_key_expiry_boundary_is_strict() {
+        let doc_key = SigningKey::generate(&mut rand_core::OsRng);
+        let event_key = SigningKey::generate(&mut rand_core::OsRng);
+        let expired_ts = now_ms() + 5_000;
+        let doc = json!({
+            "valid_until_ts": now_ms() + 3_600_000,
+            "verify_keys": {"ed25519:doc": {"key": B64.encode(doc_key.verifying_key().as_bytes())}},
+            "old_verify_keys": {
+                "ed25519:old": {
+                    "key": B64.encode(event_key.verifying_key().as_bytes()),
+                    "expired_ts": expired_ts,
+                }
+            },
+        });
+        let origin = key_server(doc, "ed25519:doc", &doc_key).await;
+        let checker = verifier(&origin, Vec::new());
+
+        let mut at_boundary = event("$a:hash", &origin, expired_ts);
+        sign_for(&mut at_boundary, &origin, "ed25519:old", &event_key);
+        assert!(matches!(
+            checker
+                .verify_event(&at_boundary, &origin, &RoomVersionRules::V5)
+                .await,
+            Err(VerifyError::Unauthorized(_))
+        ));
+
+        let mut before = event("$a:hash", &origin, expired_ts - 1);
+        sign_for(&mut before, &origin, "ed25519:old", &event_key);
+        assert!(
+            checker
+                .verify_event(&before, &origin, &RoomVersionRules::V5)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_and_v2_events_require_the_event_id_domain() {
+        let sender_key = SigningKey::generate(&mut rand_core::OsRng);
+        let id_key = SigningKey::generate(&mut rand_core::OsRng);
+        let sender = key_server(
+            current_doc("ed25519:1", &sender_key, now_ms() + 3_600_000),
+            "ed25519:1",
+            &sender_key,
+        )
+        .await;
+        let id_domain = key_server(
+            current_doc("ed25519:1", &id_key, now_ms() + 3_600_000),
+            "ed25519:1",
+            &id_key,
+        )
+        .await;
+        let checker = verifier(&sender, Vec::new());
+
+        let mut value = event(&format!("$abc:{id_domain}"), &sender, now_ms());
+        sign_for(&mut value, &sender, "ed25519:1", &sender_key);
+        assert!(matches!(
+            checker
+                .verify_event(&value, &sender, &RoomVersionRules::V1)
+                .await,
+            Err(VerifyError::Unauthorized(_))
+        ));
+
+        value["signatures"][&id_domain]["ed25519:1"] = json!(
+            B64.encode(
+                id_key
+                    .sign(&canonical_without_signatures(&value))
+                    .to_bytes()
+            )
+        );
+        assert!(
+            checker
+                .verify_event(&value, &sender, &RoomVersionRules::V1)
+                .await
+                .is_ok()
+        );
+
+        // Hash-based IDs do not need the event-ID domain.
+        let mut hashed = event("$abc", &sender, now_ms());
+        sign_for(&mut hashed, &sender, "ed25519:1", &sender_key);
+        assert!(
+            checker
+                .verify_event(&hashed, &sender, &RoomVersionRules::V3)
+                .await
+                .is_ok()
+        );
+    }
+
+    fn canonical_without_signatures(value: &Value) -> Vec<u8> {
+        let mut unsigned = value.clone();
+        unsigned.as_object_mut().unwrap().remove("signatures");
+        canonical(&unsigned)
+    }
+
+    #[test]
     fn parses_rfc_auth_params() {
-        let value =
-            parse_x_matrix("X-Matrix origin=\"a.example\", key=\"ed25519:1\", sig=\"ab\\\\cd\"")
-                .unwrap();
+        let value = parse_x_matrix(
+            "X-Matrix origin=\"a.example\", destination=\"b.example\", key=\"ed25519:1\", sig=\"ab\\\\cd\"",
+        )
+        .unwrap();
         assert_eq!(value.origin, "a.example");
+        assert_eq!(value.destination, "b.example");
         assert_eq!(value.sig, "ab\\cd");
         assert!(parse_x_matrix("X-Matrix origin=a").is_err());
+        assert!(
+            parse_x_matrix("X-Matrix origin=\"a.example\", key=\"ed25519:1\", sig=\"x\"").is_err()
+        );
+    }
+
+    #[test]
+    fn minimum_validity_is_clamped_to_seven_days() {
+        let now = 1_000;
+        assert_eq!(minimum_valid_until_ts(None, now), now + MAX_DOC_AGE_MS);
+        assert_eq!(minimum_valid_until_ts(Some(0), now), now);
+        assert_eq!(
+            minimum_valid_until_ts(Some(now + MAX_DOC_AGE_MS * 2), now),
+            now + MAX_DOC_AGE_MS
+        );
     }
 }
 

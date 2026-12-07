@@ -33,24 +33,24 @@ pub fn outbox_failed() {
     OUTBOX_FAILED.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn edge_metrics() -> String {
+pub fn edge_metrics(region: &str) -> String {
     format!(
         "# HELP shitpost_federation_requests_total Verified federation requests.\n\
          # TYPE shitpost_federation_requests_total counter\n\
-         shitpost_federation_requests_total {}\n\
+         shitpost_federation_requests_total{{region=\"{region}\"}} {}\n\
          # HELP shitpost_federation_rejected_total Verification rejections.\n\
          # TYPE shitpost_federation_rejected_total counter\n\
-         shitpost_federation_rejected_total {}\n\
+         shitpost_federation_rejected_total{{region=\"{region}\"}} {}\n\
          # HELP shitpost_federation_rate_limited_total Rate-limited requests.\n\
          # TYPE shitpost_federation_rate_limited_total counter\n\
-         shitpost_federation_rate_limited_total {}\n",
+         shitpost_federation_rate_limited_total{{region=\"{region}\"}} {}\n",
         FEDERATION_REQUESTS.load(Ordering::Relaxed),
         FEDERATION_REJECTED.load(Ordering::Relaxed),
         FEDERATION_RATE_LIMITED.load(Ordering::Relaxed),
     )
 }
 
-pub async fn outbox_metrics(ctx: &Ctx) -> String {
+pub async fn outbox_metrics(ctx: &Ctx, region: &str) -> String {
     let row = ctx
         .database
         .query_one_raw(repo::sql_stmt(
@@ -78,9 +78,9 @@ pub async fn outbox_metrics(ctx: &Ctx) -> String {
          shitpost_outbox_pending{{kind=\"pdu\"}} {pdus}\n\
          shitpost_outbox_pending{{kind=\"edu\"}} {edus}\n\
          # TYPE shitpost_outbox_sent_total counter\n\
-         shitpost_outbox_sent_total {}\n\
+         shitpost_outbox_sent_total{{region=\"{region}\"}} {}\n\
          # TYPE shitpost_outbox_failed_total counter\n\
-         shitpost_outbox_failed_total {}\n",
+         shitpost_outbox_failed_total{{region=\"{region}\"}} {}\n",
         OUTBOX_SENT.load(Ordering::Relaxed),
         OUTBOX_FAILED.load(Ordering::Relaxed),
     )

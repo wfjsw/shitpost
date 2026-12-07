@@ -479,6 +479,16 @@ pub async fn get_room_state(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     respond(ruma::api::client::state::get_state_events::v3::Response::new(raws?))
 }
 
+/// Whether a state URI carries the optional trailing state key.
+fn state_path_has_key(request: &HttpRequest<Bytes>) -> bool {
+    request
+        .uri()
+        .path()
+        .split_once("/state/")
+        .map(|(_, rest)| rest.split('/').filter(|part| !part.is_empty()).count() >= 2)
+        .unwrap_or(true)
+}
+
 /// `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}` — getRoomStateWithKey
 ///
 /// Synapse: rest/client/room.py:RoomStateEventRestServlet.on_GET +
@@ -486,10 +496,19 @@ pub async fn get_room_state(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
 /// event; the default `content` form returns just the content object.
 pub async fn get_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    let request = parse_request::<ruma::api::client::state::get_state_event_for_key::v3::Request>(
-        request,
-        "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}",
-    )?;
+    let has_key = state_path_has_key(&request);
+    let mut request =
+        parse_request::<ruma::api::client::state::get_state_event_for_key::v3::Request>(
+            request,
+            if has_key {
+                "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}"
+            } else {
+                "/_matrix/client/v3/rooms/{room_id}/state/{event_type}"
+            },
+        )?;
+    if !has_key {
+        request.state_key = String::new();
+    }
 
     let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
         ctx,
@@ -541,10 +560,18 @@ pub async fn get_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
 /// handlers/message.py (`create_and_send_nonmember_event`).
 pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    let request = parse_request::<ruma::api::client::state::send_state_event::v3::Request>(
+    let has_key = state_path_has_key(&request);
+    let mut request = parse_request::<ruma::api::client::state::send_state_event::v3::Request>(
         request,
-        "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}",
+        if has_key {
+            "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}"
+        } else {
+            "/_matrix/client/v3/rooms/{room_id}/state/{event_type}"
+        },
     )?;
+    if !has_key {
+        request.state_key = String::new();
+    }
 
     let content: Value = serde_json::from_str(request.body.json().get())?;
 
@@ -1632,6 +1659,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),

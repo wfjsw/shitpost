@@ -291,6 +291,10 @@ ROOM=$(json /tmp/fed-room.json .room_id)
 [ "$status" = "200" ] && [ -n "$ROOM" ] && ok "federation room" || no "federation room ($status)"
 
 ROOM_ENC=$(printf %s "$ROOM" | jq -sRr @uri)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/directory/list/room/$ROOM_ENC" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"visibility":"public"}')
+[ "$status" = "200" ] && ok "federation room published" || no "federation room publish ($status)"
 REMOTE_USER="@remote:remote:8448"
 REMOTE_ENC=$(printf %s "$REMOTE_USER" | jq -sRr @uri)
 CAROL_ENC=$(printf %s '@carol:example.org' | jq -sRr @uri)
@@ -301,12 +305,12 @@ xsign() {
             -H 'Content-Type: application/json' -d @- | jq -r .header
 }
 
-MJ_URI="/_matrix/federation/v1/make_join/$ROOM_ENC/$REMOTE_ENC"
+MJ_URI="/_matrix/federation/v1/make_join/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=11"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makejoin.json -w '%{http_code}' \
     "$EDGE$MJ_URI" -H "Authorization: $(xsign GET "$MJ_URI" '{}')")
 TEMPLATE=$(jq -c '.event' /tmp/fed-makejoin.json 2>/dev/null)
 [ "$status" = "200" ] && [ -n "$TEMPLATE" ] && [ "$TEMPLATE" != "null" ] \
-    && ok "federation make_join" || no "federation make_join ($status)"
+    && ok "federation make_join" || no "federation make_join ($status: $(cat /tmp/fed-makejoin.json 2>/dev/null))"
 
 JOIN_ID="\$join-$(date +%s%N)"
 JOIN_PDU=$(printf %s "$TEMPLATE" | jq -c --arg id "$JOIN_ID" '. + {event_id:$id}')
@@ -317,7 +321,7 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-sendjoin.json -w '%{http_cod
     -X PUT "$EDGE$SJ_URI" -H "Authorization: $(xsign PUT "$SJ_URI" "$SIGNED_JOIN")" \
     -H 'Content-Type: application/json' -d "$SIGNED_JOIN")
 [ "$status" = "200" ] && [ "$(json /tmp/fed-sendjoin.json '.state | length')" -gt 0 ] \
-    && ok "federation send_join" || no "federation send_join ($status)"
+    && ok "federation send_join" || no "federation send_join ($status: $(cat /tmp/fed-sendjoin.json 2>/dev/null))"
 
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-members.json -w '%{http_code}' \
     "$BASE/_matrix/client/v3/rooms/$ROOM/joined_members" -H "Authorization: Bearer $ALICE")
@@ -328,7 +332,7 @@ TS=$(( $(date +%s) * 1000 ))
 PDU=$(jq -cn --arg room "$ROOM" --argjson ts "$TS" \
     '{type:"m.room.message",sender:"@remote:remote:8448",room_id:$room,content:{msgtype:"m.text",body:"over federation"},origin_server_ts:$ts,depth:100,prev_events:[],auth_events:[]}')
 SIGNED=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" -H 'Content-Type: application/json' -d "$PDU")
-CONTENT=$(jq -cn --argjson pdu "$SIGNED" '{pdus:[$pdu]}')
+CONTENT=$(jq -cn --argjson pdu "$SIGNED" --argjson ts "$TS" '{origin:"remote:8448",origin_server_ts:$ts,pdus:[$pdu]}')
 TXN="fed-$(date +%s%N)"
 URI="/_matrix/federation/v1/send/$TXN"
 XJSON=$(jq -cn --arg uri "$URI" --arg dest "$SERVER" --argjson content "$CONTENT" \
@@ -389,10 +393,11 @@ done
 [ "$status" = "200" ] && [ -n "$seen" ] && ok "device-list poke reached remote" \
     || no "device-list poke ($status, seen ${seen:-no})"
 
-MEDIA_URI="/_matrix/federation/v1/media/download/remote%3A8448/$MEDIA_ID"
-status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-media.out -w '%{http_code}' \
+MEDIA_URI="/_matrix/federation/v1/media/download/$MEDIA_ID"
+status=$(curl -sS --max-time "$TIMEOUT" -D /tmp/fed-media.headers -o /tmp/fed-media.out -w '%{http_code}' \
     "$EDGE$MEDIA_URI" -H "Authorization: $(xsign GET "$MEDIA_URI" '{}')")
-[ "$status" = "200" ] && cmp -s /tmp/media.in /tmp/fed-media.out \
+[ "$status" = "200" ] && grep -aqF -f /tmp/media.in /tmp/fed-media.out \
+    && grep -aqi 'multipart/mixed' /tmp/fed-media.headers 2>/dev/null \
     && ok "federation media download" || no "federation media download ($status)"
 
 BADHEADER=$(printf %s "$XHEADER" | sed -E 's/sig="[^"]*"/sig="AAAA"/')
@@ -413,8 +418,12 @@ INVITE_PDU=$(jq -cn --arg room "$ROOM" --arg id "$INVITE_ID" --argjson ts "$TS" 
     '{type:"m.room.member",sender:"@remote:remote:8448",state_key:"@carol:example.org",room_id:$room,content:{membership:"invite"},origin_server_ts:$ts,depth:101,prev_events:[],auth_events:[],event_id:$id}')
 SIGNED_INVITE=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
     -H 'Content-Type: application/json' -d "$INVITE_PDU")
-INVITE_BODY=$(jq -cn --argjson event "$SIGNED_INVITE" \
-    '{room_version:"12",event:$event,invite_room_state:[]}')
+CREATE_STATE=$(curl -sS --max-time "$TIMEOUT" \
+    "$BASE/_matrix/client/v3/rooms/$ROOM/state" -H "Authorization: Bearer $ALICE")
+CREATE_STRIPPED=$(printf %s "$CREATE_STATE" | jq -c '.[] | select(.type == "m.room.create") | {type,state_key,content,sender}')
+echo "CREATE room=$(printf %s "$CREATE_STATE" | jq -r '.[] | select(.type == "m.room.create") | .room_id // "none"') want=$ROOM"
+INVITE_BODY=$(jq -cn --argjson event "$SIGNED_INVITE" --argjson create "$CREATE_STRIPPED" \
+    '{room_version:"11",event:$event,invite_room_state:[$create]}')
 IV_URI="/_matrix/federation/v2/invite/$ROOM_ENC/$(printf %s "$INVITE_ID" | jq -sRr @uri)"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-invite.json -w '%{http_code}' \
     -X PUT "$EDGE$IV_URI" -H "Authorization: $(xsign PUT "$IV_URI" "$INVITE_BODY")" \
@@ -423,13 +432,42 @@ if [ "$status" = "200" ] \
     && json /tmp/fed-invite.json '.event.signatures["example.org"]["ed25519:1"]' >/dev/null; then
     ok "federation invite"
 else
-    no "federation invite ($status)"
+    no "federation invite ($status: $(cat /tmp/fed-invite.json 2>/dev/null))"
 fi
 
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-invite-state.json -w '%{http_code}' \
     "$BASE/_matrix/client/v3/rooms/$ROOM/state/m.room.member/$CAROL_ENC" -H "Authorization: Bearer $ALICE")
 [ "$status" = "200" ] && [ "$(json /tmp/fed-invite-state.json .membership)" = "invite" ] \
     && ok "invited member is in state" || no "invited member state ($status)"
+
+PUBLIC_URI="/_matrix/federation/v1/publicRooms?limit=10"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-public.json -w '%{http_code}' \
+    "$EDGE$PUBLIC_URI" -H "Authorization: $(xsign GET "$PUBLIC_URI" '{}')")
+[ "$status" = "200" ] && jq -e --arg room "$ROOM" '.chunk[] | select(.room_id == $room)' /tmp/fed-public.json >/dev/null \
+    && ok "federation public rooms" || no "federation public rooms ($status: $(cat /tmp/fed-public.json 2>/dev/null))"
+
+HIER_URI="/_matrix/federation/v1/hierarchy/$ROOM_ENC"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-hier.json -w '%{http_code}' \
+    "$EDGE$HIER_URI" -H "Authorization: $(xsign GET "$HIER_URI" '{}')")
+[ "$status" = "200" ] && [ "$(json /tmp/fed-hier.json .room.room_id)" = "$ROOM" ] \
+    && ok "federation hierarchy" || no "federation hierarchy ($status)"
+
+TS_URI="/_matrix/federation/v1/timestamp_to_event/$ROOM_ENC?ts=$(date +%s000)&dir=b"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-timestamp.json -w '%{http_code}' \
+    "$EDGE$TS_URI" -H "Authorization: $(xsign GET "$TS_URI" '{}')")
+[ "$status" = "200" ] && [ -n "$(json /tmp/fed-timestamp.json .event_id)" ] \
+    && ok "federation timestamp_to_event" || no "federation timestamp_to_event ($status: $(cat /tmp/fed-timestamp.json 2>/dev/null))"
+
+ALICE_ENC=$(printf %s "@alice:$SERVER" | jq -sRr @uri)
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-openid-token.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/user/$ALICE_ENC/openid/request_token" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{}')
+OPENID_TOKEN=$(json /tmp/fed-openid-token.json .access_token)
+[ -n "$OPENID_TOKEN" ] || echo "OPENID_TOKEN_BODY status=$status body=$(cat /tmp/fed-openid-token.json 2>/dev/null)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-openid.json -w '%{http_code}' \
+    "$EDGE/_matrix/federation/v1/openid/userinfo?access_token=$(printf %s "$OPENID_TOKEN" | jq -sRr @uri)")
+[ "$status" = "200" ] && [ "$(json /tmp/fed-openid.json .sub)" = "@alice:$SERVER" ] \
+    && ok "federation openid" || no "federation openid ($status)"
 
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-knock-room.json -w '%{http_code}' \
     -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
@@ -446,31 +484,50 @@ KNOCK_ROOM_ENC=$(printf %s "$KNOCK_ROOM" | jq -sRr @uri)
 
 JOIN2="@remote2:remote:8448"
 JOIN2_ENC=$(printf %s "$JOIN2" | jq -sRr @uri)
-MK_URI="/_matrix/federation/v1/make_knock/$KNOCK_ROOM_ENC/$JOIN2_ENC"
+MK_URI="/_matrix/federation/v1/make_knock/$KNOCK_ROOM_ENC/$JOIN2_ENC?origin=remote%3A8448&ver=11"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makeknock.json -w '%{http_code}' \
     "$EDGE$MK_URI" -H "Authorization: $(xsign GET "$MK_URI" '{}')")
-[ "$status" = "200" ] && ok "federation make_knock" || no "federation make_knock ($status)"
+[ "$status" = "200" ] && ok "federation make_knock" || no "federation make_knock ($status: $(cat /tmp/fed-makeknock.json 2>/dev/null))"
 
 KNOCK_ID="\$knock-$(date +%s%N)"
 KNOCK_PDU=$(jq -c --arg id "$KNOCK_ID" '.event + {event_id:$id}' /tmp/fed-makeknock.json)
 SIGNED_KNOCK=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
     -H 'Content-Type: application/json' -d "$KNOCK_PDU")
 SK_URI="/_matrix/federation/v1/send_knock/$KNOCK_ROOM_ENC/$(printf %s "$KNOCK_ID" | jq -sRr @uri)"
-status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-sendknock.json -w '%{http_code}' \
     -X PUT "$EDGE$SK_URI" -H "Authorization: $(xsign PUT "$SK_URI" "$SIGNED_KNOCK")" \
     -H 'Content-Type: application/json' -d "$SIGNED_KNOCK")
-[ "$status" = "200" ] && ok "federation send_knock" || no "federation send_knock ($status)"
+[ "$status" = "200" ] && ok "federation send_knock" || no "federation send_knock ($status: $(cat /tmp/fed-sendknock.json 2>/dev/null))"
 
+POLICY_KEY=$(json /tmp/key.json '.verify_keys["ed25519:1"].key')
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-policy-state.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/state/m.room.policy" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"via\":\"$SERVER\",\"public_keys\":{\"ed25519\":\"$POLICY_KEY\"}}")
+[ "$status" = "200" ] && ok "policy state event" || no "policy state event ($status: $(cat /tmp/fed-policy-state.json 2>/dev/null))"
+POLICY_URI="/_matrix/policy/v1/sign"
+POLICY_PDU=$(jq -cn --arg room "$ROOM" --arg sender "$REMOTE_USER" --argjson ts "$(date +%s000)" \
+    '{room_id:$room,type:"m.room.message",sender:$sender,origin_server_ts:$ts,content:{msgtype:"m.text",body:"policy"}}')
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-policy.json -w '%{http_code}' \
+    -X POST "$EDGE$POLICY_URI" -H "Authorization: $(xsign POST "$POLICY_URI" "$POLICY_PDU")" \
+    -H 'Content-Type: application/json' -d "$POLICY_PDU")
+[ "$status" = "200" ] && json /tmp/fed-policy.json '.["example.org"]["ed25519:policy_server"]' >/dev/null \
+    && ok "federation policy sign" || no "federation policy sign ($status: $(cat /tmp/fed-policy.json 2>/dev/null))"
+
+ML_URI="/_matrix/federation/v1/make_leave/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=11"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makeleave.json -w '%{http_code}' \
+    "$EDGE$ML_URI" -H "Authorization: $(xsign GET "$ML_URI" '{}')")
 LEAVE_ID="\$leave-$(date +%s%N)"
-LEAVE_PDU=$(jq -cn --arg room "$ROOM" --arg id "$LEAVE_ID" --argjson ts "$TS" \
-    '{type:"m.room.member",sender:"@remote:remote:8448",state_key:"@remote:remote:8448",room_id:$room,content:{membership:"leave"},origin_server_ts:$ts,depth:102,prev_events:[],auth_events:[],event_id:$id}')
+LEAVE_PDU=$(jq -c --arg id "$LEAVE_ID" '.event + {event_id:$id}' /tmp/fed-makeleave.json 2>/dev/null)
 SIGNED_LEAVE=$(curl -sS --max-time "$TIMEOUT" -X POST "$REMOTE/pdu" \
     -H 'Content-Type: application/json' -d "$LEAVE_PDU")
+[ "$status" = "200" ] && [ -n "$LEAVE_PDU" ] && ok "federation make_leave" \
+    || no "federation make_leave ($status: $(cat /tmp/fed-makeleave.json 2>/dev/null))"
 SL_URI="/_matrix/federation/v2/send_leave/$ROOM_ENC/$(printf %s "$LEAVE_ID" | jq -sRr @uri)"
-status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-sendleave.json -w '%{http_code}' \
     -X PUT "$EDGE$SL_URI" -H "Authorization: $(xsign PUT "$SL_URI" "$SIGNED_LEAVE")" \
     -H 'Content-Type: application/json' -d "$SIGNED_LEAVE")
-[ "$status" = "200" ] && ok "federation send_leave" || no "federation send_leave ($status)"
+[ "$status" = "200" ] && ok "federation send_leave" || no "federation send_leave ($status: $(cat /tmp/fed-sendleave.json 2>/dev/null))"
 
 NOPE="/_matrix/federation/v1/nope"
 XJSON=$(jq -cn --arg uri "$NOPE" --arg dest "$SERVER" '{method:"GET",uri:$uri,origin:"remote:8448",destination:$dest,content:{}}')

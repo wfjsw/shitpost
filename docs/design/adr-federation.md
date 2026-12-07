@@ -1,6 +1,6 @@
 # ADR: Matrix federation across regions
 
-Status: accepted. One logical homeserver (`server_name`), many regions.
+Status: accepted and implemented against Matrix v1.19. One logical homeserver (`server_name`), many regions. Paths outside v1.19 are not kept as speculative surface.
 
 ## Inbound
 
@@ -14,7 +14,8 @@ Other `/_matrix/federation/*` requests are verified at the edge before any
 routing:
 
 1. Parse `X-Matrix` as RFC 9110 auth-params (`origin`, `key`, `sig`).
-2. Check the signed `origin`, then the allowlist (when configured).
+2. Check the signed `origin`, then the allowlist (when configured), then the
+   room/server ACL (`m.room.server_acl`, with the room version's defaults).
 3. Fetch `https://<origin>/_matrix/key/v2/server` through well-known or SRV,
    verify the notary response, and take `verify_keys[key]`, or an
    `old_verify_keys[key]` whose `expired_ts` still covers the event. Cache
@@ -22,10 +23,14 @@ routing:
    now + 7 days.
 4. Rebuild the signed object as canonical JSON:
    `{"method","uri","origin","destination","content"}`, where `uri` is path
-   plus query and `content` is the parsed body. Verify it against the fetched
-   key.
+   plus query and `content` is the parsed body. A bodyless request omits
+   `content`; a request with an empty JSON object signs `{}` and sends it.
+   Verify against the fetched key.
 5. Reject when the signed `destination` is not our external `server_name`;
-   never compare `Host` (delegation keeps pre-delegation names).
+   never compare `Host` (delegation keeps pre-delegation names). Resolve
+   delegation with a strict grammar, follow 30x with a bounded hop count,
+   connect to the delegated host with its SNI and the original `Host`, accept
+   IP-literal origins, and cache well-known/SRV results for their TTL.
 6. Apply an origin-sharded fixed-window limit and return `429
    M_LIMIT_EXCEEDED` with `retry_after_ms`. The public front sends every
    federation path to the edge; the edge marks its internal second hop so the
@@ -37,7 +42,11 @@ routing:
 PDUs are verified by the target again, over the room version's redacted event
 (the full canonical form is also accepted for older peers), and their
 `hashes.sha256` is recomputed. A mismatch stores the redacted event. Event IDs
-are always the hash-derived ID; a v12 create's `room_id` must equal it.
+are always the hash-derived ID; a v12 create's `room_id` must equal it. A PDU
+with a missing/invalid policy-server signature is stored with `soft_failed` and
+excluded from visible reads and relays; a valid successor clears its
+predecessors inside the same persist transaction. A policy-server error
+soft-fails open.
 
 Body, URI and `Authorization` are forwarded unchanged; the target re-verifies
 the signature cheaply. Unknown endpoints are `404 M_UNRECOGNIZED`, wrong
@@ -53,18 +62,41 @@ relay per-PDU errors inside a 200. The first request claims `(origin, txn_id)`
 with an insert; a duplicate waits for and returns the stored response. Only
 transport/5xx failures fail the fan-out.
 
-`state`, `state_ids`, `event`, `event_auth` and `backfill` require the origin to
-have a joined member in the room (or the room to be `world_readable`). Media
-and thumbnails resolve the media index and stream the object; the directory
-mounts the media store. Membership handlers mount both v1 and v2 forms; a
-v2 invite accepts the `{room_version,event,invite_room_state}` wrapper and
-returns the locally counter-signed event. `send_knock` returns
-`knock_room_state`. `send`/`send_join`/`send_knock`/`send_leave`/`invite`
-surface shape/signature failures as 400/401 and auth failures as 403, not 500.
+`state`, `state_ids`, `event`, `event_auth`, `backfill`, `get_missing_events`
+and `timestamp_to_event` require the origin to have a joined member in the
+room (or the room to be `world_readable`). State responses carry `state` and
+`auth_chain` (or `state_ids` and `auth_chain_ids`) plus `event`; an explicit
+`event_id` that is absent is 404. `event_auth` checks the event belongs to the
+room. Backfill reads `v`, `from`, `to`, `limit` and `min_depth`, emits anchor
+events, and keeps the origin timestamp on relays.
+
+`make_join`/`make_knock` negotiate `ver` and return `room_version`, `event`,
+and `omit_members`; `make_join` also enforces join permission and returns the
+`restricted`-join auth chain. `send_join` returns the pre-join state and the
+transitive auth chain, verifies resident event signatures and membership, and
+accepts `omit_members`. The v2 invite wrapper and counter-signature,
+`knock_room_state`, and `make_leave` follow the spec. A transaction accepts at
+most 50 PDUs and 100 EDUs, requires each PDU/EDU `origin`, and dispatches the
+defined to-device, receipt, typing and presence EDU types; unknown types are
+ignored. `send`/`send_join`/`send_knock`/`send_leave`/`invite` surface
+shape/signature failures as 400/401 and auth failures as 403, not 500.
+
+Media and thumbnails resolve the media index and stream the object; the
+directory mounts the media store. Downloads are `multipart/mixed` as the spec
+requires, thumbnails validate `width`/`height`/`method` and select a fitting
+thumbnail, and the spec path omits the origin segment. Failures map to
+400/404/502/504 rather than a generic error.
+
+`publicRooms`, `hierarchy`, OpenID `userinfo`, third-party `exchange_third_party_invite`
+and `3pid/onbind`, and `/_matrix/policy/v1/sign` are mounted. Policy signing
+routes by the PDU `room_id`; onbind fans out to the user home and every invite's
+room placement, reusing the original signed body. Public-room and
+space responses use the spec field shapes; OpenID accepts its unsigned query
+form; third-party invites validate the address and signed request; a policy
+server's deny is enforced and a policy-server failure soft-fails to allow.
 
 The federation handlers live in the `directory` service (the only always-on
 cluster-aware service with a `Ctx`), reached through a new ingress location.
-Media download/thumbnail resolve the media index and stream the object.
 
 ## Outbound
 
@@ -89,3 +121,5 @@ by event id.
 - The endpoint table is hand-mounted on the directory service; the C/S catalog
   remains C/S-only.
 - `old_verify_keys` authenticate events, never HTTP requests.
+- The spec's v1.19 contract wins over pre-v1.19 endpoint shapes; paths removed
+  from the current spec are not kept as aliases.

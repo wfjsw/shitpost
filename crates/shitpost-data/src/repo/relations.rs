@@ -108,7 +108,10 @@ pub async fn get_relations_for_event(
     if limit <= 0 {
         return Ok((Vec::new(), None));
     }
-    let mut where_clause = vec!["r.relates_to_id = ?".to_owned()];
+    let mut where_clause = vec![
+        "r.relates_to_id = ?".to_owned(),
+        "NOT e.soft_failed".to_owned(),
+    ];
     let mut args: Vec<Value> = vec![event_id.into()];
     if let Some(rel_type) = relation_type {
         where_clause.push("r.relation_type = ?".to_owned());
@@ -579,6 +582,7 @@ pub async fn paginate_room_events_by_topological_ordering(
         "room_id = ?".to_owned(),
         "NOT outlier".to_owned(),
         "rejection_reason IS NULL".to_owned(),
+        "NOT soft_failed".to_owned(),
     ];
     let mut args: Vec<Value> = vec![room_id.into()];
     let page_clause = pagination_clause(forward, from, to);
@@ -801,6 +805,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../migrations/0500_events.sql"),
+            include_str!("../migrations/2400_event_soft_failed.sql"),
             include_str!("../migrations/0900_account_data.sql"),
         ] {
             for statement in split_sql(file) {

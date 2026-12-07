@@ -143,6 +143,14 @@ pub trait Directory: Send + Sync {
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()>;
     async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()>;
     async fn get_remote_key(&self, server: &str) -> Result<Option<Value>>;
+    /// Compare-and-swap a TTL key. `expected=None` means create-only.
+    async fn cas_remote_key(
+        &self,
+        server: &str,
+        expected: Option<&Value>,
+        value: Value,
+        ttl: Duration,
+    ) -> Result<bool>;
 }
 
 fn registration_valid(value: &Value) -> bool {
@@ -484,28 +492,34 @@ impl Directory for EtcdDirectory {
     }
 
     async fn healthy_regions(&self) -> Result<Vec<String>> {
-        let mut regions: Vec<String> = self
-            .range(HEALTH_PREFIX, true)
-            .await?
+        let mut counts: std::collections::BTreeMap<String, (u32, u32)> =
+            std::collections::BTreeMap::new();
+        for (key, value) in self.range(HEALTH_PREFIX, true).await? {
+            let Ok(key) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some((region, _observer)) = key
+                .strip_prefix(HEALTH_PREFIX)
+                .and_then(|rest| rest.split_once('/'))
+            else {
+                continue;
+            };
+            let entry = counts.entry(region.to_owned()).or_default();
+            if value == b"1" {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+        Ok(counts
             .into_iter()
-            .filter_map(|(key, _)| {
-                String::from_utf8(key)
-                    .ok()?
-                    .strip_prefix(HEALTH_PREFIX)
-                    .map(str::to_owned)
-            })
-            .collect();
-        regions.sort();
-        Ok(regions)
+            .filter(|(_, (up, down))| up >= down)
+            .map(|(region, _)| region)
+            .collect())
     }
 
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()> {
-        let key = format!("{HEALTH_PREFIX}{region}");
-        if !healthy {
-            self.post("/v3/kv/delete", json!({"key": key_b64(&key)}), true)
-                .await?;
-            return Ok(());
-        }
+        let key = format!("{HEALTH_PREFIX}{region}/{node}");
         let lease: Value = self
             .post("/v3/lease/grant", json!({"TTL": 10}), true)
             .await?;
@@ -513,7 +527,7 @@ impl Directory for EtcdDirectory {
             "/v3/kv/put",
             json!({
                 "key": key_b64(&key),
-                "value": value_b64(node.as_bytes()),
+                "value": value_b64(if healthy { b"1" } else { b"0" }),
                 "lease": lease["ID"].as_str().unwrap_or_default()
             }),
             true,
@@ -556,6 +570,63 @@ impl Directory for EtcdDirectory {
             .await?
             .map(|bytes| serde_json::from_slice(&bytes).context("remote key JSON"))
             .transpose()
+    }
+
+    async fn cas_remote_key(
+        &self,
+        server: &str,
+        expected: Option<&Value>,
+        value: Value,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let key = format!("{FEDERATION_KEY_PREFIX}{server}");
+        let lease: Value = self
+            .post(
+                "/v3/lease/grant",
+                json!({"TTL": ttl.as_secs().max(1)}),
+                true,
+            )
+            .await?;
+        let compare = match expected {
+            Some(expected) => json!({
+                "key": key_b64(&key),
+                "target": "VALUE",
+                "result": "EQUAL",
+                "value": value_b64(&serde_json::to_vec(expected)?)
+            }),
+            None => json!({
+                "key": key_b64(&key),
+                "target": "CREATE",
+                "result": "EQUAL",
+                "create_revision": "0"
+            }),
+        };
+        let response = self
+            .post(
+                "/v3/kv/txn",
+                json!({
+                    "compare": [compare],
+                    "success": [{"request_put": {
+                        "key": key_b64(&key),
+                        "value": value_b64(&serde_json::to_vec(&value)?),
+                        "lease": lease["ID"].as_str().unwrap_or_default()
+                    }}],
+                    "failure": []
+                }),
+                true,
+            )
+            .await?;
+        if response["succeeded"].as_bool() == Some(true) {
+            return Ok(true);
+        }
+        let _ = self
+            .post(
+                "/v3/lease/revoke",
+                json!({"ID": lease["ID"].as_str().unwrap_or_default()}),
+                true,
+            )
+            .await;
+        Ok(false)
     }
 
     async fn get_alias(&self, alias: &str) -> Result<Option<String>> {
@@ -957,7 +1028,7 @@ pub struct MemoryDirectory {
     users: Mutex<BTreeMap<String, Placement>>,
     rooms: Mutex<BTreeMap<String, Placement>>,
     tokens: Mutex<BTreeMap<String, String>>,
-    health: Mutex<BTreeMap<String, String>>,
+    health: Mutex<BTreeMap<(String, String), bool>>,
     aliases: Mutex<BTreeMap<String, String>>,
     streams: Mutex<BTreeMap<String, u64>>,
     media: Mutex<BTreeMap<String, Placement>>,
@@ -1303,18 +1374,27 @@ impl Directory for MemoryDirectory {
     }
 
     async fn healthy_regions(&self) -> Result<Vec<String>> {
-        let mut regions: Vec<String> = self.health.lock().unwrap().keys().cloned().collect();
-        regions.sort();
-        Ok(regions)
+        let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for ((region, _), healthy) in self.health.lock().unwrap().iter() {
+            let entry = counts.entry(region.clone()).or_default();
+            if *healthy {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .filter(|(_, (up, down))| up >= down)
+            .map(|(region, _)| region)
+            .collect())
     }
 
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()> {
-        let mut health = self.health.lock().unwrap();
-        if healthy {
-            health.insert(region.to_owned(), node.to_owned());
-        } else {
-            health.remove(region);
-        }
+        self.health
+            .lock()
+            .unwrap()
+            .insert((region.to_owned(), node.to_owned()), healthy);
         Ok(())
     }
 
@@ -1336,6 +1416,28 @@ impl Directory for MemoryDirectory {
             }
             None => Ok(None),
         }
+    }
+
+    async fn cas_remote_key(
+        &self,
+        server: &str,
+        expected: Option<&Value>,
+        value: Value,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let mut keys = self.federation_keys.lock().unwrap();
+        let current = keys
+            .get(server)
+            .filter(|(_, expiry)| *expiry > now_ms())
+            .map(|(value, _)| value.clone());
+        if current.as_ref() != expected {
+            return Ok(false);
+        }
+        keys.insert(
+            server.to_owned(),
+            (value, now_ms().saturating_add(ttl.as_millis() as i64)),
+        );
+        Ok(true)
     }
 }
 
