@@ -340,10 +340,9 @@ impl RoomStreamToken {
 /// give the fields names so that "advance to here" is explicit at each write
 /// rather than a positional guess.
 ///
-/// Layout is Synapse's `StreamToken` (`types/__init__.py`) plus one cluster
-/// field: 14 fields, ending at `projection_key`. Synapse read 13 fields; we
-/// accept 13 (projection zero) and 14, and reject longer. A 14-field token is
-/// only minted when a cluster is enabled.
+/// Layout is Synapse's `StreamToken` (`types/__init__.py`) plus a cluster
+/// `projection_key` and the crate's live MSC4429 `profile_updates_key`: 15
+/// fields. Shorter legacy tokens are zero-padded; longer ones are rejected.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StreamToken {
     pub room_key: RoomStreamToken,
@@ -365,11 +364,14 @@ pub struct StreamToken {
     pub quarantined_media_key: MultiWriterStreamToken,
     /// Cross-region membership projection writer (cluster extension).
     pub projection_key: MultiWriterStreamToken,
+    /// MSC4429 profile-update stream: live so `/sync` can return the
+    /// `(since, now]` window of profile writes.
+    pub profile_updates_key: i64,
 }
 
 impl StreamToken {
     /// How many `_`-separated fields the wire layout has.
-    const FIELD_COUNT: usize = 14;
+    const FIELD_COUNT: usize = 15;
 
     /// Encode. See the type-level docs for the field order.
     pub fn encode(&self, instances: &StreamInstances) -> Result<String, TokenError> {
@@ -388,6 +390,7 @@ impl StreamToken {
             self.sticky_events_key.to_string(),
             self.quarantined_media_key.encode(instances)?,
             self.projection_key.encode(instances)?,
+            self.profile_updates_key.to_string(),
         ]
         .join("_"))
     }
@@ -439,6 +442,7 @@ impl StreamToken {
             sticky_events_key: reserved(parts[11])?,
             quarantined_media_key: multi(parts[12])?,
             projection_key: multi(parts[13])?,
+            profile_updates_key: int(parts[14])?,
         })
     }
 }
@@ -548,6 +552,7 @@ mod tests {
             sticky_events_key: 0,
             quarantined_media_key: MultiWriterStreamToken::default(),
             projection_key: MultiWriterStreamToken::default(),
+            profile_updates_key: 0,
         };
         let encoded = token.encode(&instances).unwrap();
         assert_eq!(encoded.split('_').count(), StreamToken::FIELD_COUNT);
@@ -595,6 +600,7 @@ mod tests {
                 instance_map: BTreeMap::from([("quarantine-2".to_owned(), 4345)]),
             },
             projection_key: MultiWriterStreamToken::default(),
+            profile_updates_key: 0,
         };
         let encoded = token.encode(&instances).unwrap();
         assert!(encoded.contains("_m4343~2.4345_0"), "encoded {encoded}");
@@ -602,17 +608,18 @@ mod tests {
     }
 
     #[test]
-    fn a_thirteen_field_token_parses_with_a_zero_projection() {
+    fn a_thirteen_field_token_parses_with_zero_profile_updates() {
         let instances = StreamInstances::default();
         let legacy = "s1_0_0_0_0_0_0_0_0_0_0_0_0";
         let token = StreamToken::decode(legacy, &instances).unwrap();
         assert_eq!(token.projection_key.stream, 0);
+        assert_eq!(token.profile_updates_key, 0);
     }
 
     #[test]
-    fn a_fifteenth_field_is_rejected() {
+    fn a_sixteenth_field_is_rejected() {
         let instances = StreamInstances::default();
-        let too_long = "s1_0_0_0_0_0_0_0_0_0_0_0_0_0_0";
+        let too_long = "s1_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0";
         assert!(StreamToken::decode(too_long, &instances).is_err());
     }
 

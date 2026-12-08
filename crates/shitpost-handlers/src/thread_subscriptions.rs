@@ -123,13 +123,14 @@ fn path_ids(path: &str) -> Result<(OwnedRoomId, OwnedEventId)> {
     Ok((room, event))
 }
 
-/// Authenticate and resolve a visible thread root. Every failure to reach the
-/// room or the root is the contract's 404.
+/// Resolve a visible thread root. Every failure to reach the room or the root
+/// is the contract's 404. The caller has already authenticated and checked the
+/// feature switch, so a disabled feature 404s before any room lookup.
 async fn resolve_root(
     ctx: &Ctx,
     request: &HttpRequest<Bytes>,
-) -> Result<(shitpost_core::types::Session, OwnedRoomId, OwnedEventId)> {
-    let session = room_membership::authenticate(ctx, request).await?;
+    session: &shitpost_core::types::Session,
+) -> Result<(OwnedRoomId, OwnedEventId)> {
     let (room_id, thread_id) = path_ids(request.uri().path())?;
     if event_auth::check_user_in_room_or_world_readable(
         ctx,
@@ -159,13 +160,14 @@ async fn resolve_root(
     {
         return Err(not_found());
     }
-    Ok((session, room_id, thread_id))
+    Ok((room_id, thread_id))
 }
 
 /// `GET /rooms/{roomId}/thread/{eventId}/subscription`
 pub async fn get_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    let session = room_membership::authenticate(ctx, &request).await?;
     ensure_enabled(ctx, session.user_id.as_str()).await?;
+    let (room_id, thread_id) = resolve_root(ctx, &request, &session).await?;
     let subscription = shitpost_data::repo::thread_subscriptions::get_subscription(
         &ctx.database,
         session.user_id.as_str(),
@@ -193,8 +195,9 @@ pub async fn put_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
         ));
     }
     let path = request.uri().path().to_owned();
-    let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    let session = room_membership::authenticate(ctx, &request).await?;
     ensure_enabled(ctx, session.user_id.as_str()).await?;
+    let (room_id, thread_id) = resolve_root(ctx, &request, &session).await?;
 
     let parsed: Value = if request.body().is_empty() {
         json!({})
@@ -280,8 +283,9 @@ pub async fn delete_thread_subscription(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    let session = room_membership::authenticate(ctx, &request).await?;
     ensure_enabled(ctx, session.user_id.as_str()).await?;
+    let (room_id, thread_id) = resolve_root(ctx, &request, &session).await?;
     let txn = ctx
         .database
         .begin()

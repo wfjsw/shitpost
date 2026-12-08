@@ -67,6 +67,25 @@ pub struct Config {
     /// The response field is stable since Matrix 1.4; this only gates the
     /// unstable advertisement.
     pub msc3773_enabled: bool,
+    /// MSC2716 historical batch import (default on). Gates the stable and
+    /// unstable `batch_send` endpoints and the `org.matrix.msc2716`
+    /// advertisement.
+    pub msc2716_enabled: bool,
+    /// MSC4242 state DAG room version (default on). Gates `createRoom` /
+    /// `upgradeRoom`, the advertised room version and its capability.
+    pub msc4242_enabled: bool,
+    /// MSC2654 count-as-unread semantics and advertisement (default off).
+    pub msc2654_enabled: bool,
+    /// MSC3881 pusher `enabled` / `device_id` extensions (default off).
+    pub msc3881_enabled: bool,
+    /// MSC3848 `M_NOT_JOINED` extension on not-in-room errors (default off).
+    pub msc3848_enabled: bool,
+    /// Synapse `registration.require_auth_for_profile_requests`: profile
+    /// reads require a token.
+    pub require_auth_for_profile_requests: bool,
+    /// Synapse `registration.limit_profile_requests_to_users_who_share_rooms`:
+    /// profile reads only for users sharing a room.
+    pub limit_profile_requests_to_users_who_share_rooms: bool,
     /// Synapse `room.forget_on_leave`: `leave` also forgets the room, which
     /// clients learn from `m.forget_forced_upon_leave`.
     pub forget_forced_on_leave: bool,
@@ -110,6 +129,13 @@ impl Default for Config {
             sliding_sync: SlidingSyncConfig::default(),
             msc4306_enabled: false,
             msc3773_enabled: true,
+            msc2716_enabled: true,
+            msc4242_enabled: true,
+            msc2654_enabled: false,
+            msc3881_enabled: false,
+            msc3848_enabled: false,
+            require_auth_for_profile_requests: false,
+            limit_profile_requests_to_users_who_share_rooms: false,
             forget_forced_on_leave: false,
             turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig::default(),
@@ -164,6 +190,19 @@ impl Config {
             sliding_sync: SlidingSyncConfig::from_env()?,
             msc4306_enabled: optional_t("SHITPOST_MSC4306_ENABLED")?.unwrap_or(false),
             msc3773_enabled: optional_t("SHITPOST_MSC3773_ENABLED")?.unwrap_or(true),
+            msc2716_enabled: optional_t("SHITPOST_MSC2716_ENABLED")?.unwrap_or(true),
+            msc4242_enabled: optional_t("SHITPOST_MSC4242_ENABLED")?.unwrap_or(true),
+            msc2654_enabled: optional_t("SHITPOST_MSC2654_ENABLED")?.unwrap_or(false),
+            msc3881_enabled: optional_t("SHITPOST_MSC3881_ENABLED")?.unwrap_or(false),
+            msc3848_enabled: optional_t("SHITPOST_MSC3848_ENABLED")?.unwrap_or(false),
+            require_auth_for_profile_requests: optional_t(
+                "SHITPOST_REQUIRE_AUTH_FOR_PROFILE_REQUESTS",
+            )?
+            .unwrap_or(false),
+            limit_profile_requests_to_users_who_share_rooms: optional_t(
+                "SHITPOST_LIMIT_PROFILE_REQUESTS_TO_USERS_WHO_SHARE_ROOMS",
+            )?
+            .unwrap_or(false),
             forget_forced_on_leave: optional_t("SHITPOST_FORGET_FORCED_ON_LEAVE")?.unwrap_or(false),
             turn: Box::new(TurnConfig::from_env()?),
             ephemeral: EphemeralConfig::from_env()?,

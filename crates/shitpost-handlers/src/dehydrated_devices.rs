@@ -380,8 +380,18 @@ pub async fn get_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
         .await
         .map_err(db_error)?
         .ok_or_else(|| ApiError::not_found("No dehydrated device"))?;
-    let device_data: JsonValue = serde_json::from_str(&row.device_data)
+    let mut device_data: JsonValue = serde_json::from_str(&row.device_data)
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    // Storage normalises the algorithm to ruma's unstable spelling; the
+    // settled MSC name is what the client wrote and reads back.
+    if let Some(object) = device_data.as_object_mut()
+        && object.get("algorithm").and_then(JsonValue::as_str) == Some("org.matrix.msc3814.v2")
+    {
+        object.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("m.dehydration.v2".to_owned()),
+        );
+    }
     let device_data = Raw::<DehydratedDeviceData>::from_json(
         to_raw_value(&device_data).map_err(|error| ApiError::internal_error(error.to_string()))?,
     );
@@ -837,6 +847,12 @@ mod tests {
         )
         .await;
         assert_eq!(metadata["device_id"], device);
+        // The uploaded unstable spelling is stored normalised but reported
+        // under the settled stable name.
+        assert_eq!(
+            metadata["device_data"]["algorithm"],
+            json!("m.dehydration.v2")
+        );
         assert_eq!(metadata["device_data"]["nonce"], "nonce");
     }
 
@@ -872,10 +888,11 @@ mod tests {
             .unwrap(),
         )
         .await;
-        // The stable name is stored in the normalised unstable spelling.
+        // The stable name is stored in the normalised unstable spelling but
+        // preserved on the wire.
         assert_eq!(
             metadata["device_data"]["algorithm"],
-            json!("org.matrix.msc3814.v2")
+            json!("m.dehydration.v2")
         );
         assert_eq!(metadata["device_data"]["nonce"], "nonce");
     }

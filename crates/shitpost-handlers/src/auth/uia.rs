@@ -186,6 +186,13 @@ pub fn registration_stage_params(ctx: &Ctx) -> JsonValue {
 ///
 /// `client_body` is the request body with `auth` still in it (Synapse pops
 /// `auth` into `authdict` and persists the rest as `clientdict`).
+///
+/// `request_user_id` is the authenticated caller, when the endpoint has one
+/// (reauth). The session belongs to that user for good: the first call stores
+/// it under [`SESSION_KEY_REQUEST_USER_ID`] and any later call through the
+/// same session by a different user is the 403 Synapse raises in
+/// `validate_user_via_ui_auth` (an updated device/operation cannot be smuggled
+/// under another account's half-finished stage).
 pub async fn check_ui_auth(
     ctx: &Ctx,
     request: &HttpRequest<Bytes>,
@@ -193,6 +200,7 @@ pub async fn check_ui_auth(
     client_body: &JsonValue,
     description: &str,
     params: Option<&JsonValue>,
+    request_user_id: Option<&str>,
 ) -> Result<Checked> {
     let authdict = client_body
         .get("auth")
@@ -248,6 +256,33 @@ pub async fn check_ui_auth(
             sid
         }
     };
+
+    // The session is bound to the caller for good (Synapse
+    // `validate_user_via_ui_auth`): the first request stores the user, and a
+    // later round under the same session by someone else is refused before the
+    // body or the stage is touched.
+    if let Some(request_user_id) = request_user_id {
+        let stored =
+            crate::auth::session_store::data_key(ctx, &session_id, SESSION_KEY_REQUEST_USER_ID)
+                .await?;
+        match stored.as_ref().and_then(JsonValue::as_str) {
+            Some(stored) if stored != request_user_id => {
+                return Err(ApiError::forbidden(
+                    "Requested operation has changed during the UI authentication session.",
+                ));
+            }
+            None => {
+                crate::auth::session_store::set_data_key(
+                    ctx,
+                    &session_id,
+                    SESSION_KEY_REQUEST_USER_ID,
+                    &JsonValue::String(request_user_id.to_owned()),
+                )
+                .await?;
+            }
+            Some(_) => {}
+        }
+    }
 
     // The `(ip, user_agent)` audit row. The client IP is not plumbed into the
     // request (nothing at the HTTP edge carries it), so the row is keyed by
@@ -837,6 +872,7 @@ mod tests {
             &body,
             "log in",
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -847,6 +883,54 @@ mod tests {
             .unwrap()
             .expect("session");
         assert_eq!(session.clientdict, json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_session_belongs_to_the_user_that_started_it() {
+        let ctx = db_ctx().await;
+        let session_id = start_session(&ctx).await;
+        let body = json!({ "auth": { "session": session_id } });
+        let request = HttpRequest::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/register")
+            .body(Bytes::from(body.to_string()))
+            .unwrap();
+        let flows = [vec!["m.login.dummy".to_owned()]];
+        let check = |user: &'static str| {
+            check_ui_auth(&ctx, &request, &flows, &body, "register", None, Some(user))
+        };
+
+        // The first call binds the session to the caller.
+        assert!(matches!(
+            check("@alice:example.org").await.unwrap(),
+            Checked::More { .. }
+        ));
+        assert_eq!(
+            get_session_data(&ctx, &session_id, SESSION_KEY_REQUEST_USER_ID)
+                .await
+                .unwrap(),
+            Some(json!("@alice:example.org"))
+        );
+        // The same user (e.g. a retried deleteDevice) continues.
+        assert!(matches!(
+            check("@alice:example.org").await.unwrap(),
+            Checked::More { .. }
+        ));
+
+        // Another user's request is refused with Synapse's wording, and the
+        // body of that request is not written into the session.
+        let error = check("@bob:example.org").await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            error_message(&error),
+            "Requested operation has changed during the UI authentication session."
+        );
+        assert_eq!(
+            get_session_data(&ctx, &session_id, SESSION_KEY_REQUEST_USER_ID)
+                .await
+                .unwrap(),
+            Some(json!("@alice:example.org"))
+        );
     }
 
     async fn start_session(ctx: &Ctx) -> String {

@@ -1144,7 +1144,7 @@ async fn local_thumbnails_negotiate_accept_against_the_stored_type() {
 }
 
 #[tokio::test]
-async fn thumbnails_are_always_inline_and_unnamed() {
+async fn thumbnails_are_always_inline_and_named() {
     let root = temp_root();
     let mut ctx = test_ctx(root.clone()).await;
     ctx.config.media.enable_authenticated_media = false;
@@ -1176,7 +1176,93 @@ async fn thumbnails_are_always_inline_and_unnamed() {
         .to_str()
         .unwrap();
     assert!(disposition.starts_with("inline"), "{disposition}");
-    assert!(!disposition.contains("filename"), "{disposition}");
+    assert!(
+        disposition.contains(&format!("{media_id}.png")),
+        "{disposition}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn thumbnail_zero_dimensions_are_invalid_param() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let local = ctx.config.server_name.clone();
+    let remote: ruma::OwnedServerName = "other.example.org".try_into().unwrap();
+
+    // Both arms answer before any media is looked up.
+    for server in [&local, &remote] {
+        for (width, height) in [(0u8, 8u8), (8u8, 0u8)] {
+            let error = serve_thumbnail(
+                &ctx,
+                server,
+                "missingid0000000000000",
+                UInt::from(width),
+                UInt::from(height),
+                None,
+                false,
+                None,
+                Duration::ZERO,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.0.status_code,
+                StatusCode::BAD_REQUEST,
+                "{server} {width}x{height}"
+            );
+            assert_eq!(error.errcode(), ErrorCode::InvalidParam);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn upload_filename_is_capped_at_255_bytes() {
+    let root = temp_root();
+    let ctx = test_ctx(root.clone()).await;
+    // 400 bytes of `é` plus ASCII: the cap must stop on a char boundary.
+    let name = format!("{}tail", "é".repeat(200));
+
+    let media_id = store_content(
+        &ctx,
+        &session(),
+        None,
+        Some("text/plain"),
+        Some(&name),
+        b"hi",
+    )
+    .await
+    .unwrap();
+    let row = media_repo::get_local_media(&ctx.database, &media_id)
+        .await
+        .unwrap()
+        .expect("row");
+    let stored = row.upload_name.expect("upload name");
+    assert_eq!(stored.len(), 254, "{stored}");
+    assert!(name.starts_with(&stored));
+
+    // Exactly 255 bytes survives untouched.
+    let exact = "a".repeat(255);
+    let media_id = store_content(
+        &ctx,
+        &session(),
+        None,
+        Some("text/plain"),
+        Some(&exact),
+        b"hi",
+    )
+    .await
+    .unwrap();
+    let row = media_repo::get_local_media(&ctx.database, &media_id)
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.upload_name.as_deref(), Some(exact.as_str()));
 
     let _ = std::fs::remove_dir_all(&root);
 }

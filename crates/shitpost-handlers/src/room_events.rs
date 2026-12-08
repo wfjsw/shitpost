@@ -727,20 +727,27 @@ async fn apply_label_filter(
 
 /// Pull the labels filter out of a `filter=` query parameter (a URL-encoded
 /// JSON `RoomEventFilter`) before ruma decodes — and drops — it.
-fn label_filter_from_query(query: &str) -> LabelFilter {
+///
+/// Synapse decodes `filter=` as JSON at the REST edge (`parse_filter`), so a
+/// non-object body and a non-array `org.matrix.labels` / `not_labels` are both
+/// `400 M_INVALID_PARAM` (`Filtering.check_valid_filter`).
+fn label_filter_from_query(query: &str) -> Result<LabelFilter> {
     let raw = query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| *key == "filter")
         .map(|(_, value)| crate::sync::percent_decode(value));
     let Some(raw) = raw else {
-        return LabelFilter::default();
+        return Ok(LabelFilter::default());
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return LabelFilter::default();
-    };
+    let value = serde_json::from_str::<serde_json::Value>(&raw)
+        .map_err(|error| ApiError::invalid_param(format!("Invalid filter JSON: {error}")))?;
+    if !value.is_object() {
+        return Err(ApiError::invalid_param("Filter must be a JSON object"));
+    }
+    crate::sync::filter::validate_labels_value(&value)?;
     let (labels, not_labels) = crate::sync::filter::labels_from_value(&value);
-    LabelFilter { labels, not_labels }
+    Ok(LabelFilter { labels, not_labels })
 }
 
 /// MSC3440 `related_by_senders` / `related_by_rel_types` out of the same raw
@@ -1458,7 +1465,7 @@ pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let session = authenticate(ctx, &request).await?;
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
-    let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""));
+    let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
     let request = parse_request::<get_context::v3::Request>(
         request,
         "/_matrix/client/v3/rooms/{room_id}/context/{event_id}",
@@ -1643,7 +1650,7 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     let session = authenticate(ctx, &request).await?;
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
-    let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""));
+    let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
     let related_by = related_by_from_query(request.uri().query().unwrap_or(""));
     let request = parse_request::<get_message_events::v3::Request>(
         request,
@@ -4669,7 +4676,8 @@ mod tests {
         // Synapse's `org.matrix.labels` spelling, in the query parameter.
         let labels = label_filter_from_query(
             "dir=b&filter=%7B%22org.matrix.labels%22%3A%5B%22pin%22%5D%2C%22org.matrix.not_labels%22%3A%5B%22spam%22%5D%7D",
-        );
+        )
+        .unwrap();
         assert_eq!(labels.labels, Some(vec!["pin".to_owned()]));
         assert_eq!(labels.not_labels, vec!["spam".to_owned()]);
 
@@ -4701,16 +4709,37 @@ mod tests {
         // (`Filter.__init__`, api/filtering.py:349-350 consults only
         // `org.matrix.labels` / `org.matrix.not_labels`), so it must not
         // restrict anything here either.
-        let labels = label_filter_from_query("filter=%7B%22labels%22%3A%5B%22pin%22%5D%7D");
+        let labels =
+            label_filter_from_query("filter=%7B%22labels%22%3A%5B%22pin%22%5D%7D").unwrap();
         assert_eq!(
             labels.labels, None,
             "a bare `labels` key is silently ignored, like Synapse"
         );
 
         // No filter parameter: no restriction.
-        let labels = label_filter_from_query("dir=b");
+        let labels = label_filter_from_query("dir=b").unwrap();
         assert!(labels.labels.is_none());
         assert!(labels.not_labels.is_empty());
+    }
+
+    /// Synapse `check_valid_filter`: a non-array labels value (and a
+    /// non-object filter body) is a 400, not a silently-empty allowlist.
+    #[test]
+    fn labels_filter_validation_rejects_wrong_shapes() {
+        for query in [
+            // `org.matrix.labels` is a string, not an array.
+            "filter=%7B%22org.matrix.labels%22%3A%22pin%22%7D",
+            // An array with a non-string item.
+            "filter=%7B%22org.matrix.not_labels%22%3A%5B1%5D%7D",
+            // Not a JSON object at all.
+            "filter=%5B%5D",
+        ] {
+            let error = label_filter_from_query(query).unwrap_err();
+            assert_eq!(error.0.status_code, axum::http::StatusCode::BAD_REQUEST);
+            let response = error.0.try_into_http_response::<Vec<u8>>().unwrap();
+            let body: Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(body["errcode"], "M_INVALID_PARAM");
+        }
     }
 
     // -- limit caps --------------------------------------------------------

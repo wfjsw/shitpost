@@ -48,11 +48,8 @@ const STATE_EVENT_TYPES_TO_MARK_UNREAD: [&str; 4] = [
 
 /// Synapse `_should_count_as_unread`.
 ///
-/// Synapse gates this on `experimental.msc2654_enabled`; our `Config` has no
-/// experimental section and the design lists count-as-unread as CS-visible
-/// surface (`/sync` unread counts, `event_push_summary.unread_count`), so it
-/// is computed unconditionally. Rejected and soft-failed events never reach
-/// here (federation-only), so those two checks are structural no-ops.
+/// Synapse gates this on `experimental.msc2654_enabled`; the switch lives in
+/// `Config` (default off) and the caller applies it.
 fn should_count_as_unread(event: &EventBase) -> bool {
     // Notices never count.
     if event.event_type == "m.room.message"
@@ -258,7 +255,7 @@ pub async fn evaluate_for_event(
     // Local sends are never outliers, so Synapse's `is_notifiable()` is
     // always true here; historical (backfilled) messages never take this
     // path.
-    let count_as_unread = should_count_as_unread(event);
+    let count_as_unread = ctx.config.msc2654_enabled && should_count_as_unread(event);
     let thread_id = thread_id_for_event(ctx, event).await?;
 
     let candidates = candidates_for_event(ctx, event).await?;
@@ -580,6 +577,7 @@ mod tests {
                 presence_timeout: Duration::from_secs(60),
             },
             msc4306_enabled: true,
+            msc2654_enabled: true,
 
             ..Default::default()
         };
@@ -608,7 +606,7 @@ mod tests {
 
     #[tokio::test]
     async fn evaluation_stages_and_flushes_event_push_actions() {
-        let ctx = test_ctx().await;
+        let mut ctx = test_ctx().await;
         let db = &ctx.database;
         let room = "!r:example.org";
         db.execute_unprepared(&format!(
@@ -648,6 +646,11 @@ mod tests {
             state_before,
             app_service_requests: Vec::new(),
         };
+        // MSC2654 is off: nothing counts as unread.
+        ctx.config.msc2654_enabled = false;
+        let off = evaluate_for_event(&ctx, &message, &context).await.unwrap();
+        assert!(!off.count_as_unread);
+        ctx.config.msc2654_enabled = true;
         let evaluated = evaluate_for_event(&ctx, &message, &context).await.unwrap();
 
         // The default rules notify Bob and never the sender (Synapse: "We

@@ -80,6 +80,65 @@ const MAX_AVATAR_URL_LEN: usize = 1000;
 /// key cap, checked on UTF-8 bytes.
 const MAX_CUSTOM_FIELD_LEN: usize = 255;
 
+/// The IANA timezone database directory (`m.tz` validation). `TZDIR` is the
+/// tzdata override the zoneinfo database itself honours.
+fn zoneinfo_dir() -> std::path::PathBuf {
+    std::env::var_os("TZDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/usr/share/zoneinfo"))
+}
+
+/// `m.tz` must name a zone in the IANA database. The structural check runs
+/// first (so a path traversal never reaches the filesystem) and the zone file
+/// must exist under the zoneinfo directory.
+fn check_timezone(value: &str) -> Result<()> {
+    let invalid = || ApiError::invalid_param("'m.tz' must be a valid IANA timezone");
+    if value.is_empty() || value.starts_with('/') {
+        return Err(invalid());
+    }
+    let segments: Vec<&str> = value.split('/').collect();
+    for segment in &segments {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || !segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        {
+            return Err(invalid());
+        }
+    }
+    let mut path = zoneinfo_dir();
+    for segment in segments {
+        path.push(segment);
+    }
+    if !path.is_file() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// An avatar is an `mxc://<server>/<media id>` URI; `""` clears the field and
+/// is handled by the caller. Anything else is `400 M_INVALID_PARAM`.
+fn check_avatar_url(value: &str) -> Result<()> {
+    let Some(rest) = value.strip_prefix("mxc://") else {
+        return Err(ApiError::invalid_param(
+            "'avatar_url' must be an mxc:// URI",
+        ));
+    };
+    let Some((server, media)) = rest.split_once('/') else {
+        return Err(ApiError::invalid_param(
+            "'avatar_url' must be an mxc:// URI",
+        ));
+    };
+    if server.is_empty() || media.is_empty() || rest.chars().any(char::is_whitespace) {
+        return Err(ApiError::invalid_param(
+            "'avatar_url' must be an mxc:// URI",
+        ));
+    }
+    Ok(())
+}
+
 /// Synapse `storage/databases/main/profile.py` `MAX_PROFILE_SIZE`: the whole
 /// profile must stay within 64 KiB of canonical JSON.
 const MAX_PROFILE_SIZE: usize = 65536;
@@ -93,7 +152,7 @@ const PER_VALUE_EXTRA: usize = 6;
 /// allocates one id and advances the writer watermark so the
 /// `profile_updates_key` slot of a sync token moves whenever any profile
 /// changes. Synapse has no such slot; the crate does.
-const PROFILE_UPDATES_STREAM: &str = "profile_updates";
+pub(crate) const PROFILE_UPDATES_STREAM: &str = "profile_updates";
 
 /// The profile service group's writer name in `stream_positions`. Every
 /// replica of this binary shares one logical writer: ids allocate from
@@ -195,6 +254,66 @@ fn access_token(request: &HttpRequest<Bytes>) -> Result<String> {
         }
     }
     query_token.ok_or_else(ApiError::missing_token)
+}
+
+/// Whether the request carries credentials at all (either form
+/// [`access_token`] accepts). An optional profile read treats absence as an
+/// anonymous request; a malformed credential is still an error.
+fn has_credentials(request: &HttpRequest<Bytes>) -> bool {
+    request.headers().contains_key(header::AUTHORIZATION)
+        || request.uri().query().is_some_and(|query| {
+            query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key == "access_token")
+            })
+        })
+}
+
+/// Synapse `rest/client/profile.py:_auth_and_ratelimit_profile_lookup`:
+/// authentication is optional unless `require_auth_for_profile_requests`,
+/// and a supplied credential is always resolved (and its guest / lock gates
+/// applied).
+async fn profile_requester(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<Session>> {
+    if !has_credentials(request) {
+        return if ctx.config.require_auth_for_profile_requests {
+            Err(ApiError::missing_token())
+        } else {
+            Ok(None)
+        };
+    }
+    let token = access_token(request)?;
+    requester(ctx, &token, true).await.map(Some)
+}
+
+/// Synapse `handlers/profile.py:check_profile_query_allowed` (MSC1301): with
+/// `limit_profile_requests_to_users_who_share_rooms` a requester may only read
+/// profiles of users they share a joined room with (and their own).
+async fn check_profile_query_allowed(
+    ctx: &Ctx,
+    target: &ruma::OwnedUserId,
+    requester: Option<&ruma::OwnedUserId>,
+) -> Result<()> {
+    if !ctx.config.limit_profile_requests_to_users_who_share_rooms {
+        return Ok(());
+    }
+    let Some(requester) = requester else {
+        return Ok(());
+    };
+    if requester == target {
+        return Ok(());
+    }
+    let shared =
+        rooms::does_pair_of_users_share_a_room(&ctx.database, requester.as_str(), target.as_str())
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    if !shared {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorKind::Forbidden,
+            "Profile isn't available",
+        ));
+    }
+    Ok(())
 }
 
 /// A Matrix error whose body ruma's `StandardErrorBody` cannot express: an
@@ -535,6 +654,7 @@ async fn persist_profile_change(ctx: &Ctx, user_id: &str, write: &FieldWrite) ->
     let ids = streams::stream_id_alloc::allocate_stream_ids(&txn, PROFILE_UPDATES_STREAM, 1)
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    record_profile_update(&txn, ids[0], user_id, &write.field).await?;
     streams::stream_positions::advance_stream_position(
         &txn,
         PROFILE_UPDATES_STREAM,
@@ -557,6 +677,58 @@ async fn persist_profile_change(ctx: &Ctx, user_id: &str, write: &FieldWrite) ->
         tracing::warn!(%user_id, ?error, "update_join_states failed");
     }
     Ok(())
+}
+
+/// The readable half of the `profile_updates` stream: which user's field one
+/// allocated id changed. Deletions record the field as well, so a reader can
+/// resolve it to `null`. Kept beside the stream bump it belongs to.
+async fn record_profile_update(
+    txn: &impl sea_orm::ConnectionTrait,
+    stream_id: i64,
+    user_id: &str,
+    field: &str,
+) -> Result<()> {
+    txn.execute_raw(shitpost_data::repo::sql_stmt(
+        txn.get_database_backend(),
+        "INSERT INTO profile_updates (stream_id, user_id, field) VALUES (?, ?, ?)",
+        [
+            stream_id.into(),
+            user_id.to_owned().into(),
+            field.to_owned().into(),
+        ],
+    ))
+    .await
+    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(())
+}
+
+/// The `(from, to]` window of the profile-updates log as `(user_id, field)`
+/// pairs in stream order, for MSC4429 `/sync`.
+pub(crate) async fn profile_updates_between(
+    db: &impl sea_orm::ConnectionTrait,
+    from: i64,
+    to: i64,
+) -> Result<Vec<(String, String)>> {
+    let rows = db
+        .query_all_raw(shitpost_data::repo::sql_stmt(
+            db.get_database_backend(),
+            "SELECT user_id, field FROM profile_updates WHERE stream_id > ? AND stream_id <= ? \
+             ORDER BY stream_id",
+            [from.into(), to.into()],
+        ))
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    rows.iter()
+        .map(|row| {
+            let user: String = row
+                .try_get("", "user_id")
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+            let field: String = row
+                .try_get("", "field")
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+            Ok((user, field))
+        })
+        .collect()
 }
 
 /// Synapse `ProfileWorkerStore._check_profile_size` (storage ported here
@@ -888,11 +1060,11 @@ fn json_body(status: StatusCode, value: Value) -> Result<Response> {
 /// displayname, no avatar, no custom fields — is `404 M_NOT_FOUND "Profile
 /// was not found"`, and set fields are the only keys in the response.
 ///
-/// Unauthenticated (the route table and Synapse's default config agree):
-/// `require_auth_for_profile_requests` is off and
-/// `limit_profile_requests_to_users_who_share_rooms` with it, so
-/// `check_profile_query_allowed` is a no-op.
+/// Unauthenticated by default; `require_auth_for_profile_requests` and
+/// `limit_profile_requests_to_users_who_share_rooms` gate it when configured
+/// (Synapse `check_profile_query_allowed`).
 pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let requester = profile_requester(ctx, &request).await?;
     let (parts, body) = request.into_parts();
     let (user_arg, _) = profile_path_args(parts.uri.path());
     check_user_id(&user_arg)?;
@@ -901,6 +1073,7 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         &[user_arg.as_str()],
     )?;
     let target = request.user_id;
+    check_profile_query_allowed(ctx, &target, requester.as_ref().map(|s| &s.user_id)).await?;
 
     if !is_local(ctx, &target) {
         let profile = remote_profile(ctx, &target, None).await?;
@@ -909,7 +1082,10 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
 
     let profile = accounts::get_profileinfo(&ctx.database, target.as_str()).await?;
     let extra_fields = accounts::get_profile_fields(&ctx.database, target.as_str()).await?;
-    if profile.display_name.is_none() && profile.avatar_url.is_none() && extra_fields.is_empty() {
+    if accounts::get_user_by_id(&ctx.database, target.as_str())
+        .await?
+        .is_none()
+    {
         return Err(ApiError::not_found("Profile was not found"));
     }
 
@@ -942,6 +1118,7 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
 /// describes. The remote profile is the same contract: a field the remote
 /// omits from its body is a 404.
 pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let requester = profile_requester(ctx, &request).await?;
     let (parts, body) = request.into_parts();
     let (user_arg, key_arg) = profile_path_args(parts.uri.path());
     check_user_id(&user_arg)?;
@@ -952,6 +1129,7 @@ pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
         &[user_arg.as_str(), field.as_str()],
     )?;
     let target = request.user_id;
+    check_profile_query_allowed(ctx, &target, requester.as_ref().map(|s| &s.user_id)).await?;
 
     if !is_local(ctx, &target) {
         let profile = remote_profile(ctx, &target, Some(&field)).await?;
@@ -1125,6 +1303,11 @@ pub async fn delete_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 /// JSON null (`tests/rest/client/test_profile.py::test_non_string` pins the
 /// round trip) — and `repo::accounts::set_profile_field` persists it as JSON.
 fn build_write(field: &str, value: Value, check_size: bool) -> Result<FieldWrite> {
+    if value.is_null() {
+        return Err(ApiError::invalid_param(
+            "Profile field values must not be null",
+        ));
+    }
     match field {
         "displayname" => {
             let Value::String(raw) = value else {
@@ -1169,6 +1352,9 @@ fn build_write(field: &str, value: Value, check_size: bool) -> Result<FieldWrite
                     format!("Avatar URL is too long (max {MAX_AVATAR_URL_LEN})"),
                 ));
             }
+            if !raw.is_empty() {
+                check_avatar_url(&raw)?;
+            }
             let stored = if raw.is_empty() {
                 None
             } else {
@@ -1189,12 +1375,20 @@ fn build_write(field: &str, value: Value, check_size: bool) -> Result<FieldWrite
                 check_size: check_size && sets_a_value,
             })
         }
-        _ => Ok(FieldWrite {
-            field: field.to_owned(),
-            sized: value.clone(),
-            stored: Some(value),
-            check_size,
-        }),
+        _ => {
+            if field == "m.tz" {
+                let Value::String(raw) = &value else {
+                    return Err(ApiError::invalid_param("'m.tz' must be a string"));
+                };
+                check_timezone(raw)?;
+            }
+            Ok(FieldWrite {
+                field: field.to_owned(),
+                sized: value.clone(),
+                stored: Some(value),
+                check_size,
+            })
+        }
     }
 }
 
@@ -1271,6 +1465,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
             include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
+            include_str!("../../shitpost-data/src/migrations/3350_profile_updates.sql"),
         ] {
             for statement in split_sql(migration) {
                 db.execute_unprepared(&statement)
@@ -1539,11 +1734,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_user_profile_is_404_when_nothing_is_set() {
+    async fn get_user_profile_is_an_empty_object_when_nothing_is_set() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
 
-        let error = get_user_profile(
+        let response = get_user_profile(
             &ctx,
             request(
                 http::Method::GET,
@@ -1553,9 +1748,8 @@ mod tests {
             ),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
-        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
+        .unwrap();
+        assert_eq!(json_body(response).await, json!({}));
     }
 
     #[tokio::test]
@@ -1918,6 +2112,228 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn set_avatar_url_rejects_non_mxc_values() {
+        let ctx = test_ctx().await;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+        let uri = "/_matrix/client/v3/profile/@alice:example.org/avatar_url";
+
+        for bad in [
+            "https://example.org/a.png",
+            "mxc://",
+            "mxc://example.org",
+            "mxc:///id",
+        ] {
+            let error = set_profile_field(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    uri,
+                    Some("tok"),
+                    Some(json!({ "avatar_url": bad })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(error_json(&error)["errcode"], "M_INVALID_PARAM");
+        }
+
+        set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                uri,
+                Some("tok"),
+                Some(json!({ "avatar_url": "mxc://example.org/abc" })),
+            ),
+        )
+        .await
+        .unwrap();
+        let profile = accounts::get_profileinfo(&ctx.database, "@alice:example.org")
+            .await
+            .unwrap();
+        assert_eq!(profile.avatar_url.as_deref(), Some("mxc://example.org/abc"));
+
+        // Empty still clears.
+        set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                uri,
+                Some("tok"),
+                Some(json!({ "avatar_url": "" })),
+            ),
+        )
+        .await
+        .unwrap();
+        let profile = accounts::get_profileinfo(&ctx.database, "@alice:example.org")
+            .await
+            .unwrap();
+        assert!(profile.avatar_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_profile_field_rejects_json_null() {
+        let ctx = test_ctx().await;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+        for field in ["displayname", "avatar_url", "com.example.custom"] {
+            let uri = format!("/_matrix/client/v3/profile/@alice:example.org/{field}");
+            let error = set_profile_field(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    &uri,
+                    Some("tok"),
+                    Some(json!({ field: null })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(error_json(&error)["errcode"], "M_INVALID_PARAM");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_m_tz_validates_the_iana_database() {
+        let ctx = test_ctx().await;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+        let uri = "/_matrix/client/v3/profile/@alice:example.org/m.tz";
+
+        for bad in ["Mars/Olympus", "Europe/Paris/", "/UTC", "Europe/../../etc"] {
+            let error = set_profile_field(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    uri,
+                    Some("tok"),
+                    Some(json!({ "m.tz": bad })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        let error = set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                uri,
+                Some("tok"),
+                Some(json!({ "m.tz": 42 })),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+
+        set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                uri,
+                Some("tok"),
+                Some(json!({ "m.tz": "Europe/Paris" })),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            accounts::get_profile_field(&ctx.database, "@alice:example.org", "m.tz")
+                .await
+                .unwrap(),
+            Some(json!("Europe/Paris"))
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_reads_require_a_token_when_configured() {
+        let mut ctx = test_ctx().await;
+        ctx.config.require_auth_for_profile_requests = true;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+        accounts::set_profile_displayname(&ctx.database, "@alice:example.org", Some("Alice"))
+            .await
+            .unwrap();
+        let uri = "/_matrix/client/v3/profile/@alice:example.org";
+
+        let error = get_user_profile(&ctx, request(http::Method::GET, uri, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        assert_eq!(error_json(&error)["errcode"], "M_MISSING_TOKEN");
+
+        let error = get_profile_field(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/profile/@alice:example.org/displayname",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+
+        // With a token the same reads succeed.
+        get_user_profile(&ctx, request(http::Method::GET, uri, Some("tok"), None))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_reads_can_be_limited_to_shared_rooms() {
+        let mut ctx = test_ctx().await;
+        ctx.config.limit_profile_requests_to_users_who_share_rooms = true;
+        user_with_token(&ctx, "@alice:example.org", "alice-tok").await;
+        user_with_token(&ctx, "@bob:example.org", "bob-tok").await;
+        accounts::set_profile_displayname(&ctx.database, "@bob:example.org", Some("Bob"))
+            .await
+            .unwrap();
+        let uri = "/_matrix/client/v3/profile/@bob:example.org";
+
+        let error = get_user_profile(
+            &ctx,
+            request(http::Method::GET, uri, Some("alice-tok"), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+
+        // Own profile is always readable.
+        get_user_profile(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/profile/@alice:example.org",
+                Some("alice-tok"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        // One joined room in common is enough.
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO local_current_membership \
+                 (room_id, user_id, event_id, membership) VALUES \
+                 ('!r:example.org', '@alice:example.org', '$a', 'join'), \
+                 ('!r:example.org', '@bob:example.org', '$b', 'join')",
+            )
+            .await
+            .unwrap();
+        let response = get_user_profile(
+            &ctx,
+            request(http::Method::GET, uri, Some("alice-tok"), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(json_body(response).await, json!({"displayname": "Bob"}));
     }
 
     #[tokio::test]
@@ -2348,7 +2764,6 @@ mod tests {
             ("test.array_field", json!(["test"])),
             ("test.object_field", json!({"test": "test"})),
             ("test.numeric_field", json!(1)),
-            ("test.null_field", Value::Null),
         ];
         for (key, value) in cases {
             let response = set_profile_field(
@@ -2400,7 +2815,6 @@ mod tests {
                 "test.array_field": ["test"],
                 "test.object_field": {"test": "test"},
                 "test.numeric_field": 1,
-                "test.null_field": Value::Null,
             })
         );
     }

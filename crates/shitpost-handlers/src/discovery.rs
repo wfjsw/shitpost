@@ -123,14 +123,26 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
         // unstable key the MSC's route alias is registered under.
         ("uk.tcpip.msc4133.stable", true),
         ("uk.tcpip.msc4133", true),
-        // MSC2716 historical batch import.
-        ("org.matrix.msc2716", true),
-        // MSC4242 state DAG room version support.
-        ("org.matrix.msc4242", true),
     ]
     .into_iter()
     .map(|(name, enabled)| (name.to_owned(), enabled))
     .collect();
+
+    if ctx.config.msc2716_enabled {
+        features.insert("org.matrix.msc2716".to_owned(), true);
+    }
+    if ctx.config.msc4242_enabled {
+        features.insert("org.matrix.msc4242".to_owned(), true);
+    }
+    if ctx.config.msc2654_enabled {
+        features.insert("org.matrix.msc2654".to_owned(), true);
+    }
+    if ctx.config.msc3881_enabled {
+        features.insert("org.matrix.msc3881".to_owned(), true);
+    }
+    if ctx.config.msc3848_enabled {
+        features.insert("org.matrix.msc3848".to_owned(), true);
+    }
 
     if ctx.config.auth.login_via_existing_enabled {
         features.insert("org.matrix.msc3882".to_owned(), true);
@@ -213,7 +225,7 @@ pub async fn get_wellknown(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
 /// `m.homeserver.base_url = public_baseurl`, then `m.identity_server` when
 /// `default_identity_server` is set, then `extra_well_known_client_content`
 /// for keys not already present.
-fn well_known_document(config: &shitpost_core::Config) -> Option<JsonValue> {
+pub(crate) fn well_known_document(config: &shitpost_core::Config) -> Option<JsonValue> {
     let base_url = public_baseurl(config)?;
     let mut document = serde_json::Map::new();
     document.insert("m.homeserver".to_owned(), json!({ "base_url": base_url }));
@@ -384,7 +396,7 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         &ctx.database,
         session.user_id.as_str(),
         "org.matrix.msc4242",
-        true,
+        ctx.config.msc4242_enabled,
     )
     .await?;
     // MSC4140 is per-user gated by `delayed_events`, so the advertised limits
@@ -464,11 +476,14 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         json!({ "max_delay_ms": 0, "max_scheduled": 0 })
     };
     capabilities.insert("m.delayed_events".to_owned(), delayed_events.clone());
-    // MSC4140's unstable alias of the same capability.
-    capabilities.insert(
-        "org.matrix.msc4140.delayed_events".to_owned(),
-        delayed_events,
-    );
+    // MSC4140's unstable alias of the same capability, only while the user
+    // has the feature on.
+    if delayed_events_enabled {
+        capabilities.insert(
+            "org.matrix.msc4140.delayed_events".to_owned(),
+            delayed_events,
+        );
+    }
     // Synapse `m.forget_forced_upon_leave` (`capabilities.py`): whether
     // leaving also forgets the room. The stable key and the MSC4267 unstable
     // twin carry the same configured answer.
@@ -1046,6 +1061,21 @@ mod tests {
             delayed_caps(&ctx).await,
             json!({"max_delay_ms": 0, "max_scheduled": 0})
         );
+        let body = json_body(
+            get_capabilities(
+                &ctx,
+                request("/_matrix/client/v3/capabilities", Some("tok-a")),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(
+            body["capabilities"]
+                .get("org.matrix.msc4140.delayed_events")
+                .is_none(),
+            "the unstable capability is omitted while off: {body}"
+        );
     }
 
     #[tokio::test]
@@ -1124,6 +1154,127 @@ mod tests {
             body["capabilities"]["m.change_password"]["enabled"],
             json!(false)
         );
+    }
+
+    #[tokio::test]
+    async fn get_versions_gates_msc2716_and_msc4242_on_the_switch_and_override() {
+        let mut ctx = anonymous_ctx().await;
+        let features = async |ctx: &Ctx| {
+            json_body(get_versions(ctx, HttpRequest::default()).await.unwrap()).await
+                ["unstable_features"]
+                .clone()
+        };
+        let on = features(&ctx).await;
+        assert_eq!(on["org.matrix.msc2716"], json!(true));
+        assert_eq!(on["org.matrix.msc4242"], json!(true));
+
+        ctx.config.msc2716_enabled = false;
+        ctx.config.msc4242_enabled = false;
+        let off = features(&ctx).await;
+        assert!(!off.as_object().unwrap().contains_key("org.matrix.msc2716"));
+        assert!(!off.as_object().unwrap().contains_key("org.matrix.msc4242"));
+
+        // A user row turns each back on over the global default.
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEVICE", "alice-token").await;
+        let mut ctx = ctx;
+        ctx.config.msc2716_enabled = false;
+        ctx.config.msc4242_enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc2716', TRUE), \
+                        ('@alice:example.org', 'org.matrix.msc4242', TRUE)",
+            )
+            .await
+            .unwrap();
+        let response = get_versions(
+            &ctx,
+            request("/_matrix/client/versions", Some("alice-token")),
+        )
+        .await
+        .unwrap();
+        let features = json_body(response).await["unstable_features"].clone();
+        assert_eq!(features["org.matrix.msc2716"], json!(true));
+        assert_eq!(features["org.matrix.msc4242"], json!(true));
+    }
+
+    /// The advertised MSC4242 room version and the versions endpoint agree
+    /// for every (global, override) combination.
+    #[tokio::test]
+    async fn msc4242_advertisement_and_capability_agree() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEVICE", "alice-token").await;
+        async fn views(ctx: &Ctx) -> (bool, bool) {
+            let response = get_versions(
+                ctx,
+                request("/_matrix/client/versions", Some("alice-token")),
+            )
+            .await
+            .unwrap();
+            let versions = json_body(response).await["unstable_features"].clone();
+            let body = json_body(
+                get_capabilities(
+                    ctx,
+                    request("/_matrix/client/v3/capabilities", Some("alice-token")),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            (
+                versions.get("org.matrix.msc4242").is_some(),
+                body["capabilities"]["m.room_versions"]["available"]
+                    .get("org.matrix.msc4242")
+                    .is_some(),
+            )
+        }
+
+        assert_eq!(views(&ctx).await, (true, true));
+
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4242', FALSE)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(views(&ctx).await, (false, false));
+
+        ctx.config.msc4242_enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4242'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(views(&ctx).await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn get_versions_gates_the_new_opt_in_marker_advertisements() {
+        for (key, field) in [
+            ("org.matrix.msc2654", 2usize),
+            ("org.matrix.msc3881", 3),
+            ("org.matrix.msc3848", 4),
+        ] {
+            let mut ctx = anonymous_ctx().await;
+            let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap())
+                .await["unstable_features"]
+                .clone();
+            assert!(!features.as_object().unwrap().contains_key(key), "{key}");
+
+            match field {
+                2 => ctx.config.msc2654_enabled = true,
+                3 => ctx.config.msc3881_enabled = true,
+                _ => ctx.config.msc3848_enabled = true,
+            }
+            let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap())
+                .await["unstable_features"]
+                .clone();
+            assert_eq!(features[key], json!(true), "{key}");
+        }
     }
 
     #[tokio::test]

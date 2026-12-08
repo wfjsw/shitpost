@@ -412,6 +412,19 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         .map_err(db)?
         .ok_or_else(|| ApiError::forbidden(forbidden))?;
 
+    // MSC2716 has no per-endpoint servlet registration here, so the switch is
+    // enforced at the handler edge (Synapse registers no servlet while off).
+    if !crate::experimental_features::enabled(
+        &ctx.database,
+        session.user_id.as_str(),
+        "org.matrix.msc2716",
+        ctx.config.msc2716_enabled,
+    )
+    .await?
+    {
+        return Err(ApiError::not_found("Not found"));
+    }
+
     let path = request.uri().path().to_owned();
     let room_id = room_id_from_path(&path)?;
     let query = request.uri().query().unwrap_or_default();
@@ -726,6 +739,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
@@ -1157,6 +1171,52 @@ mod tests {
             .collect();
         assert!(!current.contains(&state_ids[0]));
         assert!(current.contains(&"$asjoin".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn batch_send_is_gated_on_both_routes_per_user() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let mut ctx = test_ctx(db.clone()).await;
+        let stable = format!("/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={PREV}");
+        let unstable = format!(
+            "/_matrix/client/unstable/org.matrix.msc2716/rooms/{ROOM}/batch_send?prev_event_id={PREV}"
+        );
+
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@as:example.org', 'org.matrix.msc2716', FALSE)",
+            )
+            .await
+            .unwrap();
+        for uri in [&stable, &unstable] {
+            let error = batch_send(&ctx, request(uri, Some("as-token"), Some(body())))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        // A per-user TRUE row turns the global default back on. Each alias is
+        // exercised on its own database so identical batch contents cannot
+        // collide on content-derived event ids.
+        ctx.config.msc2716_enabled = false;
+        for uri in [&stable, &unstable] {
+            let db = test_db().await;
+            seed_room(&db).await;
+            let mut ctx = test_ctx(db).await;
+            ctx.config.msc2716_enabled = false;
+            ctx.database
+                .execute_unprepared(
+                    "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                     VALUES ('@as:example.org', 'org.matrix.msc2716', TRUE)",
+                )
+                .await
+                .unwrap();
+            batch_send(&ctx, request(uri, Some("as-token"), Some(body())))
+                .await
+                .unwrap_or_else(|error| panic!("{uri}: {error:?}"));
+        }
     }
 
     #[tokio::test]

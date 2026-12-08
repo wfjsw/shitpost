@@ -52,7 +52,7 @@ use tokio::sync::broadcast::error::RecvError;
 use ruma::presence::PresenceState;
 use ruma::serde::Raw;
 use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shitpost_core::types::{Session, StoredEvent};
 use shitpost_core::{
     ApiError, MultiWriterStreamToken, Result, RoomStreamToken, StreamInstances, StreamToken,
@@ -64,7 +64,7 @@ use crate::Ctx;
 use crate::event_auth;
 use crate::message::{UnsignedExtras, wire_stored};
 use crate::visibility;
-use shitpost_ephemeral::Temp;
+use shitpost_ephemeral::{RateLimit, Temp};
 
 pub use filter::FilterCollection;
 
@@ -79,6 +79,14 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Synapse's `status_msg` ceiling (`PresenceStatusRestServlet`): longer
 /// messages are a `400 M_INVALID_PARAM`.
 const MAX_STATUS_MSG_LENGTH: usize = 5000;
+
+/// Per-user `POST /receipt/{type}/{id}` bucket: ten receipts, then two per
+/// second. The bucket is the Redis leaky bucket (`Temp::rate_limit`), shared
+/// across the deployment and keyed on the requester.
+const RC_RECEIPT: RateLimit = RateLimit {
+    burst_count: 10,
+    rate_hz: 2.0,
+};
 
 // ---------------------------------------------------------------------------
 // request plumbing: auth, path args, tokens
@@ -263,6 +271,15 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
     )
     .await
     .map_err(db)?;
+    // MSC4429 profile updates. Writers advance the watermark in the same
+    // transaction as the `profile_updates` row, so every id at or below this
+    // token has committed.
+    let profile_updates = shitpost_data::repo::streams::stream_positions::get_current_token(
+        &ctx.database,
+        crate::profile::PROFILE_UPDATES_STREAM,
+    )
+    .await
+    .map_err(db)?;
     // The typing slot is the Redis `typing:serial` counter (Synapse
     // `EventSources.get_current_token` -> `typing.get_current_key`), NOT the
     // events stream: the two move independently, and feeding the events
@@ -295,6 +312,7 @@ pub(crate) async fn current_stream_token(ctx: &Ctx) -> Result<StreamToken> {
             stream: projection,
             instance_map: BTreeMap::new(),
         },
+        profile_updates_key: profile_updates,
     })
 }
 
@@ -411,9 +429,15 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     };
 
     // A `since` at or past `now` with no timeout is the empty fast path.
-    let timeout = parsed.timeout.unwrap_or_default();
-    wait_for_stream_progress(ctx, &since, &now_token, timeout).await?;
-    let now_token = current_stream_token(ctx).await?;
+    // `full_state` ships a whole snapshot anyway, so it must not long-poll: the
+    // answer is non-empty regardless of the timeout (Synapse returns the
+    // `full_state` result as soon as it is generated).
+    let mut now_token = now_token;
+    if !parsed.full_state {
+        let timeout = parsed.timeout.unwrap_or_default();
+        wait_for_stream_progress(ctx, &since, &now_token, timeout).await?;
+        now_token = current_stream_token(ctx).await?;
+    }
 
     // Ack the to-device messages the client has already seen (Synapse
     // `generate_sync_result` deletes `<= since.to_device_key`).
@@ -423,7 +447,7 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         ack_to_device(ctx, &user_id, device_id, since.to_device_key).await?;
     }
 
-    let response = generate_sync_result(
+    let (response, unread_counts) = generate_sync_result(
         ctx,
         &user_id,
         device_id.as_deref(),
@@ -434,9 +458,11 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         parsed.use_state_after,
     )
     .await?;
-    if filter.unread_thread_notifications_unstable() {
-        // MSC3773: a client that asked through the unstable filter spelling
-        // gets both response spellings for the per-thread map.
+    let profile_updates =
+        generate_profile_updates(ctx, &user_id, &filter, since.as_ref(), &now_token).await?;
+    let msc2654 = ctx.config.msc2654_enabled;
+    let msc3773_twin = ctx.config.msc3773_enabled && filter.unread_thread_notifications_unstable();
+    if msc2654 || msc3773_twin || !profile_updates.is_empty() {
         let encoded = response
             .try_into_http_response::<Vec<u8>>()
             .map_err(|error| ApiError::internal_error(error.to_string()))?;
@@ -448,11 +474,29 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
             .and_then(|rooms| rooms.get_mut("join"))
             .and_then(Value::as_object_mut)
         {
-            for room in joined.values_mut() {
-                if let Some(threads) = room.get("unread_thread_notifications").cloned() {
+            for (room_id, room) in joined.iter_mut() {
+                if msc3773_twin
+                    && let Some(threads) = room.get("unread_thread_notifications").cloned()
+                {
+                    // MSC3773: a client that asked through the unstable filter
+                    // spelling gets both response spellings for the per-thread
+                    // map, but only while the MSC is advertised.
                     room["org.matrix.msc3773.unread_thread_notifications"] = threads;
                 }
+                if msc2654 && let Some(count) = unread_counts.get(room_id.as_str()) {
+                    room["org.matrix.msc2654.unread_count"] = json!(count);
+                }
             }
+        }
+        if !profile_updates.is_empty() {
+            // MSC4429: unstable clients get the unstable response key, stable
+            // ones the stable one.
+            let key = if filter.profile_fields_unstable() {
+                "org.matrix.msc4429.users"
+            } else {
+                "users"
+            };
+            body[key] = json!(profile_updates);
         }
         return old_sync::json_response(&body);
     }
@@ -551,7 +595,7 @@ async fn generate_sync_result(
     now: &StreamToken,
     full_state: bool,
     use_state_after: bool,
-) -> Result<SyncResponse> {
+) -> Result<(SyncResponse, BTreeMap<String, i64>)> {
     let instances = stream_instances(ctx).await?;
     // The typing slot is clamped against the client's token before the next
     // batch is encoded (RESOLVED.md `typing-presence-reset`).
@@ -560,7 +604,7 @@ async fn generate_sync_result(
     now.typing_key = typing.next_key;
     let mut next_batch = now.encode(&instances).map_err(token_error)?;
 
-    let (rooms, partial) = generate_rooms(
+    let (rooms, partial, unread_counts) = generate_rooms(
         ctx,
         user_id,
         filter,
@@ -597,7 +641,130 @@ async fn generate_sync_result(
     response.device_one_time_keys_count = one_time_key_counts(ctx, user_id, device_id).await?;
     response.device_unused_fallback_key_types =
         Some(unused_fallback_key_types(ctx, user_id, device_id).await?);
-    Ok(response)
+    Ok((response, unread_counts))
+}
+
+/// MSC4429 `users.<id>.profile_updates` / `.all` from the profile-updates
+/// stream. Only users sharing a joined room with the requester (plus the
+/// requester) are visible; `changed` resolves the window's latest value per
+/// field (`null` once the field is gone) and `all` reads the current values.
+async fn generate_profile_updates(
+    ctx: &Ctx,
+    user_id: &str,
+    filter: &FilterCollection,
+    since: Option<&StreamToken>,
+    now: &StreamToken,
+) -> Result<BTreeMap<String, Value>> {
+    let selection = filter.profile_fields();
+    if selection.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut allowed: BTreeSet<String> = BTreeSet::from([user_id.to_owned()]);
+    for room_id in shitpost_data::repo::rooms::get_rooms_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db)?
+    {
+        for member in shitpost_data::repo::rooms::get_users_in_room(&ctx.database, &room_id)
+            .await
+            .map_err(db)?
+        {
+            allowed.insert(member);
+        }
+    }
+
+    let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    if selection.all {
+        for other in &allowed {
+            let fields = current_profile_fields(ctx, other, selection).await?;
+            if !fields.is_empty() {
+                out.entry(other.clone())
+                    .or_default()
+                    .insert("all".to_owned(), Value::Object(fields));
+            }
+        }
+    }
+    if selection.changed
+        && let Some(since) = since
+    {
+        // Later rows win: one entry per (user, field), the latest value.
+        let mut changed: BTreeMap<(String, String), Value> = BTreeMap::new();
+        for (other, field) in crate::profile::profile_updates_between(
+            &ctx.database,
+            since.profile_updates_key,
+            now.profile_updates_key,
+        )
+        .await?
+        {
+            if !allowed.contains(&other) || !selection.includes(&field) {
+                continue;
+            }
+            let value = current_profile_field(ctx, &other, &field).await?;
+            changed.insert((other, field), value);
+        }
+        for ((other, field), value) in changed {
+            let entry = out
+                .entry(other)
+                .or_default()
+                .entry("profile_updates".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(object) = entry.as_object_mut() {
+                object.insert(field, value);
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(user, fields)| (user, Value::Object(fields)))
+        .collect())
+}
+
+/// Every selected, currently set field of one profile.
+async fn current_profile_fields(
+    ctx: &Ctx,
+    user_id: &str,
+    selection: &filter::ProfileFields,
+) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    let profile = shitpost_data::repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
+    if selection.includes("displayname")
+        && let Some(value) = profile.display_name
+    {
+        out.insert("displayname".to_owned(), Value::String(value));
+    }
+    if selection.includes("avatar_url")
+        && let Some(value) = profile.avatar_url
+    {
+        out.insert("avatar_url".to_owned(), Value::String(value));
+    }
+    for (field, value) in
+        shitpost_data::repo::accounts::get_profile_fields(&ctx.database, user_id).await?
+    {
+        if selection.includes(&field) {
+            out.insert(field, value);
+        }
+    }
+    Ok(out)
+}
+
+/// One field's current value, `null` when the profile no longer has it (the
+/// MSC4429 clearing signal).
+async fn current_profile_field(ctx: &Ctx, user_id: &str, field: &str) -> Result<Value> {
+    let value = match field {
+        "displayname" => {
+            shitpost_data::repo::accounts::get_profile_displayname(&ctx.database, user_id)
+                .await?
+                .map(Value::String)
+        }
+        "avatar_url" => {
+            shitpost_data::repo::accounts::get_profile_avatar_url(&ctx.database, user_id)
+                .await?
+                .map(Value::String)
+        }
+        field => {
+            shitpost_data::repo::accounts::get_profile_field(&ctx.database, user_id, field).await?
+        }
+    };
+    Ok(value.unwrap_or(Value::Null))
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +782,7 @@ async fn generate_rooms(
     typing_reset: bool,
     full_state: bool,
     use_state_after: bool,
-) -> Result<(Rooms, bool)> {
+) -> Result<(Rooms, bool, BTreeMap<String, i64>)> {
     // Synapse `generate_sync_result` (handlers/sync.py:1767-1787) decides
     // whether `_generate_sync_entry_for_rooms` runs AT ALL:
     // `include_presence_data = presence_enabled and not blocks_all_presence()`
@@ -633,10 +800,15 @@ async fn generate_rooms(
     let include_presence_data =
         ctx.config.presence.enabled && !presence_blocks_all(filter.presence_filter());
     if filter.blocks_all_rooms() && !include_presence_data && since.is_none() {
-        return Ok((Rooms::new(), false));
+        return Ok((Rooms::new(), false, BTreeMap::new()));
     }
     let mut rooms = Rooms::new();
     let mut partial = false;
+    // MSC2654 `org.matrix.msc2654.unread_count` is a ROOM-level key (Synapse
+    // sync.py:2986-2987 is outside the counts block). Only collected while the
+    // switch is on, so the disabled path pays nothing.
+    let msc2654 = ctx.config.msc2654_enabled;
+    let mut unread_counts: BTreeMap<String, i64> = BTreeMap::new();
 
     // Synapse `_get_room_changes_for_incremental_sync` (sync.py:2411-2461)
     // computes `newly_joined_rooms` once and carries the flag on each
@@ -692,10 +864,16 @@ async fn generate_rooms(
             )
             .await
             {
-                Ok(value) => match serde_json::from_value::<JoinedRoom>(value) {
+                Ok(value) => match serde_json::from_value::<JoinedRoom>(value.clone()) {
                     Ok(room) => {
                         if let Ok(id) = room_id.parse() {
                             rooms.join.insert(id, room);
+                        }
+                        if let Some(count) = value
+                            .get("org.matrix.msc2654.unread_count")
+                            .and_then(Value::as_i64)
+                        {
+                            unread_counts.insert(room_id.clone(), count);
                         }
                     }
                     Err(error) => {
@@ -710,7 +888,7 @@ async fn generate_rooms(
             }
             continue;
         }
-        let entry = generate_joined_room(
+        let (entry, unread_count) = generate_joined_room(
             ctx,
             user_id,
             &room_id,
@@ -740,6 +918,9 @@ async fn generate_rooms(
                 }),
                 entry,
             );
+            if msc2654 {
+                unread_counts.insert(room_id.clone(), unread_count);
+            }
         }
     }
 
@@ -907,7 +1088,7 @@ async fn generate_rooms(
             }
         }
     }
-    Ok((rooms, partial))
+    Ok((rooms, partial, unread_counts))
 }
 
 /// Internal fan-in: projection stream rows for one user/room.
@@ -997,7 +1178,7 @@ pub async fn internal_sync_room(
         .transpose()?;
     let now = current_stream_token(ctx).await?;
     let filter = FilterCollection::new(Default::default());
-    let room = generate_joined_room(
+    let (room, unread_count) = generate_joined_room(
         ctx,
         user_id,
         room_id,
@@ -1010,7 +1191,17 @@ pub async fn internal_sync_room(
         false,
     )
     .await?;
-    serde_json::to_value(room).map_err(|error| ApiError::internal_error(error.to_string()))
+    let mut value =
+        serde_json::to_value(room).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    if ctx.config.msc2654_enabled
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "org.matrix.msc2654.unread_count".to_owned(),
+            json!(unread_count),
+        );
+    }
+    Ok(value)
 }
 
 /// Synapse `_generate_room_entry` for a joined room.
@@ -1026,7 +1217,7 @@ async fn generate_joined_room(
     full_state: bool,
     use_state_after: bool,
     newly_joined: bool,
-) -> Result<JoinedRoom> {
+) -> Result<(JoinedRoom, i64)> {
     let mut entry = JoinedRoom::new();
 
     // Synapse keys BOTH the timeline page and the state delta on the
@@ -1087,8 +1278,14 @@ async fn generate_joined_room(
     )
     .await
     .map_err(db)?;
+    // MSC2654's room-level `org.matrix.msc2654.unread_count` is the same value
+    // the Synapse branch assigns to `room_sync.unread_count`
+    // (handlers/sync.py:4019-4047): main-timeline alone under the MSC3773
+    // thread filter, every thread summed otherwise.
+    let unread_count;
     if filter.unread_thread_notifications() {
         entry.unread_notifications = unread_notifications_count(&counts.main_timeline);
+        unread_count = counts.main_timeline.unread_count;
         let mut threads = BTreeMap::new();
         for (thread_id, thread_counts) in &counts.threads {
             let Ok(root) = thread_id.parse::<ruma::OwnedEventId>() else {
@@ -1105,8 +1302,9 @@ async fn generate_joined_room(
             total.highlight_count += thread_counts.highlight_count;
         }
         entry.unread_notifications = unread_notifications_count(&total);
+        unread_count = total.unread_count;
     }
-    Ok(entry)
+    Ok((entry, unread_count))
 }
 
 /// Synapse's `unread_notifications` block: `notification_count` +
@@ -3247,6 +3445,7 @@ async fn send_typing_edu(ctx: &Ctx, room_id: &str, user_id: &str, typing: bool, 
 pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
+    receipt_rate_limit(ctx, &user_id).await?;
     // Receipts require a JSON object body (Synapse
     // `parse_json_object_from_request`). `thread_id` must be a non-empty
     // string when present; ruma would report a non-string as `M_BAD_JSON`, so
@@ -3305,23 +3504,16 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         true,
     )
     .await?;
+    let peeking = visibility::is_peeking(member_event_id.as_deref());
     // The receipted event must exist in this room and be visible to the user.
-    let event = shitpost_data::repo::events::get_event(&ctx.database, parsed.event_id.as_str())
-        .await
-        .map_err(db)?
-        .filter(|event| event.event.room_id() == parsed.room_id)
-        .ok_or_else(|| ApiError::not_found("Event not found"))?;
-    let visible = visibility::filter_events_for_client(
+    receipt_event_in_room(
         ctx,
         &user_id,
-        vec![event],
-        visibility::is_peeking(member_event_id.as_deref()),
-        &std::collections::HashSet::new(),
+        parsed.room_id.as_ref(),
+        parsed.event_id.as_ref(),
+        peeking,
     )
     .await?;
-    if visible.is_empty() {
-        return Err(ApiError::not_found("Event not found"));
-    }
     // `m.fully_read` is room account data, not a receipt, and takes no
     // thread (`receipts.yaml`'s incompatible-receipt-type row).
     if receipt_type == "m.fully_read" {
@@ -3400,6 +3592,26 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     respond(create_receipt::v3::Response::new())
 }
 
+/// Synapse `rc_receipt` (`RequestRatelimiter` keyed on the requester):
+/// `429 M_LIMIT_EXCEEDED` with the delay to honour. Without Redis the limit is
+/// not enforced (the store is allowed to be absent).
+async fn receipt_rate_limit(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !ctx.temp.is_available() {
+        return Ok(());
+    }
+    let outcome = ctx
+        .temp
+        .rate_limit(&format!("receipt:{user_id}"), RC_RECEIPT, 1, true)
+        .await
+        .map_err(|error| ApiError::internal_error(format!("receipt rate limit: {error}")))?;
+    if !outcome.allowed {
+        return Err(ApiError::limit_exceeded(
+            outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+        ));
+    }
+    Ok(())
+}
+
 /// Map ruma's receipt-type enum to the wire name. The exact enum ruma binds
 /// to the path parameter has moved between releases, so the mapping goes
 /// through `Debug` rather than a fragile variant path. An unrecognised type
@@ -3424,6 +3636,36 @@ fn receipt_thread_str(thread: &ReceiptThread) -> Option<String> {
     }
 }
 
+/// Resolve the event a receipt or read marker names: it must exist, live in
+/// `room_id` and be visible to `user_id` (Synapse resolves the event through
+/// the event store before a receipt is accepted). A thread receipt still goes
+/// through this same check; the caller matches the thread separately.
+async fn receipt_event_in_room(
+    ctx: &Ctx,
+    user_id: &str,
+    room_id: &ruma::RoomId,
+    event_id: &ruma::EventId,
+    peeking: bool,
+) -> Result<()> {
+    let event = shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
+        .await
+        .map_err(db)?
+        .filter(|event| event.event.room_id() == room_id)
+        .ok_or_else(|| ApiError::not_found("Event not found"))?;
+    let visible = visibility::filter_events_for_client(
+        ctx,
+        user_id,
+        vec![event],
+        peeking,
+        &std::collections::HashSet::new(),
+    )
+    .await?;
+    if visible.is_empty() {
+        return Err(ApiError::not_found("Event not found"));
+    }
+    Ok(())
+}
+
 /// `POST /_matrix/client/v3/rooms/{roomId}/read_markers` — setReadMarker
 ///
 /// Synapse: `rest/client/read_marker.py:RoomReadMarkerRestServlet` +
@@ -3431,8 +3673,32 @@ fn receipt_thread_str(thread: &ReceiptThread) -> Option<String> {
 pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
+    // The body must be a JSON object with at least one of the three marker
+    // keys; `{}` is a 400 rather than a silent no-op.
+    let body = request.body().as_ref();
+    let value: Value = if body.iter().all(u8::is_ascii_whitespace) {
+        return Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ruma::api::error::ErrorKind::NotJson,
+            "Content not JSON",
+        ));
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ApiError::bad_json(format!("Content not JSON: {error}")))?
+    };
+    if !value.is_object() {
+        return Err(ApiError::bad_json("Content must be a JSON object."));
+    }
     let parsed: set_read_marker::v3::Request =
         parse_request(request, "/_matrix/client/v3/rooms/{roomId}/read_markers")?;
+    if parsed.fully_read.is_none()
+        && parsed.read_receipt.is_none()
+        && parsed.private_read_receipt.is_none()
+    {
+        return Err(ApiError::invalid_param(
+            "Please provide one of m.fully_read, m.read or m.read.private",
+        ));
+    }
     if !shitpost_data::repo::rooms::check_local_user_in_room(
         &ctx.database,
         &user_id,
@@ -3445,6 +3711,33 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
             "User {user_id} not in room {}",
             parsed.room_id
         )));
+    }
+    let (_membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
+        ctx,
+        parsed.room_id.as_str(),
+        &user_id,
+        true,
+    )
+    .await?;
+    let peeking = visibility::is_peeking(member_event_id.as_deref());
+    // Validate every named event before writing anything, so a bad id in the
+    // middle of the body cannot leave a partially applied marker.
+    for event_id in [
+        parsed.fully_read.as_ref(),
+        parsed.read_receipt.as_ref(),
+        parsed.private_read_receipt.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        receipt_event_in_room(
+            ctx,
+            &user_id,
+            parsed.room_id.as_ref(),
+            event_id.as_ref(),
+            peeking,
+        )
+        .await?;
     }
     // `m.fully_read` is account data; the read receipts are ephemeral.
     // The account-data stream write opens its own transaction here (the repo
@@ -3465,6 +3758,9 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         txn.commit().await.map_err(db)?;
         ctx.notify.publish("account_data");
     }
+    // Read markers are main-timeline receipts: the body has no thread, so the
+    // receipts are written unthreaded (the thread ROOT is a main-timeline event
+    // and passes the validation above like any other).
     for (receipt_type, event_id) in [
         ("m.read", parsed.read_receipt.as_ref()),
         ("m.read.private", parsed.private_read_receipt.as_ref()),
@@ -4165,6 +4461,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
             include_str!("../../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
+            include_str!("../../../shitpost-data/src/migrations/3350_profile_updates.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -4492,7 +4789,7 @@ mod tests {
         .unwrap();
 
         let now = current_stream_token(&ctx).await.unwrap();
-        let entry = generate_joined_room(
+        let (entry, _) = generate_joined_room(
             &ctx,
             "@alice:example.org",
             "!room:example.org",
@@ -4525,7 +4822,7 @@ mod tests {
         // stable key.
         let mut definition = FilterDefinition::default();
         definition.room.timeline.unread_thread_notifications = true;
-        let entry = generate_joined_room(
+        let (entry, _) = generate_joined_room(
             &ctx,
             "@alice:example.org",
             "!room:example.org",
@@ -4638,6 +4935,200 @@ mod tests {
             entry["unread_thread_notifications"],
             entry["org.matrix.msc3773.unread_thread_notifications"],
             "an unstable filter gets both spellings with the same map: {entry}"
+        );
+    }
+
+    /// MSC2654: the room-level `org.matrix.msc2654.unread_count` is emitted
+    /// exactly while the switch is on (0 included), never otherwise.
+    #[tokio::test]
+    async fn msc2654_unread_count_follows_the_switch() {
+        let db = test_db().await;
+        let mut ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$msg",
+            "m.room.message",
+            None,
+            2,
+            json!({"msgtype": "m.text", "body": "hi"}),
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO event_push_actions (room_id, event_id, user_id, actions, \
+             stream_ordering, topological_ordering, notif, highlight, unread, thread_id) \
+             VALUES ('!room:example.org', '$msg', '@alice:example.org', '[\"notify\"]', \
+             2, 2, 1, 0, 1, '$root')",
+        )
+        .await
+        .unwrap();
+        let uri = "/_matrix/client/v3/sync?timeout=0";
+
+        async fn sync_body(ctx: &Ctx, uri: &str) -> Value {
+            let response = sync(
+                ctx,
+                request(http::Method::GET, uri, Some("alice-token"), None),
+            )
+            .await
+            .expect("sync");
+            body_json(response).await
+        }
+
+        ctx.config.msc2654_enabled = false;
+        let body = sync_body(&ctx, uri).await;
+        let entry = &body["rooms"]["join"]["!room:example.org"];
+        assert!(
+            entry.get("org.matrix.msc2654.unread_count").is_none(),
+            "the key is omitted while the switch is off: {entry}"
+        );
+        // The stable counts are always there, switch or not.
+        assert_eq!(
+            entry["unread_notifications"]["notification_count"],
+            json!(1)
+        );
+
+        ctx.config.msc2654_enabled = true;
+        let body = sync_body(&ctx, uri).await;
+        let entry = &body["rooms"]["join"]["!room:example.org"];
+        assert_eq!(
+            entry["org.matrix.msc2654.unread_count"],
+            json!(1),
+            "the room-level unread count is the summed count: {entry}"
+        );
+    }
+
+    /// With `msc3773_enabled=false` the unstable twin is not emitted even when
+    /// the client used the unstable filter spelling; the stable map still is.
+    #[tokio::test]
+    async fn unread_thread_notifications_twin_follows_the_switch() {
+        const UNSTABLE: &str = "%7B%22room%22%3A%7B%22timeline%22%3A%7B%22org.matrix.msc3773.unread_thread_notifications%22%3Atrue%7D%7D%7D";
+        let db = test_db().await;
+        let mut ctx = test_ctx(db.clone()).await;
+        ctx.config.msc3773_enabled = false;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$msg",
+            "m.room.message",
+            None,
+            2,
+            json!({"msgtype": "m.text", "body": "hi"}),
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO event_push_actions (room_id, event_id, user_id, actions, \
+             stream_ordering, topological_ordering, notif, highlight, unread, thread_id) \
+             VALUES ('!room:example.org', '$msg', '@alice:example.org', '[\"notify\"]', \
+             2, 2, 0, 0, 1, '$root')",
+        )
+        .await
+        .unwrap();
+
+        let response = sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v3/sync?timeout=0&filter={UNSTABLE}"),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("sync");
+        let body = body_json(response).await;
+        let entry = &body["rooms"]["join"]["!room:example.org"];
+        assert!(
+            entry.get("unread_thread_notifications").is_some(),
+            "the stable map is still emitted: {entry}"
+        );
+        assert!(
+            entry
+                .get("org.matrix.msc3773.unread_thread_notifications")
+                .is_none(),
+            "no unstable twin while the switch is off: {entry}"
+        );
+    }
+
+    /// `full_state=true` must answer at once, ignoring the long-poll timeout:
+    /// the snapshot is non-empty even with a `since` at the current frontier.
+    #[tokio::test]
+    async fn full_state_sync_ignores_the_timeout() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        // `set_presence=offline` keeps presence from moving the frontier, so
+        // only the wait under test can hold the response back.
+        let initial = sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/sync?timeout=0&set_presence=offline",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("initial sync");
+        let since = body_json(initial).await["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let started = std::time::Instant::now();
+        let response = sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/sync?timeout=60000&full_state=true&since={since}\
+                     &set_presence=offline"
+                ),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("full state sync");
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "full_state answered after {elapsed:?} of a 60s timeout"
+        );
+        let body = body_json(response).await;
+        assert!(
+            body["rooms"]["join"]["!room:example.org"].is_object(),
+            "the full state ships the joined room: {body}"
         );
     }
 
@@ -6850,7 +7341,7 @@ mod tests {
         // `since` at the default (all-zero) token: the window still covers
         // every event above, so an omitted `!quiet`/`!push` means "no
         // updates", not "window clipped".
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6882,7 +7373,7 @@ mod tests {
         // The explicit zeroes are still written for a room entry that is
         // built, so a client that clears its badge on an explicit 0 sees the
         // clear once the room IS sent (handlers/sync.py:2978-2979).
-        let entry = generate_joined_room(
+        let (entry, _) = generate_joined_room(
             &ctx,
             "@alice:example.org",
             "!quiet:example.org",
@@ -7183,7 +7674,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7298,7 +7789,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7349,7 +7840,7 @@ mod tests {
         let definition: FilterDefinition =
             serde_json::from_value(raw.clone()).expect("filter definition");
         let filter = FilterCollection::from_raw(definition, &raw);
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -7531,7 +8022,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7683,7 +8174,7 @@ mod tests {
             account_data_key: 100,
             ..Default::default()
         };
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -7812,7 +8303,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -8034,7 +8525,7 @@ mod tests {
             ..Default::default()
         };
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -8097,7 +8588,7 @@ mod tests {
         .await;
 
         let now = current_stream_token(&ctx).await.unwrap();
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             // The default filter: `include_leave` is false.
@@ -9452,7 +9943,7 @@ mod tests {
 
         // Initial sync (no since), full_state=true so the `|| full_state`
         // joined gate would otherwise emit !r as an empty entry too.
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "room": { "rooms": [] }, "presence": { "types": [] } })),
@@ -9490,7 +9981,7 @@ mod tests {
         // (sync.py:193-196) and `invited.extend` (sync.py:2347) carries no
         // room-id filter — `_room_filter` only chains into the four event
         // sections (api/filtering.py:254-278), never into invite/knock.
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "room": { "rooms": [] } })),
@@ -9564,7 +10055,7 @@ mod tests {
             room_key: RoomStreamToken::live(30),
             ..Default::default()
         };
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -9702,7 +10193,7 @@ mod tests {
             room_key: RoomStreamToken::live(30),
             ..Default::default()
         };
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -9807,7 +10298,7 @@ mod tests {
             serde_json::from_value(filter_raw.clone()).expect("filter definition");
         let filter = FilterCollection::from_raw(definition, &filter_raw);
 
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -9832,7 +10323,7 @@ mod tests {
         // Control: without `full_state` the same empty entry is dropped
         // (ArchivedSyncResult.__bool__ is False, sync.py:170-180) — the
         // `|| full_state` clause is what flips it.
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -10083,7 +10574,7 @@ mod tests {
             room_key: RoomStreamToken::live(10),
             ..Default::default()
         };
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -10104,7 +10595,7 @@ mod tests {
             room_key: RoomStreamToken::live(70),
             ..Default::default()
         };
-        let (rooms, _) = generate_rooms(
+        let (rooms, _, _) = generate_rooms(
             &ctx,
             "@alice:example.org",
             &filter,
@@ -10435,6 +10926,150 @@ mod tests {
             .expect("hint published")
             .unwrap();
         assert_eq!(&*hint, "receipts");
+    }
+
+    /// setReadMarker requires a body naming at least one marker, and validates
+    /// every named event (exists, in this room, visible) before writing any.
+    #[tokio::test]
+    async fn set_read_marker_requires_a_body_and_validates_every_event() {
+        let (db, ctx) = receipt_fixture().await;
+        seed_event_row_in(
+            &db,
+            "!other:example.org",
+            "@alice:example.org",
+            "$other-room",
+            "m.room.message",
+            None,
+            9,
+            json!({"msgtype": "m.text", "body": "elsewhere"}),
+        )
+        .await;
+        let uri = "/_matrix/client/v3/rooms/!room:example.org/read_markers";
+        let post = |body: Option<Value>| {
+            let ctx = &ctx;
+            async move {
+                set_read_marker(
+                    ctx,
+                    request(http::Method::POST, uri, Some("alice-token"), body),
+                )
+                .await
+            }
+        };
+
+        // No body at all, and an object with no marker key.
+        let error = post(None).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_NOT_JSON");
+        let error = post(Some(json!({}))).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+
+        // A missing event, and one that lives in another room, are 404.
+        for event in ["$missing", "$other-room"] {
+            let error = post(Some(json!({"m.read": event}))).await.unwrap_err();
+            assert_eq!(
+                error.0.status_code,
+                http::StatusCode::NOT_FOUND,
+                "event {event}"
+            );
+        }
+
+        // Validation runs before any write: the valid `m.fully_read` half is
+        // not stored when `m.read` names a missing event.
+        let error = post(Some(
+            json!({"m.fully_read": "$fully", "m.read": "$missing"}),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        let data = shitpost_data::repo::account_data::get_account_data_for_room(
+            &db,
+            "@alice:example.org",
+            "!room:example.org",
+        )
+        .await
+        .unwrap();
+        assert!(!data.contains_key("m.fully_read"));
+        assert_eq!(receipt_rows(&db, "m.read").await, 0);
+
+        // The thread root is a main-timeline event, and a thread reply is still
+        // a valid main-timeline marker: both store, unthreaded.
+        let response = post(Some(json!({
+            "m.read": "$root",
+            "m.read.private": "$in-thread",
+        })))
+        .await
+        .expect("read marker");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(receipt_rows(&db, "m.read").await, 1);
+        assert_eq!(receipt_rows(&db, "m.read.private").await, 1);
+        let rows = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT DISTINCT thread_id FROM receipts_linearized".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let threads: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect();
+        assert_eq!(threads, vec![String::new()], "markers are unthreaded");
+    }
+
+    /// `postReceipt` is rate-limited per user: the bucket is drained into a
+    /// `429 M_LIMIT_EXCEEDED` with `Retry-After`, and another user's bucket is
+    /// untouched by it.
+    #[tokio::test]
+    async fn post_receipt_is_rate_limited_per_user_with_retry_after() {
+        let url = std::env::var("SHITPOST_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+        let (db, mut ctx) = receipt_fixture().await;
+        let Ok(temp) = shitpost_ephemeral::Temp::connect(Some(&url)).await else {
+            return;
+        };
+        ctx.temp = temp;
+        // Separate users keep this bucket clear of the other receipt tests.
+        for (user, token, device, stream) in [
+            ("@bob:example.org", "bob-token", "BOBDEV", 20),
+            ("@carol:example.org", "carol-token", "CAROLDEV", 21),
+        ] {
+            seed_user(&db, user, token, device).await;
+            seed_membership(&db, "!room:example.org", user, "$join", "join", stream).await;
+        }
+
+        async fn post(ctx: &Ctx, token: &str) -> Result<Response> {
+            let uri = "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$read";
+            post_receipt(
+                ctx,
+                request(http::Method::POST, uri, Some(token), Some(json!({}))),
+            )
+            .await
+        }
+
+        let mut limited = None;
+        for _ in 0..RC_RECEIPT.burst_count * 3 {
+            match post(&ctx, "bob-token").await {
+                Ok(_) => {}
+                Err(error) => {
+                    limited = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = limited.expect("the burst is exhausted");
+        assert_eq!(error.0.status_code, http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(receipt_error(&error)["errcode"], "M_LIMIT_EXCEEDED");
+        let response = error.0.clone().try_into_http_response::<Vec<u8>>().unwrap();
+        assert!(
+            response.headers().contains_key(http::header::RETRY_AFTER),
+            "the 429 carries Retry-After"
+        );
+
+        // Carol has her own bucket.
+        post(&ctx, "carol-token")
+            .await
+            .expect("another user is not limited");
     }
 
     /// The `thread_id` rows of receipts.yaml's 400: non-string, empty,

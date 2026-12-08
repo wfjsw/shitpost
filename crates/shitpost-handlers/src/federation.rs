@@ -715,7 +715,9 @@ pub(crate) async fn send_receipt_edu(
     ts: i64,
     stream_id: i64,
 ) {
-    if !matches!(receipt_type, "m.read" | "m.read.private") {
+    // `m.read.private` is private to the receiving user's server: it never
+    // leaves this homeserver, so only plain `m.read` is federated.
+    if receipt_type != "m.read" {
         return;
     }
     let Ok(user) = user_id.parse::<OwnedUserId>() else {
@@ -1080,9 +1082,9 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                     continue;
                 };
                 for (receipt_type, events) in types {
-                    // Only the two federated receipt types; Synapse ignores
-                    // anything else on the wire.
-                    if !matches!(receipt_type.as_str(), "m.read" | "m.read.private") {
+                    // Only `m.read` is federated; `m.read.private` belongs
+                    // to the origin server's copy and is ignored here.
+                    if receipt_type != "m.read" {
                         continue;
                     }
                     let Some(events) = events.as_object() else {
@@ -1580,6 +1582,12 @@ pub async fn query_directory(ctx: &Ctx, alias: &str) -> Result<Value> {
 }
 
 pub async fn query_profile(ctx: &Ctx, user_id: &str, field: Option<&str>) -> Result<Value> {
+    // The query string arrives still escaped here; only a percent-encoded
+    // custom key (`org.example.color%2Efoo`-style) would otherwise miss the
+    // stored key. `%` is outside the key grammar, so decoding a plain key is
+    // a no-op.
+    let field = field.map(crate::sync::percent_decode);
+    let field = field.as_deref();
     let user: OwnedUserId = user_id
         .parse()
         .map_err(|error: ruma::IdParseError| ApiError::bad_json(error.to_string()))?;
@@ -3478,11 +3486,26 @@ mod tests {
             );
         }
 
-        // A receipt whose own server is remote does not go back to it.
+        // `m.read.private` is not federated at all.
         send_receipt_edu(
             &ctx,
             "!r:example.org",
             "m.read.private",
+            "@bob:origin.org",
+            "$event2",
+            None,
+            99,
+            8,
+        )
+        .await;
+        assert_eq!(outbox_rows(&ctx).await.len(), 2);
+
+        // A federated receipt whose own server is remote does not go back to
+        // it.
+        send_receipt_edu(
+            &ctx,
+            "!r:example.org",
+            "m.read",
             "@bob:origin.org",
             "$event2",
             None,
@@ -3523,9 +3546,9 @@ mod tests {
         })
     }
 
-    /// Inbound receipt EDUs: unknown types, non-object content/data and a
-    /// missing or non-integer `ts` are ignored; `ts` is retained and a replay
-    /// writes nothing new.
+    /// Inbound receipt EDUs: unknown types (including `m.read.private`),
+    /// non-object content/data and a missing or non-integer `ts` are ignored;
+    /// `ts` is retained and a replay writes nothing new.
     #[tokio::test]
     async fn inbound_receipt_edu_validates_and_is_idempotent() {
         let (ctx, _) = test_ctx(test_db().await).await;
@@ -3539,6 +3562,20 @@ mod tests {
                 "edu_type": "m.receipt",
                 "content": { "!r:example.org": { "m.fully_read": { "$event": { "@bob:origin.org": {"ts": 1} } } } },
             }),
+        )
+        .await
+        .unwrap();
+        // A private receipt sent by a peer is not accepted either: the origin
+        // server's copy is authoritative.
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &receipt_edu(
+                "!r:example.org",
+                "m.read.private",
+                "@bob:origin.org",
+                json!({"ts": 2}),
+            ),
         )
         .await
         .unwrap();
@@ -3957,6 +3994,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.0.status_code, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn query_profile_percent_decodes_the_field() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        repo::accounts::register_user(
+            &ctx.database,
+            "@u:example.org",
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        repo::accounts::set_profile_field(
+            &ctx.database,
+            "@u:example.org",
+            "org.example.color",
+            &json!("red"),
+        )
+        .await
+        .unwrap();
+
+        let response = query_profile(&ctx, "@u:example.org", Some("org.example.col%6Fr"))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"org.example.color": "red"}));
     }
 
     #[tokio::test]

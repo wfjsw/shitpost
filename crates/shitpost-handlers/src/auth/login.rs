@@ -27,6 +27,9 @@ use crate::Ctx;
 /// id; the device is named for them so the column stays non-null.
 pub const GUEST_DEVICE_ID: &str = "guest_device";
 
+/// Synapse `handlers/device.py:MAX_DEVICE_DISPLAY_NAME_LEN`.
+pub const MAX_DEVICE_DISPLAY_NAME_LEN: usize = 100;
+
 /// Synapse `INVALID_USERNAME_OR_PASSWORD` (`handlers/auth.py`). One message
 /// for "no such user" and "wrong password" so the endpoint is not a user
 /// enumeration oracle.
@@ -854,7 +857,7 @@ pub async fn validate_login(
     let login_type = submission
         .get("type")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| ApiError::invalid_param("Bad parameter: type"))?;
+        .ok_or_else(|| ApiError::missing_param("Missing 'type' key"))?;
 
     match login_type {
         "m.login.password" => {
@@ -1102,16 +1105,45 @@ pub async fn create_login_token_for_user_id(
     Ok(token)
 }
 
-/// Consume a login token. Missing, reused, and expired are the same
-/// `403 M_FORBIDDEN` (Synapse `consume_login_token` collapses the three).
+/// Consume a login token.
+///
+/// A missing token stays the generic `403 M_FORBIDDEN` "Invalid login token";
+/// an expired or already-spent one is the 401 with its own errcode, so a client
+/// can tell "log in from scratch" from "this link is stale"
+/// (`M_LOGIN_TOKEN_EXPIRED` / `M_LOGIN_TOKEN_ALREADY_USED`, Synapse
+/// `LoginTokenExpired` / `LoginTokenAlreadyUsed`).
 pub async fn consume_login_token(
     ctx: &Ctx,
     token: &str,
 ) -> Result<repo::auth::LoginTokenLookupResult> {
-    repo::auth::consume_login_token(&ctx.database, token)
+    use repo::auth::ConsumeLoginTokenStatus;
+    match repo::auth::consume_login_token_status(&ctx.database, token, now_ms())
         .await
         .map_err(db_err)?
-        .ok_or_else(|| ApiError::forbidden("Invalid login token"))
+    {
+        ConsumeLoginTokenStatus::Consumed(result) => Ok(result),
+        ConsumeLoginTokenStatus::NotFound => Err(ApiError::forbidden("Invalid login token")),
+        ConsumeLoginTokenStatus::AlreadyUsed => Err(login_token_error(
+            "M_LOGIN_TOKEN_ALREADY_USED",
+            "Login token has already been used",
+        )),
+        ConsumeLoginTokenStatus::Expired => Err(login_token_error(
+            "M_LOGIN_TOKEN_EXPIRED",
+            "Login token has expired",
+        )),
+    }
+}
+
+/// `401` with an errcode outside ruma's `ErrorKind` set (`M_LOGIN_TOKEN_*`),
+/// so the body is a JSON object of the two spec fields.
+fn login_token_error(errcode: &str, message: &str) -> ApiError {
+    ApiError(ruma::api::error::Error::new(
+        http::StatusCode::UNAUTHORIZED,
+        ruma::api::error::ErrorBody::Json(json!({
+            "errcode": errcode,
+            "error": message,
+        })),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1156,21 @@ pub struct IssuedSession {
     pub access_token: String,
     pub valid_until_ms: Option<i64>,
     pub refresh_token: Option<String>,
+}
+
+/// Synapse `handlers/device.py:_check_device_name_length`: a display name is
+/// at most [`MAX_DEVICE_DISPLAY_NAME_LEN`] bytes.
+fn check_device_display_name_length(name: Option<&str>) -> Result<()> {
+    if let Some(name) = name
+        && name.len() > MAX_DEVICE_DISPLAY_NAME_LEN
+    {
+        return Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ruma::api::error::ErrorKind::TooLarge,
+            format!("Device display name is too long (max {MAX_DEVICE_DISPLAY_NAME_LEN})"),
+        ));
+    }
+    Ok(())
 }
 
 /// Synapse `RegistrationHandler.check_device_id` (`handlers/register.py`):
@@ -1184,6 +1231,7 @@ pub async fn issue_session(
     is_guest: bool,
     should_issue_refresh_token: bool,
 ) -> Result<IssuedSession> {
+    check_device_display_name_length(initial_device_display_name)?;
     let device_id: OwnedDeviceId = match device_id {
         Some(device_id) => {
             validate_device_id_for_user(ctx, user_id, device_id).await?;

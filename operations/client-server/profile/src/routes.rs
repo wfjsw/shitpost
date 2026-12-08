@@ -15,6 +15,10 @@ pub fn routes() -> Router<ServiceState> {
             routing::get(endpoints::v3::get_matrix_client_profile_user_id::handle),
         )
         .route(
+            "/_matrix/client/unstable/uk.tcpip.msc4133/profile/{userId}",
+            routing::get(endpoints::v3::get_matrix_client_profile_user_id::handle),
+        )
+        .route(
             "/_matrix/client/v3/profile/{userId}/{keyName}",
             routing::get(endpoints::v3::get_matrix_client_profile_user_id_key_name::handle)
                 .put(endpoints::v3::put_matrix_client_profile_user_id_key_name::handle)

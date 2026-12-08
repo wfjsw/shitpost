@@ -442,6 +442,7 @@ async fn validate_user_via_ui_auth(
         body,
         description,
         None,
+        Some(&lookup.user_id),
     )
     .await
     {
@@ -2002,6 +2003,7 @@ async fn reset_without_token(
             body,
             "modify your account password",
             None,
+            None,
         )
         .await?
         {
@@ -2064,6 +2066,7 @@ async fn reset_without_token(
         &flows,
         body,
         "modify your account password",
+        None,
         None,
     )
     .await?

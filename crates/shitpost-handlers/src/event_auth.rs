@@ -232,7 +232,7 @@ pub async fn check_user_in_room(
 ) -> Result<(String, Option<String>)> {
     match usable_membership(ctx, room_id, user_id, allow_departed_users).await? {
         Some((membership, event_id)) => Ok((membership, Some(event_id))),
-        None => Err(not_joined(user_id, room_id)),
+        None => Err(not_joined(ctx, user_id, room_id).await),
     }
 }
 
@@ -311,25 +311,33 @@ fn forbidden(error: String) -> ApiError {
 /// (`Codes.FORBIDDEN` = `M_FORBIDDEN`) stays in `errcode` so existing clients
 /// keep seeing the code they know, and the MSC3848 spelling
 /// (`Codes.NOT_JOINED` = `ORG.MATRIX.MSC3848.NOT_JOINED`, `api/errors.py:98`)
-/// rides in `org.matrix.msc3848.unstable.errcode`. Synapse gates that extra
-/// key on `experimental.msc3848_enabled`; `Config` has no such switch and the
-/// key is additive, so it is always emitted rather than half-implementing a
-/// config flag.
+/// rides in `org.matrix.msc3848.unstable.errcode` only while the feature is
+/// on for the user (Synapse gates it on `experimental.msc3848_enabled`).
 ///
 /// ruma's `ErrorKind` has no variant for the MSC3848 spelling and
 /// `CustomErrorKind` is not constructible, so the body is assembled directly;
 /// there is still only one error type.
-fn not_joined(user_id: &str, room_id: &str) -> ApiError {
+async fn not_joined(ctx: &Ctx, user_id: &str, room_id: &str) -> ApiError {
     let mut body = serde_json::Map::new();
     body.insert("errcode".to_owned(), serde_json::json!("M_FORBIDDEN"));
     body.insert(
         "error".to_owned(),
         serde_json::json!(format!("User {user_id} not in room {room_id}")),
     );
-    body.insert(
-        "org.matrix.msc3848.unstable.errcode".to_owned(),
-        serde_json::json!("ORG.MATRIX.MSC3848.NOT_JOINED"),
-    );
+    if crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc3848",
+        ctx.config.msc3848_enabled,
+    )
+    .await
+    .unwrap_or(ctx.config.msc3848_enabled)
+    {
+        body.insert(
+            "org.matrix.msc3848.unstable.errcode".to_owned(),
+            serde_json::json!("ORG.MATRIX.MSC3848.NOT_JOINED"),
+        );
+    }
     ApiError(ruma::api::error::Error::new(
         http::StatusCode::FORBIDDEN,
         ruma::api::error::ErrorBody::Json(serde_json::Value::Object(body)),
@@ -1383,4 +1391,69 @@ pub async fn policy_accepts(
     Ok(payloads.iter().any(|payload| {
         shitpost_cluster::signer::verify_signature(&public, payload, signature).is_ok()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+
+    async fn test_db() -> DatabaseConnection {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        db.execute_unprepared(include_str!(
+            "../../shitpost-data/src/migrations/0150_accounts_experimental.sql"
+        ))
+        .await
+        .unwrap();
+        db
+    }
+
+    async fn test_ctx() -> Ctx {
+        Ctx::new(shitpost_core::Config::default(), test_db().await)
+            .await
+            .unwrap()
+    }
+
+    fn body(error: &ApiError) -> serde_json::Value {
+        match &error.0.body {
+            ruma::api::error::ErrorBody::Json(value) => value.clone(),
+            _ => serde_json::Value::Null,
+        }
+    }
+
+    #[tokio::test]
+    async fn msc3848_extension_follows_the_switch_and_override() {
+        let mut ctx = test_ctx().await;
+        let error = not_joined(&ctx, "@a:example.org", "!r:example.org").await;
+        assert_eq!(body(&error)["errcode"], serde_json::json!("M_FORBIDDEN"));
+        assert!(
+            body(&error)
+                .get("org.matrix.msc3848.unstable.errcode")
+                .is_none()
+        );
+
+        ctx.config.msc3848_enabled = true;
+        let error = not_joined(&ctx, "@a:example.org", "!r:example.org").await;
+        assert_eq!(
+            body(&error)["org.matrix.msc3848.unstable.errcode"],
+            serde_json::json!("ORG.MATRIX.MSC3848.NOT_JOINED")
+        );
+
+        // A per-user row turns it on while the global switch is off.
+        ctx.config.msc3848_enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@a:example.org', 'org.matrix.msc3848', TRUE)",
+            )
+            .await
+            .unwrap();
+        let error = not_joined(&ctx, "@a:example.org", "!r:example.org").await;
+        assert_eq!(
+            body(&error)["org.matrix.msc3848.unstable.errcode"],
+            serde_json::json!("ORG.MATRIX.MSC3848.NOT_JOINED")
+        );
+    }
 }

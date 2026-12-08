@@ -89,13 +89,24 @@ fn require(pairs: &str, key: &str) -> Result<String> {
         .ok_or_else(|| ApiError::missing_param(format!("Missing '{key}' argument")))
 }
 
-/// The redirect target, validated as something a browser can follow.
+/// The redirect target, validated as something a browser can follow: an
+/// absolute `http(s)` URL with an authority. The `://` test alone lets
+/// `javascript://example.org/%0Aalert(1)` through, which the browser runs as
+/// script instead of visiting.
 fn redirect_url(pairs: &str) -> Result<String> {
     let url = param(pairs, "redirect_url")
         .or_else(|| param(pairs, "redirectUrl"))
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::missing_param("Missing 'redirect_url' argument"))?;
-    if !url.contains("://") {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(ApiError::invalid_param("Invalid 'redirect_url' argument"));
+    };
+    let has_host = !rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .is_empty();
+    if !matches!(scheme, "http" | "https") || !has_host {
         return Err(ApiError::invalid_param("Invalid 'redirect_url' argument"));
     }
     Ok(url)
@@ -453,6 +464,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(completed(&ctx, &session).await, ["m.login.terms"]);
+    }
+
+    #[test]
+    fn redirect_url_requires_an_absolute_http_url_with_a_host() {
+        assert_eq!(
+            redirect_url("redirect_url=https://c.example/done").unwrap(),
+            "https://c.example/done"
+        );
+        assert_eq!(
+            redirect_url("redirectUrl=http%3A%2F%2Fc.example").unwrap(),
+            "http://c.example"
+        );
+        for bad in [
+            "redirect_url=/app",
+            "redirect_url=javascript:alert(1)",
+            // The scheme says javascript even though `://` is present.
+            "redirect_url=javascript://example.org/%0Aalert(1)",
+            "redirect_url=https://?next",
+            "redirect_url=data://text/plain,hi",
+        ] {
+            assert_eq!(
+                redirect_url(bad).unwrap_err().errcode().as_str(),
+                "M_INVALID_PARAM",
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

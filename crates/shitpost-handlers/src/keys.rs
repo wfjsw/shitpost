@@ -161,6 +161,20 @@ fn invalid_signature(message: impl Into<String>) -> ApiError {
     ))
 }
 
+/// `400 M_TOO_MANY_KEYS`. Like [`invalid_signature`], ruma's `ErrorKind` has
+/// no variant for this errcode, so the body carries the spec's fields
+/// directly — Synapse `SynapseError(400, "Too many one time keys",
+/// Codes.TOO_MANY_KEYS)`.
+fn too_many_keys(message: impl Into<String>) -> ApiError {
+    ApiError(ruma::api::error::Error::new(
+        StatusCode::BAD_REQUEST,
+        ruma::api::error::ErrorBody::Json(json!({
+            "errcode": "M_TOO_MANY_KEYS",
+            "error": message.into(),
+        })),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // signed-JSON plumbing (Synapse `signedjson` + `handlers/e2e_keys.py` helpers)
 // ---------------------------------------------------------------------------
@@ -565,6 +579,43 @@ pub(crate) async fn notify_device_update(
     Ok(())
 }
 
+/// Synapse `DeviceHandler.notify_user_signature_update`: record a
+/// `user_signature_stream` change for each target user whose cross-signing
+/// key received (or dropped) a signature, so `/keys/changes` reports it to
+/// them and to the signer. The id comes from the device-list sequence and the
+/// watermark moves in the same transaction, exactly like a device-list poke.
+async fn notify_user_signature_update(
+    txn: &DatabaseTransaction,
+    from_user_id: &OwnedUserId,
+    user_ids: &[String],
+) -> Result<()> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let stream_id =
+        streams::stream_id_alloc::allocate_stream_ids(txn, devices::DEVICE_LISTS_STREAM, 1)
+            .await
+            .map_err(db_error)?[0];
+    keys_repo::add_user_signature_changes(
+        txn,
+        stream_id,
+        from_user_id.as_str(),
+        user_ids.iter().map(String::as_str),
+    )
+    .await
+    .map_err(db_error)?;
+    streams::stream_positions::advance_stream_position(
+        txn,
+        devices::DEVICE_LISTS_STREAM,
+        devices::DEFAULT_WRITER_INSTANCE,
+        stream_id,
+        true,
+    )
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
 /// Whether `user_id` is hosted here — Synapse `is_mine_id`.
 fn is_local(ctx: &Ctx, user_id: &UserId) -> bool {
     user_id.server_name() == ctx.config.server_name
@@ -579,6 +630,9 @@ async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamInstances> {
 // ---------------------------------------------------------------------------
 // POST /keys/upload — uploadKeys
 // ---------------------------------------------------------------------------
+
+/// New one-time keys accepted in one upload (Synapse `MAX_ONE_TIME_KEYS`).
+const MAX_ONE_TIME_KEYS: usize = 100;
 
 /// `POST /_matrix/client/v3/keys/upload` — uploadKeys
 ///
@@ -619,20 +673,25 @@ pub async fn upload_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         device_keys = Some(object);
     }
 
-    // One-time keys: `algorithm:key_id` -> key. Re-uploading the same id with
-    // different content is an error (Synapse
-    // `_upload_one_time_keys_for_user`); the unique
+    // One-time keys: `algorithm:key_id` -> key. A key carrying
+    // `fallback: true` is a fallback key (MSC2732) and leaves this list for
+    // the fallback block; a missing or `false` flag is an ordinary one-time
+    // key. Re-uploading the same id with different content is an error
+    // (Synapse `_upload_one_time_keys_for_user`); the unique
     // (user, device, algorithm, key_id) constraint is the race backstop.
     let mut one_time_keys: Vec<(String, String, JsonDict)> = Vec::new();
-    for (key_id, raw) in &request.one_time_keys {
-        let (algorithm, key_id) = split_key_id(key_id.as_str())?;
+    let mut fallback_keys = JsonDict::new();
+    for (full_key_id, raw) in &request.one_time_keys {
+        let (algorithm, key_id) = split_key_id(full_key_id.as_str())?;
         let value: JsonValue = raw
             .deserialize_as()
             .map_err(|error| ApiError::bad_json(error.to_string()))?;
-        one_time_keys.push((algorithm, key_id, json_dict(&value)?));
+        if value.get("fallback").and_then(JsonValue::as_bool) == Some(true) {
+            fallback_keys.insert(full_key_id.to_string(), value);
+        } else {
+            one_time_keys.push((algorithm, key_id, json_dict(&value)?));
+        }
     }
-
-    let mut fallback_keys = JsonDict::new();
     for (key_id, raw) in &request.fallback_keys {
         let _ = split_key_id(key_id.as_str())?;
         let value: JsonValue = raw
@@ -676,6 +735,9 @@ pub async fn upload_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
                 .or_default()
                 .push(key_id.clone());
         }
+        // Only keys that are not stored yet count against Synapse's
+        // MAX_ONE_TIME_KEYS (re-uploads are accepted on top of a full set).
+        let mut new_keys = 0usize;
         for (algorithm, key_ids) in &grouped {
             let existing = keys_repo::get_e2e_one_time_keys(
                 &txn,
@@ -690,22 +752,31 @@ pub async fn upload_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
                 if key_algorithm != algorithm {
                     continue;
                 }
-                if let Some(old) = existing.get(key_id)
-                    && !one_time_keys_match(
-                        &JsonValue::Object(old.clone()),
-                        &JsonValue::Object(key.clone()),
-                    )
-                {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        ErrorKind::Unknown,
-                        format!(
-                            "One time key {algorithm}:{key_id} already exists. \
-                             Old key: {old:?}; new key: {key:?}"
-                        ),
-                    ));
+                match existing.get(key_id) {
+                    Some(old)
+                        if !one_time_keys_match(
+                            &JsonValue::Object(old.clone()),
+                            &JsonValue::Object(key.clone()),
+                        ) =>
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            ErrorKind::Unknown,
+                            format!(
+                                "One time key {algorithm}:{key_id} already exists. \
+                                 Old key: {old:?}; new key: {key:?}"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => new_keys += 1,
                 }
             }
+        }
+        if new_keys > MAX_ONE_TIME_KEYS {
+            return Err(too_many_keys(format!(
+                "Too many one time keys: at most {MAX_ONE_TIME_KEYS} new keys may be uploaded at once"
+            )));
         }
         keys_repo::add_e2e_one_time_keys(
             &txn,
@@ -1420,23 +1491,21 @@ pub async fn get_keys_changes(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     }
     changed.extend(newly_joined_or_invited_or_knocked_users);
 
-    // Synapse's `get_users_whose_signatures_changed(user_id, from_key)`'s
-    // user-signing-key half: a user-signing key upload notifies only the user
-    // themselves (`notify_user_signature_update(user_id, [user_id])`), and
-    // the row's stream id lives in the device-list id space. Signature-of-user
-    // updates ride `user_signature_stream`, which this schema does not carry
-    // (see the data-gap note).
-    if keys_repo::user_signing_key_changed_for_user(
-        &ctx.database,
-        session.user_id.as_str(),
-        from_stream_id,
-        to_stream_id,
-    )
-    .await
-    .map_err(db_error)?
-    {
-        changed.insert(session.user_id.clone());
-    }
+    // Synapse `get_users_whose_signatures_changed(user_id, from_key)`:
+    // users whose cross-signing key received (or dropped) our signatures,
+    // plus ourselves when we signed someone else's key.
+    changed.extend(
+        keys_repo::get_users_whose_signatures_changed(
+            &ctx.database,
+            session.user_id.as_str(),
+            from_stream_id,
+            to_stream_id,
+        )
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .filter_map(|user_id| user_id.parse::<OwnedUserId>().ok()),
+    );
 
     // `left`: users we no longer track — everyone in a room the caller newly
     // left, plus users who left a shared room, minus anyone still shared.
@@ -1597,6 +1666,7 @@ pub async fn upload_cross_signing_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -
             &client_body,
             "reset the device signing key on your account",
             None,
+            Some(session.user_id.as_str()),
         )
         .await?
         {
@@ -1726,6 +1796,7 @@ async fn upload_signing_keys_for_user(
     // device can never take the name.
     let txn = ctx.database.begin().await.map_err(db_error)?;
     let mut notify: Vec<OwnedDeviceId> = Vec::new();
+    let mut user_signing_uploaded = false;
     let mut max_stream_id = 0;
     for (field, key_type, key) in submitted {
         let stream_id =
@@ -1738,12 +1809,11 @@ async fn upload_signing_keys_for_user(
             .map_err(db_error)?;
         // Master and self-signing key updates match device-list semantics:
         // everyone sharing an encrypted room is notified. User-signing key
-        // updates notify only the user (Synapse
-        // `notify_user_signature_update`), whose read seam is the
-        // `user_signing` row in this shared id space
-        // (`user_signing_key_changed_for_user`).
-        if *field != "user_signing_key"
-            && let Ok((key_id, _)) = cross_signing_verify_key(key)
+        // updates notify only the user, through the user-signature stream
+        // (Synapse `notify_user_signature_update(user_id, [user_id])`).
+        if *field == "user_signing_key" {
+            user_signing_uploaded = true;
+        } else if let Ok((key_id, _)) = cross_signing_verify_key(key)
             && let Some((_, device_id)) = key_id.split_once(':')
         {
             notify.push(OwnedDeviceId::from(device_id));
@@ -1762,6 +1832,9 @@ async fn upload_signing_keys_for_user(
         )
         .await
         .map_err(db_error)?;
+    }
+    if user_signing_uploaded {
+        notify_user_signature_update(&txn, user_id, &[user_id.to_string()]).await?;
     }
     notify_device_update(ctx, &txn, user_id, &notify).await?;
     txn.commit().await.map_err(db_error)?;
@@ -1825,22 +1898,30 @@ pub async fn upload_cross_signing_signatures(
             .filter(|item| item.target_user_id == session.user_id.as_str())
             .map(|item| OwnedDeviceId::from(item.target_device_id.as_str()))
             .collect();
+        let mut target_users: Vec<String> = Vec::new();
+        for item in &signature_list {
+            if item.target_user_id != session.user_id.as_str()
+                && !target_users.contains(&item.target_user_id)
+            {
+                target_users.push(item.target_user_id.clone());
+            }
+        }
+        let txn = ctx.database.begin().await.map_err(db_error)?;
         keys_repo::store_e2e_cross_signing_signatures(
-            &ctx.database,
+            &txn,
             session.user_id.as_str(),
             signature_list,
         )
         .await
         .map_err(db_error)?;
         // Signature-of-device updates poke the device list (Synapse
-        // `notify_device_update`). Signature-of-user updates ride
-        // `user_signature_stream`, which this domain does not have — see the
-        // data-gap note in the report.
+        // `notify_device_update`); signature-of-user updates ride the
+        // user-signature stream for each signed user.
         if !self_device_ids.is_empty() {
-            let txn = ctx.database.begin().await.map_err(db_error)?;
             notify_device_update(ctx, &txn, &session.user_id, &self_device_ids).await?;
-            txn.commit().await.map_err(db_error)?;
         }
+        notify_user_signature_update(&txn, &session.user_id, &target_users).await?;
+        txn.commit().await.map_err(db_error)?;
     }
 
     let mut response = upload_signatures::v3::Response::new();
@@ -2672,6 +2753,10 @@ async fn delete_room_keys_range(
 // room-key backup versions
 // ---------------------------------------------------------------------------
 
+/// The only backup algorithm the server can serve (Synapse
+/// `E2eRoomKeysHandler.create_version`).
+const SUPPORTED_BACKUP_ALGORITHM: &str = "m.megolm_backup.v1.curve25519-aes-sha2";
+
 /// `GET /_matrix/client/v3/room_keys/version` — getRoomKeysVersionCurrent
 pub async fn get_room_keys_version_current(
     ctx: &Ctx,
@@ -2748,6 +2833,15 @@ pub async fn post_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
     let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<create_backup_version::v3::Request>(request, 0)?;
     let info = backup_algorithm_json(&request.algorithm)?;
+    // Synapse `E2eRoomKeysHandler.create_version`: the only algorithm it can
+    // serve is the curve25519 one; anything else is a plain 400.
+    if info.get("algorithm").and_then(JsonValue::as_str) != Some(SUPPORTED_BACKUP_ALGORITHM) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Unsupported algorithm",
+        ));
+    }
 
     let user_id = session.user_id.to_string();
     // All clients of a user hit this endpoint at roughly the same time
@@ -2905,6 +2999,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
+            include_str!("../../shitpost-data/src/migrations/3300_user_signature_stream.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
             include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
@@ -3251,6 +3346,120 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error_shape(&error).0, StatusCode::BAD_REQUEST);
+    }
+
+    /// `algorithm:key_id -> key` names for one-time-key upload tests.
+    fn otk_map(prefix: &str, range: std::ops::Range<usize>) -> serde_json::Map<String, JsonValue> {
+        range
+            .map(|i| {
+                (
+                    format!("signed_curve25519:{prefix}{i}"),
+                    json!({"key": "one"}),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn upload_keys_limits_new_one_time_keys_to_100() {
+        let server = test_server().await;
+        let upload = |body: JsonValue| {
+            upload_keys(
+                &server.ctx,
+                server.request("POST", "/_matrix/client/v3/keys/upload", body),
+            )
+        };
+
+        // Exactly 100 new keys is the boundary and fits.
+        let response = upload(json!({
+            "one_time_keys": JsonValue::Object(otk_map("K", 0..100)),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Re-uploading those 100 is free; one more new key still fits.
+        let mut body = otk_map("K", 0..100);
+        body.extend(otk_map("K", 100..101));
+        let response = upload(json!({"one_time_keys": JsonValue::Object(body)}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // 101 fresh keys exceed the limit.
+        let error = upload(json!({
+            "one_time_keys": JsonValue::Object(otk_map("F", 0..101)),
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error_shape(&error),
+            (StatusCode::BAD_REQUEST, "M_TOO_MANY_KEYS".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_keys_splits_fallback_keys_on_the_flag() {
+        let server = test_server().await;
+        let body = json!({
+            "one_time_keys": {
+                "signed_curve25519:OTK": {"key": "otk"},
+                "signed_curve25519:FALSE": {"key": "false", "fallback": false},
+                "signed_curve25519:FB": {"key": "fallback", "fallback": true},
+            },
+        });
+        let response = upload_keys(
+            &server.ctx,
+            server.request("POST", "/_matrix/client/v3/keys/upload", body),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        // Only the unflagged and the `fallback: false` keys are one-time keys.
+        assert_eq!(json["one_time_key_counts"]["signed_curve25519"], json!(2));
+
+        let device = server.device_id.as_str();
+        let otks = keys_repo::get_e2e_one_time_keys(
+            &server.ctx.database,
+            server.user_id.as_str(),
+            device,
+            "signed_curve25519",
+            ["OTK", "FALSE", "FB"],
+        )
+        .await
+        .unwrap();
+        assert!(otks.contains_key("OTK"));
+        assert!(otks.contains_key("FALSE"));
+        assert!(!otks.contains_key("FB"));
+
+        assert_eq!(
+            keys_repo::get_e2e_unused_fallback_key_types(
+                &server.ctx.database,
+                server.user_id.as_str(),
+                device,
+            )
+            .await
+            .unwrap(),
+            vec!["signed_curve25519".to_owned()]
+        );
+        let claimed = keys_repo::claim_e2e_fallback_keys(
+            &server.ctx.database,
+            [(
+                server.user_id.to_string(),
+                device.to_owned(),
+                "signed_curve25519".to_owned(),
+                false,
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            claimed[server.user_id.as_str()][device]
+                .get("signed_curve25519:FB")
+                .and_then(|key| key.get("key"))
+                .and_then(JsonValue::as_str),
+            Some("fallback")
+        );
     }
 
     #[tokio::test]
@@ -4098,6 +4307,118 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn get_keys_changes_reports_signature_changes() {
+        let server = test_server().await;
+        let bob_token = add_user(&server).await;
+        let bob: OwnedUserId = "@bob:example.org".try_into().unwrap();
+
+        // Alice gets a master key and a user-signing key; Bob gets a master
+        // key for Alice to sign.
+        let (alice_master, alice_master_public) = cross_signing_keypair();
+        let (alice_user_signing, alice_user_signing_public) = cross_signing_keypair();
+        upload_cross_signing_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/device_signing/upload",
+                json!({
+                    "master_key": cross_signing_key_json(
+                        server.user_id.as_str(), "master", &alice_master_public, None,
+                    ),
+                    "user_signing_key": cross_signing_key_json(
+                        server.user_id.as_str(), "user_signing", &alice_user_signing_public,
+                        Some((&alice_master, &alice_master_public)),
+                    ),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let (_bob_master, bob_master_public) = cross_signing_keypair();
+        let bob_master_key =
+            cross_signing_key_json(bob.as_str(), "master", &bob_master_public, None);
+        upload_cross_signing_keys(
+            &server.ctx,
+            server.authed_request(
+                "POST",
+                "/_matrix/client/v3/keys/device_signing/upload",
+                Some(&bob_token),
+                json!({"master_key": bob_master_key.clone()}),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let before = shitpost_data::repo::streams::stream_positions::get_current_token(
+            &server.ctx.database,
+            devices::DEVICE_LISTS_STREAM,
+        )
+        .await
+        .unwrap();
+
+        // Alice signs Bob's master key with her user-signing key.
+        let mut signed: CanonicalJsonObject =
+            serde_json::from_value(JsonValue::Object(bob_master_key.clone())).unwrap();
+        sign_json(server.user_id.as_str(), &alice_user_signing, &mut signed).expect("sign");
+        let signed: JsonValue = serde_json::from_value(JsonValue::Object(
+            signed
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::to_value(v).unwrap()))
+                .collect(),
+        ))
+        .unwrap();
+        let response = upload_cross_signing_signatures(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/signatures/upload",
+                json!({(bob.to_string()): {bob_master_public.clone(): signed}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let failures = response_json(response).await;
+        assert!(
+            failures
+                .get("failures")
+                .is_none_or(|value| value.as_object().is_some_and(|map| map.is_empty()))
+        );
+
+        let path = format!(
+            "/_matrix/client/v3/keys/changes?from={}&to={}",
+            device_list_token(before),
+            device_list_token(before)
+        );
+        // The signed user sees the change...
+        let response = get_keys_changes(
+            &server.ctx,
+            server.authed_request("GET", &path, Some(&bob_token), JsonValue::Null),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(
+            json["changed"]
+                .as_array()
+                .is_some_and(|changed| changed.contains(&json!(bob.as_str()))),
+            "a signed user is told their key changed: {json}"
+        );
+
+        // ...and so does the signer, whose own signed set changed.
+        let response = get_keys_changes(&server.ctx, server.request("GET", &path, JsonValue::Null))
+            .await
+            .unwrap();
+        let json = response_json(response).await;
+        assert!(
+            json["changed"]
+                .as_array()
+                .is_some_and(|changed| changed.contains(&json!(bob.as_str()))),
+            "the signer is told about the signature they made: {json}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // uploadCrossSigningKeys
     // -----------------------------------------------------------------------
@@ -4453,6 +4774,38 @@ mod tests {
         let server = test_server().await;
         assert_eq!(create_backup(&server).await, "1");
         assert_eq!(create_backup(&server).await, "2");
+    }
+
+    #[tokio::test]
+    async fn post_room_keys_version_rejects_an_unsupported_algorithm() {
+        let server = test_server().await;
+        let error = post_room_keys_version(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/room_keys/version",
+                json!({
+                    "algorithm": "m.megolm_backup.v1.aes-sha2",
+                    "auth_data": {"public_key": "abcdef"},
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_shape(&error).0, StatusCode::BAD_REQUEST);
+
+        // Nothing was created.
+        let error = get_room_keys_version_current(
+            &server.ctx,
+            server.request(
+                "GET",
+                "/_matrix/client/v3/room_keys/version",
+                JsonValue::Null,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_shape(&error).0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

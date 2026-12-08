@@ -943,8 +943,13 @@ pub async fn get_pushers(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
     )?;
     let _ = request;
     let user_id = session.user_id.to_string();
-    let msc3881 =
-        crate::experimental_features::enabled(&ctx.database, &user_id, MSC3881, false).await?;
+    let msc3881 = crate::experimental_features::enabled(
+        &ctx.database,
+        &user_id,
+        MSC3881,
+        ctx.config.msc3881_enabled,
+    )
+    .await?;
     let rows = repo::push::get_pushers_by_user_id(&ctx.database, &user_id)
         .await
         .map_err(db_err)?;
@@ -1041,8 +1046,13 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         }
     }
 
-    let msc3881 =
-        crate::experimental_features::enabled(&ctx.database, &user_id, MSC3881, false).await?;
+    let msc3881 = crate::experimental_features::enabled(
+        &ctx.database,
+        &user_id,
+        MSC3881,
+        ctx.config.msc3881_enabled,
+    )
+    .await?;
 
     let request = set_pusher::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
@@ -2337,6 +2347,47 @@ mod tests {
         assert!(
             body["pushers"][0]
                 .get("org.matrix.msc3881.device_id")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn msc3881_follows_the_global_switch() {
+        let mut ctx = test_ctx().await;
+        ctx.config.msc3881_enabled = true;
+        let token = alice_token(&ctx).await;
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            http_pusher("a-pushkey"),
+        );
+        post_pusher(&ctx, request).await.unwrap();
+
+        let request = authed(
+            &token,
+            http::Method::GET,
+            "/_matrix/client/v3/pushers",
+            Value::Null,
+        );
+        let body = body_json(get_pushers(&ctx, request).await.unwrap()).await;
+        assert_eq!(
+            body["pushers"][0]["org.matrix.msc3881.enabled"],
+            json!(true)
+        );
+        assert!(body["pushers"][0]["org.matrix.msc3881.device_id"].is_string());
+
+        ctx.config.msc3881_enabled = false;
+        let request = authed(
+            &token,
+            http::Method::GET,
+            "/_matrix/client/v3/pushers",
+            Value::Null,
+        );
+        let body = body_json(get_pushers(&ctx, request).await.unwrap()).await;
+        assert!(
+            body["pushers"][0]
+                .get("org.matrix.msc3881.enabled")
                 .is_none()
         );
     }

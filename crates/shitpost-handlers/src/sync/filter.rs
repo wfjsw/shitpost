@@ -59,6 +59,108 @@ impl FilterSection {
     }
 }
 
+/// MSC4429 `profile_fields` — which profile updates a `/sync` wants.
+///
+/// The filter object is `{changed, all, types}`: `changed` streams values that
+/// changed since the token, `all` also sends the current value set for users
+/// the requester shares a room with, and `types` (optional; absent means every
+/// field) narrows both to named field ids. Decoded from raw JSON because
+/// ruma's `FilterDefinition` does not model it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileFields {
+    /// Send values that changed in the `(since, now]` window.
+    pub changed: bool,
+    /// Send every requested current value for room-sharing users.
+    pub all: bool,
+    /// Field ids to include; `None` is every field.
+    pub types: Option<Vec<String>>,
+}
+
+impl ProfileFields {
+    /// Whether the client opted in at all.
+    pub fn is_empty(&self) -> bool {
+        !self.changed && !self.all
+    }
+
+    /// Whether `field` is within the `types` restriction. An explicit empty
+    /// `types` list includes nothing.
+    pub fn includes(&self, field: &str) -> bool {
+        self.types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|ty| ty == field))
+    }
+}
+
+/// The MSC4429 filter key under either spelling (unstable first).
+fn profile_fields_key(value: &serde_json::Value) -> Option<(&'static str, &serde_json::Value)> {
+    const UNSTABLE: &str = "org.matrix.msc4429.profile_fields";
+    const STABLE: &str = "profile_fields";
+    [UNSTABLE, STABLE]
+        .into_iter()
+        .find_map(|key| value.get(key).map(|found| (key, found)))
+}
+
+/// [`ProfileFields`] out of a raw filter definition. A malformed object
+/// decodes leniently here; [`validate_profile_fields_value`] reports it as a
+/// 400 on the inline / stored paths.
+fn profile_fields_from_value(raw: &serde_json::Value) -> ProfileFields {
+    let Some(object) = profile_fields_key(raw).and_then(|(_, value)| value.as_object()) else {
+        return ProfileFields::default();
+    };
+    let types = object
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    ProfileFields {
+        changed: object
+            .get("changed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        all: object
+            .get("all")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        types,
+    }
+}
+
+/// `check_valid_filter` over MSC4429's `profile_fields`: the value must be an
+/// object, both flags booleans when present, and `types` an array of strings.
+/// A violation is `400 M_INVALID_PARAM` like the MSC2326 labels schema.
+pub fn validate_profile_fields_value(raw: &serde_json::Value) -> Result<()> {
+    let Some((key, value)) = profile_fields_key(raw) else {
+        return Ok(());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::invalid_param(format!("{key} must be an object")))?;
+    for flag in ["changed", "all"] {
+        if let Some(value) = object.get(flag)
+            && !value.is_boolean()
+        {
+            return Err(ApiError::invalid_param(format!(
+                "{key}.{flag} must be a boolean"
+            )));
+        }
+    }
+    if let Some(value) = object.get("types")
+        && !value
+            .as_array()
+            .is_some_and(|types| types.iter().all(serde_json::Value::is_string))
+    {
+        return Err(ApiError::invalid_param(format!(
+            "{key}.types must be an array of strings"
+        )));
+    }
+    Ok(())
+}
+
 /// The MSC2326 labels rule of one section (Synapse `Filter.labels` /
 /// `Filter.not_labels`, api/filtering.py:349-350).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -235,6 +337,11 @@ pub struct FilterCollection {
     /// equal in meaning to the stable field; keeping which one the client used
     /// lets the response carry both spellings only to unstable clients.
     unstable_unread_thread_notifications: bool,
+    /// MSC4429 profile-update selection (top-level filter JSON).
+    profile_fields: ProfileFields,
+    /// Whether the client used MSC4429's unstable spelling, so the response
+    /// can carry the matching unstable response key.
+    profile_fields_unstable: bool,
     /// Synapse `filter_timeline_limit`: the ceiling every decoded timeline
     /// limit is clamped to. Carried per collection so
     /// [`FilterCollection::new`] keeps working without a `Ctx`.
@@ -290,12 +397,16 @@ impl FilterCollection {
         };
         let related_by_senders = string_list("related_by_senders");
         let related_by_rel_types = string_list("related_by_rel_types");
+        let profile_fields = profile_fields_from_value(raw);
+        let profile_fields_unstable = raw.get("org.matrix.msc4429.profile_fields").is_some();
         Self {
             definition,
             room_sections,
             related_by_senders,
             related_by_rel_types,
             unstable_unread_thread_notifications,
+            profile_fields,
+            profile_fields_unstable,
             timeline_limit_cap,
         }
     }
@@ -334,6 +445,7 @@ impl FilterCollection {
                 ApiError::invalid_param(format!("Invalid filter JSON: {error}"))
             })?;
             validate_sections_labels(&value)?;
+            validate_profile_fields_value(&value)?;
             let definition: FilterDefinition =
                 serde_json::from_value(value.clone()).map_err(|error| {
                     ApiError::invalid_param(format!("Invalid filter JSON: {error}"))
@@ -351,6 +463,7 @@ impl FilterCollection {
                 .map_err(|error| ApiError::internal_error(format!("database error: {error}")))?
                 .ok_or_else(|| ApiError::invalid_param(format!("No such filter {trimmed}")))?;
         validate_sections_labels(&stored)?;
+        validate_profile_fields_value(&stored)?;
         let definition: FilterDefinition = serde_json::from_value(stored.clone())
             .map_err(|error| ApiError::invalid_param(format!("Invalid stored filter: {error}")))?;
         Ok(Self::from_raw(definition, &stored))
@@ -463,6 +576,16 @@ impl FilterCollection {
     /// paths to keep in each event. `None` keeps the event whole.
     pub fn event_fields(&self) -> Option<&Vec<String>> {
         self.definition.event_fields.as_ref()
+    }
+
+    /// MSC4429 `profile_fields` selection.
+    pub fn profile_fields(&self) -> &ProfileFields {
+        &self.profile_fields
+    }
+
+    /// Whether the client used the unstable MSC4429 filter key.
+    pub fn profile_fields_unstable(&self) -> bool {
+        self.profile_fields_unstable
     }
 
     /// The raw room filter, for callers that need the per-section
@@ -1077,5 +1200,56 @@ mod tests {
             "room": { "ephemeral": { "not_senders": ["@alice:example.org"] } }
         }))
         .expect("valid user id");
+    }
+
+    #[test]
+    fn profile_fields_filter_reads_both_spellings_and_types() {
+        let raw = json!({
+            "org.matrix.msc4429.profile_fields": {
+                "changed": true,
+                "all": true,
+                "types": ["m.tz", "displayname"],
+            }
+        });
+        let collection =
+            FilterCollection::from_raw(serde_json::from_value(raw.clone()).unwrap(), &raw);
+        assert!(collection.profile_fields().changed);
+        assert!(collection.profile_fields().all);
+        assert!(collection.profile_fields_unstable());
+        assert!(collection.profile_fields().includes("m.tz"));
+        assert!(!collection.profile_fields().includes("org.example.color"));
+
+        // The stable spelling parses too and marks the response key stable.
+        let raw = json!({ "profile_fields": { "changed": true } });
+        let collection =
+            FilterCollection::from_raw(serde_json::from_value(raw.clone()).unwrap(), &raw);
+        assert!(collection.profile_fields().changed);
+        assert!(!collection.profile_fields().all);
+        assert!(!collection.profile_fields_unstable());
+        assert!(collection.profile_fields().types.is_none());
+
+        // No object means the client did not opt in.
+        let collection = FilterCollection::new(FilterDefinition::default());
+        assert!(collection.profile_fields().is_empty());
+    }
+
+    #[test]
+    fn profile_fields_filter_validation_rejects_wrong_shapes() {
+        for raw in [
+            json!({ "org.matrix.msc4429.profile_fields": [] }),
+            json!({ "org.matrix.msc4429.profile_fields": { "changed": "yes" } }),
+            json!({ "org.matrix.msc4429.profile_fields": { "all": 1 } }),
+            json!({ "org.matrix.msc4429.profile_fields": { "types": "m.tz" } }),
+            json!({ "org.matrix.msc4429.profile_fields": { "types": [1] } }),
+        ] {
+            assert!(validate_profile_fields_value(&raw).is_err(), "{raw}");
+        }
+        // An empty object and a full valid one pass.
+        for raw in [
+            json!({ "org.matrix.msc4429.profile_fields": {} }),
+            json!({ "profile_fields": { "changed": true, "all": false, "types": [] } }),
+        ] {
+            validate_profile_fields_value(&raw).unwrap();
+        }
     }
 }

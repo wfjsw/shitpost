@@ -41,6 +41,7 @@
 use crate::entity::{
     e2e_cross_signing_keys, e2e_cross_signing_signatures, e2e_device_keys_json,
     e2e_fallback_keys_json, e2e_one_time_keys_json, e2e_room_keys, e2e_room_keys_versions,
+    user_signature_stream,
 };
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
@@ -1149,13 +1150,7 @@ pub async fn get_e2e_cross_signing_key_changes(
 }
 
 /// Did `user_id`'s own `user_signing` key change in
-/// `(from_stream_id, to_stream_id]`? The `/keys/changes` seam for Synapse's
-/// `notify_user_signature_update(user_id, [user_id])` on user-signing key
-/// upload: only the user themselves is notified of their own user-signing
-/// key updates (`e2e_keys.py:upload_signing_keys_for_user`). Master and
-/// self-signing key updates ride the device-list stream instead
-/// (`notify_device_update`), and signature-of-user updates ride
-/// `user_signature_stream`, which this schema does not carry.
+/// `(from_stream_id, to_stream_id]`?
 pub async fn user_signing_key_changed_for_user(
     db: &impl ConnectionTrait,
     user_id: &str,
@@ -1170,6 +1165,69 @@ pub async fn user_signing_key_changed_for_user(
         .one(db)
         .await?;
     Ok(row.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// user signature stream (user_signature_stream)
+// ---------------------------------------------------------------------------
+
+/// Record that `from_user_id` changed the cross-signing signatures of each
+/// user in `user_ids` (Synapse `add_user_signature_change_to_streams`).
+/// `stream_id` is allocated by the caller from the **device-list** sequence
+/// inside the same transaction, so the rows land in `/keys/changes` windows.
+/// Repeated users inside one call are collapsed (the natural key would
+/// otherwise collide).
+pub async fn add_user_signature_changes(
+    db: &impl ConnectionTrait,
+    stream_id: i64,
+    from_user_id: &str,
+    user_ids: impl IntoIterator<Item = &str>,
+) -> Result<(), DbErr> {
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<user_signature_stream::ActiveModel> = user_ids
+        .into_iter()
+        .filter(|user_id| seen.insert(*user_id))
+        .map(|user_id| user_signature_stream::ActiveModel {
+            stream_id: Set(stream_id),
+            user_id: Set(user_id.to_owned()),
+            from_user_id: Set(from_user_id.to_owned()),
+        })
+        .collect();
+    if models.is_empty() {
+        return Ok(());
+    }
+    user_signature_stream::Entity::insert_many(models)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Distinct users whose signatures changed in `(from_stream_id, to_stream_id]`
+/// — those whose own keys were signed and those who signed (Synapse
+/// `get_users_whose_signatures_changed`, which `/keys/changes` runs for the
+/// caller). Returned in no particular order.
+pub async fn get_users_whose_signatures_changed(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    from_stream_id: i64,
+    to_stream_id: i64,
+) -> Result<Vec<String>, DbErr> {
+    let rows = user_signature_stream::Entity::find()
+        .filter(user_signature_stream::Column::StreamId.gt(from_stream_id))
+        .filter(user_signature_stream::Column::StreamId.lte(to_stream_id))
+        .filter(
+            Condition::any()
+                .add(user_signature_stream::Column::UserId.eq(user_id))
+                .add(user_signature_stream::Column::FromUserId.eq(user_id)),
+        )
+        .all(db)
+        .await?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows
+        .into_iter()
+        .flat_map(|row| [row.user_id, row.from_user_id])
+        .filter(|user_id| seen.insert(user_id.clone()))
+        .collect())
 }
 
 // ---------------------------------------------------------------------------

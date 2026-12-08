@@ -559,6 +559,7 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
         &body,
         "issue a new access token for your account",
         None,
+        Some(session.user_id.as_str()),
     )
     .await?;
     match checked {
@@ -962,19 +963,22 @@ pub async fn check_username_availability(
 pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let raw = request.clone();
     let body = body_json(&request)?;
+
+    // No `type` is `M_MISSING_PARAM`: the typed parse would otherwise fail as
+    // `M_BAD_JSON`, and since MSC3757 there is no fallback to password
+    // (Synapse LoginRestServlet).
+    let Some(login_type) = body.get("type").and_then(JsonValue::as_str) else {
+        return Err(ApiError::missing_param("Missing 'type' key"));
+    };
+    let login_type = login_type.to_owned();
+
     let request = parse::<login_api::v3::Request>(request, &[])?;
 
     // Synapse rejects a non-bool `refresh_token` before anything else.
     let should_issue_refresh_token = request.refresh_token;
 
-    let login_type = body
-        .get("type")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
     if login_type != "m.login.application_service" {
-        if !ctx.config.auth.password_enabled_for_login
-            && matches!(login_type, "m.login.password" | "")
-        {
+        if !ctx.config.auth.password_enabled_for_login && login_type == "m.login.password" {
             return Err(bad_request("Password login has been disabled"));
         }
         if !ctx.config.auth.login_via_existing_enabled && login_type == "m.login.token" {
@@ -983,8 +987,8 @@ pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
             ));
         }
     }
-    match login_type {
-        "m.login.password" | "m.login.token" | "" => {}
+    match login_type.as_str() {
+        "m.login.password" | "m.login.token" => {}
         "m.login.application_service" => {
             return login_via_appservice(ctx, &raw, &request, &body, should_issue_refresh_token)
                 .await;
@@ -1002,7 +1006,7 @@ pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     if ctx.config.recaptcha.is_configured() {
         let flows = vec![vec!["m.login.recaptcha".to_owned()]];
         let params = serde_json::json!({ "m.login.recaptcha": ctx.config.recaptcha.params() });
-        match uia::check_ui_auth(ctx, &raw, &flows, &body, "login", Some(&params)).await? {
+        match uia::check_ui_auth(ctx, &raw, &flows, &body, "login", Some(&params), None).await? {
             uia::Checked::Done(_) => {}
             uia::Checked::More { error, .. } => return Err(error),
         }
@@ -1170,6 +1174,12 @@ fn finish_login_response(
         response.home_server = Some(ctx.config.server_name.clone());
     }
     response.refresh_token = issued.refresh_token.clone();
+    // The configured client document travels with a successful login so a
+    // client that reached the wrong host reconfigures from here (Synapse
+    // `LoginRestServlet`'s `well_known`). Absent when no public base URL is
+    // configured, exactly like `/.well-known/matrix/client`.
+    response.well_known = crate::discovery::well_known_document(&ctx.config)
+        .and_then(|document| serde_json::from_value(document).ok());
     if let Some(valid_until_ms) = issued.valid_until_ms {
         response.expires_in = Some(Duration::from_millis(
             (valid_until_ms - credentials::now_ms()).max(0) as u64,
@@ -1500,6 +1510,7 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         &client_body,
         "register a new account",
         Some(&stage_params),
+        None,
     )
     .await?
     {
@@ -1741,6 +1752,11 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
                 (valid_until_ms - credentials::now_ms()).max(0) as u64,
             ));
         }
+    } else if let Some(device_id) = device_id.as_deref() {
+        // No login mints no device, but a requested device id is still checked
+        // so a client learns about a bad one (Synapse validates the id before
+        // the `inhibit_login` branch).
+        credentials::validate_device_id_for_user(ctx, &response.user_id, device_id).await?;
     }
     respond(response)
 }
@@ -1985,6 +2001,8 @@ async fn register_appservice(
         response.access_token = Some(issued.access_token);
         response.device_id = Some(issued.device_id);
         response.refresh_token = issued.refresh_token;
+    } else if let Some(device_id) = request.device_id.as_deref() {
+        credentials::validate_device_id_for_user(ctx, &response.user_id, device_id).await?;
     }
     respond(response)
 }
@@ -3109,6 +3127,11 @@ mod tests {
             crate::idp::resolve_redirect(&ctx, "javascript:alert(1)"),
             "https://client.example"
         );
+        // `://` alone would let a javascript scheme through to the browser.
+        assert_eq!(
+            crate::idp::resolve_redirect(&ctx, "javascript://example.org/%0Aalert(1)"),
+            "https://client.example"
+        );
         assert_eq!(
             crate::idp::resolve_redirect(&ctx, "https://other.example/app"),
             "https://other.example/app"
@@ -3180,6 +3203,61 @@ mod tests {
         assert_eq!(json["home_server"], "example.org");
         // No refresh token was asked for.
         assert!(json.get("refresh_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn login_carries_the_configured_well_known() {
+        let mut ctx = test_ctx().await;
+        ctx.config.public_base_url = Some("https://matrix.example.org".to_owned());
+        ctx.config.well_known.identity_server = Some("https://id.example.org".to_owned());
+        register_user(&ctx, "alice", "s3cret!").await;
+
+        let json = ok_json(
+            login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                    }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            json["well_known"]["m.homeserver"]["base_url"],
+            "https://matrix.example.org"
+        );
+        assert_eq!(
+            json["well_known"]["m.identity_server"]["base_url"],
+            "https://id.example.org"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_without_a_type_is_missing_param() {
+        // MSC3757: no fallback to password any more.
+        let ctx = test_ctx().await;
+        register_user(&ctx, "alice", "s3cret!").await;
+        let error = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({
+                    "identifier": { "type": "m.id.user", "user": "alice" },
+                    "password": "s3cret!",
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_MISSING_PARAM");
+        assert_eq!(message(&error), "Missing 'type' key");
     }
 
     #[tokio::test]
@@ -3330,7 +3408,44 @@ mod tests {
         let error = login(&ctx, post("/_matrix/client/v3/login", &body))
             .await
             .unwrap_err();
-        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        let ruma::api::error::ErrorBody::Json(body) = &error.0.body else {
+            panic!("expected the M_LOGIN_TOKEN_ALREADY_USED body");
+        };
+        assert_eq!(body["errcode"], "M_LOGIN_TOKEN_ALREADY_USED");
+        assert_eq!(body["error"], "Login token has already been used");
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_token_is_401_login_token_expired() {
+        let ctx = test_ctx().await;
+        register_user(&ctx, "alice", "s3cret!").await;
+        let login_token = credentials::create_login_token_for_user_id(
+            &ctx,
+            "@alice:example.org",
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let error = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({ "type": "m.login.token", "token": login_token }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        let ruma::api::error::ErrorBody::Json(body) = &error.0.body else {
+            panic!("expected the M_LOGIN_TOKEN_EXPIRED body");
+        };
+        assert_eq!(body["errcode"], "M_LOGIN_TOKEN_EXPIRED");
+        assert_eq!(body["error"], "Login token has expired");
     }
 
     // -- logout / logout_all -----------------------------------------------
@@ -3913,6 +4028,152 @@ mod tests {
             message(&error),
             "device_id cannot be longer than 512 characters."
         );
+    }
+
+    #[tokio::test]
+    async fn a_requested_device_id_is_validated_even_with_inhibit_login() {
+        // No login mints no device, but a bad id must still be reported
+        // (Synapse `check_device_id` runs before the branch).
+        let ctx = test_ctx().await;
+        let error = register(
+            &ctx,
+            post(
+                "/_matrix/client/v3/register",
+                &json!({
+                    "username": "bob",
+                    "password": "s3cret!",
+                    "auth": { "type": "m.login.dummy" },
+                    "device_id": "d".repeat(513),
+                    "inhibit_login": true,
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message(&error),
+            "device_id cannot be longer than 512 characters."
+        );
+
+        // The application-service registration leg does the same.
+        seed_appservice(
+            &ctx,
+            "bridge",
+            "as-token",
+            "@bridge:example.org",
+            r#"{"users": [{"regex": "@bridge.*:example.org", "exclusive": true}]}"#,
+        )
+        .await;
+        let error = register(
+            &ctx,
+            authorized(
+                post(
+                    "/_matrix/client/v3/register",
+                    &json!({
+                        "type": "m.login.application_service",
+                        "username": "bridge_bot",
+                        "device_id": "d".repeat(513),
+                        "inhibit_login": true,
+                    }),
+                ),
+                "as-token",
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn device_display_names_are_capped_at_every_session_minter() {
+        let too_long = "d".repeat(credentials::MAX_DEVICE_DISPLAY_NAME_LEN + 1);
+        let too_long_message = format!(
+            "Device display name is too long (max {})",
+            credentials::MAX_DEVICE_DISPLAY_NAME_LEN
+        );
+
+        // login
+        let ctx = test_ctx().await;
+        register_user(&ctx, "alice", "s3cret!").await;
+        let error = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({
+                    "type": "m.login.password",
+                    "identifier": { "type": "m.id.user", "user": "alice" },
+                    "password": "s3cret!",
+                    "initial_device_display_name": too_long,
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_TOO_LARGE");
+        assert_eq!(message(&error), too_long_message);
+
+        // registration
+        let error = register(
+            &ctx,
+            post(
+                "/_matrix/client/v3/register",
+                &json!({
+                    "username": "bob",
+                    "password": "s3cret!",
+                    "auth": { "type": "m.login.dummy" },
+                    "initial_device_display_name": too_long,
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(message(&error), too_long_message);
+
+        // guest registration
+        let mut guest_ctx = test_ctx().await;
+        guest_ctx.config.guest.allow_guest_access = true;
+        let error = register(
+            &guest_ctx,
+            post(
+                "/_matrix/client/v3/register?kind=guest",
+                &json!({ "initial_device_display_name": too_long }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(message(&error), too_long_message);
+
+        // application-service registration
+        seed_appservice(
+            &ctx,
+            "bridge",
+            "as-token",
+            "@bridge:example.org",
+            r#"{"users": [{"regex": "@bridge.*:example.org", "exclusive": true}]}"#,
+        )
+        .await;
+        let error = register(
+            &ctx,
+            authorized(
+                post(
+                    "/_matrix/client/v3/register",
+                    &json!({
+                        "type": "m.login.application_service",
+                        "username": "bridge_bot",
+                        "initial_device_display_name": too_long,
+                    }),
+                ),
+                "as-token",
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(message(&error), too_long_message);
     }
 
     // -- register ----------------------------------------------------------

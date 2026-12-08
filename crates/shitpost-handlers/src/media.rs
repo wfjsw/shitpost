@@ -541,6 +541,16 @@ async fn serve_thumbnail(
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
+    // A zero dimension is a client error, not an invisible thumbnail. The
+    // check sits before the remote branch so both arms answer the same way.
+    let desired_width = u32::try_from(i64::from(width)).unwrap_or(0);
+    let desired_height = u32::try_from(i64::from(height)).unwrap_or(0);
+    if desired_width == 0 || desired_height == 0 {
+        return Err(ApiError::invalid_param(
+            "Width and height must be positive integers",
+        ));
+    }
+
     if server_name != ctx.config.server_name {
         return serve_remote_thumbnail(
             ctx,
@@ -568,8 +578,6 @@ async fn serve_thumbnail(
     .await
     .map_err(db_error)?;
 
-    let desired_width = u32::try_from(i64::from(width)).unwrap_or(0);
-    let desired_height = u32::try_from(i64::from(height)).unwrap_or(0);
     let desired_method = method
         .map(|m| m.to_string().to_lowercase())
         .unwrap_or_else(|| "scale".to_owned());
@@ -599,7 +607,7 @@ async fn serve_thumbnail(
     {
         let key = store::thumbnail_key(media_id, info.width, info.height, &info.method);
         if let Some(bytes) = ctx.objects.get(&key).await? {
-            return respond_with_thumbnail(bytes.to_vec(), &served_type);
+            return respond_with_thumbnail(bytes.to_vec(), media_id, &served_type);
         }
         let path = storage::local_thumbnail_path(
             &ctx.config.media.media_store_path,
@@ -612,7 +620,7 @@ async fn serve_thumbnail(
         if let Some(bytes) = storage::read_file(&path)
             .map_err(|error| ApiError::internal_error(error.to_string()))?
         {
-            return respond_with_thumbnail(bytes, &served_type);
+            return respond_with_thumbnail(bytes, media_id, &served_type);
         }
         // Row without a file: fall through and regenerate, as Synapse does
         // after a partial disk cleanup.
@@ -673,7 +681,7 @@ async fn serve_thumbnail(
     .await
     .map_err(db_error)?;
 
-    respond_with_thumbnail(generated, &desired_type)
+    respond_with_thumbnail(generated, media_id, &desired_type)
 }
 
 /// Serve (and cache) a download from another server over federation.
@@ -733,7 +741,13 @@ async fn serve_remote_thumbnail(
         allow_authenticated,
     )
     .await?;
-    respond_with_media(part.bytes.to_vec(), &part.content_type, None, true)
+    let name = thumbnail_filename(media_id, &part.content_type);
+    let mut response =
+        respond_with_media(part.bytes.to_vec(), &part.content_type, Some(&name), true)?;
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    Ok(response)
 }
 
 /// Synapse `get_local_media_info`: the metadata gate every serve path passes
@@ -901,6 +915,10 @@ async fn store_content_in(
         .filter(|value| !value.is_empty())
         .unwrap_or("application/octet-stream")
         .to_owned();
+    // The row keeps at most 255 bytes of the client-supplied name (a
+    // byte-truncated name stops on a char boundary).
+    let upload_name = upload_name.map(cap_filename);
+    let upload_name = upload_name.as_deref();
     let sha256 = sha256_hex(file);
 
     // Per-user volume limits (Synapse `media_upload_limits`). Each entry is a
@@ -1120,14 +1138,37 @@ fn thumbnail_type_allowed(accept: Option<&str>, media_type: &str) -> Option<Stri
         .then(|| media_type.to_owned())
 }
 
-/// A local thumbnail response: inline, unnamed, and negotiated (`Vary:
-/// Accept`).
-fn respond_with_thumbnail(file: Vec<u8>, media_type: &str) -> Result<Response> {
-    let mut response = respond_with_media(file, media_type, None, true)?;
+/// A local thumbnail response: inline, named, and negotiated (`Vary:
+/// Accept`). Thumbnails always carry a filename even though they are not
+/// downloads; it is derived from the media id and the served type.
+fn respond_with_thumbnail(file: Vec<u8>, media_id: &str, media_type: &str) -> Result<Response> {
+    let name = thumbnail_filename(media_id, media_type);
+    let mut response = respond_with_media(file, media_type, Some(&name), true)?;
     response
         .headers_mut()
         .insert(header::VARY, header::HeaderValue::from_static("Accept"));
     Ok(response)
+}
+
+/// The filename a thumbnail is served under: the media id plus the extension
+/// of the served type (everything else falls back to `.bin`).
+fn thumbnail_filename(media_id: &str, media_type: &str) -> String {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let extension = match essence.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/apng" => "apng",
+        "image/avif" => "avif",
+        _ => "bin",
+    };
+    format!("{media_id}.{extension}")
 }
 
 /// Synapse `INLINE_CONTENT_TYPES` (`media/_base.py`): the media types a browser
@@ -1369,6 +1410,16 @@ fn db_error(error: DbErr) -> ApiError {
         DbErr::RecordNotUpdated => cannot_overwrite_media(),
         other => ApiError::internal_error(other.to_string()),
     }
+}
+
+/// Truncate an upload filename to 255 bytes on a UTF-8 boundary.
+fn cap_filename(name: &str) -> String {
+    const MAX: usize = 255;
+    let mut end = name.len().min(MAX);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
 }
 
 fn duration_ms(duration: Duration) -> i64 {

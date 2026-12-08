@@ -139,6 +139,7 @@ pub mod user_id_seq;
 pub mod user_idp_groups;
 pub mod user_ips;
 pub mod user_reports;
+pub mod user_signature_stream;
 pub mod user_threepid_id_server;
 pub mod user_threepids;
 pub mod users;

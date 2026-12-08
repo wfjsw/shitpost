@@ -682,6 +682,10 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         "/_matrix/client/v3/createRoom",
     )?;
 
+    if let Some(name) = request.room_alias_name.as_deref() {
+        validate_room_alias_name(name, ctx.config.server_name.as_str())?;
+    }
+
     let config = RoomCreationConfig::from_request(&request)?;
     if config.room_version == shitpost_core::room_version::MSC4242
         && !crate::experimental_features::enabled(
@@ -948,12 +952,9 @@ impl RoomCreationConfig {
                 content: {
                     let mut content = self.creation_content.clone();
                     if let Some(object) = content.as_object_mut() {
-                        object
-                            .entry("creator".to_owned())
-                            .or_insert_with(|| json!(creator));
-                        object
-                            .entry("room_version".to_owned())
-                            .or_insert_with(|| json!(self.room_version));
+                        // The client may forge these; the server's values win.
+                        object.insert("creator".to_owned(), json!(creator));
+                        object.insert("room_version".to_owned(), json!(self.room_version));
                         // Trusted private chats make the invitees additional
                         // creators where the version has creator power
                         // (MSC4289). Dedupe against a client-supplied list.
@@ -1196,6 +1197,20 @@ fn validate_new_room_version(room_version: &str) -> Result<()> {
         "M_UNSUPPORTED_ROOM_VERSION",
         format!("Room version {room_version} is not supported"),
     ))
+}
+
+/// Synapse `RoomCreationHandler.create_room`'s `room_alias_name` checks: the
+/// name is a single alias local part (non-empty, no `:`/NUL) and the whole
+/// `#localpart:server` alias fits in 255 bytes. Parsing through ruma enforces
+/// the local part grammar and the length in one step.
+fn validate_room_alias_name(name: &str, server_name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(ApiError::invalid_param("Room alias name must not be empty"));
+    }
+    format!("#{name}:{server_name}")
+        .parse::<ruma::OwnedRoomAliasId>()
+        .map_err(|_| ApiError::invalid_param("Room alias name invalid"))?;
+    Ok(())
 }
 
 fn generate_room_id(server_name: &str) -> String {
@@ -1522,6 +1537,59 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
 
     // Copy bans and re-join local members (Synapse's `auto_member`).
     copy_memberships(ctx, &session, request.room_id.as_str(), &new_room_id).await?;
+
+    // Re-point every alias at the replacement, canonical alias first
+    // (Synapse `_move_aliases_to_new_room`). The database move is one UPDATE
+    // in one transaction, so the old room never keeps an alias the new one
+    // has not claimed.
+    let mut aliases =
+        shitpost_data::repo::rooms::get_aliases_for_room(&ctx.database, request.room_id.as_str())
+            .await
+            .map_err(db)?;
+    if let Some(canonical) = current_state_event(
+        ctx,
+        request.room_id.as_str(),
+        &("m.room.canonical_alias".to_owned(), String::new()),
+    )
+    .await?
+    .and_then(|event| event.get("content").cloned())
+    {
+        let mut preferred: Vec<String> = Vec::new();
+        if let Some(alias) = canonical.get("alias").and_then(Value::as_str) {
+            preferred.push(alias.to_owned());
+        }
+        if let Some(alt_aliases) = canonical.get("alt_aliases").and_then(Value::as_array) {
+            preferred.extend(
+                alt_aliases
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        let mut ordered = Vec::with_capacity(aliases.len());
+        for alias in preferred {
+            if let Some(index) = aliases.iter().position(|candidate| *candidate == alias) {
+                ordered.push(aliases.remove(index));
+            }
+        }
+        ordered.append(&mut aliases);
+        aliases = ordered;
+    }
+    let txn = ctx.database.begin().await.map_err(db)?;
+    shitpost_data::repo::rooms::update_aliases_for_room(
+        &txn,
+        request.room_id.as_str(),
+        &new_room_id,
+    )
+    .await
+    .map_err(db)?;
+    txn.commit().await.map_err(db)?;
+    for alias in &aliases {
+        crate::directory::release_alias(ctx, alias, request.room_id.as_str()).await;
+        if let Err(error) = crate::directory::reserve_alias(ctx, alias, &new_room_id).await {
+            tracing::warn!(%error, %alias, "reserve upgraded alias");
+        }
+    }
 
     respond_json(&json!({ "replacement_room": new_room_id }))
 }
@@ -3460,6 +3528,72 @@ mod tests {
         );
     }
 
+    /// Client `creator`/`room_version` in `creation_content` are overwritten.
+    #[tokio::test]
+    async fn create_room_overwrites_forged_creator_and_room_version() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "creation_content": {
+                        "creator": "@forged:example.org",
+                        "room_version": "1",
+                    },
+                })),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let event =
+            current_state_event(&ctx, &room_id, &("m.room.create".to_owned(), String::new()))
+                .await
+                .unwrap()
+                .expect("create event");
+        assert_eq!(event["content"]["creator"], json!("@alice:example.org"));
+        assert_eq!(
+            event["content"]["room_version"],
+            json!(crate::discovery::DEFAULT_ROOM_VERSION)
+        );
+    }
+
+    /// `room_alias_name` must be a valid, non-empty alias local part that fits
+    /// in 255 bytes; anything else is a 400 `M_INVALID_PARAM`.
+    #[tokio::test]
+    async fn create_room_rejects_invalid_alias_names() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        // # + 250 + : + example.org (11) = 262 bytes.
+        let long = "a".repeat(250);
+        for name in ["", "has:colon", long.as_str()] {
+            let error = create_room(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/createRoom",
+                    Some("alice-token"),
+                    Some(json!({"room_alias_name": name})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(errcode_of(&error), "M_INVALID_PARAM", "{name}");
+        }
+    }
+
     /// A taken alias is a 400 `M_ROOM_IN_USE`.
     #[tokio::test]
     async fn create_room_alias_collision_is_room_in_use() {
@@ -3642,6 +3776,119 @@ mod tests {
                 .await
                 .unwrap(),
             Some("!other:example.org".to_owned())
+        );
+    }
+
+    /// An upgrade re-points every alias at the replacement (canonical alias
+    /// first) and releases the old room's associations.
+    #[tokio::test]
+    async fn upgrade_room_moves_aliases_to_the_replacement() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$canon",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.canonical_alias",
+            Some(""),
+            json!({"alias": "#canon:example.org"}),
+            103,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$canon",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.canonical_alias", "", "$canon"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$canon").await;
+        for alias in ["#canon:example.org", "#other:example.org"] {
+            shitpost_data::repo::rooms::create_room_alias_association(
+                &ctx.database,
+                alias,
+                "!old:example.org",
+                "@alice:example.org",
+            )
+            .await
+            .unwrap();
+        }
+
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "11"})),
+            ),
+        )
+        .await
+        .expect("upgrade");
+        let new_room_id = body_json(response).await["replacement_room"]
+            .as_str()
+            .expect("replacement_room")
+            .to_owned();
+
+        for alias in ["#canon:example.org", "#other:example.org"] {
+            let mapping =
+                shitpost_data::repo::rooms::get_association_from_room_alias(&ctx.database, alias)
+                    .await
+                    .unwrap()
+                    .expect("alias mapping");
+            assert_eq!(mapping.room_id, new_room_id, "{alias}");
+        }
+        assert!(
+            shitpost_data::repo::rooms::get_aliases_for_room(&ctx.database, "!old:example.org")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
