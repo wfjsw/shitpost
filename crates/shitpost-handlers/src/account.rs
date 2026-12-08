@@ -3015,6 +3015,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_account_data_rejects_a_malformed_room_id_with_invalid_param() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "DEVICE", "tok").await;
+
+        for (method, body) in [
+            (http::Method::GET, None),
+            (http::Method::PUT, Some(json!({"a": 1}))),
+        ] {
+            let error = if method == http::Method::GET {
+                get_account_data_per_room(
+                    &ctx,
+                    request(
+                        http::Method::GET,
+                        &format!(
+                            "/_matrix/client/v3/user/{USER}/rooms/notaroom/account_data/m.tag"
+                        ),
+                        Some("tok"),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap_err()
+            } else {
+                set_account_data_per_room(
+                    &ctx,
+                    request(
+                        http::Method::PUT,
+                        &format!(
+                            "/_matrix/client/v3/user/{USER}/rooms/notaroom/account_data/m.tag"
+                        ),
+                        Some("tok"),
+                        body,
+                    ),
+                )
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+            assert_eq!(errcode(&error), "M_INVALID_PARAM");
+        }
+    }
+
+    #[tokio::test]
     async fn room_account_data_round_trips_and_push_rules_is_an_empty_object() {
         let ctx = test_ctx(test_db().await, true).await;
         seed_user(&ctx, USER, "DEVICE", "tok").await;

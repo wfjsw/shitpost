@@ -169,7 +169,14 @@ impl From<FromHttpRequestError> for ApiError {
         // A body or query string that does not parse is a client mistake. A
         // method mismatch means the generated route and the ruma request type
         // disagree, which the client sees as an endpoint it cannot reach.
+        use ruma::api::error::DeserializationError;
         match value {
+            // Path/query/header values are parameter errors, not malformed JSON.
+            FromHttpRequestError::Deserialization(
+                error @ (DeserializationError::Ident(_)
+                | DeserializationError::Query(_)
+                | DeserializationError::Header(_)),
+            ) => Self::invalid_param(error.to_string()),
             FromHttpRequestError::Deserialization(error) => Self::bad_json(error.to_string()),
             FromHttpRequestError::MethodMismatch { expected, received } => {
                 Self::unrecognized(format!("expected {expected}, received {received}"))
@@ -190,6 +197,16 @@ impl From<IntoHttpError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_deserialization_errors_are_invalid_param() {
+        use ruma::api::error::DeserializationError;
+        let error = ApiError::from(FromHttpRequestError::Deserialization(
+            DeserializationError::Ident(ruma::IdParseError::MissingLeadingSigil),
+        ));
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+    }
 
     #[test]
     fn constructors_carry_the_spec_status_and_errcode() {
