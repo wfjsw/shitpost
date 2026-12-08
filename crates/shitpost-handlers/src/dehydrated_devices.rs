@@ -122,10 +122,21 @@ fn ruma_response<T: ruma::api::OutgoingResponse>(response: T) -> Result<Response
 }
 
 /// Parse one `device_data` object and validate its algorithm-tagged shape.
+///
+/// The settled `m.dehydration.v2` algorithm name is normalised onto the
+/// unstable spelling ruma's enum knows before validation.
 fn parse_device_data<T>(raw: &Raw<T>) -> Result<JsonValue> {
-    let value: JsonValue = raw
+    let mut value: JsonValue = raw
         .deserialize_as()
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    if let Some(object) = value.as_object_mut()
+        && object.get("algorithm").and_then(JsonValue::as_str) == Some("m.dehydration.v2")
+    {
+        object.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("org.matrix.msc3814.v2".to_owned()),
+        );
+    }
     let _: DehydratedDeviceData = serde_json::from_value(value.clone())
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
     Ok(value)
@@ -440,9 +451,9 @@ pub async fn get_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         .map_err(db_error)?
         .ok_or_else(|| ApiError::not_found("No dehydrated device"))?;
     if row.device_id != device_id.as_str() {
-        return Err(ApiError::forbidden(
-            "device_id is not the dehydrated device id",
-        ));
+        // Synapse's DehydratedDeviceEventsServlet answers a non-matching device
+        // with the same "No dehydrated device" 404 as a missing row.
+        return Err(ApiError::not_found("No dehydrated device"));
     }
 
     let from_stream_id = match from.as_deref() {
@@ -830,6 +841,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_accepts_the_stable_dehydration_algorithm_on_the_stable_route() {
+        let ctx = test_ctx().await;
+        let (key, key_id) = seed_self_signing(&ctx).await;
+        let device = device_id();
+        let mut body = put_body(&device, &key, &key_id);
+        body["device_data"]["algorithm"] = json!("m.dehydration.v2");
+
+        put_dehydrated_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                Some(body),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let metadata = body_json(
+            get_dehydrated_device(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/dehydrated_device",
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        // The stable name is stored in the normalised unstable spelling.
+        assert_eq!(
+            metadata["device_data"]["algorithm"],
+            json!("org.matrix.msc3814.v2")
+        );
+        assert_eq!(metadata["device_data"]["nonce"], "nonce");
+    }
+
+    #[tokio::test]
     async fn put_replaces_the_previous_device_and_its_backlog() {
         let ctx = test_ctx().await;
         let (key, key_id) = seed_self_signing(&ctx).await;
@@ -1045,7 +1096,7 @@ mod tests {
         let err = get_events(&ctx, request(http::Method::GET, &wrong, None))
             .await
             .unwrap_err();
-        assert_eq!(err.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(err.0.status_code, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

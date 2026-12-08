@@ -15,6 +15,8 @@
 //! by whichever DELETE lands first.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -368,6 +370,83 @@ fn current_etag(version_info: &JsonDict) -> i64 {
         .get("etag")
         .and_then(JsonValue::as_i64)
         .unwrap_or(0)
+}
+
+/// Per-user limit for the whole `/room_keys/*` surface: Synapse keys its
+/// `rc_message`-style buckets per user, and a backup upload is one action
+/// regardless of how many sessions the batch carries.
+const RC_ROOM_KEYS: shitpost_ephemeral::RateLimit = shitpost_ephemeral::RateLimit {
+    burst_count: 60,
+    rate_hz: 5.0,
+};
+
+/// Process-local leaky bucket for the no-Redis case, `key -> (performed, at)`.
+///
+/// Synapse's limiter is process-local per worker, so this fallback is the
+/// faithful reading when the deployment has no shared store; Redis, when
+/// configured, carries the bucket across processes instead.
+static ROOM_KEYS_BUCKETS: LazyLock<Mutex<HashMap<String, (f64, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Resolve the caller (guests refused) and spend one action from their
+/// `/room_keys/*` bucket. Every room-key endpoint starts here, so no path
+/// escapes the limit.
+async fn authed_room_keys_session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    let session = authed_session(ctx, request, false).await?;
+    room_keys_rate_limit(ctx, &session).await?;
+    Ok(session)
+}
+
+/// `429 M_LIMIT_EXCEEDED` with `Retry-After` once the caller's bucket is full.
+async fn room_keys_rate_limit(ctx: &Ctx, session: &Session) -> Result<()> {
+    let key = format!("room_keys:{}", session.user_id);
+    let outcome = if ctx.temp.is_available() {
+        ctx.temp
+            .rate_limit(&key, RC_ROOM_KEYS, 1, true)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("rate limit: {error}")))?
+    } else {
+        // The in-process bucket is per `Ctx` as well as per user: one `Ctx`
+        // lives per process in production, and parallel unit tests each have
+        // their own, so their buckets never bleed into one another.
+        consume_room_keys_in_process(&format!("{key}:{:p}", ctx))
+    };
+    if outcome.allowed {
+        Ok(())
+    } else {
+        Err(ApiError::limit_exceeded(
+            outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+        ))
+    }
+}
+
+/// [`RC_ROOM_KEYS`] over [`ROOM_KEYS_BUCKETS`].
+fn consume_room_keys_in_process(key: &str) -> shitpost_ephemeral::RateLimitOutcome {
+    let now = Instant::now();
+    let mut buckets = ROOM_KEYS_BUCKETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if buckets.len() > 1024 {
+        buckets.retain(|_, (performed, at)| {
+            *performed - at.elapsed().as_secs_f64() * RC_ROOM_KEYS.rate_hz > 0.0
+        });
+    }
+    let (performed, at) = buckets.entry(key.to_owned()).or_insert((0.0, now));
+    *performed = (*performed - at.elapsed().as_secs_f64() * RC_ROOM_KEYS.rate_hz).max(0.0);
+    *at = now;
+    let allowed = *performed + 1.0 <= RC_ROOM_KEYS.burst_count as f64;
+    let retry_after = (!allowed).then(|| {
+        std::time::Duration::from_secs_f64(
+            (*performed + 1.0 - RC_ROOM_KEYS.burst_count as f64) / RC_ROOM_KEYS.rate_hz,
+        )
+    });
+    if allowed {
+        *performed += 1.0;
+    }
+    shitpost_ephemeral::RateLimitOutcome {
+        allowed,
+        retry_after,
+    }
 }
 
 /// Synapse `get_room_keys`'s "make sure the backup version exists" step: a
@@ -2186,7 +2265,7 @@ async fn cross_signing_verify_key_for(
 
 /// `GET /_matrix/client/v3/room_keys/keys` — getRoomKeys
 pub async fn get_room_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<get_backup_keys::v3::Request>(request, 0)?;
     let version = parse_version(&request.version)?;
     require_backup_version(ctx, session.user_id.as_str(), version).await?;
@@ -2208,7 +2287,7 @@ pub async fn get_room_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
 
 /// `GET /_matrix/client/v3/room_keys/keys/{roomId}` — getRoomKeysByRoomId
 pub async fn get_room_keys_by_room_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<get_backup_keys_for_room::v3::Request>(request, 1)?;
     let version = parse_version(&request.version)?;
     require_backup_version(ctx, session.user_id.as_str(), version).await?;
@@ -2240,7 +2319,7 @@ pub async fn get_room_key_by_session_id(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<get_backup_keys_for_session::v3::Request>(request, 2)?;
     let version = parse_version(&request.version)?;
     require_backup_version(ctx, session.user_id.as_str(), version).await?;
@@ -2289,7 +2368,7 @@ fn rooms_from_cs_json(rooms_json: &JsonDict) -> Result<BTreeMap<OwnedRoomId, Roo
 
 /// `PUT /_matrix/client/v3/room_keys/keys` — putRoomKeys
 pub async fn put_room_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<add_backup_keys::v3::Request>(request, 0)?;
     let mut entries = Vec::new();
     for (room_id, backup) in &request.rooms {
@@ -2302,7 +2381,7 @@ pub async fn put_room_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
 
 /// `PUT /_matrix/client/v3/room_keys/keys/{roomId}` — putRoomKeysByRoomId
 pub async fn put_room_keys_by_room_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<add_backup_keys_for_room::v3::Request>(request, 1)?;
     let mut entries = Vec::new();
     for (session_id, raw) in &request.sessions {
@@ -2320,7 +2399,7 @@ pub async fn put_room_key_by_session_id(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<add_backup_keys_for_session::v3::Request>(request, 2)?;
     let entries = vec![(
         request.room_id.to_string(),
@@ -2439,7 +2518,7 @@ fn etag_count_response(etag: i64, count: i64) -> Result<Response> {
 
 /// `DELETE /_matrix/client/v3/room_keys/keys` — deleteRoomKeys
 pub async fn delete_room_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<delete_backup_keys::v3::Request>(request, 0)?;
     let version = parse_version(&request.version)?;
     delete_room_keys_range(ctx, &session, version, None, None).await
@@ -2450,7 +2529,7 @@ pub async fn delete_room_keys_by_room_id(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<delete_backup_keys_for_room::v3::Request>(request, 1)?;
     let version = parse_version(&request.version)?;
     delete_room_keys_range(ctx, &session, version, Some(request.room_id.as_str()), None).await
@@ -2461,7 +2540,7 @@ pub async fn delete_room_key_by_session_id(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<delete_backup_keys_for_session::v3::Request>(request, 2)?;
     let version = parse_version(&request.version)?;
     delete_room_keys_range(
@@ -2513,14 +2592,14 @@ pub async fn get_room_keys_version_current(
     ctx: &Ctx,
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let _request = parse_request::<get_latest_backup_info::v3::Request>(request, 0)?;
     version_info_response(ctx, &session, None).await
 }
 
 /// `GET /_matrix/client/v3/room_keys/version/{version}` — getRoomKeysVersion
 pub async fn get_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<get_backup_info::v3::Request>(request, 1)?;
     let version = parse_version(&request.version)?;
     version_info_response(ctx, &session, Some(version)).await
@@ -2577,7 +2656,7 @@ fn raw_backup_algorithm(
 
 /// `POST /_matrix/client/v3/room_keys/version` — postRoomKeysVersion
 pub async fn post_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<create_backup_version::v3::Request>(request, 0)?;
     let info = backup_algorithm_json(&request.algorithm)?;
 
@@ -2603,7 +2682,7 @@ pub async fn post_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
 /// present) must match the path, and the algorithm is immutable. There is no
 /// UIAA here — Synapse does not gate this endpoint.
 pub async fn put_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<update_backup_version::v3::Request>(request, 1)?;
     let version = request.version.clone();
     let info = backup_algorithm_json(&request.algorithm)?;
@@ -2641,7 +2720,7 @@ pub async fn put_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 
 /// `DELETE /_matrix/client/v3/room_keys/version/{version}` — deleteRoomKeysVersion
 pub async fn delete_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authed_session(ctx, &request, false).await?;
+    let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<delete_backup_version::v3::Request>(request, 1)?;
     let version = parse_version(&request.version)?;
 
@@ -4147,6 +4226,31 @@ mod tests {
         json["version"].as_str().unwrap().to_owned()
     }
 
+    /// Seed a second user with a token, so a limiter test keeps its own bucket
+    /// instead of sharing the default user's with parallel tests.
+    async fn add_user(server: &TestServer) -> String {
+        let user_id: OwnedUserId = "@bob:example.org".try_into().unwrap();
+        let token = "bob-token";
+        server
+            .ctx
+            .database
+            .execute_unprepared("INSERT INTO users (name) VALUES ('@bob:example.org')")
+            .await
+            .expect("seed user");
+        shitpost_data::repo::auth::add_access_token_to_user(
+            &server.ctx.database,
+            user_id.as_str(),
+            token,
+            Some("BOBDEVICE"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("seed token");
+        token.to_owned()
+    }
+
     fn session_key_json(first_message_index: i32) -> JsonValue {
         json!({
             "first_message_index": first_message_index,
@@ -4161,6 +4265,60 @@ mod tests {
         let server = test_server().await;
         assert_eq!(create_backup(&server).await, "1");
         assert_eq!(create_backup(&server).await, "2");
+    }
+
+    #[tokio::test]
+    async fn room_keys_endpoints_are_rate_limited_per_user() {
+        let server = test_server().await;
+        let token = add_user(&server).await;
+        let path = "/_matrix/client/v3/room_keys/version";
+
+        let mut limited = None;
+        // The bucket leaks while the loop runs, so allow some slack before the
+        // refused call.
+        for _ in 0..RC_ROOM_KEYS.burst_count * 2 {
+            match get_room_keys_version_current(
+                &server.ctx,
+                server.authed_request("GET", path, Some(&token), JsonValue::Null),
+            )
+            .await
+            {
+                // No version exists yet, so every allowed call is the usual 404.
+                Err(error) if error.0.status_code == StatusCode::NOT_FOUND => {}
+                Err(error) if error.0.status_code == StatusCode::TOO_MANY_REQUESTS => {
+                    limited = Some(error);
+                    break;
+                }
+                other => panic!("unexpected {:?}", other.map(|_| ())),
+            }
+        }
+        let error = limited.expect("the bucket runs out");
+        assert_eq!(error_shape(&error).1, "M_LIMIT_EXCEEDED");
+        let response = error.0.try_into_http_response::<Vec<u8>>().unwrap();
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+
+        // Another user's bucket is independent.
+        let error = get_room_keys_version_current(
+            &server.ctx,
+            server.request("GET", path, JsonValue::Null),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_shape(&error).0, StatusCode::NOT_FOUND);
+
+        // A non-room-key route is not limited by this bucket.
+        let response = upload_keys(
+            &server.ctx,
+            server.authed_request(
+                "POST",
+                "/_matrix/client/v3/keys/upload",
+                Some(&token),
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -4662,6 +4820,32 @@ mod tests {
             server.request(
                 "GET",
                 &format!("/_matrix/client/v3/room_keys/version/{version}"),
+                JsonValue::Null,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_shape(&error).0, StatusCode::NOT_FOUND);
+
+        // Deleting the same version again still succeeds; only a version that
+        // never existed is a 404.
+        let response = delete_room_keys_version(
+            &server.ctx,
+            server.request(
+                "DELETE",
+                &format!("/_matrix/client/v3/room_keys/version/{version}"),
+                JsonValue::Null,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let error = delete_room_keys_version(
+            &server.ctx,
+            server.request(
+                "DELETE",
+                "/_matrix/client/v3/room_keys/version/99",
                 JsonValue::Null,
             ),
         )

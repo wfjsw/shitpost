@@ -654,6 +654,7 @@ fn client_event_json(
         .is_some_and(|(owner, _)| owner == user_id);
     if let Some((_, delay_id)) = delayed.get(&event_id).filter(|_| is_delayed) {
         extras.insert("delay_id".to_owned(), json!(delay_id));
+        extras.insert("org.matrix.msc4140.delay_id".to_owned(), json!(delay_id));
     }
     let mut json = wire_stored(event, &extras)?;
     if is_delayed && let Some(unsigned) = json.get_mut("unsigned").and_then(Value::as_object_mut) {
@@ -1312,6 +1313,10 @@ mod tests {
 
         let sender = chunk_event("alice-token").await;
         assert_eq!(sender["unsigned"]["delay_id"], json!("delay-1"));
+        assert_eq!(
+            sender["unsigned"]["org.matrix.msc4140.delay_id"],
+            json!("delay-1")
+        );
         assert!(sender["unsigned"].get("transaction_id").is_none());
 
         let other = chunk_event("bob-token").await;
@@ -1331,6 +1336,10 @@ mod tests {
         .expect("getOneEvent");
         let body = body_json(response).await;
         assert_eq!(body["unsigned"]["delay_id"], json!("delay-1"));
+        assert_eq!(
+            body["unsigned"]["org.matrix.msc4140.delay_id"],
+            json!("delay-1")
+        );
         assert!(body["unsigned"].get("transaction_id").is_none());
 
         // ...and so does the initialSync snapshot.
@@ -1357,6 +1366,10 @@ mod tests {
             .cloned()
             .expect("delayed event in the snapshot");
         assert_eq!(event["unsigned"]["delay_id"], json!("delay-1"));
+        assert_eq!(
+            event["unsigned"]["org.matrix.msc4140.delay_id"],
+            json!("delay-1")
+        );
         assert!(event["unsigned"].get("transaction_id").is_none());
     }
 }

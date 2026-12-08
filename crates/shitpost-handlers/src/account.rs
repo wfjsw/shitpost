@@ -553,7 +553,7 @@ fn uiaa_session_of(error: &ApiError) -> Option<String> {
 /// The cascade is contract, not surprise (`docs/design/placement.json`):
 /// `devices::delete_devices` deletes only its own rows and the handler calls
 /// the other domains.
-async fn apply_device_deletion(
+pub(crate) async fn apply_device_deletion(
     ctx: &Ctx,
     user_id: &str,
     device_ids: &[String],
@@ -2233,6 +2233,13 @@ pub async fn update_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
         &args.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     check_device_name_length(request.display_name.as_deref())?;
+    if request.display_name.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::BadJson,
+            "No fields to update",
+        ));
+    }
     let user = owned_user_id(&lookup.user_id)?;
     if lookup.appservice_id.is_some() {
         // MSC4190: an application service may create the device here.
@@ -2304,6 +2311,13 @@ pub async fn set_account_data(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     let account_data_type = request.event_type.to_string();
     check_can_set_account_data_type(&account_data_type)?;
     let content = raw_to_value(&request.data)?;
+    if !content.is_object() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::BadJson,
+            "Content must be a JSON object",
+        ));
+    }
     // One transaction: the `m.ignored_user_list` upsert, its `ignored_users`
     // denormalisation, and the account-data stream bump commit together
     // (Synapse `_add_account_data_for_user` is one `runInteraction`; the repo
@@ -2313,6 +2327,7 @@ pub async fn set_account_data(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         .await
         .map_err(db_err)?;
     txn.commit().await.map_err(db_err)?;
+    ctx.notify.publish("account_data");
     ruma_response(r_config::set_global_account_data::v3::Response::new())
 }
 
@@ -2339,6 +2354,13 @@ pub async fn set_account_data_per_room(ctx: &Ctx, request: HttpRequest<Bytes>) -
     let account_data_type = request.event_type.to_string();
     check_can_set_account_data_type(&account_data_type)?;
     let content = raw_to_value(&request.data)?;
+    if !content.is_object() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::BadJson,
+            "Content must be a JSON object",
+        ));
+    }
     // Same one-transaction contract as `set_account_data`.
     let txn = ctx.database.begin().await.map_err(db_err)?;
     account_data::add_account_data_to_room(
@@ -2351,6 +2373,7 @@ pub async fn set_account_data_per_room(ctx: &Ctx, request: HttpRequest<Bytes>) -
     .await
     .map_err(db_err)?;
     txn.commit().await.map_err(db_err)?;
+    ctx.notify.publish("account_data");
     ruma_response(r_config::set_room_account_data::v3::Response::new())
 }
 
@@ -2715,12 +2738,45 @@ mod tests {
                 http::Method::PUT,
                 "/_matrix/client/v3/devices/NOPE",
                 Some("tok"),
-                Some(json!({})),
+                Some(json!({"display_name": "x"})),
             ),
         )
         .await
         .unwrap_err();
         assert_eq!(errcode(&err), "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn update_device_without_fields_is_bad_json() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        let err = update_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/devices/D1",
+                Some("tok"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(errcode(&err), "M_BAD_JSON");
+        assert_eq!(message(&err), "No fields to update");
+        // The request did not touch the row.
+        let response = get_device(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/devices/D1",
+                Some("tok"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(json_body(response).await["display_name"], "test device");
     }
 
     #[tokio::test]
@@ -2838,6 +2894,42 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(errcode(&err), "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn account_data_rejects_non_object_content() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "DEVICE", "tok").await;
+        let err = set_account_data(
+            &ctx,
+            request(
+                http::Method::PUT,
+                &format!("/_matrix/client/v3/user/{USER}/account_data/m.direct"),
+                Some("tok"),
+                Some(json!(["not", "an", "object"])),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(errcode(&err), "M_BAD_JSON");
+        assert_eq!(message(&err), "Content must be a JSON object");
+
+        let room = "%21room%3Aexample.org";
+        let err = set_account_data_per_room(
+            &ctx,
+            request(
+                http::Method::PUT,
+                &format!("/_matrix/client/v3/user/{USER}/rooms/{room}/account_data/m.tag"),
+                Some("tok"),
+                Some(json!("scalar")),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(errcode(&err), "M_BAD_JSON");
+        assert_eq!(message(&err), "Content must be a JSON object");
     }
 
     #[tokio::test]

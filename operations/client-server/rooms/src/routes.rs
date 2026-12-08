@@ -53,11 +53,11 @@ pub fn routes() -> Router<ServiceState> {
         )
         .route(
             "/_matrix/client/v1/rooms/{roomId}/batch_send",
-            routing::post(post_batch_send),
+            routing::post(post_batch_send).put(post_batch_send),
         )
         .route(
             "/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send",
-            routing::post(post_batch_send),
+            routing::post(post_batch_send).put(post_batch_send),
         )
     // END HAND routes
 }

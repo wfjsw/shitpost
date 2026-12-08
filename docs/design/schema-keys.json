@@ -460,7 +460,7 @@
   {
    "name": "delete_e2e_room_keys_version",
    "signature": "pub async fn delete_e2e_room_keys_version(db: &impl ConnectionTrait, user_id: &str, version: i64) -> Result<(), DbErr>",
-   "purpose": "DELETE /room_keys/version/{version}: delete keys for that version then mark deleted=1. 404 if missing/already deleted."
+   "purpose": "DELETE /room_keys/version/{version}: delete keys for that version then mark deleted=1. 404 only if never existed; repeat delete succeeds."
   },
   {
    "name": "bulk_delete_backup_keys_and_versions_for_user",

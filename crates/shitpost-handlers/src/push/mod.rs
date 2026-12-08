@@ -48,12 +48,15 @@ use ruma::api::client::push::{
     set_pushrule::v3 as set_pushrule, set_pushrule_actions::v3 as set_pushrule_actions,
     set_pushrule_enabled::v3 as set_pushrule_enabled,
 };
+use std::time::Duration;
+
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use ruma::push::{Action, NewPushRule};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shitpost_core::{ApiError, Result, Session};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::{self, TransactionTrait};
+use shitpost_ephemeral::RateLimit;
 
 use crate::Ctx;
 
@@ -62,6 +65,18 @@ use crate::Ctx;
 const RULE_ID_LENGTH_LIMIT: usize = 300;
 const RULE_SIZE_LIMIT: usize = 1024;
 const RULE_COUNT_LIMIT: u64 = 10_000;
+
+/// Spec bounds on the two pusher identifiers (`PusherIds`).
+const APP_ID_LENGTH_LIMIT: usize = 64;
+const PUSHKEY_LENGTH_LIMIT: usize = 512;
+
+/// Per-user `POST /pushers/set` registration bucket: five registrations, then
+/// one per second. The bucket is the Redis leaky bucket
+/// (`Temp::rate_limit`), shared across the deployment.
+const RC_PUSHER: RateLimit = RateLimit {
+    burst_count: 5,
+    rate_hz: 1.0,
+};
 
 // ---------------------------------------------------------------------------
 // Authentication
@@ -963,12 +978,54 @@ fn pusher_from_row(row: &shitpost_core::types::PusherConfig) -> Result<Pusher> {
 pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (parts, body) = request.into_parts();
     let session = authenticate(ctx, &parts.headers, parts.uri.query()).await?;
+    let user_id = session.user_id.to_string();
+
+    // Synapse parses the body as a JSON object and checks the required fields
+    // itself (`parse_json_object_from_request` + `assert_params_in_dict`)
+    // *before* any typed deserialisation, so an absent required field is a
+    // `M_MISSING_PARAM` naming that field — not serde's `M_BAD_JSON`.
+    let content = json_object_body(body.as_ref())?;
+    if matches!(content.get("kind"), Some(Value::Null)) {
+        require_fields(&content, &["app_id", "pushkey"])?;
+    } else {
+        require_fields(
+            &content,
+            &[
+                "kind",
+                "app_id",
+                "app_display_name",
+                "device_display_name",
+                "pushkey",
+                "lang",
+                "data",
+            ],
+        )?;
+        let app_id = content
+            .get("app_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if app_id.len() > APP_ID_LENGTH_LIMIT {
+            return Err(ApiError::invalid_param("app_id is too long"));
+        }
+        let pushkey = content
+            .get("pushkey")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if pushkey.len() > PUSHKEY_LENGTH_LIMIT {
+            return Err(ApiError::invalid_param("pushkey is too long"));
+        }
+        // Synapse validates the pusher config by constructing the pusher
+        // before persisting it (PusherFactory -> HttpPusher).
+        if content.get("kind").and_then(Value::as_str) == Some("http") {
+            validate_http_pusher_data(content.get("data").expect("required above"))?;
+        }
+    }
+
     let request = set_pusher::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
         &[],
     )?;
 
-    let user_id = session.user_id.to_string();
     match request.action {
         set_pusher::PusherAction::Delete(ids) => {
             let txn = ctx.database.begin().await.map_err(db_err)?;
@@ -987,6 +1044,9 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             txn.commit().await.map_err(db_err)?;
         }
         set_pusher::PusherAction::Post(post) => {
+            // Charge the per-user registration bucket before any SQL work.
+            rate_limit_pusher(ctx, &user_id).await?;
+
             let value = serde_json::to_value(&post.pusher).map_err(db_err)?;
             let app_id = json_str(&value, "app_id")?.to_owned();
             let pushkey = json_str(&value, "pushkey")?.to_owned();
@@ -1119,10 +1179,86 @@ fn json_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| ApiError::missing_param(key))
 }
 
+/// Synapse `parse_json_object_from_request`: the body must be a JSON object.
+/// An empty body or invalid JSON is `400 M_NOT_JSON "Content not JSON."`
+/// (`http/servlet.py:parse_json_value_from_request`).
+fn json_object_body(body: &[u8]) -> Result<Map<String, Value>> {
+    let not_json = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ruma::api::error::ErrorKind::NotJson,
+            "Content not JSON.",
+        )
+    };
+    if body.is_empty() {
+        return Err(not_json());
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(ApiError::bad_json("Content must be a JSON object.")),
+        Err(_) => Err(not_json()),
+    }
+}
+
+/// Synapse `assert_params_in_dict`: the first absent field is a 400
+/// `M_MISSING_PARAM` that names it, in Synapse's check order. Presence only —
+/// type errors stay with ruma's deserialisation.
+fn require_fields(body: &Map<String, Value>, names: &[&str]) -> Result<()> {
+    for name in names {
+        if !body.contains_key(*name) {
+            return Err(ApiError::missing_param(format!(
+                "Missing parameter: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Per-user registration burst. Prefers the Redis bucket (atomic, shared
+/// across processes); without a cache tier it falls back to counting the
+/// user's rows registered inside the window in SQL, which needs no extra
+/// state and is exercised by the tests.
+const PUSHER_BURST: usize = 5;
+const PUSHER_WINDOW_MS: i64 = 5000;
+
+/// Charge one registration against the caller's bucket.
+async fn rate_limit_pusher(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if ctx.temp.is_available() {
+        let outcome = ctx
+            .temp
+            .rate_limit(&format!("pusher:{user_id}"), RC_PUSHER, 1, true)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if outcome.allowed {
+            return Ok(());
+        }
+        return Err(ApiError::limit_exceeded(
+            outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+        ));
+    }
+    let now = repo::auth::now_ms();
+    let cutoff = now - PUSHER_WINDOW_MS;
+    let recent: Vec<i64> = repo::push::get_pushers_by_user_id(&ctx.database, user_id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|row| row.ts)
+        .filter(|ts| *ts > cutoff)
+        .collect();
+    if recent.len() < PUSHER_BURST {
+        return Ok(());
+    }
+    let oldest = recent.iter().min().copied().unwrap_or(now);
+    let retry_after = Duration::from_millis((oldest + PUSHER_WINDOW_MS - now).max(0) as u64);
+    Err(ApiError::limit_exceeded(Some(
+        ruma::api::error::RetryAfter::Delay(retry_after),
+    )))
+}
+
 /// Synapse `HttpPusher.__init__`'s config checks (`PusherConfigException` ->
-/// 400 `M_MISSING_PARAM` "Config Error: …"). The scheme is not checked — the
-/// spec says HTTPS but Synapse leaves that to the operator — but the path must
-/// be exactly `/_matrix/push/v1/notify`.
+/// 400 `M_MISSING_PARAM` "Config Error: …"), plus the spec's HTTPS and
+/// `format` constraints: the URL must be HTTPS with a path of exactly
+/// `/_matrix/push/v1/notify`, and `format` may only be `event_id_only`.
 fn validate_http_pusher_data(data: &Value) -> Result<()> {
     let config_error = |message: &str| {
         ApiError::new(
@@ -1131,16 +1267,33 @@ fn validate_http_pusher_data(data: &Value) -> Result<()> {
             format!("Config Error: {message}"),
         )
     };
+    let Some(data) = data.as_object() else {
+        return Err(config_error("'data' key can not be null for HTTP pusher"));
+    };
     let Some(url) = data.get("url") else {
         return Err(config_error("'url' required in data for HTTP pusher"));
     };
     let Some(url) = url.as_str() else {
         return Err(config_error("'url' must be a string"));
     };
+    let secure = url
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|host| !host.is_empty());
+    if !secure {
+        return Err(config_error("'url' must be an HTTPS URL"));
+    }
     if http_uri_path(url) != Some("/_matrix/push/v1/notify") {
         return Err(config_error(
             "'url' must have a path of '/_matrix/push/v1/notify'",
         ));
+    }
+    match data.get("format") {
+        None => {}
+        Some(Value::String(format)) if format == "event_id_only" => {}
+        Some(_) => return Err(ApiError::invalid_param("'format' must be 'event_id_only'")),
     }
     Ok(())
 }
@@ -2061,6 +2214,19 @@ mod tests {
         assert!(pushers[0].get("device_id").is_none());
     }
 
+    /// A valid HTTP pusher body; tests override one field at a time.
+    fn http_pusher(pushkey: &str) -> Value {
+        json!({
+            "kind": "http",
+            "app_id": "com.example.app",
+            "app_display_name": "App",
+            "device_display_name": "Phone",
+            "pushkey": pushkey,
+            "lang": "en",
+            "data": { "url": "https://push.example.org/_matrix/push/v1/notify" },
+        })
+    }
+
     #[tokio::test]
     async fn post_pusher_rejects_a_bad_url() {
         let ctx = test_ctx().await;
@@ -2072,22 +2238,24 @@ mod tests {
             ),
             (
                 "push.example.org/_matrix/push/v1/notify",
-                "'url' must have a path of '/_matrix/push/v1/notify'",
+                "'url' must be an HTTPS URL",
+            ),
+            (
+                "http://push.example.org/_matrix/push/v1/notify",
+                "'url' must be an HTTPS URL",
+            ),
+            (
+                "https:///_matrix/push/v1/notify",
+                "'url' must be an HTTPS URL",
             ),
         ] {
+            let mut body = http_pusher("a-pushkey");
+            body["data"] = json!({ "url": url });
             let request = authed(
                 &token,
                 http::Method::POST,
                 "/_matrix/client/v3/pushers/set",
-                json!({
-                    "kind": "http",
-                    "app_id": "com.example.app",
-                    "app_display_name": "App",
-                    "device_display_name": "Phone",
-                    "pushkey": "a-pushkey",
-                    "lang": "en",
-                    "data": { "url": url },
-                }),
+                body,
             );
             let error = post_pusher(&ctx, request).await.unwrap_err();
             assert_errcode(&error, "M_MISSING_PARAM");
@@ -2096,6 +2264,121 @@ mod tests {
                 "want {message} in {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn post_pusher_names_each_missing_required_field() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        for field in [
+            "kind",
+            "app_id",
+            "app_display_name",
+            "device_display_name",
+            "pushkey",
+            "lang",
+            "data",
+        ] {
+            let mut body = http_pusher("a-pushkey");
+            body.as_object_mut().unwrap().remove(field);
+            let request = authed(
+                &token,
+                http::Method::POST,
+                "/_matrix/client/v3/pushers/set",
+                body,
+            );
+            let error = post_pusher(&ctx, request).await.unwrap_err();
+            assert_errcode(&error, "M_MISSING_PARAM");
+            assert!(
+                error.0.to_string().contains(field),
+                "missing field {field} not named in {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_pusher_rejects_over_long_identifiers() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+
+        let mut body = http_pusher("a-pushkey");
+        body["app_id"] = json!("a".repeat(65));
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        let error = post_pusher(&ctx, request).await.unwrap_err();
+        assert_errcode(&error, "M_INVALID_PARAM");
+        assert!(error.0.to_string().contains("app_id"));
+
+        let mut body = http_pusher(&"p".repeat(513));
+        body["app_id"] = json!("a".repeat(64));
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        let error = post_pusher(&ctx, request).await.unwrap_err();
+        assert_errcode(&error, "M_INVALID_PARAM");
+        assert!(error.0.to_string().contains("pushkey"));
+
+        // The exact bounds are accepted.
+        let mut body = http_pusher(&"p".repeat(512));
+        body["app_id"] = json!("a".repeat(64));
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        post_pusher(&ctx, request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_pusher_rejects_an_unknown_format() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        let mut body = http_pusher("a-pushkey");
+        body["data"]["format"] = json!("full");
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        let error = post_pusher(&ctx, request).await.unwrap_err();
+        assert_errcode(&error, "M_INVALID_PARAM");
+        assert!(error.0.to_string().contains("event_id_only"));
+    }
+
+    #[tokio::test]
+    async fn post_pusher_registrations_are_rate_limited() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        for i in 0..5 {
+            let request = authed(
+                &token,
+                http::Method::POST,
+                "/_matrix/client/v3/pushers/set",
+                http_pusher(&format!("key-{i}")),
+            );
+            post_pusher(&ctx, request).await.unwrap();
+        }
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            http_pusher("one-too-many"),
+        );
+        let error = post_pusher(&ctx, request).await.unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert!(matches!(
+            error.error_kind(),
+            Some(ruma::api::error::ErrorKind::LimitExceeded(data)) if data.retry_after.is_some()
+        ));
     }
 
     #[tokio::test]

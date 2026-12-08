@@ -35,7 +35,7 @@ use shitpost_core::types::{EventBase, Session, StateMap};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
 use shitpost_data::repo::room_batch::HistoricalEvent;
-use shitpost_data::sea_orm::TransactionTrait;
+use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
 
 use crate::Ctx;
 use crate::event_auth;
@@ -304,7 +304,102 @@ fn next_batch_id() -> String {
         .collect()
 }
 
-/// `POST /_matrix/client/v1/rooms/{roomId}/batch_send` — `batchSend`
+/// Replay the stored response of a batch already imported under `batch_id`.
+///
+/// A `PUT` retry carries the same `?batch_id=`; the batch's rows are read
+/// back in their chronological (depth, stream ordering) order and split into
+/// the response fields, so nothing is minted twice.
+async fn replay_batch(ctx: &Ctx, room_id: &str, batch_id: &str) -> Result<Option<Value>> {
+    let query = |sql: &str, values: Vec<shitpost_data::sea_orm::Value>| {
+        shitpost_data::repo::sql_stmt(ctx.database.get_database_backend(), sql, values)
+    };
+    let rows = ctx
+        .database
+        .query_all_raw(query(
+            "SELECT event_id, type, outlier FROM events WHERE room_id = ? AND batch_id = ? \
+             ORDER BY depth, stream_ordering",
+            vec![room_id.into(), batch_id.into()],
+        ))
+        .await
+        .map_err(db)?;
+    let mut state_event_ids = Vec::new();
+    let mut event_ids = Vec::new();
+    let mut insertions = Vec::new();
+    let mut batch_event_id = None;
+    for row in &rows {
+        let event_id: String = row.try_get_by_index(0).map_err(db)?;
+        let event_type: String = row.try_get_by_index(1).map_err(db)?;
+        let outlier: bool = row.try_get_by_index(2).map_err(db)?;
+        match event_type.as_str() {
+            "m.room.insertion" => insertions.push(event_id),
+            "m.room.batch" => batch_event_id = Some(event_id),
+            _ if outlier => state_event_ids.push(event_id),
+            _ => event_ids.push(event_id),
+        }
+    }
+    let (Some(insertion_event_id), Some(batch_event_id)) = (insertions.pop(), batch_event_id)
+    else {
+        return Ok(None);
+    };
+
+    // The floating insertion event carries the next connection id.
+    let json_rows = ctx
+        .database
+        .query_all_raw(query(
+            "SELECT json FROM event_json WHERE event_id = ?",
+            vec![insertion_event_id.as_str().into()],
+        ))
+        .await
+        .map_err(db)?;
+    let Some(row) = json_rows.first() else {
+        return Err(ApiError::internal_error(
+            "stored batch has no insertion event",
+        ));
+    };
+    let json: String = row.try_get_by_index(0).map_err(db)?;
+    let next_batch_id = serde_json::from_str::<Value>(&json)
+        .ok()
+        .and_then(|json| {
+            json.get("content")
+                .and_then(|content| content.get("next_batch_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| ApiError::internal_error("stored batch has no next_batch_id"))?;
+
+    // The first batch's base insertion is the one with a prev-event edge.
+    let base_insertion_event_id = ctx
+        .database
+        .query_all_raw(query(
+            "SELECT event_id FROM event_edges WHERE room_id = ? AND prev_event_id = ? \
+             AND event_id IN (SELECT event_id FROM events WHERE room_id = ? AND batch_id = ? \
+                              AND type = 'm.room.insertion')",
+            vec![
+                room_id.into(),
+                batch_id.into(),
+                room_id.into(),
+                batch_id.into(),
+            ],
+        ))
+        .await
+        .map_err(db)?
+        .first()
+        .map(|row| row.try_get_by_index::<String>(0).map_err(db))
+        .transpose()?;
+
+    let mut response = serde_json::Map::new();
+    response.insert("state_event_ids".to_owned(), json!(state_event_ids));
+    response.insert("event_ids".to_owned(), json!(event_ids));
+    response.insert("next_batch_id".to_owned(), json!(next_batch_id));
+    response.insert("insertion_event_id".to_owned(), json!(insertion_event_id));
+    response.insert("batch_event_id".to_owned(), json!(batch_event_id));
+    if let Some(base) = base_insertion_event_id {
+        response.insert("base_insertion_event_id".to_owned(), json!(base));
+    }
+    Ok(Some(Value::Object(response)))
+}
+
+/// `POST|PUT /_matrix/client/v1/rooms/{roomId}/batch_send` — `batchSend`
 /// (unstable: `/_matrix/client/unstable/org.matrix.msc2716/rooms/{roomId}/batch_send`).
 pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session: Session = crate::auth::login::authenticate(ctx, &request).await?;
@@ -327,6 +422,14 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     })?;
     let requested_batch_id = query_param(query, "batch_id").filter(|id| !id.is_empty());
     let requested_batch_id_present = requested_batch_id.is_some();
+
+    // `PUT` is idempotent on the batch id: a retry replays the first answer.
+    if request.method() == http::Method::PUT
+        && let Some(batch_id) = &requested_batch_id
+        && let Some(response) = replay_batch(ctx, &room_id, batch_id).await?
+    {
+        return respond_json(&response);
+    }
 
     let body: Value = serde_json::from_slice(request.body())
         .map_err(|error| ApiError::bad_json(format!("invalid JSON: {error}")))?;
@@ -365,7 +468,11 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             "prev_event {prev_event_id} does not exist, or is an outlier"
         )));
     }
-    if let Some(batch_id) = &requested_batch_id
+    // POST only connects to an existing batch; PUT may open a new chain id,
+    // which is what makes its retry (same `?batch_id`) replay instead of
+    // minting another batch.
+    if request.method() != http::Method::PUT
+        && let Some(batch_id) = &requested_batch_id
         && repo::room_batch::insertion_event_for_batch_id(&ctx.database, &room_id, batch_id)
             .await
             .map_err(db)?
@@ -865,7 +972,16 @@ mod tests {
     }
 
     fn request(uri: &str, token: Option<&str>, body: Option<Value>) -> HttpRequest<Bytes> {
-        let mut builder = http::Request::builder().method(http::Method::POST).uri(uri);
+        request_method(http::Method::POST, uri, token, body)
+    }
+
+    fn request_method(
+        method: http::Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> HttpRequest<Bytes> {
+        let mut builder = http::Request::builder().method(method).uri(uri);
         if let Some(token) = token {
             builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -1082,6 +1198,45 @@ mod tests {
         let event: String = serde_json::from_value(response["event_ids"][0].clone()).unwrap();
         assert_eq!(prevs(&db, &event).await, vec![insertion.clone()]);
         assert_eq!(prevs(&db, &batch).await, vec![event]);
+    }
+
+    #[tokio::test]
+    async fn put_batch_import_is_idempotent() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+        let uri = format!(
+            "/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={PREV}&batch_id=idem"
+        );
+        let put = || {
+            batch_send(
+                &ctx,
+                request_method(http::Method::PUT, &uri, Some("as-token"), Some(body())),
+            )
+        };
+
+        let first: Value = serde_json::from_slice(
+            &axum::body::to_bytes(put().await.unwrap().into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let second: Value = serde_json::from_slice(
+            &axum::body::to_bytes(put().await.unwrap().into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        // Nothing was minted twice.
+        assert_eq!(
+            scalar_i64(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE room_id = '!room:example.org' AND type = 'm.room.batch'"
+            )
+            .await,
+            1
+        );
     }
 
     #[tokio::test]

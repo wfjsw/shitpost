@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum_server::tls_rustls::RustlsConfig;
@@ -37,6 +37,7 @@ use shitpost_cluster::{Cluster, token};
 use shitpost_core::Config;
 use std::collections::BTreeMap;
 use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
 
 const CLIENT_WELL_KNOWN: &str = "/.well-known/matrix/client";
 const SERVER_WELL_KNOWN: &str = "/.well-known/matrix/server";
@@ -201,23 +202,6 @@ async fn well_known_server(State(state): State<EdgeState>) -> Response {
         json!({"m.server": edge.cluster.federation_host(&region)}),
         300,
     )
-}
-
-async fn cors_options() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, OPTIONS"),
-    );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("*"),
-    );
-    response
 }
 
 async fn server_key(State(state): State<EdgeState>) -> Response {
@@ -1548,14 +1532,8 @@ fn app(state: EdgeState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(federation_metrics))
-        .route(
-            CLIENT_WELL_KNOWN,
-            get(well_known_client).options(cors_options),
-        )
-        .route(
-            SERVER_WELL_KNOWN,
-            get(well_known_server).options(cors_options),
-        )
+        .route(CLIENT_WELL_KNOWN, get(well_known_client))
+        .route(SERVER_WELL_KNOWN, get(well_known_server))
         .route(SERVER_KEY, get(server_key))
         .route("/_matrix/key/v2/query", get(key_query).post(key_query_post))
         .route("/_matrix/key/v2/query/{server_name}", get(key_query_server))
@@ -1565,8 +1543,32 @@ fn app(state: EdgeState) -> Router {
         .route("/_shitpost/keys/activate", post(activate_key))
         .fallback(proxy)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ]),
+        )
+        .layer(axum::middleware::from_fn(preflight_no_content))
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+/// `OPTIONS` is answered by the CORS layer, which leaves the status at `200`;
+/// browser preflights expect `204 No Content`.
+async fn preflight_no_content(request: Request, next: axum::middleware::Next) -> Response {
+    let preflight = request.method() == Method::OPTIONS;
+    let mut response = next.run(request).await;
+    if preflight {
+        *response.status_mut() = StatusCode::NO_CONTENT;
+    }
+    response
 }
 
 async fn method_not_allowed() -> Response {
@@ -1836,6 +1838,54 @@ mod tests {
         let bytes: AxBody = body_collect(response).await;
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["m.homeserver"]["base_url"], "https://a.example.org");
+    }
+
+    #[tokio::test]
+    async fn simple_responses_carry_cors_headers() {
+        let response = app(None).oneshot(request("/health")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(
+            response.headers()[header::VARY]
+                .to_str()
+                .unwrap()
+                .contains("origin")
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_returns_no_content_with_cors_headers() {
+        let response = app(None)
+            .oneshot(
+                AxRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/_matrix/client/v3/joined_rooms")
+                    .header(header::ORIGIN, "https://app.example.org")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let methods = response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
+            .to_str()
+            .unwrap();
+        assert!(methods.contains("GET"));
+        assert!(methods.contains("POST"));
+        assert!(methods.contains("OPTIONS"));
+        let allowed = response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("authorization"));
+        assert!(
+            response.headers()[header::VARY]
+                .to_str()
+                .unwrap()
+                .contains("origin")
+        );
     }
 
     #[tokio::test]

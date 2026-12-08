@@ -318,14 +318,46 @@ async fn federation_request(
         }
     };
     let auth_request = http::Request::from_parts(parts.clone(), body.clone());
-    let origin = shitpost_handlers::federation::authenticate(state.ctx(), &auth_request)
+    let origin = federation_authenticate(state, auth_request)
         .await
         .map_err(|error| Box::new(shitpost_http::error_response(error)))?;
     Ok((parts, body, origin))
 }
 
+/// Verify `X-Matrix` on a request that was already buffered.
+///
+/// Separate from [`federation_request`] so a handler can validate required
+/// query or body parameters before authentication and answer `400
+/// M_MISSING_PARAM` without a signed request.
+async fn federation_authenticate(
+    state: &ServiceState,
+    request: http::Request<bytes::Bytes>,
+) -> shitpost_core::Result<String> {
+    shitpost_handlers::federation::authenticate(state.ctx(), &request).await
+}
+
 fn fed_err(error: shitpost_core::ApiError) -> Response {
     shitpost_http::error_response(error)
+}
+
+fn required_query<'a>(
+    query: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> shitpost_core::Result<&'a str> {
+    query
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| shitpost_core::ApiError::missing_param(name))
+}
+
+fn required_u32(value: &serde_json::Value, name: &str) -> shitpost_core::Result<u32> {
+    match value.get(name) {
+        None => Err(shitpost_core::ApiError::missing_param(name)),
+        Some(value) => value
+            .as_u64()
+            .map(|value| value as u32)
+            .ok_or_else(|| shitpost_core::ApiError::invalid_param(name)),
+    }
 }
 
 fn repeated_query(uri: &http::Uri, name: &str) -> Vec<String> {
@@ -476,15 +508,18 @@ async fn federation_backfill(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
-    let (parts, _, origin) = match federation_request(&state, request).await {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
-    let v = repeated_query(&parts.uri, "v");
+    let v = repeated_query(request.uri(), "v");
+    if v.is_empty() {
+        return fed_err(shitpost_core::ApiError::missing_param("v"));
+    }
     let limit = query
         .get("limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(100);
+    let (_, _, origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
     match shitpost_handlers::federation::backfill(state.ctx(), &room_id, &v, limit, &origin).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => fed_err(error),
@@ -496,13 +531,34 @@ async fn federation_missing(
     Path(room_id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (_, body, origin) = match federation_request(&state, request).await {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 20 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) => {
+            return fed_err(shitpost_core::ApiError::internal_error(error.to_string()));
+        }
     };
     let value: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+    };
+    let limit = match required_u32(&value, "limit") {
+        Ok(limit) => limit,
+        Err(error) => return fed_err(error),
+    };
+    let min_depth = match required_u32(&value, "min_depth") {
+        Ok(min_depth) => min_depth,
+        Err(error) => return fed_err(error),
+    };
+    let state_dag = match value.get("state_dag") {
+        None => return fed_err(shitpost_core::ApiError::missing_param("state_dag")),
+        Some(serde_json::Value::Bool(state_dag)) => *state_dag,
+        Some(_) => return fed_err(shitpost_core::ApiError::invalid_param("state_dag")),
+    };
+    let auth_request = http::Request::from_parts(parts, body);
+    let origin = match federation_authenticate(&state, auth_request).await {
+        Ok(origin) => origin,
+        Err(error) => return fed_err(error),
     };
     let earliest = value["earliest_events"]
         .as_array()
@@ -516,9 +572,6 @@ async fn federation_missing(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect::<Vec<_>>();
-    let limit = value["limit"].as_u64().unwrap_or(10) as u32;
-    let min_depth = value["min_depth"].as_u64().unwrap_or(0) as u32;
-    let state_dag = value["state_dag"].as_bool().unwrap_or(false);
     match shitpost_handlers::federation::get_missing_events(
         state.ctx(),
         &room_id,
@@ -542,12 +595,23 @@ async fn federation_timestamp(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
+    let ts = match required_query(&query, "ts") {
+        Ok(ts) => match ts.parse::<i64>() {
+            Ok(ts) => ts,
+            Err(_) => return fed_err(shitpost_core::ApiError::invalid_param("ts")),
+        },
+        Err(error) => return fed_err(error),
+    };
+    let dir = match required_query(&query, "dir") {
+        Ok("b") => "b",
+        Ok("f") => "f",
+        Ok(_) => return fed_err(shitpost_core::ApiError::invalid_param("dir")),
+        Err(error) => return fed_err(error),
+    };
     let (_, _, origin) = match federation_request(&state, request).await {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let ts = query.get("ts").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let dir = query.get("dir").map(String::as_str).unwrap_or("b");
     match shitpost_handlers::federation::timestamp_to_event(state.ctx(), &room_id, ts, dir, &origin)
         .await
     {
@@ -561,10 +625,13 @@ async fn federation_directory(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
+    let alias = match required_query(&query, "room_alias") {
+        Ok(alias) => alias,
+        Err(error) => return fed_err(error),
+    };
     if let Err(response) = federation_request(&state, request).await {
         return *response;
     }
-    let alias = query.get("room_alias").map(String::as_str).unwrap_or("");
     match shitpost_handlers::federation::query_directory(state.ctx(), alias).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => fed_err(error),
@@ -576,10 +643,13 @@ async fn federation_profile(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
+    let user = match required_query(&query, "user_id") {
+        Ok(user) => user,
+        Err(error) => return fed_err(error),
+    };
     if let Err(response) = federation_request(&state, request).await {
         return *response;
     }
-    let user = query.get("user_id").map(String::as_str).unwrap_or("");
     let field = query.get("field").map(String::as_str);
     match shitpost_handlers::federation::query_profile(state.ctx(), user, field).await {
         Ok(value) => Json(value).into_response(),
@@ -1116,6 +1186,10 @@ async fn run() -> anyhow::Result<()> {
         state.ctx().database.clone(),
         state.ctx().cluster.clone(),
     ));
+    OperationServer::new(SERVICE).serve(state, router()).await
+}
+
+fn router() -> Router<ServiceState> {
     let router: Router<ServiceState> = routes()
         .route(
             "/_matrix/client/v1/delayed_events/{delayId}",
@@ -1289,5 +1363,133 @@ async fn run() -> anyhow::Result<()> {
         .route("/_internal/migration/activity", post(internal_activity))
         .method_not_allowed_fallback(method_not_allowed);
     // END HAND startup
-    OperationServer::new(SERVICE).serve(state, router).await
+    router
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use serde_json::Value;
+    use shitpost_data::sea_orm::{ConnectOptions, Database};
+    use tower::ServiceExt;
+
+    async fn app() -> Router {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let database = Database::connect(options).await.unwrap();
+        let ctx = Ctx::new(Config::default(), database).await.unwrap();
+        router().with_state(ServiceState::new(SERVICE, ctx))
+    }
+
+    async fn dispatch(app: Router, request: http::Request<Body>) -> (StatusCode, Value) {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn get(uri: &str) -> (StatusCode, Value) {
+        let request = http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        dispatch(app().await, request).await
+    }
+
+    async fn post(uri: &str, body: Value) -> (StatusCode, Value) {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        dispatch(app().await, request).await
+    }
+
+    fn assert_missing(status: StatusCode, body: &Value, field: &str) {
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errcode"], "M_MISSING_PARAM");
+        assert_eq!(body["error"], field);
+    }
+
+    #[tokio::test]
+    async fn backfill_requires_v() {
+        let (status, body) = get("/_matrix/federation/v1/backfill/!room:example.org").await;
+        assert_missing(status, &body, "v");
+
+        let (status, body) = get("/_matrix/federation/v1/backfill/!room:example.org?limit=5").await;
+        assert_missing(status, &body, "v");
+    }
+
+    #[tokio::test]
+    async fn missing_events_requires_body_fields() {
+        let uri = "/_matrix/federation/v1/get_missing_events/!room:example.org";
+        let (status, body) = post(uri, serde_json::json!({})).await;
+        assert_missing(status, &body, "limit");
+
+        let (status, body) = post(uri, serde_json::json!({"limit": 5})).await;
+        assert_missing(status, &body, "min_depth");
+
+        let (status, body) = post(uri, serde_json::json!({"limit": 5, "min_depth": 0})).await;
+        assert_missing(status, &body, "state_dag");
+    }
+
+    #[tokio::test]
+    async fn missing_events_rejects_wrong_types() {
+        let uri = "/_matrix/federation/v1/get_missing_events/!room:example.org";
+        let (status, body) = post(
+            uri,
+            serde_json::json!({"limit": "five", "min_depth": 0, "state_dag": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
+
+        let (status, body) = post(
+            uri,
+            serde_json::json!({"limit": 5, "min_depth": 0, "state_dag": "yes"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
+    }
+
+    #[tokio::test]
+    async fn timestamp_requires_ts_and_dir() {
+        let uri = "/_matrix/federation/v1/timestamp_to_event/!room:example.org";
+        let (status, body) = get(uri).await;
+        assert_missing(status, &body, "ts");
+
+        let (status, body) = get(&format!("{uri}?ts=1")).await;
+        assert_missing(status, &body, "dir");
+
+        let (status, body) = get(&format!("{uri}?dir=b")).await;
+        assert_missing(status, &body, "ts");
+    }
+
+    #[tokio::test]
+    async fn timestamp_rejects_bad_dir() {
+        let (status, body) =
+            get("/_matrix/federation/v1/timestamp_to_event/!room:example.org?ts=1&dir=sideways")
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
+        assert_eq!(body["error"], "dir");
+    }
+
+    #[tokio::test]
+    async fn directory_requires_room_alias() {
+        let (status, body) = get("/_matrix/federation/v1/query/directory").await;
+        assert_missing(status, &body, "room_alias");
+    }
+
+    #[tokio::test]
+    async fn profile_requires_user_id() {
+        let (status, body) = get("/_matrix/federation/v1/query/profile").await;
+        assert_missing(status, &body, "user_id");
+    }
 }

@@ -3073,6 +3073,7 @@ async fn to_sync_timeline_raw(
         .is_some_and(|(owner, _)| owner == user_id);
     if let Some((_, delay_id)) = delayed.get(&event_id).filter(|_| is_delayed) {
         extras.insert("delay_id".to_owned(), json!(delay_id));
+        extras.insert("org.matrix.msc4140.delay_id".to_owned(), json!(delay_id));
     }
     let mut json = wire_stored(event, &extras)?;
     if let Some(object) = json.as_object_mut() {
@@ -3404,6 +3405,7 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         .await
         .map_err(db)?;
         if let Some(position) = position {
+            ctx.notify.publish("receipts");
             crate::appservice::ephemeral::notify_receipt(ctx, position.stream_id).await;
         }
     }
@@ -3565,6 +3567,8 @@ pub async fn set_presence(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         _ => "online",
     };
     apply_presence(ctx, &user_id, state, status_msg).await?;
+    // Presence is part of the /sync token, so a waiter may now have a change.
+    ctx.notify.publish("presence");
     respond(SetPresenceResponse::new())
 }
 
@@ -3932,12 +3936,12 @@ pub async fn get_filter(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     let filter_id: i64 = parsed
         .filter_id
         .parse()
-        .map_err(|_| ApiError::invalid_param("No such filter"))?;
+        .map_err(|_| ApiError::not_found("No such filter"))?;
     let stored =
         shitpost_data::repo::account_data::get_user_filter(&ctx.database, &user_id, filter_id)
             .await
             .map_err(db)?
-            .ok_or_else(|| ApiError::invalid_param("No such filter"))?;
+            .ok_or_else(|| ApiError::not_found("No such filter"))?;
     // Synapse returns `filter_collection.get_filter_json()` verbatim
     // (rest/client/filter.py:73): the stored JSON keeps the MSC2326 labels a
     // `FilterDefinition` round-trip would drop, so echo the raw body.
@@ -6360,6 +6364,27 @@ mod tests {
         let rule = collection.label_rule(filter::FilterSection::Timeline);
         assert!(!rule.matches(&["pin".to_owned()]));
         assert!(!rule.matches(&[]));
+    }
+
+    #[tokio::test]
+    async fn get_filter_is_404_for_an_unknown_filter() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        for filter_id in ["12345", "not-a-number"] {
+            let error = get_filter(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    &format!("/_matrix/client/v3/user/@alice:example.org/filter/{filter_id}"),
+                    Some("alice-token"),
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        }
     }
 
     /// Synapse `rest/client/filter.py:103-105` stores the request body
@@ -10132,6 +10157,28 @@ mod tests {
         assert_eq!(receipt_rows(&db, "m.read").await, 1);
     }
 
+    #[tokio::test]
+    async fn set_read_marker_publishes_a_receipts_hint() {
+        let (_db, ctx) = receipt_fixture().await;
+        let mut hints = ctx.notify.subscribe();
+        set_read_marker(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/read_markers",
+                Some("alice-token"),
+                Some(json!({"m.read": "$read"})),
+            ),
+        )
+        .await
+        .expect("read marker");
+        let hint = tokio::time::timeout(Duration::from_secs(1), hints.recv())
+            .await
+            .expect("hint published")
+            .unwrap();
+        assert_eq!(&*hint, "receipts");
+    }
+
     /// The `thread_id` rows of receipts.yaml's 400: non-string, empty,
     /// incompatible receipt type, and an event outside the named thread.
     #[tokio::test]
@@ -10281,6 +10328,29 @@ mod tests {
         body: Option<Value>,
     ) -> HttpRequest<Bytes> {
         request(method, uri, Some("alice-token"), body)
+    }
+
+    #[tokio::test]
+    async fn set_presence_publishes_a_presence_hint() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let mut hints = ctx.notify.subscribe();
+        set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                "/_matrix/client/v3/presence/@alice:example.org/status",
+                Some(json!({"presence": "online"})),
+            ),
+        )
+        .await
+        .expect("set presence");
+        let hint = tokio::time::timeout(Duration::from_secs(1), hints.recv())
+            .await
+            .expect("hint published")
+            .unwrap();
+        assert_eq!(&*hint, "presence");
     }
 
     /// setPresence without a `status_msg` must not clear the stored message;

@@ -28,7 +28,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use shitpost_core::types::StateFilter;
-use shitpost_core::types::{HttpPushAction, PusherConfig};
+use shitpost_core::types::{HttpPushAction, PusherConfig, StoredEvent};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::{DbErr, TransactionTrait};
 
@@ -71,12 +71,14 @@ pub async fn run(ctx: Ctx) {
 /// notifications delivered.
 pub async fn run_once(ctx: &Ctx) -> Result<(), DbErr> {
     for pusher in repo::push::get_enabled_pushers(&ctx.database).await? {
-        // `kind == "email"` pushers are the account group's mailer surface
-        // (`RESOLVED.md`: "account_validity mailer"); there is no mail
-        // transport in this tree, so their cursor is deliberately left where
-        // it is rather than advanced past undelivered mail.
-        if pusher.kind != "http" {
-            continue;
+        // Only the two delivery kinds have a transport here. An email pusher
+        // with no mail configured is skipped without touching its cursor, so
+        // enabling SMTP later picks the queue up where it stands.
+        match pusher.kind.as_str() {
+            "http" => {}
+            "email" if ctx.config.smtp.is_enabled() => {}
+            "email" => continue,
+            _ => continue,
         }
         let lock_key = format!("{}|{}|{}", pusher.app_id, pusher.pushkey, pusher.user_name);
         let instance = format!("pusher-delivery:{}", std::process::id());
@@ -227,7 +229,15 @@ async fn process_one(
         return Ok(true);
     };
 
-    match dispatch_push_event(ctx, pusher, &event, &tweaks, badge).await {
+    let delivered = if pusher.kind == "email" {
+        dispatch_email_event(ctx, pusher, &event, badge)
+            .await
+            .map(|()| Vec::new())
+    } else {
+        dispatch_push_event(ctx, pusher, &event, &tweaks, badge).await
+    };
+
+    match delivered {
         Ok(rejected) => {
             for pushkey in rejected {
                 if pushkey != pusher.pushkey {
@@ -406,6 +416,166 @@ pub async fn dispatch_push_event(
     dispatch_push(&ctx.http, pusher, &content, tweaks).await
 }
 
+/// Synapse `EmailPusher`'s delivery half: render the notification and hand it
+/// to the configured SMTP relay. There is no `rejected` answer on this path;
+/// the cursor advances on `Ok`.
+async fn dispatch_email_event(
+    ctx: &Ctx,
+    pusher: &PusherConfig,
+    event: &StoredEvent,
+    badge: i64,
+) -> Result<(), String> {
+    let wire = wire_stored(event, &Default::default())
+        .map_err(|error| format!("event does not serialise: {error}"))?;
+    let mail = render_event_email(ctx, pusher, &wire, badge).await;
+    send_email(ctx, &pusher.pushkey, mail).await
+}
+
+/// One rendered notification mail.
+struct EventEmail {
+    subject: String,
+    text: String,
+    html: String,
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Build the summary mail for one event. `format: "event_id_only"` (the same
+/// switch the gateway payload honours) keeps the mail to ids and the unread
+/// count; otherwise the room and event summary (sender, room name, body) is
+/// included.
+async fn render_event_email(
+    ctx: &Ctx,
+    pusher: &PusherConfig,
+    wire: &Value,
+    badge: i64,
+) -> EventEmail {
+    let event_id = wire["event_id"].as_str().unwrap_or_default();
+    let room_id = wire["room_id"].as_str().unwrap_or_default();
+
+    let event_id_only = pusher
+        .data
+        .as_ref()
+        .and_then(|data| data.get("format"))
+        .and_then(Value::as_str)
+        == Some("event_id_only");
+    if event_id_only {
+        return EventEmail {
+            subject: "New notification".to_owned(),
+            text: format!(
+                "You have {badge} unread notification(s).\n\nRoom: {room_id}\nEvent: {event_id}\n"
+            ),
+            html: format!(
+                "<p>You have {badge} unread notification(s).</p><p>Room: {}</p><p>Event: {}</p>",
+                escape_html(room_id),
+                escape_html(event_id)
+            ),
+        };
+    }
+
+    let context = event_context(ctx, wire).await;
+    let sender = wire["sender"].as_str().unwrap_or_default();
+    let sender_name = context
+        .get("sender_display_name")
+        .and_then(Value::as_str)
+        .unwrap_or(sender);
+    let room_name = context
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(room_id);
+    let event_type = wire["type"].as_str().unwrap_or_default();
+    let summary = event_summary(wire, event_type, sender);
+
+    EventEmail {
+        subject: format!("New message in {room_name}"),
+        text: format!(
+            "{sender_name} sent a message in {room_name}:\n\n{summary}\n\nRoom: {room_id}\nEvent: {event_id}\nUnread: {badge}\n"
+        ),
+        html: format!(
+            "<p>{} sent a message in {}:</p><blockquote>{}</blockquote><p>Room: {}<br>Event: {}<br>Unread: {}</p>",
+            escape_html(sender_name),
+            escape_html(room_name),
+            escape_html(&summary),
+            escape_html(room_id),
+            escape_html(event_id),
+            badge
+        ),
+    }
+}
+
+/// The human-readable event summary: the message body for `m.room.message`,
+/// the membership change for `m.room.member`, and the event type otherwise.
+fn event_summary(wire: &Value, event_type: &str, sender: &str) -> String {
+    match event_type {
+        "m.room.message" => wire["content"]["body"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "New message".to_owned()),
+        "m.room.member" => {
+            let membership = wire["content"]["membership"].as_str().unwrap_or("changed");
+            let target = wire["state_key"].as_str().unwrap_or(sender);
+            format!("{target} {membership} the room")
+        }
+        _ => format!("New {event_type} event"),
+    }
+}
+
+/// Deliver one mail through the configured SMTP relay, the same transport and
+/// address rules as the 3PID validation mail.
+async fn send_email(ctx: &Ctx, to: &str, mail: EventEmail) -> Result<(), String> {
+    use lettre::AsyncTransport as _;
+    use lettre::message::{Mailbox, Message, MultiPart};
+
+    let url = ctx
+        .config
+        .smtp
+        .url
+        .as_deref()
+        .ok_or("mail is not configured")?;
+    let from: Mailbox = ctx
+        .config
+        .smtp
+        .from
+        .as_deref()
+        .unwrap_or(&ctx.config.threepid.email_from)
+        .parse()
+        .map_err(|error| format!("SMTP from address: {error}"))?;
+    let to: Mailbox = to
+        .parse()
+        .map_err(|error| format!("pusher pushkey is not a mailbox: {error}"))?;
+    let message = Message::builder()
+        .from(from)
+        .to(to)
+        .subject(mail.subject)
+        .multipart(MultiPart::alternative_plain_html(mail.text, mail.html))
+        .map_err(|error| format!("building mail: {error}"))?;
+
+    let mut builder = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::from_url(url)
+        .map_err(|error| format!("SMTP URL: {error}"))?
+        .timeout(Some(Duration::from_secs(10)));
+    if let (Some(username), Some(password)) = (
+        ctx.config.smtp.username.as_deref(),
+        ctx.config.smtp.password.as_deref(),
+    ) {
+        builder = builder.credentials(lettre::transport::smtp::authentication::Credentials::new(
+            username.to_owned(),
+            password.to_owned(),
+        ));
+    }
+    builder
+        .build()
+        .send(message)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Synapse `push_tools.get_context_for_event` (the non-outlier arm): the
 /// sender's display name and the room's human-readable name.
 async fn event_context(ctx: &Ctx, wire: &Value) -> Value {
@@ -547,6 +717,7 @@ pub async fn post_json(client: &reqwest::Client, url: &str, body: &Value) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shitpost_data::sea_orm::ConnectionTrait;
 
     #[test]
     fn tweaks_for_actions_matches_synapse() {
@@ -608,6 +779,192 @@ mod tests {
             device_id: None,
             last_stream_ordering: Some(0),
         }
+    }
+
+    async fn mail_ctx(smtp_port: Option<u16>) -> Ctx {
+        let mut opt = shitpost_data::sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
+        opt.max_connections(1).sqlx_logging(false);
+        let db = shitpost_data::sea_orm::Database::connect(opt)
+            .await
+            .unwrap();
+        let config = shitpost_core::Config {
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            smtp: shitpost_core::config::SmtpConfig {
+                url: smtp_port.map(|port| format!("smtp://127.0.0.1:{port}")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Ctx::new(config, db).await.unwrap()
+    }
+
+    fn email_pusher(data: Value) -> PusherConfig {
+        PusherConfig {
+            user_name: "@alice:example.org".to_owned(),
+            profile_tag: String::new(),
+            kind: "email".to_owned(),
+            app_id: "m.email".to_owned(),
+            app_display_name: "Email".to_owned(),
+            device_display_name: "Inbox".to_owned(),
+            pushkey: "alice@example.org".to_owned(),
+            ts: 0,
+            lang: Some("en".to_owned()),
+            data: Some(data),
+            enabled: true,
+            device_id: None,
+            last_stream_ordering: Some(0),
+        }
+    }
+
+    fn message_event() -> StoredEvent {
+        StoredEvent {
+            event: std::sync::Arc::new(
+                serde_json::from_value(json!({
+                    "event_id": "$evt",
+                    "room_id": "!room:example.org",
+                    "sender": "@bob:example.org",
+                    "type": "m.room.message",
+                    "origin_server_ts": 1000,
+                    "content": {"msgtype": "m.text", "body": "hi there <b>"},
+                }))
+                .unwrap(),
+            ),
+            stream_ordering: 1,
+            topological_ordering: 1,
+            replaces_state: None,
+        }
+    }
+
+    /// Minimal SMTP capture: greets, accepts one transaction and returns the
+    /// `DATA` bytes on the channel.
+    async fn fake_smtp() -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            let mut data = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let command = line.trim_end().to_ascii_uppercase();
+                if command.starts_with("EHLO") {
+                    write
+                        .write_all(b"250-localhost\r\n250 PIPELINING\r\n")
+                        .await
+                        .unwrap();
+                } else if command.starts_with("DATA") {
+                    write.write_all(b"354 End data\r\n").await.unwrap();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap() == 0 || line.trim_end() == "."
+                        {
+                            break;
+                        }
+                        data.push_str(&line);
+                    }
+                    write.write_all(b"250 OK\r\n").await.unwrap();
+                } else if command.starts_with("QUIT") {
+                    write.write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    write.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+            let _ = tx.send(data);
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn email_pusher_is_delivered_with_the_event_summary() {
+        let (port, captured) = fake_smtp().await;
+        let ctx = mail_ctx(Some(port)).await;
+        dispatch_email_event(&ctx, &email_pusher(json!({})), &message_event(), 2)
+            .await
+            .unwrap();
+        let data = captured.await.unwrap();
+        assert!(data.contains("hi there <b>"), "body missing: {data}");
+        assert!(data.contains("!room:example.org"), "room missing: {data}");
+        assert!(data.contains("$evt"), "event id missing: {data}");
+        assert!(data.contains("@bob:example.org"), "sender missing: {data}");
+    }
+
+    #[tokio::test]
+    async fn email_pusher_honours_event_id_only() {
+        let (port, captured) = fake_smtp().await;
+        let ctx = mail_ctx(Some(port)).await;
+        dispatch_email_event(
+            &ctx,
+            &email_pusher(json!({"format": "event_id_only"})),
+            &message_event(),
+            4,
+        )
+        .await
+        .unwrap();
+        let data = captured.await.unwrap();
+        assert!(data.contains("!room:example.org"), "room missing: {data}");
+        assert!(data.contains("$evt"), "event id missing: {data}");
+        assert!(!data.contains("hi there"), "body should be omitted: {data}");
+    }
+
+    #[tokio::test]
+    async fn run_once_skips_email_pushers_without_smtp() {
+        let ctx = mail_ctx(None).await;
+        ctx.database
+            .execute_unprepared(
+                "CREATE TABLE pushers (
+                    id BIGINT NOT NULL PRIMARY KEY,
+                    user_name TEXT NOT NULL,
+                    profile_tag TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL,
+                    app_id TEXT NOT NULL,
+                    app_display_name TEXT NOT NULL,
+                    device_display_name TEXT NOT NULL,
+                    pushkey TEXT NOT NULL,
+                    ts BIGINT NOT NULL,
+                    lang TEXT,
+                    data TEXT,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    device_id TEXT,
+                    last_stream_ordering BIGINT,
+                    last_success BIGINT,
+                    failing_since BIGINT,
+                    instance_name TEXT
+                )",
+            )
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO pushers (id, user_name, kind, app_id, app_display_name,
+                 device_display_name, pushkey, ts, lang, last_stream_ordering)
+                 VALUES (1, '@alice:example.org', 'email', 'm.email', 'Email', 'Inbox',
+                 'alice@example.org', 0, 'en', 7)",
+            )
+            .await
+            .unwrap();
+        run_once(&ctx).await.unwrap();
+        let row = repo::push::get_pusher_by_app_id_pushkey_user_id(
+            &ctx.database,
+            "m.email",
+            "alice@example.org",
+            "@alice:example.org",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The cursor was not advanced past undelivered mail.
+        assert_eq!(row.last_stream_ordering, Some(7));
     }
 
     #[tokio::test]

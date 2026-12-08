@@ -4047,6 +4047,7 @@ dependencies = [
  "shitpost-http",
  "shitpost-server",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -4305,6 +4306,7 @@ dependencies = [
  "shitpost-handlers",
  "tokio",
  "tower",
+ "tower-http",
  "tracing",
 ]
 

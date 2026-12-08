@@ -27,6 +27,7 @@ shitpost-core.workspace = true
 shitpost-handlers.workspace = true
 tokio = { workspace = true, features = ["time", "signal", "net", "sync"] }
 tower.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

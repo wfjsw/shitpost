@@ -36,6 +36,7 @@ use shitpost_ephemeral::RateLimit;
 use shitpost_http::error_response;
 
 use crate::Ctx;
+use crate::account;
 use crate::auth::{login as credentials, uia};
 use crate::threepid::{self, Purpose, ValidationRequest};
 
@@ -698,6 +699,15 @@ fn chooser_page(ctx: &Ctx, redirect_url: &str) -> Response {
         .unwrap_or_else(|_| error_response(ApiError::internal_error("chooser page")))
 }
 
+/// Only the two documented SSO actions are accepted; an unknown one is a
+/// `400 M_UNKNOWN` rather than being forwarded to the client.
+fn check_sso_action(action: Option<&str>) -> Result<()> {
+    match action {
+        None | Some("login" | "register") => Ok(()),
+        Some(other) => Err(bad_request(format!("Unknown action {other}"))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // redirectToSSO / redirectToIdP / callback
 // ---------------------------------------------------------------------------
@@ -719,6 +729,7 @@ pub async fn redirect_to_sso(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         .action
         .as_ref()
         .map(|action| action.as_str().to_owned());
+    check_sso_action(action.as_deref())?;
     let target = sso_redirect_url(
         &crate::idp::resolve_redirect(ctx, &request.redirect_url),
         session.as_deref(),
@@ -748,6 +759,7 @@ pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         .action
         .as_ref()
         .map(|action| action.as_str().to_owned());
+    check_sso_action(action.as_deref())?;
     let location = begin_sso(
         ctx,
         &idp_id,
@@ -1149,8 +1161,13 @@ pub async fn logout(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
 
     match session.device_id {
         Some(device_id) => {
-            delete_devices_with_tokens(ctx, &session.user_id, std::slice::from_ref(&device_id))
-                .await?;
+            account::apply_device_deletion(
+                ctx,
+                session.user_id.as_str(),
+                &[device_id.to_string()],
+                None,
+            )
+            .await?;
         }
         None => {
             if let Some(token) = credentials::access_token_from_request(&request) {
@@ -1173,47 +1190,18 @@ pub async fn logout_all(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     let _request = parse::<logout_all::v3::Request>(request.clone(), &[])?;
     let session = credentials::authenticate_allow_expired(ctx, &request).await?;
 
-    // Devices first: deleting a device revokes its tokens along the way.
+    // Devices first: deleting a device revokes its tokens (and the rest of its
+    // per-device state) along the way.
     let devices = repo::devices::get_devices_by_user(&ctx.database, &session.user_id)
         .await
         .map_err(credentials::db_err)?;
-    if !devices.is_empty() {
-        let device_ids: Vec<ruma::OwnedDeviceId> = devices
-            .into_iter()
-            .map(|device| ruma::OwnedDeviceId::from(device.device_id))
-            .collect();
-        delete_devices_with_tokens(ctx, &session.user_id, &device_ids).await?;
-    }
+    let device_ids: Vec<String> = devices.into_iter().map(|device| device.device_id).collect();
+    account::apply_device_deletion(ctx, session.user_id.as_str(), &device_ids, None).await?;
     // Then the tokens that belong to no device at all.
     repo::auth::user_delete_access_tokens(&ctx.database, session.user_id.as_str())
         .await
         .map_err(credentials::db_err)?;
     respond(logout_all::v3::Response::new())
-}
-
-/// Delete devices and the access/refresh tokens that belong to them, in one
-/// transaction (Synapse `DeviceHandler.delete_devices`).
-async fn delete_devices_with_tokens(
-    ctx: &Ctx,
-    user_id: &ruma::UserId,
-    device_ids: &[ruma::OwnedDeviceId],
-) -> Result<()> {
-    let txn = ctx
-        .database
-        .begin()
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    repo::devices::delete_devices(&txn, user_id, device_ids)
-        .await
-        .map_err(credentials::db_err)?;
-    let device_ids: Vec<String> = device_ids.iter().map(|id| id.to_string()).collect();
-    repo::auth::user_delete_access_tokens_for_devices(&txn, user_id.as_str(), &device_ids)
-        .await
-        .map_err(credentials::db_err)?;
-    txn.commit()
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2915,6 +2903,84 @@ mod tests {
         assert!(returned.starts_with(&expected), "{returned}");
     }
 
+    #[tokio::test]
+    async fn sso_redirect_accepts_a_client_on_another_origin() {
+        let mut ctx = test_ctx().await;
+        let op = start_op().await;
+        ctx.config.idp.oidc_issuer = Some(op.issuer.clone());
+        ctx.config.idp.client_id = OP_CLIENT_ID.to_owned();
+        ctx.config.idp.auto_provision = true;
+        ctx.config.idp.redirect_base = "https://client.example".to_owned();
+        // Not the configured origin: the client's own URL still wins.
+        let client = "https://other.example/app?x=1";
+
+        let response = redirect_to_sso(
+            &ctx,
+            get(&format!(
+                "/_matrix/client/v3/login/sso/redirect?redirectUrl={}&action=login",
+                crate::idp::url_encode(client)
+            )),
+        )
+        .await
+        .unwrap();
+        let location = response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let params = location.split_once('?').unwrap().1;
+        let state = query_value(params, "state").unwrap();
+        let nonce = query_value(params, "nonce").unwrap();
+        op.codes
+            .lock()
+            .unwrap()
+            .insert("code-foreign".to_owned(), nonce);
+
+        let response = sso_callback(
+            &ctx,
+            get(&format!(
+                "/_matrix/client/v3/login/sso/callback/oidc?code=code-foreign&state={state}"
+            )),
+        )
+        .await
+        .unwrap();
+        let returned = response.headers()[header::LOCATION].to_str().unwrap();
+        let expected = format!("{client}&action=login&loginToken=");
+        assert!(returned.starts_with(&expected), "{returned}");
+    }
+
+    #[tokio::test]
+    async fn sso_redirect_rejects_an_unknown_action() {
+        let mut ctx = test_ctx().await;
+        ctx.config.idp.oidc_issuer = Some("https://op.example".to_owned());
+        ctx.config.idp.client_id = OP_CLIENT_ID.to_owned();
+
+        for path in [
+            "/_matrix/client/v3/login/sso/redirect",
+            "/_matrix/client/v3/login/sso/redirect/oidc",
+        ] {
+            let error = redirect_to_sso(&ctx, get(&format!("{path}?redirectUrl=x&action=bogus")))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+            assert_eq!(message(&error), "Unknown action bogus");
+        }
+
+        // A relative or non-http redirect URL falls back to `redirect_base`.
+        ctx.config.idp.redirect_base = "https://client.example".to_owned();
+        assert_eq!(
+            crate::idp::resolve_redirect(&ctx, "/app"),
+            "https://client.example"
+        );
+        assert_eq!(
+            crate::idp::resolve_redirect(&ctx, "javascript:alert(1)"),
+            "https://client.example"
+        );
+        assert_eq!(
+            crate::idp::resolve_redirect(&ctx, "https://other.example/app"),
+            "https://other.example/app"
+        );
+    }
+
     // -- checkUsernameAvailability -----------------------------------------
 
     #[tokio::test]
@@ -3198,6 +3264,151 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.errcode().as_str(), "M_UNKNOWN_TOKEN");
         }
+    }
+
+    #[tokio::test]
+    async fn logout_runs_the_full_device_cascade() {
+        let ctx = test_ctx().await;
+        let (token, user_id) = register_user(&ctx, "alice", "s3cret!").await;
+        let user = ruma::OwnedUserId::try_from(user_id.as_str()).unwrap();
+        let device = repo::auth::get_user_by_access_token(&ctx.database, &token)
+            .await
+            .unwrap()
+            .expect("token")
+            .device_id
+            .expect("device");
+        let typed_device = ruma::OwnedDeviceId::from(device.as_str());
+
+        // Per-device state the cascade owns: e2e keys, a queued to-device
+        // message, and a pusher bound to the device.
+        let dict = |value: JsonValue| value.as_object().cloned().unwrap();
+        repo::keys::set_e2e_device_keys(
+            &ctx.database,
+            &user_id,
+            &device,
+            1,
+            &dict(json!({"algorithms": []})),
+        )
+        .await
+        .unwrap();
+        let mut by_user = BTreeMap::new();
+        let mut by_device = BTreeMap::new();
+        by_device.insert(typed_device.clone(), dict(json!({"type": "m.room_key"})));
+        by_user.insert(user.clone(), by_device);
+        let txn = ctx.database.begin().await.unwrap();
+        repo::to_device::add_local_messages_from_client_to_device_inbox(&txn, &by_user, "master")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let txn = ctx.database.begin().await.unwrap();
+        repo::push::add_pusher(
+            &txn,
+            &user_id,
+            "http",
+            "app",
+            "App",
+            "Device",
+            "key",
+            1,
+            None,
+            None,
+            0,
+            "",
+            true,
+            Some(&device),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        ok_json(
+            logout(
+                &ctx,
+                authorized(post("/_matrix/client/v3/logout", &json!({})), &token),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+
+        assert!(
+            repo::devices::get_devices_by_user(&ctx.database, &user)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo::keys::get_e2e_device_keys_for_cs_api(
+                &ctx.database,
+                [(user_id.clone(), Some(device.clone()))],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let (messages, _) = repo::to_device::get_messages_for_device(
+            &ctx.database,
+            &user,
+            &typed_device,
+            0,
+            i64::MAX,
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(messages.is_empty());
+        assert!(
+            repo::push::get_pushers_by_user_id(&ctx.database, &user_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_all_runs_the_cascade_for_every_device() {
+        let ctx = test_ctx().await;
+        let (token, user_id) = register_user(&ctx, "alice", "s3cret!").await;
+        let user = ruma::OwnedUserId::try_from(user_id.as_str()).unwrap();
+        let device = repo::auth::get_user_by_access_token(&ctx.database, &token)
+            .await
+            .unwrap()
+            .expect("token")
+            .device_id
+            .expect("device");
+        let dict = |value: JsonValue| value.as_object().cloned().unwrap();
+        repo::keys::set_e2e_device_keys(
+            &ctx.database,
+            &user_id,
+            &device,
+            1,
+            &dict(json!({"algorithms": []})),
+        )
+        .await
+        .unwrap();
+
+        ok_json(
+            logout_all(
+                &ctx,
+                authorized(post("/_matrix/client/v3/logout/all", &json!({})), &token),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+
+        assert!(
+            repo::devices::get_devices_by_user(&ctx.database, &user)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo::keys::get_e2e_device_keys_for_cs_api(&ctx.database, [(user_id, Some(device))])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // -- refresh -----------------------------------------------------------

@@ -1826,14 +1826,21 @@ pub async fn bump_e2e_room_keys_version_etag(
 }
 
 /// DELETE `/room_keys/version/{version}`: delete the version's key rows, then
-/// mark the version `deleted = 1`. Missing or already-deleted versions are
-/// [`DbErr::RecordNotFound`] (404). Call inside the caller's transaction.
+/// mark the version `deleted = 1`. The version row is looked up regardless of
+/// its `deleted` flag, so deleting an already-deleted version succeeds; only a
+/// version that never existed is [`DbErr::RecordNotFound`] (404). Call inside
+/// the caller's transaction.
 pub async fn delete_e2e_room_keys_version(
     db: &impl ConnectionTrait,
     user_id: &str,
     version: i64,
 ) -> Result<(), DbErr> {
-    live_version_row(db, user_id, Some(version)).await?;
+    e2e_room_keys_versions::Entity::find()
+        .filter(e2e_room_keys_versions::Column::UserId.eq(user_id))
+        .filter(e2e_room_keys_versions::Column::Version.eq(version))
+        .one(db)
+        .await?
+        .ok_or_else(|| not_found("no e2e_room_keys_version"))?;
     e2e_room_keys::Entity::delete_many()
         .filter(e2e_room_keys::Column::UserId.eq(user_id))
         .filter(e2e_room_keys::Column::Version.eq(version))
@@ -2563,13 +2570,13 @@ mod tests {
             get_e2e_room_keys_version_info(&db, user, Some(2)).await,
             Err(DbErr::RecordNotFound(_))
         ));
-        assert!(
-            matches!(
-                delete_e2e_room_keys_version(&db, user, 2).await,
-                Err(DbErr::RecordNotFound(_))
-            ),
-            "already deleted"
-        );
+        // Deleting the same version again succeeds (the row still exists);
+        // only a version that never existed is a 404.
+        delete_e2e_room_keys_version(&db, user, 2).await.unwrap();
+        assert!(matches!(
+            delete_e2e_room_keys_version(&db, user, 99).await,
+            Err(DbErr::RecordNotFound(_))
+        ));
         let current = get_e2e_room_keys_version_info(&db, user, None)
             .await
             .unwrap();

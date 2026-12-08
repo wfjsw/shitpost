@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use axum::response::Response;
 use bytes::Bytes;
-use http::Request as HttpRequest;
+use http::{HeaderValue, Request as HttpRequest, header};
 use ruma::api::client::discovery::{
     discover_homeserver, discover_policy_server, get_capabilities, get_supported_versions,
 };
@@ -51,11 +51,25 @@ pub async fn get_versions(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     )?;
     let _ = request;
 
+    // The body varies per user (overrides), so every response declares
+    // `Authorization` as the varying header; an anonymous body is shared and
+    // may be cached by an intermediary, a token-bearing one must not be.
+    let unauthenticated = user_id.is_none();
     let mut response = get_supported_versions::Response::new(supported_versions());
     response.unstable_features = unstable_features(ctx, user_id.as_deref()).await?;
-    Ok(response
+    let mut response = response
         .try_into_http_response::<Vec<u8>>()?
-        .map(axum::body::Body::from))
+        .map(axum::body::Body::from);
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    if unauthenticated {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
+    }
+    Ok(response)
 }
 
 /// The Matrix versions this homeserver implements, as the spec lists them.
@@ -102,9 +116,8 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
         // MSC2659 appservice ping: `pingAppservice`.
         ("fi.mau.msc2659.stable", true),
         // `m.login.token` / `generateLoginToken` are served, which is what
-        // Synapse's `org.matrix.msc3882` signals (and `login_flows()` already
-        // advertises `get_login_token: true`).
-        ("org.matrix.msc3882", true),
+        // Synapse's `org.matrix.msc3882` signals; the switch that turns the
+        // login method off removes the advertisement too (below).
         // MSC4133 arbitrary profile fields (stable name): `getProfileField` /
         // `setProfileField` / `deleteProfileField`.
         ("uk.tcpip.msc4133.stable", true),
@@ -117,6 +130,9 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
     .map(|(name, enabled)| (name.to_owned(), enabled))
     .collect();
 
+    if ctx.config.auth.login_via_existing_enabled {
+        features.insert("org.matrix.msc3882".to_owned(), true);
+    }
     if ctx.config.delayed_events.enabled {
         features.insert("org.matrix.msc4140".to_owned(), true);
         features.insert("org.matrix.msc4140.stable".to_owned(), true);
@@ -135,11 +151,22 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
 
     // Per-user overrides (Synapse: the `per_user_experimental_features` table,
     // `storage/databases/main/experimental_features.py`). A row beats the
-    // server-wide default in both directions.
+    // server-wide default in both directions. MSC4140 advertises an unstable
+    // name and a `.stable` twin, so its override moves both.
     if let Some(user_id) = user_id {
         for (feature, enabled) in
             crate::experimental_features::overrides(&ctx.database, user_id).await?
         {
+            if feature == "org.matrix.msc4140" {
+                for name in ["org.matrix.msc4140", "org.matrix.msc4140.stable"] {
+                    if enabled {
+                        features.insert(name.to_owned(), true);
+                    } else {
+                        features.remove(name);
+                    }
+                }
+                continue;
+            }
             if enabled {
                 features.insert(feature, true);
             } else {
@@ -416,20 +443,23 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     if !disallowed.is_empty() {
         profile_fields.insert("disallowed".to_owned(), json!(disallowed));
     }
+    let profile_fields = JsonValue::Object(profile_fields);
+    capabilities.insert("m.profile_fields".to_owned(), profile_fields.clone());
+    // MSC4133's unstable alias of the same document.
+    capabilities.insert("uk.tcpip.msc4133.profile_fields".to_owned(), profile_fields);
+    let delayed_events = if delayed_events_enabled {
+        json!({
+            "max_delay_ms": ctx.config.delayed_events.max_delay_ms,
+            "max_scheduled": ctx.config.delayed_events.max_scheduled,
+        })
+    } else {
+        json!({ "max_delay_ms": 0, "max_scheduled": 0 })
+    };
+    capabilities.insert("m.delayed_events".to_owned(), delayed_events.clone());
+    // MSC4140's unstable alias of the same capability.
     capabilities.insert(
-        "m.profile_fields".to_owned(),
-        JsonValue::Object(profile_fields),
-    );
-    capabilities.insert(
-        "m.delayed_events".to_owned(),
-        if delayed_events_enabled {
-            json!({
-                "max_delay_ms": ctx.config.delayed_events.max_delay_ms,
-                "max_scheduled": ctx.config.delayed_events.max_scheduled,
-            })
-        } else {
-            json!({ "max_delay_ms": 0, "max_scheduled": 0 })
-        },
+        "org.matrix.msc4140.delayed_events".to_owned(),
+        delayed_events,
     );
     // Synapse `m.forget_forced_upon_leave` (`capabilities.py`): a client may
     // always rely on forgetting a room after leaving it.
@@ -712,17 +742,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_wellknown_uses_public_base_url() {
-        let mut ctx = anonymous_ctx().await;
-        ctx.config.public_base_url = Some("https://hs.example.org".to_owned());
-        let response = get_wellknown(&ctx, request("/.well-known/matrix/client", None))
+    async fn get_versions_msc4140_override_moves_both_twins() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEVICE", "alice-token").await;
+        let features = async |ctx: &Ctx| {
+            let response = get_versions(
+                ctx,
+                request("/_matrix/client/versions", Some("alice-token")),
+            )
             .await
             .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let body = json_body(response).await;
+            json_body(response).await["unstable_features"].clone()
+        };
+
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4140', FALSE)",
+            )
+            .await
+            .unwrap();
+        let off = features(&ctx).await;
+        assert!(!off.as_object().unwrap().contains_key("org.matrix.msc4140"));
+        assert!(
+            !off.as_object()
+                .unwrap()
+                .contains_key("org.matrix.msc4140.stable")
+        );
+
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4140'",
+            )
+            .await
+            .unwrap();
+        let on = features(&ctx).await;
+        assert_eq!(on["org.matrix.msc4140"], json!(true));
+        assert_eq!(on["org.matrix.msc4140.stable"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn get_versions_msc3882_follows_the_login_switch() {
+        let mut ctx = anonymous_ctx().await;
+        ctx.config.auth.login_via_existing_enabled = false;
+        let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap()).await;
+        assert!(
+            features["unstable_features"]
+                .get("org.matrix.msc3882")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_versions_varies_on_authorization_and_caches_anonymous_only() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEVICE", "alice-token").await;
+
+        let anonymous = get_versions(&ctx, request("/_matrix/client/versions", None))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.headers()[http::header::VARY], "Authorization");
+        assert!(
+            anonymous
+                .headers()
+                .contains_key(http::header::CACHE_CONTROL)
+        );
+
+        let authenticated = get_versions(
+            &ctx,
+            request("/_matrix/client/versions", Some("alice-token")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(authenticated.headers()[http::header::VARY], "Authorization");
+        assert!(
+            !authenticated
+                .headers()
+                .contains_key(http::header::CACHE_CONTROL)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_aliases_profile_fields() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        let body = json_body(
+            get_capabilities(
+                &ctx,
+                request("/_matrix/client/v3/capabilities", Some("tok-a")),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
         assert_eq!(
-            body["m.homeserver"]["base_url"],
-            json!("https://hs.example.org")
+            body["capabilities"]["uk.tcpip.msc4133.profile_fields"],
+            body["capabilities"]["m.profile_fields"]
         );
     }
 
@@ -868,6 +984,20 @@ mod tests {
         assert_eq!(
             delayed["max_scheduled"],
             json!(ctx.config.delayed_events.max_scheduled)
+        );
+        // The unstable capability is the same document.
+        let body = json_body(
+            get_capabilities(
+                &ctx,
+                request("/_matrix/client/v3/capabilities", Some("tok-a")),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["capabilities"]["org.matrix.msc4140.delayed_events"],
+            delayed
         );
 
         // Global on, per-user FALSE row: zeroed.

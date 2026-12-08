@@ -268,6 +268,7 @@ async fn unsigned_extras(
             && owner == user_id
         {
             extras.insert("delay_id".to_owned(), json!(delay_id));
+            extras.insert("org.matrix.msc4140.delay_id".to_owned(), json!(delay_id));
         }
 
         // `unsigned.prev_content` for state events (Synapse stores it at
@@ -2133,6 +2134,22 @@ pub async fn redact_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
                 })?;
         let rules = event_auth::room_version_rules(&room_version)?;
 
+        // MSC2716's synthetic events (insertion/batch/marker) are not
+        // redacted: the fixed `historial` bundle they carry is what clients
+        // read the batch from, so redaction would strand the batch.
+        if let Some(target) =
+            shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
+                .await
+                .map_err(db)?
+            && event_auth::is_historical_event_type(&target.event.event_type().to_string())
+        {
+            return Err(ApiError::new(
+                http::StatusCode::BAD_REQUEST,
+                ruma::api::error::ErrorKind::Unknown,
+                "Cannot redact m.room.insertion, m.room.batch or m.room.marker events",
+            ));
+        }
+
         // Synapse room.py:1358-1370: the content's `redacts` must agree with
         // the URL on v11+ rooms, which is where the field lives.
         let mut content = serde_json::Map::new();
@@ -3898,6 +3915,49 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn redact_event_refuses_msc2716_events() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        for (index, (event_id, event_type)) in [
+            ("$ins", "m.room.insertion"),
+            ("$batch", "m.room.batch"),
+            ("$marker", "m.room.marker"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            seed_event(
+                &ctx.database,
+                event_id,
+                "!room:example.org",
+                "@alice:example.org",
+                event_type,
+                None,
+                json!({}),
+                1000,
+                100 + index as i64,
+                100 + index as i64,
+            )
+            .await;
+            let error = redact_event(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    &format!(
+                        "/_matrix/client/v3/rooms/!room:example.org/redact/{event_id}/txn-{event_type}"
+                    ),
+                    Some("alice-token"),
+                    Some(json!({})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+            assert_eq!(errcode_of(&error), "M_UNKNOWN");
+        }
     }
 
     /// The `/send/m.room.redaction` shape the gap names: the target only

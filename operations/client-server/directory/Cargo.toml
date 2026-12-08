@@ -54,5 +54,8 @@ ruma.workspace = true
 shitpost-cluster.workspace = true
 # END HAND dependencies
 
+[dev-dependencies]
+tower.workspace = true
+
 [lints]
 workspace = true

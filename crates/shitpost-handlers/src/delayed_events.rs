@@ -144,12 +144,47 @@ fn self_region(ctx: &Ctx) -> String {
         .unwrap_or_default()
 }
 
-/// `400 M_DELAY_TOO_LARGE` (MSC4140's unstable errcode).
-fn delay_too_large(max: u64) -> ApiError {
+/// `400` oversized-delay error. MSC4140's unstable route carries the
+/// namespaced errcode; the stable route uses the stable `M_DELAY_TOO_LARGE`.
+fn delay_too_large(unstable: bool, max: u64) -> ApiError {
     event_auth::custom_code_error(
         StatusCode::BAD_REQUEST,
-        "M_DELAY_TOO_LARGE",
+        if unstable {
+            "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE"
+        } else {
+            "M_DELAY_TOO_LARGE"
+        },
         format!("The delay must not exceed {max} ms"),
+    )
+}
+
+/// Does `event_type` name a state event? The check is on the wire name so an
+/// unknown custom state type is still caught.
+fn is_state_event_type(event_type: &ruma::events::TimelineEventType) -> bool {
+    matches!(
+        event_type.to_string().as_str(),
+        "m.room.aliases"
+            | "m.room.avatar"
+            | "m.room.canonical_alias"
+            | "m.room.create"
+            | "m.room.encryption"
+            | "m.room.guest_access"
+            | "m.room.history_visibility"
+            | "m.room.join_rules"
+            | "m.room.member"
+            | "m.room.name"
+            | "m.room.pinned_events"
+            | "m.room.power_levels"
+            | "m.room.server_acl"
+            | "m.room.third_party_invite"
+            | "m.room.tombstone"
+            | "m.room.topic"
+            | "m.space.child"
+            | "m.space.parent"
+            | "m.call.member"
+            | "m.policy.rule.room"
+            | "m.policy.rule.server"
+            | "m.policy.rule.user"
     )
 }
 
@@ -240,7 +275,11 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         .filter(|delay| *delay > 0)
         .ok_or_else(|| ApiError::bad_json("delay_ms must be a positive integer"))?;
     if delay_ms > ctx.config.delayed_events.max_delay_ms {
-        return Err(delay_too_large(ctx.config.delayed_events.max_delay_ms));
+        let unstable = path.contains("/unstable/org.matrix.msc4140/");
+        return Err(delay_too_large(
+            unstable,
+            ctx.config.delayed_events.max_delay_ms,
+        ));
     }
     let content = object
         .get("content")
@@ -251,6 +290,29 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         Some(Value::String(key)) => Some(key.clone()),
         Some(_) => return Err(ApiError::bad_json("state_key must be a string")),
     };
+    // The event type dictates part of the shape: a message needs its
+    // `msgtype`, a redaction its `redacts`, and a state event its
+    // `state_key` (the member rule below is the specialized case).
+    if event_type == ruma::events::TimelineEventType::RoomMessage
+        && content.get("msgtype").and_then(Value::as_str).is_none()
+    {
+        return Err(ApiError::bad_json(
+            "m.room.message requires a string content.msgtype",
+        ));
+    }
+    if event_type == ruma::events::TimelineEventType::RoomRedaction
+        && content.get("redacts").and_then(Value::as_str).is_none()
+    {
+        return Err(ApiError::bad_json(
+            "m.room.redaction requires a string content.redacts",
+        ));
+    }
+    if event_type != ruma::events::TimelineEventType::RoomMember
+        && is_state_event_type(&event_type)
+        && state_key.is_none()
+    {
+        return Err(ApiError::bad_json("State events require a state_key"));
+    }
     // A member event is dispatched through the membership pipeline at
     // delivery, which requires the shape a member event must have.
     if event_type == ruma::events::TimelineEventType::RoomMember
@@ -1268,7 +1330,7 @@ mod tests {
                 Method::PUT,
                 uri,
                 "as-token",
-                Some(json!({"delay_ms": 10, "content": {}})),
+                Some(json!({"delay_ms": 10, "content": {"msgtype": "m.text"}})),
             ),
         )
         .await
@@ -1289,7 +1351,7 @@ mod tests {
                 Method::PUT,
                 "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/m.room.message/txn-max",
                 "alice-token",
-                Some(json!({"delay_ms": u64::MAX, "content": {}})),
+                Some(json!({"delay_ms": u64::MAX, "content": {"msgtype": "m.text"}})),
             ),
         )
         .await
@@ -1309,7 +1371,115 @@ mod tests {
         let error = schedule(&ctx, "big", 10_001).await.unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
         assert!(matches!(error.0.body, ErrorBody::Json(ref body)
+            if body["errcode"] == "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE"));
+    }
+
+    #[tokio::test]
+    async fn delay_errcode_follows_the_route() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+
+        // The unstable route uses MSC4140's namespaced errcode.
+        let unstable = schedule(&ctx, "unstable-big", 10_001).await.unwrap_err();
+        assert_eq!(unstable.0.status_code, StatusCode::BAD_REQUEST);
+        assert!(matches!(unstable.0.body, ErrorBody::Json(ref body)
+            if body["errcode"] == "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE"));
+
+        // The stable route answers the stable name.
+        let stable = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                "/_matrix/client/v3/rooms/!room:example.org/delayed_event/m.room.message/stable-big",
+                "alice-token",
+                Some(json!({"delay_ms": 10_001, "content": {"body": "hi", "msgtype": "m.text"}})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stable.0.status_code, StatusCode::BAD_REQUEST);
+        assert!(matches!(stable.0.body, ErrorBody::Json(ref body)
             if body["errcode"] == "M_DELAY_TOO_LARGE"));
+    }
+
+    async fn schedule_type(
+        ctx: &Ctx,
+        event_type: &str,
+        txn: &str,
+        extra: Value,
+    ) -> Result<Response> {
+        let mut body = json!({"delay_ms": 10, "content": {}});
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                body[key.as_str()] = value.clone();
+            }
+        }
+        let uri = format!(
+            "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/{event_type}/{txn}"
+        );
+        send_delayed_event(ctx, request(Method::PUT, &uri, "alice-token", Some(body))).await
+    }
+
+    #[tokio::test]
+    async fn event_shape_follows_the_event_type() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+
+        // A message needs a string `msgtype`.
+        assert_eq!(
+            status_of(schedule_type(&ctx, "m.room.message", "msg", Value::Null).await).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status_of(
+                schedule_type(
+                    &ctx,
+                    "m.room.message",
+                    "msg",
+                    json!({"content": {"msgtype": 5}})
+                )
+                .await
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        // A state event needs a string `state_key`.
+        assert_eq!(
+            status_of(schedule_type(&ctx, "m.room.name", "name", Value::Null).await).await,
+            StatusCode::BAD_REQUEST
+        );
+        // A redaction needs `redacts`.
+        assert_eq!(
+            status_of(schedule_type(&ctx, "m.room.redaction", "redact", Value::Null).await).await,
+            StatusCode::BAD_REQUEST
+        );
+        // Valid shapes pass.
+        assert_eq!(
+            status_of(
+                schedule_type(
+                    &ctx,
+                    "m.room.name",
+                    "name-ok",
+                    json!({"content": {"name": "x"}, "state_key": ""}),
+                )
+                .await
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_of(
+                schedule_type(
+                    &ctx,
+                    "m.room.redaction",
+                    "redact-ok",
+                    json!({"content": {"redacts": "$e"}}),
+                )
+                .await
+            )
+            .await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

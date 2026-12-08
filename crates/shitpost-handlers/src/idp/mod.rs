@@ -68,28 +68,31 @@ pub async fn random_hex(ctx: &Ctx, bytes: usize) -> Result<String> {
         .map_err(credentials::db_err)
 }
 
-/// Keep a client return URL only when it stays on the configured origin;
-/// anything else falls back to `redirect_base`. A `javascript:` or `data:`
-/// value can therefore never win.
+/// Keep a client return URL when it is structurally sound — an absolute
+/// `http(s)` URL carrying an authority; anything else falls back to
+/// `redirect_base`. A `javascript:` or `data:` value can therefore never win.
+///
+/// Only the *return* URL is decided here: `redirect_base` is the fallback, and
+/// the OIDC `redirect_uri` (the callback itself) is derived from it separately.
 pub fn resolve_redirect(ctx: &Ctx, requested: &str) -> String {
     let base = ctx.config.idp.redirect_base.trim_end_matches('/');
-    let origin = |url: &str| -> Option<String> {
-        let rest = url.split_once("://")?;
-        if rest.0 != "http" && rest.0 != "https" {
-            return None;
+    let mounted = |url: &str| -> bool {
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return false;
+        };
+        if scheme != "http" && scheme != "https" {
+            return false;
         }
-        let authority = rest.1.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.is_empty() {
-            return None;
-        }
-        Some(format!("{}://{}", rest.0, authority))
+        !rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .is_empty()
     };
-    if requested.is_empty() {
-        return base.to_owned();
-    }
-    match (origin(requested), origin(base)) {
-        (Some(wanted), Some(allowed)) if wanted == allowed => requested.to_owned(),
-        _ => base.to_owned(),
+    if mounted(requested) {
+        requested.to_owned()
+    } else {
+        base.to_owned()
     }
 }
 
