@@ -1930,7 +1930,7 @@ pub async fn get_push_actions_for_user<C: ConnectionTrait>(
 ) -> Result<Vec<UserPushAction>, DbErr> {
     let mut sql = String::from(
         "SELECT epa.event_id, epa.room_id, epa.stream_ordering, epa.actions,
-                epa.highlight, e.received_ts
+                epa.highlight, e.received_ts, epa.profile_tag, epa.topological_ordering
          FROM event_push_actions epa, events e
          WHERE epa.event_id = e.event_id
            AND epa.user_id = ?
@@ -1958,6 +1958,8 @@ pub async fn get_push_actions_for_user<C: ConnectionTrait>(
             actions: deserialize_action(&row.try_get_by_index::<String>(3)?, is_highlight),
             highlight: is_highlight,
             received_ts: row.try_get_by_index(5)?,
+            profile_tag: row.try_get_by_index(6)?,
+            topological_ordering: row.try_get_by_index(7)?,
         });
     }
     Ok(out)
@@ -2003,6 +2005,8 @@ pub async fn get_push_actions_for_user_full<C: ConnectionTrait>(
             actions: deserialize_action(&row.try_get_by_index::<String>(3)?, is_highlight),
             highlight: is_highlight,
             received_ts: row.try_get_by_index(5)?,
+            profile_tag: row.try_get_by_index(7)?,
+            topological_ordering: row.try_get_by_index(6)?,
         };
         out.push((action, row.try_get_by_index(6)?, row.try_get_by_index(7)?));
     }

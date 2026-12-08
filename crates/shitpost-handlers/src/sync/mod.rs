@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use axum::response::Response;
 use bytes::Bytes;
-use http::Request as HttpRequest;
+use http::{Request as HttpRequest, StatusCode};
 use ruma::api::client::filter::create_filter::v3::Request as CreateFilterRequest;
 use ruma::api::client::filter::get_filter::v3::Request as GetFilterRequest;
 use ruma::api::client::presence::get_presence::v3::Request as GetPresenceRequest;
@@ -43,6 +43,7 @@ use ruma::api::client::sync::sync_events::v3::{
 };
 use ruma::api::client::to_device::send_event_to_device;
 use ruma::api::client::typing::create_typing_event;
+use ruma::api::error::ErrorKind;
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use ruma::events::receipt::ReceiptThread;
 use ruma::events::room::member::MembershipState;
@@ -4329,11 +4330,17 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let parsed: get_notifications::v3::Request =
         parse_request(request, "/_matrix/client/v3/notifications")?;
     let only = parsed.only.as_deref();
-    let limit = parsed.limit.map_or(50, u64::from);
-    let before = parsed
-        .from
-        .as_deref()
-        .and_then(|before| before.parse::<i64>().ok());
+    let limit = parsed.limit.map_or(50, u64::from).min(500);
+    let before = match parsed.from.as_deref() {
+        Some(before) => Some(before.parse::<i64>().map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorKind::Unknown,
+                "Query parameter \"from\" contains unrecognised token",
+            )
+        })?),
+        None => None,
+    };
     let rows = shitpost_data::repo::push::get_push_actions_for_user(
         &ctx.database,
         &user_id,
@@ -4371,10 +4378,12 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             object.remove("room_id");
         }
         let event: Raw<ruma::events::AnySyncTimelineEvent> = raw_of(&sync_json)?;
-        let read = receipts
-            .get(&row.room_id)
-            .is_some_and(|receipt| receipt.stream_ordering >= row.stream_ordering);
-        notifications.push(get_notifications::v3::Notification::new(
+        let read = receipts.get(&row.room_id).is_some_and(|receipt| {
+            (receipt.topological_ordering, receipt.stream_ordering)
+                >= (row.topological_ordering, row.stream_ordering)
+        });
+        let profile_tag = row.profile_tag.clone();
+        let mut notification = get_notifications::v3::Notification::new(
             row.actions
                 .into_iter()
                 .map(|action| serde_json::from_value(action).unwrap_or(ruma::push::Action::Notify))
@@ -4391,7 +4400,9 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             .unwrap_or_else(|| {
                 ruma::MilliSecondsSinceUnixEpoch::from_system_time(std::time::UNIX_EPOCH).unwrap()
             }),
-        ));
+        );
+        notification.profile_tag = profile_tag;
+        notifications.push(notification);
     }
     let mut response = get_notifications::v3::Response::new(notifications);
     response.next_token = next_token;
@@ -4817,9 +4828,9 @@ mod tests {
             .unwrap();
             db.execute_unprepared(&format!(
                 "INSERT INTO event_push_actions (room_id, event_id, user_id, actions, \
-                 stream_ordering, topological_ordering, notif, highlight, unread, thread_id) \
+                 stream_ordering, topological_ordering, notif, highlight, unread, thread_id, profile_tag) \
                  VALUES ('!room:example.org', '{event_id}', '@alice:example.org', \
-                 '[\"notify\"]', {stream}, {n}, 1, 0, 1, 'main')"
+                 '[\"notify\"]', {stream}, {n}, 1, 0, 1, 'main', 'tag{n}')"
             ))
             .await
             .unwrap();
@@ -4858,6 +4869,31 @@ mod tests {
             .map(|notification| notification["read"].as_bool().unwrap())
             .collect();
         assert_eq!(read, vec![false, true, true]);
+        let tags: Vec<&str> = notifications
+            .iter()
+            .map(|notification| notification["profile_tag"].as_str().unwrap())
+            .collect();
+        assert_eq!(tags, vec!["tag3", "tag2", "tag1"]);
+    }
+
+    #[tokio::test]
+    async fn get_notifications_rejects_a_non_numeric_from_token() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let error = get_notifications(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/notifications?from=nope",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
     }
 
     /// Synapse `_generate_room_entry`: `highlight_count` is part of

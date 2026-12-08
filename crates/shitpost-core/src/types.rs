@@ -495,7 +495,7 @@ pub struct UrlCache {
     pub download_ts: Option<i64>,
 }
 
-/// `remote_media_cache` row. Read-only seam: nothing populates it today.
+/// `remote_media_cache` row, populated by the federation media fetch path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteMedia {
     pub media_origin: String,
@@ -550,9 +550,11 @@ pub struct UserPushAction {
     pub room_id: String,
     pub event_id: String,
     pub stream_ordering: i64,
+    pub topological_ordering: i64,
     pub received_ts: Option<i64>,
     pub actions: Vec<JsonValue>,
     pub highlight: bool,
+    pub profile_tag: Option<String>,
 }
 
 /// Per-room unread counts for /sync (`unread_notifications` and threads).

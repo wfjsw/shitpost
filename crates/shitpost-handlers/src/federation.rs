@@ -743,12 +743,13 @@ pub(crate) async fn send_receipt_edu(
     if let Some(thread_id) = thread_id {
         data.insert("thread_id".to_owned(), json!(thread_id));
     }
+    let mut user_receipt = Map::new();
+    user_receipt.insert("data".to_owned(), Value::Object(data));
+    user_receipt.insert("event_ids".to_owned(), json!([event_id]));
     let mut users = Map::new();
-    users.insert(user_id.to_owned(), Value::Object(data));
-    let mut events = Map::new();
-    events.insert(event_id.to_owned(), Value::Object(users));
+    users.insert(user_id.to_owned(), Value::Object(user_receipt));
     let mut types = Map::new();
-    types.insert(receipt_type.to_owned(), Value::Object(events));
+    types.insert(receipt_type.to_owned(), Value::Object(users));
     let mut content = Map::new();
     content.insert(room_id.to_owned(), Value::Object(types));
     let content = Value::Object(content);
@@ -1074,6 +1075,26 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                 let Ok(room) = room_id.parse::<OwnedRoomId>() else {
                     continue;
                 };
+                // Unknown rooms and origins that are not currently resident
+                // in the room are ignored (Synapse
+                // `get_current_hosts_in_room_or_partial_state_approximation`).
+                if shitpost_data::repo::rooms::get_room(&ctx.database, room_id)
+                    .await
+                    .map_err(db)?
+                    .is_none()
+                {
+                    continue;
+                }
+                let origin_is_resident =
+                    shitpost_data::repo::rooms::get_users_in_room(&ctx.database, room_id)
+                        .await
+                        .map_err(db)?
+                        .iter()
+                        .filter_map(|user| user.parse::<OwnedUserId>().ok())
+                        .any(|user| user.server_name() == origin);
+                if !origin_is_resident {
+                    continue;
+                }
                 // A denied room ignores all its receipts.
                 if federation_acl::enforce(ctx, origin, room_id).await.is_err() {
                     continue;
@@ -1081,16 +1102,87 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                 let Some(types) = types.as_object() else {
                     continue;
                 };
-                for (receipt_type, events) in types {
+                for (receipt_type, receipt_users) in types {
                     // Only `m.read` is federated; `m.read.private` belongs
                     // to the origin server's copy and is ignored here.
                     if receipt_type != "m.read" {
                         continue;
                     }
-                    let Some(events) = events.as_object() else {
+                    let Some(receipt_users) = receipt_users.as_object() else {
                         continue;
                     };
-                    for (event_id, users) in events {
+
+                    // Spec v1.19 shape: `user -> {data, event_ids}`. Older
+                    // senders used `event_id -> user -> data`; accept both.
+                    let new_shape = receipt_users.keys().any(|key| {
+                        key.parse::<OwnedUserId>().is_ok()
+                            && receipt_users[key]
+                                .get("event_ids")
+                                .is_some_and(|ids| ids.is_array())
+                    });
+                    if new_shape {
+                        for (user, user_receipt) in receipt_users {
+                            let Ok(user) = user.parse::<OwnedUserId>() else {
+                                continue;
+                            };
+                            if user.server_name() != origin {
+                                continue;
+                            }
+                            let Some(user_receipt) = user_receipt.as_object() else {
+                                continue;
+                            };
+                            let Some(event_ids) =
+                                user_receipt.get("event_ids").and_then(Value::as_array)
+                            else {
+                                continue;
+                            };
+                            let Some(data) = user_receipt.get("data").and_then(Value::as_object)
+                            else {
+                                continue;
+                            };
+                            let Some(ts) = data.get("ts").and_then(Value::as_i64) else {
+                                continue;
+                            };
+                            let ids: Vec<OwnedEventId> = event_ids
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(|id| id.parse().ok())
+                                .collect();
+                            if ids.is_empty() {
+                                continue;
+                            }
+                            let thread = data.get("thread_id").and_then(Value::as_str);
+                            let mut kept = Map::new();
+                            kept.insert("ts".to_owned(), json!(ts));
+                            if let Some(thread) = thread {
+                                kept.insert("thread_id".to_owned(), json!(thread));
+                            }
+                            let txn = ctx.database.begin().await.map_err(db)?;
+                            let position = repo::ephemeral::insert_receipt_txn(
+                                &txn,
+                                &room,
+                                receipt_type,
+                                &user,
+                                &ids,
+                                thread,
+                                Value::Object(kept),
+                            )
+                            .await
+                            .map_err(db)?;
+                            txn.commit().await.map_err(db)?;
+                            if let Some(position) = position {
+                                crate::appservice::ephemeral::notify_receipt(
+                                    ctx,
+                                    position.stream_id,
+                                )
+                                .await;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Legacy shape: `event_id -> user -> data`.
+                    for (event_id, users) in receipt_users {
                         let Ok(event) = event_id.parse::<OwnedEventId>() else {
                             continue;
                         };
@@ -1104,9 +1196,6 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                             if user.server_name() != origin {
                                 continue;
                             }
-                            // The receipt data is an object carrying the
-                            // integer `ts`; only those keys are retained
-                            // (Synapse `FederationHandler.on_receipt`).
                             let Some(data) = data.as_object() else {
                                 continue;
                             };
@@ -3481,8 +3570,8 @@ mod tests {
         for (_, edu_type, payload) in &rows {
             assert_eq!(edu_type, "m.receipt");
             assert_eq!(
-                payload["!r:example.org"]["m.read"]["$event"]["@alice:example.org"],
-                json!({"ts": 1234, "thread_id": "$thread"})
+                payload["!r:example.org"]["m.read"]["@alice:example.org"],
+                json!({"data": {"ts": 1234, "thread_id": "$thread"}, "event_ids": ["$event"]})
             );
         }
 
@@ -3542,8 +3631,78 @@ mod tests {
     fn receipt_edu(room: &str, receipt_type: &str, user: &str, data: Value) -> Value {
         json!({
             "edu_type": "m.receipt",
+            "content": {
+                room: { receipt_type: { user: { "data": data, "event_ids": ["$event"] } } }
+            },
+        })
+    }
+
+    fn legacy_receipt_edu(room: &str, receipt_type: &str, user: &str, data: Value) -> Value {
+        json!({
+            "edu_type": "m.receipt",
             "content": { room: { receipt_type: { "$event": { user: data } } } },
         })
+    }
+
+    #[tokio::test]
+    async fn legacy_inbound_receipt_shape_still_works() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+        seed_member(&ctx, "!r:example.org", "@bob:origin.org", "$bob").await;
+        let edu = legacy_receipt_edu(
+            "!r:example.org",
+            "m.read",
+            "@bob:origin.org",
+            json!({"ts": 12}),
+        );
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        let rows = receipt_rows(&ctx).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "$event");
+    }
+
+    #[tokio::test]
+    async fn multi_event_receipt_linearizes_to_the_newest_event() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+        seed_member(&ctx, "!r:example.org", "@bob:origin.org", "$bob").await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$old",
+            "@bob:origin.org",
+            "m.room.message",
+            "",
+            json!({"body": "old"}),
+        )
+        .await;
+        seed_state(
+            &ctx,
+            "!r:example.org",
+            "$new",
+            "@bob:origin.org",
+            "m.room.message",
+            "",
+            json!({"body": "new"}),
+        )
+        .await;
+        let edu = json!({
+            "edu_type": "m.receipt",
+            "content": {
+                "!r:example.org": {
+                    "m.read": {
+                        "@bob:origin.org": {
+                            "data": {"ts": 12},
+                            "event_ids": ["$old", "$new"],
+                        }
+                    }
+                }
+            },
+        });
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        let rows = receipt_rows(&ctx).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "$new");
     }
 
     /// Inbound receipt EDUs: unknown types (including `m.read.private`),
@@ -3553,6 +3712,7 @@ mod tests {
     async fn inbound_receipt_edu_validates_and_is_idempotent() {
         let (ctx, _) = test_ctx(test_db().await).await;
         seed_room(&ctx, "!r:example.org", "10").await;
+        seed_member(&ctx, "!r:example.org", "@bob:origin.org", "$bob").await;
 
         // Unknown receipt type.
         handle_edu(

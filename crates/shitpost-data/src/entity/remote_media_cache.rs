@@ -4,9 +4,8 @@
 //! Primary key: (media_origin, media_id) — Synapse's
 //! `remote_media_cache_media_origin_media_id_key` UNIQUE constraint.
 //!
-//! Kept as EMPTY schema (docs/design/RESOLVED.md overbuilt-surfaces): no CS
-//! path writes it today — remote mxc is a M_NOT_FOUND seam. The entity and
-//! repository exist for the future fetch path and the purge loop.
+//! Populated by the C/S remote-media fetch (`handlers::federation_media`) and
+//! read by later cache hits; the purge loop expires rows with the bytes.
 //!
 //! `Relation` is empty: the schema has no foreign keys (Synapse
 //! parity), and cascade deletes are explicit repository calls in one
