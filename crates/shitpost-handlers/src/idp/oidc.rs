@@ -59,7 +59,7 @@ fn callback_uri(ctx: &Ctx) -> String {
 /// `getAuthMetadata` hands this through unchanged.
 pub async fn metadata_document(ctx: &Ctx) -> Result<JsonValue> {
     let issuer = ctx.config.idp.oidc_issuer.as_deref().ok_or_else(|| {
-        ApiError::not_found("OIDC discovery has not been configured on this homeserver")
+        ApiError::unrecognized("Legacy authentication is in use on this homeserver.")
     })?;
     discovery_document(ctx, issuer).await
 }
@@ -1038,7 +1038,7 @@ mod e2e {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+        assert_eq!(error.errcode().as_str(), "M_UNRECOGNIZED");
 
         ctx.config.idp.oidc_issuer = Some(op.issuer.clone());
         let json = ok_json(

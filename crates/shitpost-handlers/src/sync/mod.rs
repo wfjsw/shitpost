@@ -4344,6 +4344,16 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     .await
     .map_err(db)?;
 
+    // Synapse `get_notifications`: the per-room latest `m.read` /
+    // `m.read.private` receipt decides the `read` flag. An event at or below
+    // the receipt's stream ordering is read.
+    let receipts = shitpost_data::repo::ephemeral::get_receipts_for_user_with_orderings(
+        &ctx.database,
+        session.user_id.as_ref(),
+        &["m.read", "m.read.private"],
+    )
+    .await
+    .map_err(db)?;
     let mut notifications = Vec::with_capacity(rows.len());
     // Synapse `rest/client/notifications.py:131`: `next_token` is the
     // `stream_ordering` of the last push action on the page, so the client can
@@ -4361,13 +4371,16 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             object.remove("room_id");
         }
         let event: Raw<ruma::events::AnySyncTimelineEvent> = raw_of(&sync_json)?;
+        let read = receipts
+            .get(&row.room_id)
+            .is_some_and(|receipt| receipt.stream_ordering >= row.stream_ordering);
         notifications.push(get_notifications::v3::Notification::new(
             row.actions
                 .into_iter()
                 .map(|action| serde_json::from_value(action).unwrap_or(ruma::push::Action::Notify))
                 .collect(),
             event,
-            false,
+            read,
             row.room_id
                 .parse()
                 .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?,
@@ -4812,6 +4825,17 @@ mod tests {
             .unwrap();
         }
 
+        // A public read receipt at $m2 (stream 11): $m2 and the older $m1
+        // are read, $m3 is not.
+        db.execute_unprepared(
+            "INSERT INTO receipts_linearized (stream_id, room_id, receipt_type, user_id, \
+             event_id, event_stream_ordering, thread_id, data, instance_name) \
+             VALUES (1, '!room:example.org', 'm.read', '@alice:example.org', '$m2', 11, \
+             '', '{}', 'master')",
+        )
+        .await
+        .unwrap();
+
         let response = get_notifications(
             &ctx,
             request(
@@ -4829,6 +4853,11 @@ mod tests {
         // Rows come back newest-first; Synapse's next_token is the last row's
         // stream_ordering (the oldest on the page), so `from=` pages forward.
         assert_eq!(body["next_token"], json!("10"));
+        let read: Vec<bool> = notifications
+            .iter()
+            .map(|notification| notification["read"].as_bool().unwrap())
+            .collect();
+        assert_eq!(read, vec![false, true, true]);
     }
 
     /// Synapse `_generate_room_entry`: `highlight_count` is part of

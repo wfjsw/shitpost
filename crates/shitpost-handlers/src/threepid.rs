@@ -112,6 +112,23 @@ pub fn threepid_in_use(what: &str) -> ApiError {
     )
 }
 
+/// Synapse `util/threepids.py:check_3pid_allowed`: the configured
+/// `allowed_local_3pids` policy, as a 403 `M_THREEPID_DENIED`.
+pub fn ensure_allowed(ctx: &crate::Ctx, medium: &str, address: &str) -> Result<()> {
+    if ctx.config.threepid.allows_threepid(medium, address) {
+        return Ok(());
+    }
+    let message = match medium {
+        "email" => "Your email domain is not authorized on this server",
+        _ => "Account phone numbers are not authorized on this server",
+    };
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorKind::ThreepidDenied,
+        message,
+    ))
+}
+
 /// ruma has no `ThreepidSendFailure` kind; deserialising the code yields the
 /// `_Custom` variant, so `errcode()` and the wire body both keep it.
 fn custom_kind(errcode: &str) -> ErrorKind {
@@ -1023,6 +1040,7 @@ mod tests {
                 sms_gateway_url: Some(format!("{}/sms", gateway.base)),
                 sms_from: "Matrix".to_owned(),
                 identity_server,
+                allowed_local_3pids: Vec::new(),
                 validation_token_lifetime: Duration::from_secs(3600),
                 validation_session_lifetime: Duration::from_secs(24 * 60 * 60),
                 validation_max_attempts: attempts,

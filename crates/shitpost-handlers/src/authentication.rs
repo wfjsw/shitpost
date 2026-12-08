@@ -298,9 +298,9 @@ fn is_invalid_credentials(error: &ApiError) -> bool {
 ///
 /// Synapse: synapse/rest/client/auth_metadata.py. The servlet only registers
 /// when an OAuth issuer is configured and answers with that issuer's RFC 8414
-/// metadata; with no issuer the endpoint is the servlet's own graceful
-/// fallback, a `404 M_NOT_FOUND`. The document is fetched per request — a
-/// process-local discovery cache is forbidden by the stateless contract.
+/// metadata; with no issuer the servlet's graceful fallback is `404
+/// M_UNRECOGNIZED`. The document is fetched per request — a process-local
+/// discovery cache is forbidden by the stateless contract.
 pub async fn get_auth_metadata(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_authorization_server_metadata::v1::Request>(request, &[])?;
     let document = crate::idp::oidc::metadata_document(ctx).await?;
@@ -2026,6 +2026,7 @@ pub async fn request_token_to_register_email(
         return Err(bad_request("No email server is configured"));
     }
     let email = threepid::validate_email(&request.email)?;
+    threepid::ensure_allowed(ctx, "email", &email)?;
     if let Some(next_link) = request.next_link.as_deref() {
         threepid::assert_valid_next_link(next_link)?;
     }
@@ -2069,6 +2070,7 @@ pub async fn request_token_to_register_msisdn(
         ));
     }
     let msisdn = threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    threepid::ensure_allowed(ctx, "msisdn", &msisdn)?;
     if let Some(next_link) = request.next_link.as_deref() {
         threepid::assert_valid_next_link(next_link)?;
     }
@@ -2603,9 +2605,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_UNRECOGNIZED");
         assert_eq!(
             message(&error),
-            "OIDC discovery has not been configured on this homeserver"
+            "Legacy authentication is in use on this homeserver."
         );
     }
 
@@ -4472,6 +4475,31 @@ mod tests {
             message(&error),
             "Registration by phone number is not supported on this homeserver"
         );
+    }
+
+    #[tokio::test]
+    async fn registration_email_honours_the_allowed_3pid_policy() {
+        let mut ctx = test_ctx().await;
+        ctx.config.threepid.email_gateway_url = Some("http://127.0.0.1:1".to_owned());
+        ctx.config.threepid.allowed_local_3pids = vec![shitpost_core::config::AllowedThreepid {
+            medium: "email".to_owned(),
+            pattern: "allowed.org".to_owned(),
+        }];
+        let error = request_token_to_register_email(
+            &ctx,
+            post(
+                "/_matrix/client/v3/register/email/requestToken",
+                &json!({
+                    "client_secret": "asecret",
+                    "email": "a@denied.org",
+                    "send_attempt": 1,
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(error.errcode().as_str(), "M_THREEPID_DENIED");
     }
 
     // -- requestOpenIdToken ------------------------------------------------

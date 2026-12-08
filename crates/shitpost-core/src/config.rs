@@ -1115,6 +1115,46 @@ impl UserDirectoryConfig {
     }
 }
 
+/// One `allowed_local_3pids` entry: a medium and a glob pattern for its
+/// address (`*` / `?` wildcards, e.g. `email:*.example.org`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedThreepid {
+    pub medium: String,
+    pub pattern: String,
+}
+
+impl AllowedThreepid {
+    fn matches(&self, medium: &str, address: &str) -> bool {
+        self.medium == medium && glob_matches(&self.pattern, address)
+    }
+}
+
+/// `*` / `?` glob matching for the small policy patterns.
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0, 0);
+    let mut star = None;
+    let mut retry = 0;
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == value[v]) {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(star) = star {
+            p = star + 1;
+            retry += 1;
+            v = retry;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|character| *character == '*')
+}
+
 /// Email / SMS validation gateways and identity-server binding.
 ///
 /// Synapse `config/registration.py`: `threepid_validation_token_lifetime`,
@@ -1134,6 +1174,8 @@ pub struct ThreepidConfig {
     pub sms_from: String,
     /// Identity server base URL for `_matrix/identity/v2/3pid/{bind,unbind}`.
     pub identity_server: Option<String>,
+    /// Empty allows every address; otherwise only `medium:pattern` matches.
+    pub allowed_local_3pids: Vec<AllowedThreepid>,
     /// How long an issued token stays valid.
     pub validation_token_lifetime: Duration,
     /// How long an unvalidated session is kept before a fresh one starts.
@@ -1152,11 +1194,46 @@ impl Default for ThreepidConfig {
             sms_gateway_url: None,
             sms_from: "Matrix".to_owned(),
             identity_server: None,
+            allowed_local_3pids: Vec::new(),
             validation_token_lifetime: Duration::from_secs(60 * 60),
             validation_session_lifetime: Duration::from_secs(24 * 60 * 60),
             validation_max_attempts: 5,
         }
     }
+}
+
+impl ThreepidConfig {
+    /// Whether `address` is allowed for `medium`. An empty policy allows all.
+    pub fn allows_threepid(&self, medium: &str, address: &str) -> bool {
+        self.allowed_local_3pids.is_empty()
+            || self
+                .allowed_local_3pids
+                .iter()
+                .any(|allowed| allowed.matches(medium, address))
+    }
+}
+
+/// Parse `SHITPOST_ALLOWED_LOCAL_3PIDS`: comma-separated `medium:pattern`
+/// entries. An invalid medium or empty pattern is a startup error.
+fn parse_allowed_threepids(raw: &str) -> anyhow::Result<Vec<AllowedThreepid>> {
+    let mut out = Vec::new();
+    for entry in raw.split(',').filter(|entry| !entry.trim().is_empty()) {
+        let (medium, pattern) = entry
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("expected medium:pattern, got {entry:?}"))?;
+        if !matches!(medium, "email" | "msisdn") {
+            anyhow::bail!("unknown 3PID medium {medium:?}");
+        }
+        if pattern.is_empty() {
+            anyhow::bail!("empty 3PID pattern for {medium}");
+        }
+        out.push(AllowedThreepid {
+            medium: medium.to_owned(),
+            pattern: pattern.to_owned(),
+        });
+    }
+    Ok(out)
 }
 
 impl ThreepidConfig {
@@ -1180,12 +1257,18 @@ impl ThreepidConfig {
         {
             anyhow::bail!("SHITPOST_IDENTITY_SERVER is not an http(s) URL: {identity}");
         }
+        let allowed_local_3pids = optional("SHITPOST_ALLOWED_LOCAL_3PIDS")?
+            .as_deref()
+            .map(parse_allowed_threepids)
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             email_gateway_url,
             email_from: optional("SHITPOST_EMAIL_FROM")?.unwrap_or(default.email_from),
             sms_gateway_url,
             sms_from: optional("SHITPOST_SMS_FROM")?.unwrap_or(default.sms_from),
             identity_server,
+            allowed_local_3pids,
             validation_token_lifetime: Duration::from_secs(
                 optional_t("SHITPOST_THREEPID_VALIDATION_TOKEN_LIFETIME_SECS")?
                     .unwrap_or(default.validation_token_lifetime.as_secs()),
@@ -1600,6 +1683,22 @@ mod tests {
     #[test]
     fn optional_t_rejects_a_present_but_unparseable_value() {
         assert!(optional_t::<u64>("SHITPOST_DEFINITELY_NOT_SET").is_ok());
+    }
+
+    #[test]
+    fn allowed_threepid_policy_parses_and_matches_globally() {
+        let parsed = parse_allowed_threepids("email:*.example.org,msisdn:44*").unwrap();
+        let config = ThreepidConfig {
+            allowed_local_3pids: parsed,
+            ..Default::default()
+        };
+        assert!(config.allows_threepid("email", "a@team.example.org"));
+        assert!(!config.allows_threepid("email", "a@other.org"));
+        assert!(config.allows_threepid("msisdn", "447700900123"));
+        assert!(!config.allows_threepid("msisdn", "15550001234"));
+        assert!(parse_allowed_threepids("irc:foo").is_err());
+        assert!(parse_allowed_threepids("email:").is_err());
+        assert!(ThreepidConfig::default().allows_threepid("email", "anything"));
     }
 
     #[test]

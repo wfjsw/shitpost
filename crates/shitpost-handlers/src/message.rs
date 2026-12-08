@@ -143,6 +143,56 @@ impl PreparedClientEvent {
     }
 }
 
+/// Synapse `_validate_canonical_alias` (message.py:1435-1466): validate the
+/// alias syntax of an `m.room.canonical_alias` / `m.room.aliases` state event
+/// and refuse an alias that points at another room. Unknown aliases are
+/// allowed; only a mapping to a different room is `M_BAD_ALIAS`.
+async fn validate_canonical_aliases(ctx: &Ctx, request: &ClientEventRequest) -> Result<()> {
+    let aliases: Vec<&str> = match request.event_type.as_str() {
+        "m.room.canonical_alias" => {
+            let mut out = Vec::new();
+            if let Some(alias) = request.content.get("alias").and_then(Value::as_str) {
+                out.push(alias);
+            }
+            if let Some(alt) = request.content.get("alt_aliases").and_then(Value::as_array) {
+                out.extend(alt.iter().filter_map(Value::as_str));
+            }
+            out
+        }
+        "m.room.aliases" => request
+            .content
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect(),
+        _ => return Ok(()),
+    };
+    for alias in &aliases {
+        if ruma::RoomAliasId::parse(alias).is_err() {
+            return Err(ApiError::invalid_param(format!(
+                "{alias} is not a valid room alias"
+            )));
+        }
+    }
+    for alias in aliases {
+        if let Some(mapping) =
+            shitpost_data::repo::rooms::get_association_from_room_alias(&ctx.database, alias)
+                .await
+                .map_err(db)?
+            && mapping.room_id != request.room_id
+        {
+            return Err(event_auth::custom_code_error(
+                http::StatusCode::BAD_REQUEST,
+                "M_BAD_ALIAS",
+                format!("The alias '{alias}' does not point to this room."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Synapse `EventCreationHandler.create_event`'s suspended-account gate
 /// (message.py:666-708).
 ///
@@ -280,6 +330,7 @@ pub async fn plan_client_event(ctx: &Ctx, request: &ClientEventRequest) -> Resul
             .map_err(db)?
             .ok_or_else(|| not_in_room(&request.sender, &request.room_id))?;
     let rules = event_auth::room_version_rules(&room_version)?;
+    validate_canonical_aliases(ctx, request).await?;
 
     // Synapse `_create_and_send_nonmember_event_locked` (message.py:1127-1135)
     // runs the in-room check for EVERY event type once no explicit prev events

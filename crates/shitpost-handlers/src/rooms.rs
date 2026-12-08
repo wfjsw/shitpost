@@ -2117,6 +2117,108 @@ mod tests {
         assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     }
 
+    /// Synapse `_validate_canonical_alias` (message.py:1435-1466): invalid
+    /// alias syntax is `M_INVALID_PARAM`; a valid alias mapped to a different
+    /// room is `M_BAD_ALIAS`; an unmapped alias is accepted.
+    #[tokio::test]
+    async fn canonical_alias_state_validates_syntax_and_mapping() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token").await;
+        seed_room(&db, "!r:example.org", "@alice:example.org", "10").await;
+        seed_membership(
+            &db,
+            "!r:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        // Enough DAG state for the accepted write: create + join state and a
+        // forward extremity to build on.
+        seed_event(
+            &db,
+            "$create",
+            "!r:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "10"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &db,
+            "$join",
+            "!r:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            2,
+        )
+        .await;
+        seed_state_snapshot(
+            &db,
+            1,
+            "!r:example.org",
+            "$join",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$join"),
+            ],
+        )
+        .await;
+        seed_extremity(&db, "!r:example.org", "$join").await;
+        db.execute_unprepared(
+            "INSERT OR REPLACE INTO stream_sequences (stream_name, last_id)              VALUES ('events_stream_seq', 2)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT OR REPLACE INTO stream_sequences (stream_name, last_id) \
+             VALUES ('state_group_id_seq', 1)",
+        )
+        .await
+        .unwrap();
+
+        let put = |alias: &str| {
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/rooms/!r:example.org/state/m.room.canonical_alias/",
+                Some("alice-token"),
+                Some(json!({ "alias": alias })),
+            )
+        };
+
+        let error = set_room_state_with_key(&ctx, put("not-an-alias"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_INVALID_PARAM");
+
+        shitpost_data::repo::rooms::create_room_alias_association(
+            &db,
+            "#taken:example.org",
+            "!other:example.org",
+            "@alice:example.org",
+        )
+        .await
+        .unwrap();
+        let error = set_room_state_with_key(&ctx, put("#taken:example.org"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_BAD_ALIAS");
+        assert!(message_of(&error).contains("does not point to this room"));
+
+        let response = set_room_state_with_key(&ctx, put("#free:example.org"))
+            .await
+            .expect("unmapped alias is allowed");
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
+
     /// The fixture `send_message`/`redact_event` persist through: accounts,
     /// auth, rooms, events, state, streams and the fan-out tables.
     async fn test_db() -> DatabaseConnection {
@@ -2495,6 +2597,17 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned(),
             _ => error.errcode().as_str().to_owned(),
+        }
+    }
+
+    fn message_of(error: &ApiError) -> String {
+        match &error.0.body {
+            ruma::api::error::ErrorBody::Json(value) => value
+                .get("error")
+                .and_then(|message| message.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            _ => String::new(),
         }
     }
 

@@ -1652,6 +1652,7 @@ pub async fn request_token_to_3pid_email(
         ));
     }
     let email = crate::threepid::validate_email(&request.email)?;
+    crate::threepid::ensure_allowed(ctx, "email", &email)?;
     if let Some(next_link) = request.next_link.as_deref() {
         crate::threepid::assert_valid_next_link(next_link)?;
     }
@@ -1711,6 +1712,7 @@ pub async fn request_token_to_3pid_msisdn(
         ));
     }
     let msisdn = crate::threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    crate::threepid::ensure_allowed(ctx, "msisdn", &msisdn)?;
     if let Some(next_link) = request.next_link.as_deref() {
         crate::threepid::assert_valid_next_link(next_link)?;
     }
@@ -2113,6 +2115,7 @@ pub async fn request_token_to_reset_password_email(
         ));
     }
     let email = crate::threepid::validate_email(&request.email)?;
+    crate::threepid::ensure_allowed(ctx, "email", &email)?;
     if let Some(next_link) = request.next_link.as_deref() {
         crate::threepid::assert_valid_next_link(next_link)?;
     }
@@ -2165,6 +2168,7 @@ pub async fn request_token_to_reset_password_msisdn(
         ));
     }
     let msisdn = crate::threepid::canonicalise_msisdn(&request.country, &request.phone_number)?;
+    crate::threepid::ensure_allowed(ctx, "msisdn", &msisdn)?;
     if let Some(next_link) = request.next_link.as_deref() {
         crate::threepid::assert_valid_next_link(next_link)?;
     }
