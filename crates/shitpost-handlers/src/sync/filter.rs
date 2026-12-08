@@ -290,17 +290,19 @@ impl EventMatchFields {
             // Synapse's `content.user_id` fallback (api/filtering.py:397-401).
             string_at(content.and_then(|c| c.get("user_id")))
         });
-        let labels = content
-            .and_then(|c| c.get("org.matrix.labels"))
-            .and_then(serde_json::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let labels = match content.and_then(|c| c.get("org.matrix.labels")) {
+            // Synapse `_check` reads the value untyped (api/filtering.py:411):
+            // an array is membership, a string is substring membership, and a
+            // dict is key membership for one of the allowed values.
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(serde_json::Value::String(label)) => vec![label.clone()],
+            Some(serde_json::Value::Object(labels)) => labels.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
         Self {
             sender,
             event_type: string_at(event.get("type")),
@@ -342,6 +344,14 @@ pub struct FilterCollection {
     /// Whether the client used MSC4429's unstable spelling, so the response
     /// can carry the matching unstable response key.
     profile_fields_unstable: bool,
+    /// Extension knobs ruma's top-level `account_data` `Filter` drops:
+    /// `rooms` / `not_rooms` / `contains_url`. Synapse's `Filter._check`
+    /// (api/filtering.py:404-436) still reads them for a global blob.
+    account_data_rooms: Option<Vec<String>>,
+    account_data_not_rooms: Vec<String>,
+    account_data_url_filter: Option<ruma::api::client::filter::UrlFilter>,
+    /// MSC2326 labels of the top-level `account_data` filter.
+    account_data_labels: LabelRule,
     /// Synapse `filter_timeline_limit`: the ceiling every decoded timeline
     /// limit is clamped to. Carried per collection so
     /// [`FilterCollection::new`] keeps working without a `Ctx`.
@@ -399,6 +409,13 @@ impl FilterCollection {
         let related_by_rel_types = string_list("related_by_rel_types");
         let profile_fields = profile_fields_from_value(raw);
         let profile_fields_unstable = raw.get("org.matrix.msc4429.profile_fields").is_some();
+        let account_data = raw
+            .get("account_data")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let account_data_filter: RoomEventFilter =
+            serde_json::from_value(account_data.clone()).unwrap_or_default();
+        let (account_data_labels, account_data_not_labels) = labels_from_value(&account_data);
         Self {
             definition,
             room_sections,
@@ -407,6 +424,19 @@ impl FilterCollection {
             unstable_unread_thread_notifications,
             profile_fields,
             profile_fields_unstable,
+            account_data_rooms: account_data_filter
+                .rooms
+                .map(|rooms| rooms.into_iter().map(|room| room.to_string()).collect()),
+            account_data_not_rooms: account_data_filter
+                .not_rooms
+                .into_iter()
+                .map(|room| room.to_string())
+                .collect(),
+            account_data_url_filter: account_data_filter.url_filter,
+            account_data_labels: LabelRule {
+                labels: account_data_labels,
+                not_labels: account_data_not_labels,
+            },
             timeline_limit_cap,
         }
     }
@@ -564,10 +594,8 @@ impl FilterCollection {
         self.room_filter().include_leave
     }
 
-    /// Synapse `FilterCollection.event_format`. `federation` is accepted and
-    /// decoded, but the local-only cut has no federation serializer — the
-    /// client format is served either way and the field is honoured only as a
-    /// parse (see the module docs on the design's "keep the field").
+    /// Synapse `FilterCollection.event_format`. `federation` serves the raw
+    /// stored PDU; `client` serves the stripped client shape.
     pub fn event_format(&self) -> ruma::api::client::filter::EventFormat {
         self.definition.event_format.clone()
     }
@@ -813,7 +841,40 @@ impl FilterCollection {
         {
             return false;
         }
+        // api/filtering.py:404-436: the same dict-path matchers as any event.
+        // Global blobs carry no `room_id`, so a room allowlist rejects them.
+        if self
+            .account_data_not_rooms
+            .iter()
+            .any(|r| Some(r.as_str()) == fields.room_id.as_deref())
+        {
+            return false;
+        }
+        if let Some(allowed) = self.account_data_rooms.as_deref()
+            && !allowed
+                .iter()
+                .any(|r| Some(r.as_str()) == fields.room_id.as_deref())
+        {
+            return false;
+        }
+        if !self.account_data_labels.matches(&fields.labels) {
+            return false;
+        }
+        if let Some(url_filter) = self.account_data_url_filter {
+            let wants_url = match url_filter {
+                ruma::api::client::filter::UrlFilter::EventsWithUrl => true,
+                ruma::api::client::filter::UrlFilter::EventsWithoutUrl => false,
+            };
+            if wants_url != fields.has_url {
+                return false;
+            }
+        }
         true
+    }
+
+    /// The MSC2326 labels rule of the top-level `account_data` filter.
+    pub fn account_data_label_rule(&self) -> &LabelRule {
+        &self.account_data_labels
     }
 
     /// The definition itself, for a `defineFilter` echo.

@@ -632,22 +632,34 @@ async fn report_user_bounds_and_hides_the_target() {
         "Reason must be less than 1000 characters"
     );
 
-    // Non-local and nonexistent targets are silently accepted, and nothing
-    // is filed (anti-enumeration).
-    for target in ["@bloop:elsewhere.example", "@ghost:example.org"] {
-        let response = report_user(
-            &ctx,
-            request(
-                http::Method::POST,
-                &format!("/_matrix/client/v3/users/{target}/report"),
-                Some("alice-token"),
-                Some(json!({"reason": "i am very sad"})),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
+    // A remote target is accepted without disclosure; an unknown LOCAL target
+    // is the spec's 404. Neither files a row.
+    let response = report_user(
+        &ctx,
+        request(
+            http::Method::POST,
+            "/_matrix/client/v3/users/@bloop:elsewhere.example/report",
+            Some("alice-token"),
+            Some(json!({"reason": "i am very sad"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let error = report_user(
+        &ctx,
+        request(
+            http::Method::POST,
+            "/_matrix/client/v3/users/@ghost:example.org/report",
+            Some("alice-token"),
+            Some(json!({"reason": "i am very sad"})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+    assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     assert_eq!(
         shitpost_data::entity::user_reports::Entity::find()
             .all(&ctx.database)

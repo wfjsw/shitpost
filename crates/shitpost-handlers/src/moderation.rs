@@ -662,7 +662,7 @@ pub async fn report_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         .await?
         .is_none()
     {
-        return respond(report_user::v3::Response::new());
+        return Err(ApiError::not_found("The user was not found."));
     }
 
     let txn = ctx.database.begin().await.map_err(db_err)?;

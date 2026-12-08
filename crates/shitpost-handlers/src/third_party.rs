@@ -31,9 +31,9 @@
 //! * REVERSE LOOKUPS. Synapse's `/thirdparty/user` and `/thirdparty/location`
 //!   (no `{protocol}`) pass `protocol=None` into `query_3pe`, whose
 //!   `is_interested_in_protocol` filter (`protocol in self.protocols`) matches
-//!   no AS — the endpoints answer `[]` unconditionally and no AS request is
-//!   ever made (`appservice/api.py` would not even spell the URL:
-//!   `urllib.parse.quote(None)`). The application-service API does define
+//!   no AS — no AS request is ever made (`appservice/api.py` would not even
+//!   spell the URL: `urllib.parse.quote(None)`) and the empty result is the
+//!   servlet's 404 `M_NOT_FOUND`. The application-service API does define
 //!   protocol-less `/_matrix/app/v1/thirdparty/{user,location}` endpoints, but
 //!   Synapse's client never calls them; "Synapse wins" pins this port to the
 //!   same degenerate answer.
@@ -97,8 +97,8 @@ const PROTOCOL_META_TTL: Duration = Duration::from_secs(60 * 60);
 ///
 /// Reverse lookup: Matrix room alias -> third-party locations. Synapse
 /// `ThirdPartyLocationServlet` without the protocol capture: `query_3pe` gets
-/// `protocol=None`, which matches no AS, so the answer is `[]` without any AS
-/// request (see the module doc).
+/// `protocol=None`, which matches no AS, so the empty answer is a 404 without
+/// any AS request (see the module doc).
 pub async fn query_location_by_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     require_caller(ctx, &request).await?;
     let (parts, body) = request.into_parts();
@@ -112,6 +112,9 @@ pub async fn query_location_by_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
     fields.insert("alias".to_owned(), request.alias.to_string());
     let results = query_3pe(ctx, KIND_LOCATION, None, &fields).await?;
     let locations: Vec<Location> = results.into_iter().filter_map(parse_location).collect();
+    if locations.is_empty() {
+        return Err(ApiError::not_found("No third party locations found"));
+    }
     let response = get_location_for_room_alias::v3::Response::new(locations);
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
@@ -134,6 +137,9 @@ pub async fn query_location_by_protocol(
     )?;
     let results = query_3pe(ctx, KIND_LOCATION, Some(&request.protocol), &request.fields).await?;
     let locations: Vec<Location> = results.into_iter().filter_map(parse_location).collect();
+    if locations.is_empty() {
+        return Err(ApiError::not_found("No third party locations found"));
+    }
     let response = get_location_for_protocol::v3::Response::new(locations);
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
@@ -184,7 +190,7 @@ pub async fn get_protocol_metadata(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 /// `GET /_matrix/client/v3/thirdparty/user` — queryUserByID
 ///
 /// Reverse lookup: Matrix user ID -> third-party users. Same `protocol=None`
-/// cut as [`query_location_by_alias`] — Synapse answers `[]`.
+/// cut as [`query_location_by_alias`] — the empty answer is a 404.
 pub async fn query_user_by_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     require_caller(ctx, &request).await?;
     let (parts, body) = request.into_parts();
@@ -196,6 +202,9 @@ pub async fn query_user_by_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     fields.insert("userid".to_owned(), request.userid.to_string());
     let results = query_3pe(ctx, KIND_USER, None, &fields).await?;
     let users: Vec<User> = results.into_iter().filter_map(parse_user).collect();
+    if users.is_empty() {
+        return Err(ApiError::not_found("No third party users found"));
+    }
     let response = get_user_for_user_id::v3::Response::new(users);
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
@@ -215,6 +224,9 @@ pub async fn query_user_by_protocol(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
     )?;
     let results = query_3pe(ctx, KIND_USER, Some(&request.protocol), &request.fields).await?;
     let users: Vec<User> = results.into_iter().filter_map(parse_user).collect();
+    if users.is_empty() {
+        return Err(ApiError::not_found("No third party users found"));
+    }
     let response = get_user_for_protocol::v3::Response::new(users);
     Ok(response
         .try_into_http_response::<Vec<u8>>()?
@@ -1126,11 +1138,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_location_by_alias_answers_empty_and_never_calls_an_appservice() {
+    async fn query_location_by_alias_404s_and_never_calls_an_appservice() {
         // Synapse `ThirdPartyLocationServlet` without the protocol capture
         // passes `protocol=None` into `query_3pe`, whose
-        // `is_interested_in_protocol(None)` matches no AS: the answer is `[]`
-        // and no AS request is ever made (module doc).
+        // `is_interested_in_protocol(None)` matches no AS: the answer is
+        // empty and the servlet 404s, without an AS request (module doc).
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         let fake_as = spawn_fake_as(
@@ -1139,7 +1151,7 @@ mod tests {
         seed_as(&db, "as-one", Some(&fake_as.url), "[]").await;
         let ctx = test_ctx(db).await;
 
-        let response = query_location_by_alias(
+        let error = query_location_by_alias(
             &ctx,
             get_request(
                 "/_matrix/client/v3/thirdparty/location?alias=%23portal%3Aexample.org",
@@ -1147,9 +1159,9 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!([]));
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
         let requests = fake_as.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             requests.is_empty(),
@@ -1188,9 +1200,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_user_by_id_answers_empty_and_never_calls_an_appservice() {
-        // Same `protocol=None` cut as `query_location_by_alias`: Synapse
-        // answers `[]` without contacting any application service.
+    async fn query_user_by_id_404s_and_never_calls_an_appservice() {
+        // Same `protocol=None` cut as `query_location_by_alias`: no AS is
+        // contacted and the empty result is a 404.
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         let fake_as = spawn_fake_as(
@@ -1199,7 +1211,7 @@ mod tests {
         seed_as(&db, "as-one", Some(&fake_as.url), "[]").await;
         let ctx = test_ctx(db).await;
 
-        let response = query_user_by_id(
+        let error = query_user_by_id(
             &ctx,
             get_request(
                 "/_matrix/client/v3/thirdparty/user?userid=%40bob%3Aexample.org",
@@ -1207,9 +1219,9 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!([]));
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
         let requests = fake_as.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             requests.is_empty(),
@@ -1218,13 +1230,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dead_application_service_is_an_empty_result() {
+    async fn a_dead_application_service_is_404() {
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(&db, "as-one", Some("http://127.0.0.1:1"), r#"["irc"]"#).await;
         let ctx = test_ctx(db).await;
 
-        let response = query_location_by_protocol(
+        let error = query_location_by_protocol(
             &ctx,
             get_request(
                 "/_matrix/client/v3/thirdparty/location/irc?network=freenode",
@@ -1232,9 +1244,9 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!([]));
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     }
 
     #[tokio::test]
@@ -1538,7 +1550,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_location_by_protocol_over_https_answers_an_empty_list() {
+    async fn query_location_by_protocol_over_https_404s() {
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(
@@ -1550,7 +1562,7 @@ mod tests {
         .await;
         let ctx = test_ctx(db).await;
 
-        let response = query_location_by_protocol(
+        let error = query_location_by_protocol(
             &ctx,
             get_request(
                 "/_matrix/client/v3/thirdparty/location/telegram?network=telegram",
@@ -1558,9 +1570,9 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!([]));
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     }
 
     #[test]

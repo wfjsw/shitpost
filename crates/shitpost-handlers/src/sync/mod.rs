@@ -1628,7 +1628,7 @@ async fn load_filtered_recents(
         for event in &filtered {
             timeline
                 .events
-                .push(to_sync_timeline_raw(event, user_id, filter, &delayed).await?);
+                .push(to_sync_timeline_raw(ctx, event, user_id, filter, &delayed).await?);
         }
         return Ok((timeline, chunk_start));
     }
@@ -1690,7 +1690,7 @@ async fn load_filtered_recents(
     for event in &filtered {
         timeline
             .events
-            .push(to_sync_timeline_raw(event, user_id, filter, &delayed).await?);
+            .push(to_sync_timeline_raw(ctx, event, user_id, filter, &delayed).await?);
     }
     Ok((timeline, chunk_start))
 }
@@ -2110,15 +2110,14 @@ async fn compute_state_delta(
             )
             .await?
         } else {
-            // Full sync: current state (the batch ends at `now` here).
-            let ids = shitpost_data::repo::state::get_current_state_ids(
-                &ctx.database,
-                room_id,
-                Default::default(),
-            )
-            .await
-            .map_err(db)?;
-            let mut ids: Vec<String> = ids.into_values().map(|id| id.to_string()).collect();
+            // Synapse `_compute_state_delta_for_full_sync` (sync.py:1303-1331)
+            // rolls the CURRENT state back to `end_token` by replaying
+            // `get_current_state_deltas_for_room(end_token -> room_max)` in
+            // reverse. `state_ids_at(timeline_end)` is the same state AFTER
+            // the last event at or before the batch end, without reading rows
+            // that landed after the token was taken.
+            let ids = state_ids_at(ctx, room_id, timeline_end).await?;
+            let mut ids: Vec<String> = ids.into_values().collect();
             ids.sort();
             shitpost_data::repo::events::get_events_as_list(&ctx.database, &ids)
                 .await
@@ -2237,14 +2236,13 @@ async fn compute_state_delta(
     let _ = user_id;
     let events = apply_section_filter(ctx, filter, filter::FilterSection::State, events).await?;
 
-    let serialized: Vec<Raw<ruma::events::AnySyncStateEvent>> = events
-        .iter()
-        .filter(|event| {
-            // MSC2261: drop m.room.aliases from state.
-            event.event.event_type().to_string() != "m.room.aliases"
-        })
-        .map(to_sync_state_raw)
-        .collect::<Result<Vec<_>>>()?;
+    let mut serialized: Vec<Raw<ruma::events::AnySyncStateEvent>> = Vec::new();
+    for event in events.iter().filter(|event| {
+        // MSC2261: drop m.room.aliases from state.
+        event.event.event_type().to_string() != "m.room.aliases"
+    }) {
+        serialized.push(to_sync_state_raw(ctx, event, filter).await?);
+    }
 
     Ok(if use_state_after {
         State::After(StateEvents::with_events(serialized))
@@ -2732,14 +2730,38 @@ async fn generate_presence(
             .filter_map(|user| user.parse::<ruma::OwnedUserId>().ok())
             .collect();
         let refs: Vec<&ruma::UserId> = parsed.iter().map(|user| user.as_ref()).collect();
+        let mut found = BTreeSet::new();
         for (other, state) in
             shitpost_data::repo::ephemeral::get_presence_for_users(&ctx.database, &refs)
                 .await
                 .map_err(db)?
         {
+            found.insert(other.to_string());
             // Sync.py:2188-2189 keeps one entry per user; the fanout is a
             // fresher read of the same rows, so it wins.
             entries.insert(other.to_string(), state);
+        }
+        // Synapse `PresenceHandler.get_states` (handlers/presence.py:300-311)
+        // appends `UserPresenceState.default(user_id)` — offline, with
+        // `last_active_ts = 0` — for every requested user with no row, and
+        // sync.py:2184-2186 extends the result WITHOUT the offline filter.
+        // A fanout member who has never had presence state therefore still
+        // appears as offline.
+        for other in &extra {
+            if found.contains(other) {
+                continue;
+            }
+            entries.insert(
+                other.clone(),
+                shitpost_core::types::UserPresenceState {
+                    user_id: other.clone(),
+                    state: "offline".to_owned(),
+                    last_active_ts: 0,
+                    last_user_sync_ts: 0,
+                    status_msg: None,
+                    currently_active: false,
+                },
+            );
         }
     }
 
@@ -2931,8 +2953,9 @@ async fn newly_joined_rooms(
 ///
 /// The walk stops at the first membership event with `stream <= since_stream`
 /// (that event is the membership in force at `since`; Synapse reads it via
-/// `get_state_ids_at(room_id, since_token, ...)`, sync.py:2449-2455) and at
-/// 64 steps — paranoia against a pathological chain, not a spec limit.
+/// `get_state_ids_at(room_id, since_token, ...)`, sync.py:2449-2455). Synapse
+/// evaluates the whole membership-change list with no step cap; the
+/// `stream >= before` guard only protects a malformed non-decreasing chain.
 async fn window_newly_joined(
     ctx: &Ctx,
     user_id: &str,
@@ -2945,7 +2968,7 @@ async fn window_newly_joined(
     let mut has_non_join = !currently_joined;
     let mut since_is_join = false;
     let mut before = latest_stream;
-    for _ in 0..64 {
+    loop {
         let Some(prev_id) = shitpost_data::repo::relations::get_prev_state_event_id(
             &ctx.database,
             room_id,
@@ -2965,6 +2988,9 @@ async fn window_newly_joined(
         else {
             break;
         };
+        if stream >= before {
+            break;
+        }
         let is_join = membership_of_event(ctx, &prev_id).await?.as_deref() == Some("join");
         if stream <= since_stream {
             // The membership in force at `since` (sync.py:2449-2457).
@@ -3269,6 +3295,7 @@ pub(crate) async fn delayed_for(
 }
 
 async fn to_sync_timeline_raw(
+    ctx: &Ctx,
     event: &StoredEvent,
     user_id: &str,
     filter: &FilterCollection,
@@ -3290,26 +3317,78 @@ async fn to_sync_timeline_raw(
         extras.insert("delay_id".to_owned(), json!(delay_id));
         extras.insert("org.matrix.msc4140.delay_id".to_owned(), json!(delay_id));
     }
-    let mut json = wire_stored(event, &extras)?;
-    if let Some(object) = json.as_object_mut() {
-        object.remove("room_id");
-        if is_delayed
-            && let Some(unsigned) = object.get_mut("unsigned").and_then(Value::as_object_mut)
-        {
-            unsigned.remove("transaction_id");
+    let mut json = if filter.event_format() == ruma::api::client::filter::EventFormat::Federation {
+        federation_event_json(ctx, event, &extras).await?
+    } else {
+        let mut json = wire_stored(event, &extras)?;
+        if let Some(object) = json.as_object_mut() {
+            object.remove("room_id");
         }
+        json
+    };
+    if is_delayed && let Some(unsigned) = json.get_mut("unsigned").and_then(Value::as_object_mut) {
+        unsigned.remove("transaction_id");
     }
     filter.apply_event_fields(&mut json);
     raw_of(&json)
 }
 
-fn to_sync_state_raw(event: &StoredEvent) -> Result<Raw<ruma::events::AnySyncStateEvent>> {
+async fn to_sync_state_raw(
+    ctx: &Ctx,
+    event: &StoredEvent,
+    filter: &FilterCollection,
+) -> Result<Raw<ruma::events::AnySyncStateEvent>> {
     let extras = UnsignedExtras::new();
-    let mut json = wire_stored(event, &extras)?;
-    if let Some(object) = json.as_object_mut() {
-        object.remove("room_id");
-    }
+    let mut json = if filter.event_format() == ruma::api::client::filter::EventFormat::Federation {
+        federation_event_json(ctx, event, &extras).await?
+    } else {
+        let mut json = wire_stored(event, &extras)?;
+        if let Some(object) = json.as_object_mut() {
+            object.remove("room_id");
+        }
+        json
+    };
+    filter.apply_event_fields(&mut json);
     raw_of(&json)
+}
+
+/// The stored raw PDU with the server-added `event_id` / `room_id`, for
+/// `event_format=federation` (spec `event_format`: "the raw event as received
+/// over federation"). `unsigned` carries the same server additions the client
+/// format gets (`age`, `replaces_state`, delayed-event id).
+async fn federation_event_json(
+    ctx: &Ctx,
+    event: &StoredEvent,
+    extras: &UnsignedExtras,
+) -> Result<Value> {
+    let event_id = event.event.event_id().as_str();
+    let body = shitpost_data::repo::events::get_event_json(&ctx.database, event_id)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::internal_error(format!("event_json {event_id} is gone")))?;
+    let mut json: Value =
+        serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let object = json
+        .as_object_mut()
+        .ok_or_else(|| ApiError::internal_error("event_json is not an object"))?;
+    object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
+    object.insert("room_id".to_owned(), json!(event.event.room_id()));
+    let mut all = extras.clone();
+    if let Some(replaces_state) = &event.replaces_state {
+        all.entry("replaces_state".to_owned())
+            .or_insert_with(|| json!(replaces_state));
+    }
+    if !all.is_empty() {
+        let unsigned = object
+            .entry("unsigned")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(unsigned) = unsigned.as_object_mut() {
+            for (key, value) in all {
+                unsigned.insert(key, value);
+            }
+        }
+    }
+    Ok(json)
 }
 
 fn raw_of<T>(value: &Value) -> Result<Raw<T>> {
@@ -5252,6 +5331,70 @@ mod tests {
         let _ = before;
     }
 
+    /// Synapse `_compute_state_delta_for_full_sync` (sync.py:1303-1331) takes
+    /// state at `end_token`, rolling current state back when rows landed after
+    /// the token. A full `use_state_after` sync must therefore ignore a state
+    /// event past the batch end.
+    #[tokio::test]
+    async fn full_state_after_stops_at_the_batch_end() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_event_row(
+            &db,
+            "$join",
+            "m.room.member",
+            Some("@alice:example.org"),
+            1,
+            json!({"membership": "join"}),
+        )
+        .await;
+        // This name lands AFTER the batch token at 10.
+        seed_event_row(
+            &db,
+            "$later",
+            "m.room.name",
+            Some(""),
+            20,
+            json!({"name": "later"}),
+        )
+        .await;
+
+        let state = compute_state_delta(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            None,
+            &[],
+            false,
+            &RoomStreamToken::live(10),
+            &RoomStreamToken::live(10),
+            true,
+            true,
+        )
+        .await
+        .expect("state_after");
+        let State::After(events) = state else {
+            panic!("state_after requested");
+        };
+        let ids: Vec<String> = events
+            .events
+            .iter()
+            .map(|raw| {
+                serde_json::from_str::<Value>(raw.json().get()).unwrap()["event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert!(
+            !ids.contains(&"$later".to_owned()),
+            "a state event after the batch token must be rolled back; got {ids:?}"
+        );
+    }
+
     /// Synapse handlers/sync.py:1455-1468 (`use_state_after`) and
     /// `_calculate_state` (3120-3127): the state delta folds to ONE event per
     /// `(event_type, state_key)` — the last row in stream order — so a key
@@ -6043,6 +6186,140 @@ mod tests {
              unioned over the whole newly_joined_rooms set (sync.py:2180-2183), \
              so Bob's presence is force-sent even though he is only reachable \
              through a room Alice has already left; got {senders:?}"
+        );
+    }
+
+    /// Synapse `PresenceHandler.get_states` appends
+    /// `UserPresenceState.default(user_id)` — offline — for every requested
+    /// user with no `presence_stream` row (handlers/presence.py:300-311), and
+    /// the sync fanout at sync.py:2184-2186 extends the result WITHOUT the
+    /// offline filter. A newly joined room member who has never published
+    /// presence must therefore still appear, as offline.
+    #[tokio::test]
+    async fn presence_fanout_defaults_missing_rows_to_offline() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$alice",
+            "join",
+            1,
+        )
+        .await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@bob:example.org",
+            "$bob",
+            "join",
+            2,
+        )
+        .await;
+
+        let since = StreamToken {
+            room_key: RoomStreamToken::live(0),
+            ..Default::default()
+        };
+        let now = StreamToken {
+            room_key: RoomStreamToken::live(30),
+            ..Default::default()
+        };
+        let presence = generate_presence(
+            &ctx,
+            "@alice:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            Some(&since),
+            &now,
+            false,
+            &Rooms::new(),
+        )
+        .await
+        .expect("presence");
+        let bob = presence
+            .events
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw.json().get()).unwrap())
+            .find(|value| value["sender"] == json!("@bob:example.org"))
+            .expect("fanout member with no presence row is still emitted");
+        assert_eq!(bob["content"]["presence"], json!("offline"));
+        assert!(bob["content"].get("currently_active").is_none());
+    }
+
+    /// Both arms of `_get_room_changes_for_incremental_sync`'s two-rule test
+    /// (sync.py:2425-2461): rule 1 fires on a leave-and-rejoin even when the
+    /// membership at `since` was already a join; rule 2 MUST NOT fire for a
+    /// join-only profile change when the membership at `since` is a join.
+    #[tokio::test]
+    async fn window_newly_joined_covers_rule_one_and_rejects_join_only_rule_two() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_event_row(
+            &db,
+            "$since",
+            "m.room.member",
+            Some("@alice:example.org"),
+            10,
+            json!({"membership": "join"}),
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$leave",
+            "m.room.member",
+            Some("@alice:example.org"),
+            20,
+            json!({"membership": "leave"}),
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$rejoin",
+            "m.room.member",
+            Some("@alice:example.org"),
+            30,
+            json!({"membership": "join"}),
+        )
+        .await;
+        assert!(
+            window_newly_joined(
+                &ctx,
+                "@alice:example.org",
+                "!room:example.org",
+                10,
+                30,
+                true
+            )
+            .await
+            .unwrap(),
+            "a non-join in the window while still joined is rule 1 \
+             (sync.py:2435-2447)"
+        );
+
+        // The same shape without the leave: a join-only profile change at 30
+        // over an existing join at 10 is not a new join (rule 2's
+        // membership-at-since check).
+        db.execute_unprepared("DELETE FROM events WHERE event_id = '$leave'")
+            .await
+            .unwrap();
+        assert!(
+            !window_newly_joined(
+                &ctx,
+                "@alice:example.org",
+                "!room:example.org",
+                10,
+                30,
+                true
+            )
+            .await
+            .unwrap(),
+            "join at since + join-only change is not newly joined \
+             (sync.py:2449-2461)"
         );
     }
 
@@ -7245,6 +7522,84 @@ mod tests {
             1,
             "initial /sync must not be empty either (no lower bound)"
         );
+    }
+
+    /// `event_format=federation` must serve the raw stored PDU — federation
+    /// fields (`auth_events`, `prev_events`, `hashes`, `depth`, `room_id`)
+    /// included — while the default client format strips them.
+    #[tokio::test]
+    async fn federation_event_format_serves_the_raw_pdu() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$msg",
+            "m.room.message",
+            None,
+            10,
+            json!({ "msgtype": "m.text", "body": "hello" }),
+        )
+        .await;
+        db.execute_unprepared(
+            "UPDATE event_json SET json = \
+             '{\"event_id\":\"$msg\",\"room_id\":\"!room:example.org\",\
+             \"sender\":\"@alice:example.org\",\"type\":\"m.room.message\",\
+             \"origin_server_ts\":1000,\"content\":{\"msgtype\":\"m.text\",\
+             \"body\":\"hello\"},\"depth\":2,\"prev_events\":[\"$join\"],\
+             \"auth_events\":[\"$join\"],\"hashes\":{\"sha256\":\"abc\"},\
+             \"signatures\":{}}' WHERE event_id = '$msg'",
+        )
+        .await
+        .unwrap();
+
+        let raw = json!({ "event_format": "federation" });
+        let filter = FilterCollection::from_raw(
+            serde_json::from_value::<FilterDefinition>(raw.clone()).unwrap(),
+            &raw,
+        );
+        let (federation, _) = load_filtered_recents(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            Some(RoomStreamToken::live(5)),
+            RoomStreamToken::live(30),
+            false,
+        )
+        .await
+        .expect("federation timeline");
+        let event: Value = serde_json::from_str(federation.events[0].json().get()).unwrap();
+        assert_eq!(event["event_id"], json!("$msg"));
+        assert_eq!(event["room_id"], json!("!room:example.org"));
+        assert_eq!(event["auth_events"], json!(["$join"]));
+        assert_eq!(event["hashes"]["sha256"], json!("abc"));
+
+        let (client, _) = load_filtered_recents(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            Some(RoomStreamToken::live(5)),
+            RoomStreamToken::live(30),
+            false,
+        )
+        .await
+        .expect("client timeline");
+        let event: Value = serde_json::from_str(client.events[0].json().get()).unwrap();
+        assert_eq!(event["event_id"], json!("$msg"));
+        assert!(event.get("room_id").is_none());
+        assert!(event.get("auth_events").is_none());
     }
 
     /// A window with nothing in it stays empty and the chunk start falls back
@@ -9584,6 +9939,125 @@ mod tests {
         );
     }
 
+    /// Synapse `Filter._check`'s dict path runs the same `rooms` / labels /
+    /// `contains_url` matchers over global account-data blobs
+    /// (api/filtering.py:404-436), even though the spec's `EventFilter` only
+    /// names types/senders. The blobs carry no `room_id`, so a `rooms`
+    /// allowlist rejects every one.
+    #[tokio::test]
+    async fn global_account_data_uses_labels_contains_url_and_rooms() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &db,
+            "@alice:example.org",
+            "m.pinned",
+            &json!({"org.matrix.labels": ["pin"], "url": "https://example.org/"}),
+        )
+        .await
+        .expect("account data");
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &db,
+            "@alice:example.org",
+            "m.plain",
+            &json!({"a": 1}),
+        )
+        .await
+        .expect("account data");
+        let filter_for = |raw: Value| {
+            FilterCollection::from_raw(
+                serde_json::from_value::<FilterDefinition>(raw.clone()).unwrap(),
+                &raw,
+            )
+        };
+        let types_of = |data: &GlobalAccountData| -> Vec<String> {
+            data.events
+                .iter()
+                .map(|raw| {
+                    let value: Value = serde_json::from_str(raw.json().get()).unwrap();
+                    value["type"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        };
+        let types = json!(["m.pinned", "m.plain"]);
+
+        let labelled_filter = filter_for(json!({"account_data": {
+            "types": types,
+            "org.matrix.labels": ["pin"],
+        }}));
+        assert_eq!(
+            labelled_filter.account_data_label_rule().labels,
+            Some(vec!["pin".to_owned()])
+        );
+        let plain_fields =
+            filter::EventMatchFields::from_json(&json!({"type": "m.plain", "content": {"a": 1}}));
+        assert!(plain_fields.labels.is_empty());
+        assert!(
+            !labelled_filter.global_account_data_matches(&plain_fields),
+            "plain blob must fail the labels matcher"
+        );
+        let stored = shitpost_data::repo::account_data::get_global_account_data_for_user(
+            &db,
+            "@alice:example.org",
+        )
+        .await
+        .unwrap();
+        for (stored_type, stored_content) in &stored {
+            let payload = json!({"type": stored_type, "content": stored_content});
+            assert_eq!(
+                labelled_filter
+                    .global_account_data_matches(&filter::EventMatchFields::from_json(&payload)),
+                stored_type == "m.pinned",
+                "matcher disagrees for {stored_type}: {stored_content}"
+            );
+        }
+        let labelled =
+            generate_global_account_data(&ctx, "@alice:example.org", &labelled_filter, None, false)
+                .await
+                .expect("labelled filter");
+        assert_eq!(types_of(&labelled), vec!["m.pinned".to_owned()]);
+
+        let with_url = generate_global_account_data(
+            &ctx,
+            "@alice:example.org",
+            &filter_for(json!({"account_data": {
+                "types": types,
+                "contains_url": true,
+            }})),
+            None,
+            false,
+        )
+        .await
+        .expect("url filter");
+        assert_eq!(types_of(&with_url), vec!["m.pinned".to_owned()]);
+
+        let without_url = generate_global_account_data(
+            &ctx,
+            "@alice:example.org",
+            &filter_for(json!({"account_data": {
+                "types": types,
+                "contains_url": false,
+            }})),
+            None,
+            false,
+        )
+        .await
+        .expect("url filter");
+        assert_eq!(types_of(&without_url), vec!["m.plain".to_owned()]);
+
+        let room_scoped = generate_global_account_data(
+            &ctx,
+            "@alice:example.org",
+            &filter_for(json!({"account_data": {"rooms": ["!room:example.org"]}})),
+            None,
+            false,
+        )
+        .await
+        .expect("rooms filter");
+        assert!(room_scoped.events.is_empty());
+    }
+
     #[tokio::test]
     async fn push_rules_document_follows_the_per_user_msc4306_switch() {
         let db = test_db().await;
@@ -10496,6 +10970,16 @@ mod tests {
             .unwrap();
         }
         // Bob speaks in the timeline.
+        seed_state_group(
+            &db,
+            "$carol",
+            state_of(&[
+                ("m.room.member", "@alice:example.org", "$alice"),
+                ("m.room.member", "@bob:example.org", "$bob"),
+                ("m.room.member", "@carol:example.org", "$carol"),
+            ]),
+        )
+        .await;
         let message = raw_of(&json!({
             "event_id": "$msg",
             "room_id": "!room:example.org",
