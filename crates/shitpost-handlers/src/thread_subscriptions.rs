@@ -29,21 +29,51 @@ use crate::room_membership;
 
 const MAX_BODY: usize = 64 * 1024;
 
+/// The endpoints 404 while MSC4306 is disabled for this user.
+async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc4306",
+        ctx.config.msc4306_enabled,
+    )
+    .await?
+    {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
+/// MSC4306 renames its contract codes while unstable: the unstable route
+/// (`io.element.msc4306`) uses the `IO.ELEMENT.MSC4306.` prefix, `v1` the
+/// stable `M_` spelling.
+fn contract_code(path: &str, stable: &str, unstable: &str) -> String {
+    if path.contains("/unstable/io.element.msc4306/") {
+        format!("IO.ELEMENT.MSC4306.{unstable}")
+    } else {
+        stable.to_owned()
+    }
+}
+
 /// `M_NOT_IN_THREAD` — the automatic cause is not inside the thread.
-fn not_in_thread() -> ApiError {
+fn not_in_thread(path: &str) -> ApiError {
     custom(
         StatusCode::BAD_REQUEST,
-        "M_NOT_IN_THREAD",
+        &contract_code(path, "M_NOT_IN_THREAD", "M_NOT_IN_THREAD"),
         "Automatic subscription cause is not in the thread",
     )
 }
 
 /// `M_CONFLICTING_UNSUBSCRIPTION` — the automatic cause is not newer than the
 /// unsubscription.
-fn conflicting_unsubscription() -> ApiError {
+fn conflicting_unsubscription(path: &str) -> ApiError {
     custom(
         StatusCode::CONFLICT,
-        "M_CONFLICTING_UNSUBSCRIPTION",
+        &contract_code(
+            path,
+            "M_CONFLICTING_UNSUBSCRIPTION",
+            "M_CONFLICTING_UNSUBSCRIPTION",
+        ),
         "Thread was unsubscribed after the automatic subscription cause",
     )
 }
@@ -135,6 +165,7 @@ async fn resolve_root(
 /// `GET /rooms/{roomId}/thread/{eventId}/subscription`
 pub async fn get_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let subscription = shitpost_data::repo::thread_subscriptions::get_subscription(
         &ctx.database,
         session.user_id.as_str(),
@@ -161,7 +192,9 @@ pub async fn put_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
             "subscription body is too large",
         ));
     }
+    let path = request.uri().path().to_owned();
     let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
 
     let parsed: Value = if request.body().is_empty() {
         json!({})
@@ -192,17 +225,17 @@ pub async fn put_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
                     .map_err(|error| ApiError::internal_error(error.to_string()))?
                     == thread_id.as_str();
             if !inside {
-                return Err(not_in_thread());
+                return Err(not_in_thread(&path));
             }
             let Some(event) =
                 shitpost_data::repo::events::get_event(&ctx.database, cause_id.as_str())
                     .await
                     .map_err(|error| ApiError::internal_error(error.to_string()))?
             else {
-                return Err(not_in_thread());
+                return Err(not_in_thread(&path));
             };
             if event.event.room_id().as_str() != room_id.as_str() {
-                return Err(not_in_thread());
+                return Err(not_in_thread(&path));
             }
             Some(shitpost_data::repo::thread_subscriptions::AutomaticCause {
                 event_id: cause_id.to_string(),
@@ -231,7 +264,7 @@ pub async fn put_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
     match outcome {
         shitpost_data::repo::thread_subscriptions::PutOutcome::Conflict => {
-            return Err(conflicting_unsubscription());
+            return Err(conflicting_unsubscription(&path));
         }
         shitpost_data::repo::thread_subscriptions::PutOutcome::Changed => {
             ctx.notify
@@ -248,6 +281,7 @@ pub async fn delete_thread_subscription(
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let (session, room_id, thread_id) = resolve_root(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let txn = ctx
         .database
         .begin()
@@ -277,4 +311,341 @@ fn empty_ok() -> Response {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from("{}"))
         .expect("static response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shitpost_core::config::{
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    };
+    use shitpost_data::DatabaseConnection;
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database};
+
+    const USER: &str = "@alice:example.org";
+    const TOKEN: &str = "alice-token";
+    const ROOM: &str = "!r:example.org";
+    const ROOT: &str = "$root:example.org";
+
+    async fn test_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect sqlite");
+        for file in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
+        ] {
+            let body: String = file
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for chunk in body.split(';') {
+                let chunk = chunk.trim();
+                if chunk.is_empty() {
+                    continue;
+                }
+                db.execute_unprepared(chunk).await.expect("migration");
+            }
+        }
+        db
+    }
+
+    async fn test_ctx() -> Ctx {
+        let config = shitpost_core::Config {
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            media: MediaConfig::default(),
+            registration: RegistrationConfig::default(),
+            turn: Box::new(TurnConfig::default()),
+            ephemeral: EphemeralConfig::default(),
+            threepid: ThreepidConfig::default(),
+            idp: IdpConfig::default(),
+            msc4306_enabled: true,
+            ..Default::default()
+        };
+        Ctx::new(config, test_db().await).await.unwrap()
+    }
+
+    async fn seed_event(ctx: &Ctx, event_id: &str, topo: i64, stream: i64) {
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+                 origin_server_ts, received_ts, sender, stream_ordering) \
+                 VALUES ({topo}, '{event_id}', 'm.room.message', '{ROOM}', false, {topo}, 1, 1, \
+                 '{USER}', {stream})"
+            ))
+            .await
+            .unwrap();
+        // `get_event` parses this column back into a full timeline event.
+        let json = format!(
+            r#"{{"event_id":"{event_id}","room_id":"{ROOM}","sender":"{USER}","type":"m.room.message","origin_server_ts":1,"content":{{"msgtype":"m.text","body":"hi"}},"unsigned":{{}}}}"#
+        );
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+                 VALUES ('{event_id}', '{ROOM}', '{{}}', '{}', 1)",
+                json.replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn seed(ctx: &Ctx) {
+        shitpost_data::repo::accounts::register_user(
+            &ctx.database,
+            USER,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        shitpost_data::repo::auth::add_access_token_to_user(
+            &ctx.database,
+            USER,
+            TOKEN,
+            Some("DEV"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        shitpost_data::repo::rooms::store_room(&ctx.database, ROOM, USER, false, "10")
+            .await
+            .unwrap();
+        seed_event(ctx, ROOT, 1, 1).await;
+        seed_event(ctx, "$cause:example.org", 2, 2).await;
+        seed_event(ctx, "$other:example.org", 3, 3).await;
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+                 origin_server_ts, received_ts, sender, stream_ordering, state_key) \
+                 VALUES (4, '$join', 'm.room.member', '{ROOM}', false, 4, 1, 1, '{USER}', 4, '{USER}')"
+            ))
+            .await
+            .unwrap();
+        let json = format!(
+            r#"{{"event_id":"$join","room_id":"{ROOM}","sender":"{USER}","type":"m.room.member","state_key":"{USER}","origin_server_ts":1,"content":{{"membership":"join"}},"unsigned":{{}}}}"#
+        );
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+                 VALUES ('$join', '{ROOM}', '{{}}', '{}', 1)",
+                json.replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO current_state_events (event_id, room_id, type, state_key) \
+                 VALUES ('$join', '{ROOM}', 'm.room.member', '{USER}')"
+            ))
+            .await
+            .unwrap();
+        // `$cause` is inside the thread; `$other` is only in the room.
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                 VALUES ('$cause:example.org', '{ROOT}', 'm.thread')"
+            ))
+            .await
+            .unwrap();
+        let txn = ctx.database.begin().await.unwrap();
+        shitpost_data::repo::rooms::upsert_local_current_membership(
+            &txn,
+            ROOM,
+            USER,
+            "$join",
+            "join",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    fn request(method: &str, path: &str, body: Option<Value>) -> HttpRequest<Bytes> {
+        let builder = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        match body {
+            Some(body) => builder
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Bytes::from(body.to_string()))
+                .unwrap(),
+            None => builder.body(Bytes::new()).unwrap(),
+        }
+    }
+
+    fn stable_path() -> String {
+        format!("/_matrix/client/v1/rooms/{ROOM}/thread/{ROOT}/subscription")
+    }
+
+    fn unstable_path() -> String {
+        format!(
+            "/_matrix/client/unstable/io.element.msc4306/rooms/{ROOM}/thread/{ROOT}/subscription"
+        )
+    }
+
+    fn errcode(error: &ApiError) -> String {
+        match &error.0.body {
+            ErrorBody::Json(body) => body
+                .get("errcode")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            _ => error.errcode().as_str().to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_endpoint_404s_while_disabled() {
+        let mut ctx = test_ctx().await;
+        seed(&ctx).await;
+        ctx.config.msc4306_enabled = false;
+        for path in [stable_path(), unstable_path()] {
+            for (method, body) in [("GET", None), ("PUT", Some(json!({}))), ("DELETE", None)] {
+                let error = match method {
+                    "GET" => get_thread_subscription(&ctx, request(method, &path, body))
+                        .await
+                        .unwrap_err(),
+                    "PUT" => put_thread_subscription(&ctx, request(method, &path, body))
+                        .await
+                        .unwrap_err(),
+                    _ => delete_thread_subscription(&ctx, request(method, &path, body))
+                        .await
+                        .unwrap_err(),
+                };
+                assert_eq!(
+                    error.0.status_code,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}"
+                );
+                assert_eq!(errcode(&error), "M_NOT_FOUND");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_user_override_beats_the_global_switch() {
+        let mut ctx = test_ctx().await;
+        seed(&ctx).await;
+        ctx.config.msc4306_enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4306', TRUE)",
+            )
+            .await
+            .unwrap();
+        let response =
+            put_thread_subscription(&ctx, request("PUT", &stable_path(), Some(json!({}))))
+                .await
+                .expect("enabled by override");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = FALSE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4306'",
+            )
+            .await
+            .unwrap();
+        ctx.config.msc4306_enabled = true;
+        let error = put_thread_subscription(&ctx, request("PUT", &stable_path(), Some(json!({}))))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn unstable_route_uses_the_unstable_codes() {
+        let ctx = test_ctx().await;
+        seed(&ctx).await;
+        // The cause is in the room but not in the thread.
+        for (path, expected) in [
+            (stable_path(), "M_NOT_IN_THREAD"),
+            (unstable_path(), "IO.ELEMENT.MSC4306.M_NOT_IN_THREAD"),
+        ] {
+            let error = put_thread_subscription(
+                &ctx,
+                request(
+                    "PUT",
+                    &path,
+                    Some(json!({ "automatic": "$other:example.org" })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.0.status_code,
+                StatusCode::BAD_REQUEST,
+                "{:?}",
+                error.0.body
+            );
+            assert_eq!(errcode(&error), expected, "{path}");
+        }
+
+        // Subscribe, record the tip at/after the cause, unsubscribe, then retry
+        // the stale automatic cause.
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO threads (room_id, thread_id, latest_event_id, topological_ordering, \
+                 stream_ordering) VALUES ('{ROOM}', '{ROOT}', '$cause:example.org', 2, 2)"
+            ))
+            .await
+            .unwrap();
+        for (path, expected) in [
+            (stable_path(), "M_CONFLICTING_UNSUBSCRIPTION"),
+            (
+                unstable_path(),
+                "IO.ELEMENT.MSC4306.M_CONFLICTING_UNSUBSCRIPTION",
+            ),
+        ] {
+            // Start from unsubscribed each iteration.
+            let _ = put_thread_subscription(
+                &ctx,
+                request(
+                    "PUT",
+                    &path,
+                    Some(json!({ "automatic": "$cause:example.org" })),
+                ),
+            )
+            .await;
+            delete_thread_subscription(&ctx, request("DELETE", &path, None))
+                .await
+                .unwrap();
+            let error = put_thread_subscription(
+                &ctx,
+                request(
+                    "PUT",
+                    &path,
+                    Some(json!({ "automatic": "$cause:example.org" })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::CONFLICT);
+            assert_eq!(errcode(&error), expected, "{path}");
+        }
+    }
 }

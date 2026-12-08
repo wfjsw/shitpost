@@ -79,13 +79,22 @@ fn exempt_from_request_deadline(path: &str) -> bool {
     if path.starts_with("/_matrix/media/") || path.starts_with("/_matrix/client/v1/media/") {
         return true;
     }
-    // `GET /_matrix/client/{v3,r0,unstable}/sync` and `.../events`.
+    // `GET /_matrix/client/{v3,r0,unstable}/sync` and `.../events`, and the
+    // long-polling simplified sliding sync (`v4` and the MSC3575 unstable
+    // alias), which bound themselves with the request's `timeout`.
     let Some(rest) = path.strip_prefix("/_matrix/client/") else {
         return false;
     };
     matches!(
         rest,
-        "v3/sync" | "r0/sync" | "unstable/sync" | "v3/events" | "r0/events" | "unstable/events"
+        "v3/sync"
+            | "r0/sync"
+            | "unstable/sync"
+            | "v4/sync"
+            | "unstable/org.matrix.simplified_msc3575/sync"
+            | "v3/events"
+            | "r0/events"
+            | "unstable/events"
     )
 }
 
@@ -940,11 +949,14 @@ mod tests {
         ] {
             assert!(super::exempt_from_request_deadline(path), "{path}");
         }
-        // Long-polls, at every spec version.
+        // Long-polls, at every spec version, including simplified sliding sync
+        // (`v4` and the MSC3575 unstable alias) and the deprecated `unstable`.
         for path in [
             "/_matrix/client/v3/sync",
             "/_matrix/client/r0/sync",
             "/_matrix/client/unstable/sync",
+            "/_matrix/client/v4/sync",
+            "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
             "/_matrix/client/v3/events",
             "/_matrix/client/r0/events",
         ] {

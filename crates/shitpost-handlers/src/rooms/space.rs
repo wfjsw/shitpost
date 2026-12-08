@@ -153,7 +153,8 @@ pub async fn is_local_room_accessible(
     let join_rule = state_json(ctx, &state_ids, "m.room.join_rules", "")
         .await?
         .and_then(|json| {
-            json.get("join_rule")
+            json.get("content")
+                .and_then(|content| content.get("join_rule"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
         });
@@ -195,11 +196,120 @@ pub async fn is_local_room_accessible(
     let visibility = state_json(ctx, &state_ids, "m.room.history_visibility", "")
         .await?
         .and_then(|json| {
-            json.get("history_visibility")
+            json.get("content")
+                .and_then(|content| content.get("history_visibility"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
         });
     Ok(visibility.as_deref() == Some("world_readable"))
+}
+
+// ---------------------------------------------------------------------------
+// remote summaries
+// ---------------------------------------------------------------------------
+
+/// The summary fields a remote hierarchy `room` object contributes to an
+/// MSC3266 entry (its `children_state` is hierarchy-only).
+const REMOTE_SUMMARY_FIELDS: &[&str] = &[
+    "room_id",
+    "room_version",
+    "name",
+    "topic",
+    "canonical_alias",
+    "num_joined_members",
+    "avatar_url",
+    "join_rule",
+    "world_readable",
+    "guest_can_join",
+    "room_type",
+    "encryption",
+    "previous_room",
+    "allowed_room_ids",
+];
+
+/// Percent-encode one path segment.
+fn encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Whether a remote summary is publicly reachable without a membership:
+/// world-readable or publicly joinable (public/knock/knock_restricted, or a
+/// restricted room whose authorising rooms are advertised).
+pub fn summary_is_public(entry: &Value) -> bool {
+    if entry.get("world_readable") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    match entry.get("join_rule").and_then(Value::as_str) {
+        Some("public" | "knock" | "knock_restricted") => true,
+        Some("restricted") => entry
+            .get("allowed_room_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|rooms| !rooms.is_empty()),
+        _ => false,
+    }
+}
+
+/// Synapse `_is_remote_room_accessible`'s summary half over federation: ask
+/// the room's own server (then the `via` servers) for its hierarchy summary
+/// and keep the first accessible answer.
+pub async fn fetch_remote_room_entry(
+    ctx: &Ctx,
+    room_id: &str,
+    via: &[ruma::OwnedServerName],
+) -> Result<Option<Value>> {
+    let Some(room) = ruma::RoomId::parse(room_id).ok() else {
+        return Ok(None);
+    };
+    let Some(room_server) = room.server_name() else {
+        return Ok(None);
+    };
+    let mut candidates: Vec<&str> = via.iter().map(|server| server.as_str()).collect();
+    if !candidates
+        .iter()
+        .any(|server| *server == room_server.as_str())
+    {
+        candidates.push(room_server.as_str());
+    }
+    let uri = format!(
+        "/_matrix/federation/v1/hierarchy/{}",
+        encode_component(room_id)
+    );
+    for destination in candidates {
+        let Ok((200, bytes)) = crate::directory::federation_get(ctx, destination, &uri).await
+        else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(room) = value.get("room") else {
+            continue;
+        };
+        if !summary_is_public(room) {
+            continue;
+        }
+        let mut entry = serde_json::Map::new();
+        for field in REMOTE_SUMMARY_FIELDS {
+            if let Some(value) = room.get(*field) {
+                entry.insert((*field).to_owned(), value.clone());
+            }
+        }
+        entry.insert("room_id".to_owned(), json!(room_id));
+        if entry.get("join_rule").and_then(Value::as_str).is_none() {
+            entry.insert("join_rule".to_owned(), json!("invite"));
+        }
+        return Ok(Some(Value::Object(entry)));
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------

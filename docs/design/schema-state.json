@@ -322,6 +322,6 @@
   "Partial indexes (WHERE type='m.room.member') are native on PostgreSQL and SQLite. MySQL 8.0.13+ only has functional/ignored indexes. Abstract via a backend-specific migration branch; callers query (room_id, membership) and (state_key) on the member subset either way.",
   "Membership denormalization (current_state_events.membership) is a CS-visible filter. Synapse also maintains room_memberships and local_current_membership; those are not in this domain but must stay consistent on write. Single-writer of current_state_events is update_current_state (declared here).",
   "Whether get_referenced_state_groups is load-bearing once state-group deletion is dropped. Included as a pure query (event_to_state_groups DISTINCT state_group) because it is part of the state-group store API and is cheap to keep; if nothing calls it after GC is dropped, drop the function.",
-  "ruma::state_res has no v1; versions 1–5 resolve forks with v2/v6 rules. State group storage is version-agnostic; no schema impact, but state-resolution results are stored in these tables and must match whatever the persist path resolves.",
+  "Version 1 forks use the local v1 resolver, 2+ use ruma state-res v2. State group storage is version-agnostic; no schema impact, but state-resolution results are stored in these tables and must match whatever the persist path resolves.",
  ]
 }

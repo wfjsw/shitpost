@@ -294,7 +294,7 @@ fn append_content() -> Vec<BaseRule> {
 fn append_postcontent() -> Vec<BaseRule> {
     vec![
         BaseRule {
-            rule_id: "global/postcontent/.m.rule.unsubscribed_thread",
+            rule_id: "global/postcontent/.io.element.msc4306.rule.unsubscribed_thread",
             priority_class: 6,
             conditions: vec![json!({
                 "kind": "io.element.msc4306.thread_subscription",
@@ -304,7 +304,7 @@ fn append_postcontent() -> Vec<BaseRule> {
             default_enabled: true,
         },
         BaseRule {
-            rule_id: "global/postcontent/.m.rule.subscribed_thread",
+            rule_id: "global/postcontent/.io.element.msc4306.rule.subscribed_thread",
             priority_class: 6,
             conditions: vec![json!({
                 "kind": "io.element.msc4306.thread_subscription",
@@ -694,11 +694,11 @@ mod tests {
             .unwrap();
         let unsubscribed = order
             .iter()
-            .position(|id| *id == "global/postcontent/.m.rule.unsubscribed_thread")
+            .position(|id| *id == "global/postcontent/.io.element.msc4306.rule.unsubscribed_thread")
             .unwrap();
         let subscribed = order
             .iter()
-            .position(|id| *id == "global/postcontent/.m.rule.subscribed_thread")
+            .position(|id| *id == "global/postcontent/.io.element.msc4306.rule.subscribed_thread")
             .unwrap();
         assert!(content < unsubscribed && unsubscribed < subscribed);
 
@@ -781,8 +781,9 @@ mod tests {
         let visible = merged_rules(&[], &HashMap::new(), true);
         let position = |id: &str| visible.iter().position(|(r, _)| r.rule_id == id).unwrap();
         let content = position("global/content/.m.rule.contains_user_name");
-        let unsubscribed = position("global/postcontent/.m.rule.unsubscribed_thread");
-        let subscribed = position("global/postcontent/.m.rule.subscribed_thread");
+        let unsubscribed =
+            position("global/postcontent/.io.element.msc4306.rule.unsubscribed_thread");
+        let subscribed = position("global/postcontent/.io.element.msc4306.rule.subscribed_thread");
         let underride = position("global/underride/.m.rule.message");
         assert!(content < unsubscribed && unsubscribed < subscribed && subscribed < underride);
 
@@ -816,8 +817,10 @@ mod tests {
     #[test]
     fn postcontent_rule_ids_are_base_rules() {
         assert!(is_base_rule(
-            "global/postcontent/.m.rule.unsubscribed_thread"
+            "global/postcontent/.io.element.msc4306.rule.unsubscribed_thread"
         ));
-        assert!(is_base_rule("global/postcontent/.m.rule.subscribed_thread"));
+        assert!(is_base_rule(
+            "global/postcontent/.io.element.msc4306.rule.subscribed_thread"
+        ));
     }
 }

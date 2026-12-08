@@ -32,6 +32,7 @@ pub mod delayed_events;
 pub mod directory;
 pub mod discovery;
 pub mod event_auth;
+pub mod experimental_features;
 pub mod federation;
 pub mod federation_acl;
 pub mod federation_media;

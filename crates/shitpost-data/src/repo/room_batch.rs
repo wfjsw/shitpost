@@ -30,6 +30,9 @@ pub struct HistoricalEvent {
     pub depth: i64,
     /// The PDU body stored in `event_json.json`.
     pub pdu_json: serde_json::Value,
+    /// MSC4242 `prev_state_events`: the state DAG edges the event supersedes,
+    /// `Some` only for state-DAG rooms' visible chain events.
+    pub prev_state_events: Option<Vec<String>>,
     /// Full state map *after* this event (a state event includes itself).
     pub state_after: StateMap<String>,
     /// Floating state event: stored as an outlier and kept out of current
@@ -215,6 +218,17 @@ pub async fn persist_historical_events(
             .collect();
         crate::repo::rooms::insert_event_edges(txn, &edges).await?;
 
+        // MSC4242 state-DAG edges. The event JSON also carries
+        // `prev_state_events`; this table is the walkable form. Extremities
+        // move below in chronological order.
+        if let Some(prev_state) = &item.prev_state_events {
+            let state_edges: Vec<(String, String, String)> = prev_state
+                .iter()
+                .map(|prev| (event.event_id.clone(), event.room_id.clone(), prev.clone()))
+                .collect();
+            crate::repo::rooms::insert_event_prev_state(txn, &state_edges).await?;
+        }
+
         let auth_edges: Vec<(String, String, String)> = item
             .auth_events
             .iter()
@@ -286,6 +300,17 @@ pub async fn persist_historical_events(
             to_insert.insert((event.event_type.clone(), state_key.clone()), event_id);
         }
         crate::repo::state::update_current_state(txn, &room_id, to_insert, StateMap::new()).await?;
+
+        // MSC4242: a state event supersedes the state extremities it names.
+        if let Some(prev_state) = &item.prev_state_events {
+            crate::repo::rooms::update_state_extremities(
+                txn,
+                &room_id,
+                prev_state,
+                Some(&event.event_id),
+            )
+            .await?;
+        }
 
         if event.event_type == "m.room.member" {
             let membership = event

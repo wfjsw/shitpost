@@ -814,3 +814,233 @@ async fn verify_can_upload_enforces_the_create_content_gates() {
         .expect_err("expired");
     assert_eq!(error.errcode(), ErrorCode::NotFound);
 }
+
+fn request(uri: &str) -> HttpRequest<Bytes> {
+    HttpRequest::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Bytes::new())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_allow_remote_false_skips_federation_and_default_true_fetches() {
+    let mock = spawn_media("download", 200, multipart("text/plain", b"hello", None)).await;
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+
+    for (uri, is_thumbnail) in [
+        (
+            format!(
+                "/_matrix/media/v3/download/{}/{media_id}?allow_remote=false",
+                mock.addr
+            ),
+            false,
+        ),
+        (
+            format!(
+                "/_matrix/media/v3/thumbnail/{}/{media_id}?width=8&height=8&allow_remote=false",
+                mock.addr
+            ),
+            true,
+        ),
+    ] {
+        let error = if is_thumbnail {
+            get_content_thumbnail(&ctx, request(&uri))
+                .await
+                .unwrap_err()
+        } else {
+            get_content(&ctx, request(&uri)).await.unwrap_err()
+        };
+        assert_eq!(error.errcode(), ErrorCode::NotFound, "{uri}");
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 0, "{uri}");
+    }
+
+    // An absent parameter keeps the default (`true`) and federates.
+    let response = get_content(
+        &ctx,
+        request(&format!(
+            "/_matrix/media/v3/download/{}/{media_id}",
+            mock.addr
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, b"hello");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn allow_remote_false_still_serves_local_media() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let media_id = store_content(&ctx, &session(), None, Some("text/plain"), None, b"hi")
+        .await
+        .unwrap();
+    let server = ctx.config.server_name.clone();
+
+    let response = get_content(
+        &ctx,
+        request(&format!(
+            "/_matrix/media/v3/download/{server}/{media_id}?allow_remote=false"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, b"hi");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn oversized_png() -> Vec<u8> {
+    let height = 36_700_160u32 / 6000 + 1;
+    let source = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        6000,
+        height,
+        image::Rgb([1, 2, 3]),
+    ));
+    let mut bytes = Vec::new();
+    source
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+async fn thumbnail_error(ctx: &Ctx, media_id: &str) -> ApiError {
+    serve_thumbnail(
+        ctx,
+        &ctx.config.server_name.clone(),
+        media_id,
+        UInt::from(8u8),
+        UInt::from(8u8),
+        None,
+        false,
+        Duration::ZERO,
+        true,
+    )
+    .await
+    .unwrap_err()
+}
+
+#[tokio::test]
+async fn thumbnail_failures_map_missing_undecodable_and_oversized() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+
+    let error = thumbnail_error(&ctx, "missingid0000000000000").await;
+    assert_eq!(error.errcode(), ErrorCode::NotFound);
+
+    let text_id = store_content(
+        &ctx,
+        &session(),
+        None,
+        Some("text/plain"),
+        None,
+        b"not an image",
+    )
+    .await
+    .unwrap();
+    let error = thumbnail_error(&ctx, &text_id).await;
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    assert_eq!(error.errcode(), ErrorCode::Unknown);
+    assert_eq!(
+        error.to_string(),
+        "[400 / M_UNKNOWN] Cannot generate thumbnails for this file"
+    );
+
+    let image = oversized_png();
+    let big_id = store_content(&ctx, &session(), None, Some("image/png"), None, &image)
+        .await
+        .unwrap();
+    let error = thumbnail_error(&ctx, &big_id).await;
+    assert_eq!(error.0.status_code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.errcode(), ErrorCode::TooLarge);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn federation_thumbnail_failures_use_413_local_and_502_remote() {
+    let root = temp_root();
+    let ctx = test_ctx(root.clone()).await;
+    let image = oversized_png();
+
+    let big_local = store_content(&ctx, &session(), None, Some("image/png"), None, &image)
+        .await
+        .unwrap();
+    let error = crate::federation_media::thumbnail_part(
+        &ctx,
+        &big_local,
+        Some("8"),
+        Some("8"),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.errcode(), ErrorCode::TooLarge);
+
+    let text_local = store_content(&ctx, &session(), None, Some("text/plain"), None, b"nope")
+        .await
+        .unwrap();
+    let error = crate::federation_media::thumbnail_part(
+        &ctx,
+        &text_local,
+        Some("8"),
+        Some("8"),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.errcode(), ErrorCode::Unknown);
+    assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+
+    // A cached remote source by id: overflow becomes 502, undecodable 400.
+    let media_id = "aabbccddeeff0011223344";
+    let sha = sha256_hex(&image);
+    let key = store::content_key(&sha);
+    ctx.objects.put(&key, &image).await.unwrap();
+    media_repo::store_cached_remote_media(
+        &ctx.database,
+        "other.example.org",
+        media_id,
+        "image/png",
+        i32::try_from(image.len()).unwrap(),
+        now_ms(),
+        None,
+        &key,
+        Some(&sha),
+        false,
+    )
+    .await
+    .unwrap();
+    let error = crate::federation_media::thumbnail_part(
+        &ctx,
+        media_id,
+        Some("8"),
+        Some("8"),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.errcode(), ErrorCode::TooLarge);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

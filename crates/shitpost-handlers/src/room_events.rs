@@ -196,6 +196,16 @@ fn respond<R: OutgoingResponseExt>(response: R) -> Result<Response> {
         .map(axum::body::Body::from))
 }
 
+/// Plain JSON for fields ruma's response types drop (here `limited`).
+fn respond_json(value: &Value) -> Result<Response> {
+    let body = serde_json::to_vec(value)
+        .map_err(|error| ApiError::internal_error(format!("response body: {error}")))?;
+    http::Response::builder()
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
 /// A malformed pagination token is a client error (Synapse's 400
 /// `M_INVALID_PARAM`), not a server fault.
 fn token_error(error: TokenError) -> ApiError {
@@ -1019,7 +1029,8 @@ pub async fn get_thread_roots(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     let limit = request
         .limit
         .map(|limit| u32::try_from(u64::from(limit)).unwrap_or(u32::MAX))
-        .unwrap_or(5);
+        .unwrap_or(5)
+        .min(100);
     let from_token = request
         .from
         .as_deref()
@@ -1121,6 +1132,18 @@ pub async fn get_event_by_timestamp(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
     .map_err(db)?;
 
     let Some(event_id) = event_id else {
+        // Nothing local: ask the room's resident servers, as Synapse's
+        // gap-asking half does.
+        if let Some((event_id, origin_server_ts)) =
+            remote_timestamp(ctx, request.room_id.as_str(), ts, request.dir).await?
+        {
+            return respond(get_event_by_timestamp::v1::Response::new(
+                event_id,
+                ruma::MilliSecondsSinceUnixEpoch(ruma::UInt::new_saturating(
+                    origin_server_ts.max(0) as u64,
+                )),
+            ));
+        }
         return Err(ApiError::not_found(format!(
             "Unable to find event from {ts} in direction {}",
             match request.dir {
@@ -1140,6 +1163,80 @@ pub async fn get_event_by_timestamp(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
             .map_err(|error| ApiError::internal_error(format!("stored event_id: {error}")))?,
         event.event.origin_server_ts(),
     ))
+}
+
+/// Hosts tried for one remote timestamp lookup.
+const TIMESTAMP_REMOTE_ATTEMPTS: usize = 3;
+
+/// Percent-encode one path segment.
+fn encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /_matrix/federation/v1/timestamp_to_event/{roomId}` against the
+/// room's resident servers: the first hit wins.
+async fn remote_timestamp(
+    ctx: &Ctx,
+    room_id: &str,
+    ts: i64,
+    direction: Direction,
+) -> Result<Option<(OwnedEventId, i64)>> {
+    let local = ctx.config.server_name.as_str();
+    let mut servers: Vec<String> = Vec::new();
+    for user in shitpost_data::repo::rooms::get_users_in_room(&ctx.database, room_id)
+        .await
+        .map_err(db)?
+    {
+        let Ok(user) = user.parse::<ruma::OwnedUserId>() else {
+            continue;
+        };
+        let server = user.server_name().as_str();
+        if server != local && !servers.iter().any(|seen| seen == server) {
+            servers.push(server.to_owned());
+        }
+    }
+    if let Ok(room) = ruma::RoomId::parse(room_id)
+        && let Some(server) = room.server_name()
+        && server.as_str() != local
+        && !servers.iter().any(|seen| seen == server.as_str())
+    {
+        servers.push(server.as_str().to_owned());
+    }
+
+    let dir = if direction == Direction::Forward {
+        "f"
+    } else {
+        "b"
+    };
+    let uri = format!(
+        "/_matrix/federation/v1/timestamp_to_event/{}?ts={ts}&dir={dir}",
+        encode_component(room_id)
+    );
+    for server in servers.into_iter().take(TIMESTAMP_REMOTE_ATTEMPTS) {
+        let Ok((200, bytes)) = crate::directory::federation_get(ctx, &server, &uri).await else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let (Some(event_id), Some(origin_server_ts)) = (
+            value["event_id"].as_str(),
+            value["origin_server_ts"].as_i64(),
+        ) && let Ok(event_id) = event_id.parse::<OwnedEventId>()
+        {
+            return Ok(Some((event_id, origin_server_ts)));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,7 +1406,8 @@ pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let target = visible.remove(0);
 
     // Split `limit` around the target (Synapse: floor(limit / 2) before).
-    let limit = u64::from(request.limit) as i64;
+    // The cap is the spec's 100-event context window.
+    let limit = (u64::from(request.limit) as i64).min(100);
     let before_limit = limit / 2;
     let after_limit = limit - before_limit;
 
@@ -1519,7 +1617,8 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         }
     }
 
-    let limit = u64::from(request.limit) as i64;
+    // The spec caps one `/messages` page at 1000 events.
+    let limit = (u64::from(request.limit) as i64).min(1000);
     let filter_sql = filter_to_sql(&request.filter, &label_filter);
     // Synapse stream.py:2295-2296 fetches `limit * 2` rows ("We fetch more
     // events as we'll filter the result set") and keeps the first `limit`
@@ -1602,7 +1701,17 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         let state = fetch_events(ctx, &ids).await?;
         response.state = serialize_state_events(ctx, session.user_id.as_str(), &state).await?;
     }
-    respond(response)
+    // ruma's `Response` has no `limited` field; build the JSON explicitly.
+    let mut body = json!({
+        "start": response.start,
+        "chunk": response.chunk,
+        "state": response.state,
+    });
+    if let Some(end) = response.end {
+        body["end"] = json!(end);
+    }
+    body["limited"] = json!(limited);
+    respond_json(&body)
 }
 
 // ---------------------------------------------------------------------------
@@ -2230,9 +2339,14 @@ mod tests {
     //! reads under test are the real repository calls.
 
     use super::*;
+    use base64::Engine as _;
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
     use shitpost_data::sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
     };
+    use std::sync::{Arc, Mutex};
 
     async fn test_db() -> DatabaseConnection {
         let mut opt = ConnectOptions::new("sqlite::memory:");
@@ -2315,6 +2429,108 @@ mod tests {
             ..Default::default()
         };
         Ctx::new(config, db).await.unwrap()
+    }
+
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            let signature = self.0.sign(bytes);
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    /// A context with a federation signer and `http://` transport, so signed
+    /// federation calls can reach an in-process stub.
+    async fn federated_ctx(db: DatabaseConnection) -> Ctx {
+        let mut ctx = test_ctx(db).await;
+        let signer: Arc<dyn FederationSigner> = Arc::new(TestSigner::new());
+        let directory = Arc::new(MemoryDirectory::default());
+        ctx.cluster = Some(Cluster::from_directory(
+            shitpost_core::config::ClusterConfig {
+                federation_insecure: true,
+                ..Default::default()
+            },
+            directory,
+        ));
+        ctx.signer = Some(signer);
+        ctx
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// Serve canned `(status, body)` replies in-process; capture each request
+    /// as `(method, uri, body)`.
+    async fn spawn_stub(
+        responder: impl Fn(&str, &str) -> (u16, String) + Send + Sync + Clone + 'static,
+    ) -> (String, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_name = format!("127.0.0.1:{port}");
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_stub = seen.clone();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let responder = responder.clone();
+            let seen = seen_stub.clone();
+            async move {
+                let method = request.method().to_string();
+                let uri = request.uri().to_string();
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), uri.clone(), body));
+                let (status, response) = responder(&method, &uri);
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(response))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        (server_name, seen)
     }
 
     async fn seed_user(db: &DatabaseConnection, user_id: &str, token: &str, device: &str) {
@@ -2805,6 +3021,66 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
         assert_eq!(errcode_of(&error), "M_NOT_FOUND");
+    }
+
+    /// A local miss asks the room's resident servers over the federation
+    /// timestamp endpoint and serves their answer.
+    #[tokio::test]
+    async fn get_event_by_timestamp_asks_resident_servers_on_a_local_miss() {
+        let ctx = federated_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        let (remote, seen) = spawn_stub(|_method, uri| {
+            if uri.contains("/_matrix/federation/v1/timestamp_to_event/") {
+                (
+                    200,
+                    json!({"event_id": "$remote", "origin_server_ts": 42}).to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        let bob = format!("@bob:{remote}");
+        seed_event(
+            &ctx.database,
+            "$joinb",
+            "!room:example.org",
+            &bob,
+            "m.room.member",
+            Some(&bob),
+            json!({"membership": "join"}),
+            900,
+            900,
+            900,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            &bob,
+            "$joinb",
+            "join",
+            900,
+        )
+        .await;
+
+        let response = get_event_by_timestamp(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/timestamp_to_event?ts=5&dir=b",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("remote timestamp");
+        let body = body_json(response).await;
+        assert_eq!(body["event_id"], json!("$remote"));
+        assert_eq!(body["origin_server_ts"], json!(42));
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].1.contains("ts=5&dir=b"), "{calls:?}");
     }
 
     // -- /messages --------------------------------------------------------
@@ -3825,5 +4101,138 @@ mod tests {
         let labels = label_filter_from_query("dir=b");
         assert!(labels.labels.is_none());
         assert!(labels.not_labels.is_empty());
+    }
+
+    // -- limit caps --------------------------------------------------------
+
+    /// `count` bulk messages after `standard_seed`'s events, each with its own
+    /// state-group reference so visibility filtering keeps them.
+    async fn seed_bulk_messages(db: &DatabaseConnection, count: usize) {
+        let mut events = String::new();
+        let mut jsons = String::new();
+        let mut groups = String::new();
+        for n in 0..count {
+            let id = format!("$bulk{n}");
+            let topo = 1000 + n as i64;
+            events.push_str(&format!(
+                "({topo}, '{id}', 'm.room.message', '!room:example.org', 0, {topo}, \
+                 1000, '@alice:example.org', {topo}, NULL),"
+            ));
+            jsons.push_str(&format!(
+                "('{id}', '!room:example.org', '{{}}', '{}'),",
+                json!({
+                    "event_id": id,
+                    "room_id": "!room:example.org",
+                    "sender": "@alice:example.org",
+                    "type": "m.room.message",
+                    "origin_server_ts": 1000,
+                    "content": {"msgtype": "m.text", "body": "bulk"},
+                })
+                .to_string()
+                .replace('\'', "''")
+            ));
+            groups.push_str(&format!("('{id}', 1),"));
+        }
+        for sql in [
+            format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+                 depth, origin_server_ts, sender, stream_ordering, state_key) VALUES {}",
+                events.trim_end_matches(',')
+            ),
+            format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json) VALUES {}",
+                jsons.trim_end_matches(',')
+            ),
+            format!(
+                "INSERT INTO event_to_state_groups (event_id, state_group) VALUES {}",
+                groups.trim_end_matches(',')
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("bulk seed");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_room_events_caps_the_page_at_1000() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        seed_bulk_messages(&ctx.database, 1005).await;
+
+        let response = get_room_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/messages?dir=b&limit=5000",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["chunk"].as_array().unwrap().len(), 1000);
+        assert_eq!(body["limited"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn get_event_context_caps_the_context_at_100() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        seed_bulk_messages(&ctx.database, 105).await;
+
+        let response = get_event_context(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/context/$bulk50?limit=1000",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        let before = body["events_before"].as_array().unwrap().len();
+        let after = body["events_after"].as_array().unwrap().len();
+        assert!(before + after <= 100, "{before} + {after}");
+        assert_eq!(before + after, 100);
+    }
+
+    #[tokio::test]
+    async fn get_thread_roots_caps_the_page_at_100() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        seed_bulk_messages(&ctx.database, 105).await;
+        let mut threads = String::new();
+        for n in 0..105 {
+            let id = format!("$bulk{n}");
+            let topo = 1000 + n as i64;
+            threads.push_str(&format!(
+                "('!room:example.org', '{id}', '{id}', {topo}, {topo}),"
+            ));
+        }
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO threads (room_id, thread_id, latest_event_id, \
+                 topological_ordering, stream_ordering) VALUES {}",
+                threads.trim_end_matches(',')
+            ))
+            .await
+            .unwrap();
+
+        let response = get_thread_roots(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/threads?limit=5000",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["chunk"].as_array().unwrap().len(), 100);
+        assert!(body["next_batch"].is_string());
     }
 }

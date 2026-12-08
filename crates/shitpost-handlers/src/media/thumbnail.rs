@@ -188,21 +188,33 @@ fn scale(source: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     source.resize(fit_w, fit_h, FilterType::Lanczos3)
 }
 
+/// Why a thumbnail could not be generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailFailure {
+    /// The bytes are not a decodable image.
+    Undecodable,
+    /// The source (or its header) is above `MAX_PIXELS`.
+    TooLarge,
+}
+
 /// Generate one thumbnail of `bytes`, the way `generate_local_exact_thumbnail`
 /// does after the source has been decoded: crop or scale, then encode.
 ///
-/// `None` when the bytes are not a decodable image or the source is above
-/// `MAX_PIXELS` — Synapse logs and returns `None` in exactly these cases, and
-/// the caller answers 404.
-pub(crate) fn header_within_pixel_limit(bytes: &[u8]) -> bool {
+/// The failure says which error the caller answers: `Undecodable` is a `400`,
+/// `TooLarge` is a `413`/`502` `M_TOO_LARGE`. Synapse logs and returns `None`
+/// in exactly these cases.
+pub(crate) fn header_within_pixel_limit(bytes: &[u8]) -> Result<(), ThumbnailFailure> {
     let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
     else {
-        return false;
+        return Err(ThumbnailFailure::Undecodable);
     };
     let Ok((width, height)) = reader.into_dimensions() else {
-        return false;
+        return Err(ThumbnailFailure::Undecodable);
     };
-    u64::from(width) * u64::from(height) <= MAX_PIXELS
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(ThumbnailFailure::TooLarge);
+    }
+    Ok(())
 }
 
 pub fn generate(
@@ -211,21 +223,19 @@ pub fn generate(
     height: u32,
     method: &str,
     desired_type: &str,
-) -> Option<Vec<u8>> {
-    if !header_within_pixel_limit(bytes) {
-        return None;
-    }
-    let source = image::load_from_memory(bytes).ok()?;
+) -> Result<Vec<u8>, ThumbnailFailure> {
+    header_within_pixel_limit(bytes)?;
+    let source = image::load_from_memory(bytes).map_err(|_| ThumbnailFailure::Undecodable)?;
     let (src_w, src_h) = source.dimensions();
     if u64::from(src_w) * u64::from(src_h) > MAX_PIXELS {
-        return None;
+        return Err(ThumbnailFailure::TooLarge);
     }
     let transformed = match method {
         "crop" => crop(&source, width, height),
         "scale" => scale(&source, width, height),
-        _ => return None,
+        _ => return Err(ThumbnailFailure::Undecodable),
     };
-    encode(&transformed, desired_type).ok()
+    encode(&transformed, desired_type).map_err(|_| ThumbnailFailure::Undecodable)
 }
 
 #[cfg(test)]
@@ -298,6 +308,36 @@ mod tests {
             image::load_from_memory(&generated).unwrap().dimensions(),
             (8, 8)
         );
-        assert!(generate(&encoded, 8, 8, "nonsense", "image/png").is_none());
+        assert_eq!(
+            generate(&encoded, 8, 8, "nonsense", "image/png"),
+            Err(ThumbnailFailure::Undecodable)
+        );
+    }
+
+    #[test]
+    fn failures_distinguish_undecodable_bytes_from_pixel_overflow() {
+        assert_eq!(
+            generate(b"not an image", 8, 8, "scale", "image/png"),
+            Err(ThumbnailFailure::Undecodable)
+        );
+
+        // Just over `MAX_PIXELS`; the header alone must be enough to refuse
+        // it, so a compact uniform image is fine.
+        let source = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            6000,
+            MAX_PIXELS as u32 / 6000 + 1,
+            image::Rgb([1, 2, 3]),
+        ));
+        let mut encoded = Vec::new();
+        source
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert_eq!(
+            generate(&encoded, 8, 8, "scale", "image/png"),
+            Err(ThumbnailFailure::TooLarge)
+        );
     }
 }

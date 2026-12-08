@@ -30,6 +30,8 @@ use shitpost_data::DatabaseConnection;
 use shitpost_data::repo::{accounts, rooms, streams};
 use shitpost_data::sea_orm::TransactionTrait;
 
+use crate::Ctx;
+
 use super::force_leave_rooms;
 
 /// How often a loop without a Redis wake checks the queue. Latency, not
@@ -44,20 +46,53 @@ const LOCK_KEY: &str = "";
 /// Run the user-parter loop until the process is killed.
 ///
 /// Never returns except on a programming fault; per-pass failures are logged
-/// and retried after [`POLL_INTERVAL`].
-pub async fn run(database: DatabaseConnection) {
+/// and retried after [`POLL_INTERVAL`]. Each pass also warns accounts that are
+/// about to expire, through their server notices room.
+pub async fn run(ctx: Ctx) {
     let instance_name = instance_name();
     tracing::info!(instance = %instance_name, "user parter starting");
     loop {
-        match drain_pending_deactivations(&database, &instance_name).await {
+        match drain_pending_deactivations(&ctx.database, &instance_name).await {
             Ok(0) => {}
             Ok(parted) => tracing::info!(parted, "user parter finished a pass"),
             Err(error) => {
                 tracing::warn!(%error, "user parter pass failed; will retry");
             }
         }
+        match send_expiry_notices(&ctx).await {
+            Ok(0) => {}
+            Ok(sent) => tracing::info!(sent, "account expiry notices sent"),
+            Err(error) => {
+                tracing::warn!(%error, "account expiry notices failed; will retry");
+            }
+        }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Synapse account-validity mailer: warn each account expiring inside the
+/// renewal window once (the `email_sent` flag makes it idempotent).
+pub(super) async fn send_expiry_notices(ctx: &Ctx) -> Result<usize> {
+    let mut sent = 0;
+    for (user_id, _expires_at) in accounts::get_users_expiring_soon(&ctx.database).await? {
+        match super::send_server_notice(
+            ctx,
+            &user_id,
+            "Your account is about to expire. Renew it to keep it active.",
+        )
+        .await
+        {
+            Ok(()) => {
+                accounts::set_renewal_mail_status(&ctx.database, &user_id, true).await?;
+                sent += 1;
+            }
+            Err(error) => {
+                // Leave `email_sent` false so the next pass retries.
+                tracing::warn!(%user_id, %error, "server notices: expiry");
+            }
+        }
+    }
+    Ok(sent)
 }
 
 /// One drain pass: hold the advisory lease, part every queued user, release.

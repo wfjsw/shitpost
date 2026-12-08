@@ -172,7 +172,9 @@ async fn well_known_client(State(state): State<EdgeState>) -> Response {
             "Clustering is disabled",
         );
     };
-    let region = edge.health.nearest();
+    // Well-known is answered by the edge the user reached: advertise this
+    // edge's own region, not whichever backend happens to be nearest.
+    let region = edge.cluster.self_region().to_owned();
     let base = edge
         .public_base_url
         .as_ref()
@@ -193,7 +195,7 @@ async fn well_known_server(State(state): State<EdgeState>) -> Response {
             "Clustering is disabled",
         );
     };
-    let region = edge.health.nearest();
+    let region = edge.cluster.self_region().to_owned();
     json_response(
         StatusCode::OK,
         json!({"m.server": edge.cluster.federation_host(&region)}),

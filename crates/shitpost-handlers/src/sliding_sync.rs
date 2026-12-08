@@ -45,6 +45,11 @@ const MAX_TO_DEVICE_LIMIT: u64 = 500;
 const MIN_CONNECTION_TTL_MS: i64 = 5 * 60 * 1000;
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Marker `ListRow` that carries the connection's device-list cursor inside the
+/// fixed snapshot shape, so the E2EE extension resumes where the client left
+/// off without widening the snapshot type.
+const DEVICE_LIST_MARKER: &str = "\u{1f}e2ee";
+
 // ---------------------------------------------------------------------------
 // request
 // ---------------------------------------------------------------------------
@@ -130,6 +135,12 @@ struct ToDeviceExtension {
     enabled: bool,
     limit: Option<u64>,
     since: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+struct E2eeExtension {
+    enabled: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +257,7 @@ fn validate(request: &Request) -> Result<()> {
         )));
     }
     for (key, list) in &request.lists {
+        validate_list_key(key)?;
         if let Some([lo, hi]) = list.range
             && lo > hi
         {
@@ -271,6 +283,25 @@ fn validate_required_state(state: &[RequiredState]) -> Result<()> {
         if entry.event_type.as_deref() == Some("") {
             return Err(ApiError::invalid_param("empty required_state type"));
         }
+    }
+    Ok(())
+}
+
+/// List keys must follow the appendices' Opaque Identifier Grammar
+/// (`[0-9A-Za-z._~-]`, 1-255 characters).
+fn validate_list_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 255 {
+        return Err(ApiError::invalid_param(format!(
+            "list key {key:?} must be 1-255 characters"
+        )));
+    }
+    if !key
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(ApiError::invalid_param(format!(
+            "list key {key:?} is not an opaque identifier"
+        )));
     }
     Ok(())
 }
@@ -390,6 +421,42 @@ fn unknown_pos() -> ApiError {
     )
 }
 
+/// The live connection a `conn_id` already names, if any. `conn_id` is unique
+/// per user and device: an initial request that carries one resumes that
+/// connection instead of starting a second one.
+async fn connection_for_conn_id(
+    ctx: &Ctx,
+    user_id: &str,
+    device_id: &str,
+    conn_id: &str,
+    now: i64,
+) -> Result<Option<shitpost_data::repo::sliding_sync::Connection>> {
+    use shitpost_data::sea_orm::ConnectionTrait;
+    let row = ctx
+        .database
+        .query_one_raw(shitpost_data::repo::sql_stmt(
+            ctx.database.get_database_backend(),
+            "SELECT connection_id FROM sliding_sync_connections \
+             WHERE user_id = ? AND device_id = ? AND conn_id = ? AND expires_ts > ? \
+             ORDER BY generation DESC LIMIT 1",
+            vec![
+                user_id.to_owned().into(),
+                device_id.to_owned().into(),
+                conn_id.to_owned().into(),
+                now.into(),
+            ],
+        ))
+        .await
+        .map_err(crate::sync::db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let connection_id: String = row.try_get("", "connection_id").map_err(crate::sync::db)?;
+    shitpost_data::repo::sliding_sync::get_connection(&ctx.database, &connection_id)
+        .await
+        .map_err(crate::sync::db)
+}
+
 /// Resolve the request's connection, creating a generation when `pos` is
 /// absent. Ownership is user **and** device; an expired or foreign token is
 /// `M_UNKNOWN_POS`.
@@ -420,6 +487,15 @@ async fn resolve_connection(
         return Ok(connection);
     }
 
+    // An initial request with a `conn_id` reuses that connection: only one is
+    // allowed per `conn_id`, so re-syncing on the same connection must not
+    // leave the old one to expire on its own.
+    let conn_id = request.conn_id.clone().unwrap_or_default();
+    if let Some(connection) = connection_for_conn_id(ctx, user_id, device_id, &conn_id, now).await?
+    {
+        return Ok(connection);
+    }
+
     let max_connections = ctx.config.sliding_sync.max_connections;
     let live =
         shitpost_data::repo::sliding_sync::count_connections(&ctx.database, user_id, device_id)
@@ -436,7 +512,6 @@ async fn resolve_connection(
         .map_err(crate::sync::db)?;
     }
     let connection_id = random_hex();
-    let conn_id = request.conn_id.clone().unwrap_or_default();
     let expires = expires_at(ctx, now);
     let generation = shitpost_data::repo::sliding_sync::create_connection(
         &ctx.database,
@@ -508,10 +583,22 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         .into_iter()
         .map(|room| (room.room_id.clone(), room))
         .collect();
+    // The acknowledged device-list cursor rides in a marker list row.
+    let device_list_pos = snapshot
+        .lists
+        .iter()
+        .find(|row| row.list_key == DEVICE_LIST_MARKER)
+        .and_then(|row| row.range_lo);
 
-    if let Some(presence) = &parsed.set_presence {
-        set_presence(ctx, &user_id, presence).await?;
-    }
+    // MSC4186: an omitted `set_presence` marks the client online; `offline`
+    // and `unavailable` map to their presence states. Always applied so a
+    // client that stops polling does not stay online.
+    apply_sync_presence(
+        ctx,
+        &user_id,
+        parsed.set_presence.as_deref().unwrap_or("online"),
+    )
+    .await?;
 
     let to_device = parsed
         .extensions
@@ -520,6 +607,13 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         .map(serde_json::from_value::<ToDeviceExtension>)
         .transpose()
         .map_err(|error| ApiError::invalid_param(format!("to_device extension: {error}")))?;
+    let e2ee = parsed
+        .extensions
+        .get("e2ee")
+        .cloned()
+        .map(serde_json::from_value::<E2eeExtension>)
+        .transpose()
+        .map_err(|error| ApiError::invalid_param(format!("e2ee extension: {error}")))?;
 
     let timeout = parsed
         .timeout
@@ -540,6 +634,8 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         &parsed,
         frontier,
         to_device,
+        e2ee,
+        device_list_pos,
         &baseline,
     )
     .await?;
@@ -581,7 +677,7 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     .into_response())
 }
 
-async fn set_presence(ctx: &Ctx, user_id: &str, presence: &str) -> Result<()> {
+async fn apply_sync_presence(ctx: &Ctx, user_id: &str, presence: &str) -> Result<()> {
     let now = shitpost_data::repo::auth::now_ms();
     let update = shitpost_core::types::UserPresenceState {
         user_id: user_id.to_owned(),
@@ -594,17 +690,20 @@ async fn set_presence(ctx: &Ctx, user_id: &str, presence: &str) -> Result<()> {
     shitpost_data::repo::ephemeral::update_presence(&ctx.database, std::slice::from_ref(&update))
         .await
         .map_err(crate::sync::db)?;
-    ctx.temp
-        .set_presence_live(
-            user_id,
-            shitpost_ephemeral::PresenceLive {
-                last_active_ts: now as u64,
-                currently_active: presence == "online",
-            },
-            std::time::Duration::from_secs(30 * 60),
-        )
-        .await
-        .map_err(|error| ApiError::internal_error(format!("presence: {error}")))?;
+    // The live cache is optional (no Redis in tests / single process).
+    if ctx.temp.is_available() {
+        ctx.temp
+            .set_presence_live(
+                user_id,
+                shitpost_ephemeral::PresenceLive {
+                    last_active_ts: now as u64,
+                    currently_active: presence == "online",
+                },
+                std::time::Duration::from_secs(30 * 60),
+            )
+            .await
+            .map_err(|error| ApiError::internal_error(format!("presence: {error}")))?;
+    }
     Ok(())
 }
 
@@ -651,6 +750,7 @@ async fn long_poll(
 }
 
 /// Build the response body and the new to-device cursor.
+#[allow(clippy::too_many_arguments)]
 async fn generate(
     ctx: &Ctx,
     user_id: &str,
@@ -658,6 +758,8 @@ async fn generate(
     request: &Request,
     frontier: i64,
     to_device: Option<ToDeviceExtension>,
+    e2ee: Option<E2eeExtension>,
+    device_list_pos: Option<i64>,
     baseline: &HashMap<String, shitpost_data::repo::sliding_sync::ConnectionRoom>,
 ) -> Result<(
     ResponseBody,
@@ -685,17 +787,19 @@ async fn generate(
 
     // Eligible set. A self-leave stays only if this connection already sent the
     // room; a kick (someone else sent the leave) and a ban are always eligible.
-    let mut eligible = Vec::new();
-    for room in shitpost_data::repo::sliding_sync::eligible_rooms(&ctx.database, user_id)
+    // An explicit room subscription can still keep a self-left room, so the
+    // unfiltered list is kept too.
+    let all_rooms = shitpost_data::repo::sliding_sync::eligible_rooms(&ctx.database, user_id)
         .await
-        .map_err(crate::sync::db)?
-    {
+        .map_err(crate::sync::db)?;
+    let mut eligible = Vec::new();
+    for room in &all_rooms {
         let self_leave =
             room.membership == "leave" && room.membership_sender.as_deref() == Some(user_id);
         if self_leave && !baseline.contains_key(&room.room_id) {
             continue;
         }
-        eligible.push(room);
+        eligible.push(room.clone());
     }
 
     // Filter each list and slice its range. A room can match several lists; the
@@ -730,9 +834,11 @@ async fn generate(
         }
     }
 
-    // Subscriptions match by id and do not appear in `lists`.
+    // Subscriptions match by id and do not appear in `lists`. An explicit
+    // subscription keeps the room even when it is a self-leave the list set
+    // dropped.
     for (room_id, subscription) in &request.room_subscriptions {
-        if !eligible.iter().any(|room| &room.room_id == room_id) && !baseline.contains_key(room_id)
+        if !all_rooms.iter().any(|room| &room.room_id == room_id) && !baseline.contains_key(room_id)
         {
             continue;
         }
@@ -752,7 +858,7 @@ async fn generate(
     let mut rooms: BTreeMap<String, RoomResult> = BTreeMap::new();
     let mut writes = Vec::new();
     for (room_id, selection) in &selections {
-        let Some(room) = eligible.iter().find(|room| &room.room_id == room_id) else {
+        let Some(room) = all_rooms.iter().find(|room| &room.room_id == room_id) else {
             continue;
         };
         if let Some((result, write)) = build_room(
@@ -827,8 +933,82 @@ async fn generate(
     .map_err(crate::sync::db)?;
 
     let mut extensions = serde_json::Map::new();
-    if request.extensions.contains_key("e2ee") {
-        extensions.insert("e2ee".to_owned(), json!({}));
+    let mut device_list_cursor = None;
+    if let Some(extension) = e2ee
+        && extension.enabled
+    {
+        // Resolve device-list churn at the acknowledged cursor. A first sync
+        // has no cursor and reports no `device_lists`.
+        let mut value = serde_json::Map::new();
+        if let Some(device_list_pos) = device_list_pos {
+            let shared: BTreeSet<String> =
+                shitpost_data::repo::rooms::get_users_who_share_room_with_user(
+                    &ctx.database,
+                    user_id,
+                )
+                .await
+                .map_err(crate::sync::db)?
+                .into_iter()
+                .collect();
+            let changed: Vec<String> =
+                shitpost_data::repo::devices::get_user_ids_changed_on_device_list_stream(
+                    &ctx.database,
+                    device_list_pos,
+                )
+                .await
+                .map_err(crate::sync::db)?
+                .into_iter()
+                .filter(|other| other != user_id && shared.contains(other))
+                .collect();
+            let left = shitpost_data::repo::devices::get_users_left_shared_rooms(
+                &ctx.database,
+                user_id,
+                device_list_pos,
+            )
+            .await
+            .map_err(crate::sync::db)?;
+            value.insert(
+                "device_lists".to_owned(),
+                json!({ "changed": changed, "left": left }),
+            );
+        }
+        let mut counts = BTreeMap::new();
+        if !connection.device_id.is_empty() {
+            for (algorithm, count) in shitpost_data::repo::keys::count_e2e_one_time_keys(
+                &ctx.database,
+                user_id,
+                &connection.device_id,
+            )
+            .await
+            .map_err(crate::sync::db)?
+            {
+                counts.insert(algorithm, i64::from(count.max(0)));
+            }
+        }
+        value.insert("device_one_time_keys_count".to_owned(), json!(counts));
+        let unused = if connection.device_id.is_empty() {
+            Vec::new()
+        } else {
+            shitpost_data::repo::keys::get_e2e_unused_fallback_key_types(
+                &ctx.database,
+                user_id,
+                &connection.device_id,
+            )
+            .await
+            .map_err(crate::sync::db)?
+        };
+        value.insert("device_unused_fallback_key_types".to_owned(), json!(unused));
+        extensions.insert("e2ee".to_owned(), Value::Object(value));
+        // Acknowledge the cursor even without a room or to-device change, so
+        // the next sync resumes from here. An idle connection advances it.
+        device_list_cursor = Some(
+            shitpost_data::repo::streams::stream_id_alloc::get_max_allocated(
+                &ctx.database,
+                shitpost_data::repo::devices::DEVICE_LISTS_STREAM,
+            )
+            .await
+            .map_err(crate::sync::db)?,
+        );
     }
     let mut to_device_pos = connection.to_device_pos;
     if let Some(extension) = to_device
@@ -872,6 +1052,15 @@ async fn generate(
         );
     }
     connection.to_device_pos = to_device_pos;
+    // The cursor is persisted with the snapshot only; the list table keeps the
+    // real list rows.
+    if let Some(cursor) = device_list_cursor {
+        lists_persist.push(shitpost_data::repo::sliding_sync::ListRow {
+            list_key: DEVICE_LIST_MARKER.to_owned(),
+            range_lo: Some(cursor),
+            ..Default::default()
+        });
+    }
 
     let body = ResponseBody {
         pos: String::new(),
@@ -1194,15 +1383,36 @@ async fn state_delta(
 ) -> Result<(Vec<StateEntry>, String, String, bool)> {
     let include = &selection.required_state;
     let exclude = &selection.exclude;
-    let lazy: BTreeSet<(String, String)> = if selection.lazy() {
+    let previous_map: BTreeMap<String, String> = previous
+        .and_then(|previous| previous.sent_state.as_deref())
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let mut lazy: BTreeSet<(String, String)> = if selection.lazy() {
         lazy_keys.iter().cloned().collect()
     } else {
         BTreeSet::new()
     };
-    if limited && selection.lazy() {
-        // On a limited batch only the senders stay live; membership updates
-        // that were clipped arrive on the next unlimited flush.
-        // (Kept in `lazy`; compare below still adds them.)
+    if selection.lazy() && !limited {
+        // A limited batch only carries the senders it showed; membership that
+        // changed since the last sync but was clipped from the timeline is
+        // flushed here on the next unlimited batch.
+        let current = shitpost_data::repo::state::get_current_state_ids(
+            &ctx.database,
+            &room.room_id,
+            StateFilter {
+                types: vec![(Some("m.room.member".to_owned()), None)],
+            },
+        )
+        .await
+        .map_err(crate::sync::db)?;
+        for (key, event_id) in current {
+            let previous = previous_map
+                .get(&format!("{}\u{1f}{}", key.0, key.1))
+                .map(String::as_str);
+            if previous != Some(event_id.as_str()) {
+                lazy.insert(key);
+            }
+        }
     }
     let wanted = |event_type: &str, state_key: &str| {
         wants_state(include, exclude, event_type, state_key)
@@ -1227,11 +1437,6 @@ async fn state_delta(
             }
         }
     }
-
-    let previous_map: BTreeMap<String, String> = previous
-        .and_then(|previous| previous.sent_state.as_deref())
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or_default();
 
     let mut entries = Vec::new();
     let mut changed = false;
@@ -1354,7 +1559,9 @@ async fn timeline(
         events.truncate(limit);
     }
     // Newest-first fetch; the client timeline is oldest-last.
-    let oldest = events.last().map(|event| event.stream_ordering);
+    let oldest = events
+        .last()
+        .map(|event| (event.topological_ordering, event.stream_ordering));
     let previous_stream = previous.map(|previous| previous.last_sent_stream);
     let mut live = 0u64;
     let mut lazy = Vec::new();
@@ -1374,10 +1581,18 @@ async fn timeline(
             }
         }
     }
+    // `prev_batch` must page backwards through `/messages` and `/relations`
+    // (MSC4186), whose bounds are `(topological_ordering, stream_ordering)`
+    // with the backwards `stream - 1` convention — a bare live token would
+    // bound by stream alone and skip out-of-order events.
     let prev_batch = match (limited, oldest) {
-        (true, Some(oldest)) => {
+        (true, Some((topological, stream))) => {
             let token = StreamToken {
-                room_key: RoomStreamToken::live(oldest - 1),
+                room_key: RoomStreamToken {
+                    topological: Some(topological),
+                    stream: stream - 1,
+                    instance_map: Default::default(),
+                },
                 ..Default::default()
             };
             token.encode(instances).ok()
@@ -1510,10 +1725,12 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
             include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
             include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
@@ -1726,6 +1943,57 @@ mod tests {
             .unwrap();
     }
 
+    /// One `m.room.message` event (no `state_key`, so not current state).
+    async fn seed_message(ctx: &Ctx, room_id: &str, stream: i64) -> String {
+        let event_id = format!("$m{stream}:example.org");
+        let json = json!({
+            "event_id": event_id,
+            "room_id": room_id,
+            "sender": USER,
+            "type": "m.room.message",
+            "content": { "body": "hi", "msgtype": "m.text" },
+            "origin_server_ts": 1,
+        });
+        let body = serde_json::to_string(&json).unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+                 origin_server_ts, received_ts, sender, stream_ordering) \
+                 VALUES ({stream}, '{event_id}', 'm.room.message', '{room_id}', false, {stream}, 1, \
+                 1, '{USER}', {stream})"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+                 VALUES ('{event_id}', '{room_id}', '{{}}', '{}', 1)",
+                body.replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+        event_id
+    }
+
+    async fn presence_of(ctx: &Ctx, user: &ruma::OwnedUserId) -> String {
+        shitpost_data::repo::ephemeral::get_presence_for_user(&ctx.database, user)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    /// A thread relation from `child` onto `root`.
+    async fn relate(ctx: &Ctx, room_id: &str, child: &str, root: &str) {
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                 VALUES ('{child}', '{root}', 'm.thread') /* {room_id} */"
+            ))
+            .await
+            .unwrap();
+    }
+
     fn body(range: Option<[i64; 2]>) -> Value {
         json!({
             "lists": { "a": {
@@ -1928,5 +2196,274 @@ mod tests {
             .unwrap();
         assert!(state.iter().all(|entry| entry["type"] != "m.room.name"));
         assert!(state.iter().any(|entry| entry["type"] == "m.room.member"));
+    }
+
+    #[tokio::test]
+    async fn prev_batch_pages_backwards_through_messages() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        for stream in 2..=15 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let first = read(call(&ctx, TOKEN, body(Some([0, 9]))).await.unwrap()).await;
+        let prev = first["rooms"]["!a:example.org"]["prev_batch"]
+            .as_str()
+            .expect("prev_batch")
+            .to_owned();
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri(format!(
+                "/_matrix/client/v3/rooms/!a:example.org/messages?dir=b&limit=5&from={prev}"
+            ))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Bytes::new())
+            .unwrap();
+        let page = read(
+            crate::room_events::get_room_events(&ctx, request)
+                .await
+                .expect("messages with prev_batch"),
+        )
+        .await;
+        assert_eq!(page["chunk"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn prev_batch_pages_backwards_through_relations() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        let root = seed_message(&ctx, "!a:example.org", 2).await;
+        for stream in 3..=7 {
+            let child = seed_message(&ctx, "!a:example.org", stream).await;
+            relate(&ctx, "!a:example.org", &child, &root).await;
+        }
+        for stream in 8..=20 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let first = read(call(&ctx, TOKEN, body(Some([0, 9]))).await.unwrap()).await;
+        let prev = first["rooms"]["!a:example.org"]["prev_batch"]
+            .as_str()
+            .expect("prev_batch")
+            .to_owned();
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri(format!(
+                "/_matrix/client/v1/rooms/!a:example.org/relations/{root}?dir=b&limit=5&from={prev}"
+            ))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Bytes::new())
+            .unwrap();
+        let page = read(
+            crate::room_events::get_relating_events(&ctx, request)
+                .await
+                .expect("relations with prev_batch"),
+        )
+        .await;
+        assert_eq!(page["chunk"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn lazy_membership_flushes_changes_on_unlimited_batches() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        seed_message(&ctx, "!a:example.org", 2).await;
+        let request = json!({
+            "lists": { "a": {
+                "timeline_limit": 10,
+                "required_state": {
+                    "include": [{ "type": "m.room.message" }],
+                    "lazy_members": true,
+                },
+            }},
+        });
+        let first = read(call(&ctx, TOKEN, request.clone()).await.unwrap()).await;
+
+        // Bob joins after the first sync. The next request asks for no
+        // timeline at all, so only the changed-membership flush can surface
+        // him.
+        seed_membership(&ctx, "!a:example.org", OTHER, "join", OTHER, 3).await;
+        let mut second = request;
+        second["pos"] = first["pos"].clone();
+        second["lists"]["a"]["timeline_limit"] = json!(0);
+        let body = read(call(&ctx, TOKEN, second).await.unwrap()).await;
+        let state = body["rooms"]["!a:example.org"]["required_state"]
+            .as_array()
+            .expect("required_state");
+        assert!(
+            state
+                .iter()
+                .any(|entry| { entry["type"] == "m.room.member" && entry["state_key"] == OTHER })
+        );
+    }
+
+    #[tokio::test]
+    async fn list_keys_must_be_opaque_identifiers() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        for key in ["a b", "", "x/y"] {
+            let error = call(
+                &ctx,
+                TOKEN,
+                json!({ "lists": { (key): { "timeline_limit": 1, "required_state": {} } } }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(errcode(error), "M_INVALID_PARAM", "{key:?}");
+        }
+        let value = read(
+            call(
+                &ctx,
+                TOKEN,
+                json!({ "lists": { "a.b_c-d~e": { "timeline_limit": 1, "required_state": {} } } }),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(value["pos"].is_string());
+    }
+
+    #[tokio::test]
+    async fn conn_id_keeps_a_single_connection() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        let mut first = body(None);
+        first["conn_id"] = json!("main");
+        let first = read(call(&ctx, TOKEN, first).await.unwrap()).await;
+        let mut second = body(None);
+        second["conn_id"] = json!("main");
+        let second = read(call(&ctx, TOKEN, second).await.unwrap()).await;
+        let connection = |value: &Value| {
+            value["pos"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(connection(&first), connection(&second));
+        let live =
+            shitpost_data::repo::sliding_sync::count_connections(&ctx.database, USER, DEVICE)
+                .await
+                .unwrap();
+        assert_eq!(live, 1);
+    }
+
+    #[tokio::test]
+    async fn set_presence_defaults_to_online_and_keeps_the_others() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        let user: ruma::OwnedUserId = USER.try_into().unwrap();
+        let presence = presence_of(&ctx, &user);
+
+        read(call(&ctx, TOKEN, body(None)).await.unwrap()).await;
+        assert_eq!(presence.await, "online");
+
+        let mut offline = body(None);
+        offline["set_presence"] = json!("offline");
+        read(call(&ctx, TOKEN, offline).await.unwrap()).await;
+        assert_eq!(presence_of(&ctx, &user).await, "offline");
+
+        let mut unavailable = body(None);
+        unavailable["set_presence"] = json!("unavailable");
+        read(call(&ctx, TOKEN, unavailable).await.unwrap()).await;
+        assert_eq!(presence_of(&ctx, &user).await, "unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_keeps_a_left_room() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!gone:example.org", "Gone").await;
+        seed_membership(&ctx, "!gone:example.org", USER, "join", USER, 1).await;
+        seed_membership(&ctx, "!gone:example.org", USER, "leave", USER, 2).await;
+
+        let mut request = body(None);
+        request["lists"] = json!({});
+        request["room_subscriptions"] = json!({ "!gone:example.org": {} });
+        let value = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        assert_eq!(
+            value["rooms"]["!gone:example.org"]["membership"],
+            json!("leave")
+        );
+    }
+
+    #[tokio::test]
+    async fn e2ee_extension_reports_device_churn_keys_and_fallbacks() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_user(&ctx, OTHER, OTHER_DEVICE, OTHER_TOKEN).await;
+        seed_room(&ctx, "!shared:example.org", "Shared").await;
+        seed_membership(&ctx, "!shared:example.org", USER, "join", USER, 1).await;
+        seed_membership(&ctx, "!shared:example.org", OTHER, "join", OTHER, 2).await;
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO e2e_one_time_keys_json \
+                 (user_id, device_id, algorithm, key_id, ts_added_ms, key_json) \
+                 VALUES ('{USER}', '{DEVICE}', 'signed_curve25519', 'k1', 1, '{{}}')"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO e2e_fallback_keys_json \
+                 (user_id, device_id, algorithm, key_id, key_json, used) \
+                 VALUES ('{USER}', '{DEVICE}', 'signed_curve25519', 'f1', '{{}}', false)"
+            ))
+            .await
+            .unwrap();
+
+        let mut request = body(None);
+        request["extensions"] = json!({ "e2ee": { "enabled": true } });
+        let first = read(call(&ctx, TOKEN, request.clone()).await.unwrap()).await;
+        let extension = &first["extensions"]["e2ee"];
+        assert_eq!(
+            extension["device_one_time_keys_count"]["signed_curve25519"],
+            json!(1)
+        );
+        assert_eq!(
+            extension["device_unused_fallback_key_types"],
+            json!(["signed_curve25519"])
+        );
+        assert!(extension.get("device_lists").is_none());
+
+        // A device-list change for another shared-room user is reported.
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO device_lists_stream (stream_id, user_id, device_id, instance_name) \
+                 VALUES (5, '{OTHER}', '{OTHER_DEVICE}', 'master')"
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO stream_sequences (stream_name, last_id) \
+                 VALUES ('device_lists_stream', 5) \
+                 ON CONFLICT (stream_name) DO UPDATE SET last_id = 5",
+            )
+            .await
+            .unwrap();
+        request["pos"] = first["pos"].clone();
+        let second = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        assert_eq!(
+            second["extensions"]["e2ee"]["device_lists"]["changed"],
+            json!([OTHER])
+        );
+
+        // The cursor advanced: a third call reports no repeat.
+        let mut third = body(None);
+        third["extensions"] = json!({ "e2ee": { "enabled": true } });
+        third["pos"] = second["pos"].clone();
+        let third = read(call(&ctx, TOKEN, third).await.unwrap()).await;
+        assert_eq!(
+            third["extensions"]["e2ee"]["device_lists"]["changed"],
+            json!([])
+        );
     }
 }

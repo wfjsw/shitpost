@@ -717,7 +717,7 @@
    "group": "discovery",
    "handler_fn": "get_capabilities",
    "synapse": "synapse/rest/client/capabilities.py + synapse/handlers/capabilities.py",
-   "notes": "Room versions allowlist is 6+ only (state-res v1 absent)."
+   "notes": "Room versions allowlist is 1–12; state-res v1 is implemented for version 1."
   },
   {
    "op": "deleteRoomKeys",

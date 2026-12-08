@@ -58,6 +58,35 @@ async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session
     })
 }
 
+/// Like [`authenticate`], but a token is optional: `None` for an anonymous
+/// caller (MSC3266 allows unauthenticated summaries of world-readable rooms).
+async fn authenticate_optional(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<Session>> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(Some(session));
+    }
+    let Some(token) = bearer_token(request) else {
+        return Ok(None);
+    };
+    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    if let Some(valid_until) = lookup.valid_until_ms
+        && valid_until <= shitpost_data::repo::auth::now_ms()
+    {
+        return Err(ApiError::unknown_token(true));
+    }
+    Ok(Some(Session {
+        user_id: lookup
+            .user_id
+            .parse()
+            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
+        device_id: lookup.device_id.map(Into::into),
+        appservice_id: lookup.appservice_id,
+        is_guest: lookup.is_guest,
+    }))
+}
+
 fn bearer_token(request: &HttpRequest<Bytes>) -> Option<String> {
     if let Some(header) = request.headers().get(http::header::AUTHORIZATION)
         && let Ok(value) = header.to_str()
@@ -169,45 +198,94 @@ fn now_ms() -> i64 {
 /// Synapse: synapse/rest/client/room.py:RoomSummaryRestServlet +
 /// synapse/handlers/room_summary.py:get_room_summary (MSC3266).
 pub async fn get_room_summary(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    let session = authenticate(ctx, &request).await?;
+    let session = authenticate_optional(ctx, &request).await?;
     let request = parse_request::<ruma::api::client::room::get_summary::v1::Request>(
         request,
         "/_matrix/client/v1/room_summary/{room_id_or_alias}",
     )?;
 
-    let room_id = resolve_room_id_or_alias(ctx, request.room_id_or_alias.as_str()).await?;
-    if !space::is_local_room_accessible(ctx, &room_id, Some(session.user_id.as_str())).await? {
+    let requester = session.as_ref().map(|session| session.user_id.as_str());
+    let via = request.via.clone();
+    let (room_id, via) =
+        resolve_summary_room_id(ctx, request.room_id_or_alias.as_str(), via).await?;
+
+    let mut summary = if space::is_local_room_accessible(ctx, &room_id, requester).await? {
+        Some(space::build_room_entry(ctx, &room_id).await?)
+    } else {
+        None
+    };
+    if summary.is_none()
+        && shitpost_data::repo::rooms::get_room(&ctx.database, &room_id)
+            .await
+            .map_err(db)?
+            .is_none()
+    {
+        // Unknown locally: ask the room's server (and the `via` servers) for
+        // its summary.
+        summary = space::fetch_remote_room_entry(ctx, &room_id, &via).await?;
+    }
+    let Some(mut summary) = summary else {
+        return Err(ApiError::not_found("Room not found or is not accessible"));
+    };
+    // Anonymous callers only ever see world-readable or publicly joinable
+    // rooms, never one reachable through a membership.
+    if session.is_none() && !space::summary_is_public(&summary) {
         return Err(ApiError::not_found("Room not found or is not accessible"));
     }
 
-    let mut summary = space::build_room_entry(ctx, &room_id).await?;
-    let membership = shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
-        &ctx.database,
-        session.user_id.as_str(),
-        &room_id,
-    )
-    .await
-    .map_err(db)?
-    .map(|(_, membership)| membership)
-    .unwrap_or_else(|| "leave".to_owned());
-    summary
-        .as_object_mut()
-        .map(|object| object.insert("membership".to_owned(), json!(membership)));
+    if let Some(session) = &session {
+        let membership = shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
+            &ctx.database,
+            session.user_id.as_str(),
+            &room_id,
+        )
+        .await
+        .map_err(db)?
+        .map(|(_, membership)| membership)
+        .unwrap_or_else(|| "leave".to_owned());
+        summary
+            .as_object_mut()
+            .map(|object| object.insert("membership".to_owned(), json!(membership)));
+    }
     respond_json(&summary)
 }
 
-async fn resolve_room_id_or_alias(ctx: &Ctx, room_id_or_alias: &str) -> Result<String> {
+/// Resolve a summary's room-or-alias. An unknown local alias is queried at
+/// the alias's own server over the federation directory, whose `servers`
+/// join the `via` candidates.
+async fn resolve_summary_room_id(
+    ctx: &Ctx,
+    room_id_or_alias: &str,
+    via: Vec<ruma::OwnedServerName>,
+) -> Result<(String, Vec<ruma::OwnedServerName>)> {
     if room_id_or_alias.starts_with('!') {
-        return Ok(room_id_or_alias.to_owned());
+        return Ok((room_id_or_alias.to_owned(), via));
     }
     let mapping = shitpost_data::repo::rooms::get_association_from_room_alias(
         &ctx.database,
         room_id_or_alias,
     )
     .await
-    .map_err(db)?
-    .ok_or_else(|| ApiError::not_found(format!("Room alias {room_id_or_alias} not found")))?;
-    Ok(mapping.room_id)
+    .map_err(db)?;
+    if let Some(mapping) = mapping {
+        return Ok((mapping.room_id, via));
+    }
+    let alias: ruma::OwnedRoomAliasId = room_id_or_alias
+        .parse()
+        .map_err(|_| ApiError::not_found(format!("Room alias {room_id_or_alias} not found")))?;
+    if alias.server_name().as_str() == ctx.config.server_name.as_str() {
+        return Err(ApiError::not_found(format!(
+            "Room alias {room_id_or_alias} not found"
+        )));
+    }
+    let (room_id, servers) = crate::directory::query_remote_alias(ctx, &alias).await?;
+    let mut via = via;
+    for server in servers {
+        if !via.iter().any(|seen| seen == &server) {
+            via.push(server);
+        }
+    }
+    Ok((room_id.to_string(), via))
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +587,11 @@ pub async fn get_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
     if !has_key {
         request.state_key = String::new();
     }
+    if has_key && request.state_key.len() > 255 {
+        return Err(ApiError::invalid_param(
+            "state_key must not exceed 255 bytes",
+        ));
+    }
 
     let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
         ctx,
@@ -572,6 +655,11 @@ pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
     if !has_key {
         request.state_key = String::new();
     }
+    if has_key && request.state_key.len() > 255 {
+        return Err(ApiError::invalid_param(
+            "state_key must not exceed 255 bytes",
+        ));
+    }
 
     let content: Value = serde_json::from_str(request.body.json().get())?;
 
@@ -627,6 +715,21 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
     )?;
 
     let config = RoomCreationConfig::from_request(&request)?;
+    if config.room_version == shitpost_core::room_version::MSC4242
+        && !crate::experimental_features::enabled(
+            &ctx.database,
+            session.user_id.as_str(),
+            "org.matrix.msc4242",
+            true,
+        )
+        .await?
+    {
+        return Err(event_auth::custom_code_error(
+            http::StatusCode::BAD_REQUEST,
+            "M_UNSUPPORTED_ROOM_VERSION",
+            "Room version org.matrix.msc4242 is not enabled for this user",
+        ));
+    }
     let rules = event_auth::room_version_rules(&config.room_version)?;
     let now = now_ms();
     let alias = config
@@ -686,7 +789,25 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 
     for invitee in &config.invite {
         if invitee.server_name() != ctx.config.server_name.as_str() {
-            // Federation is a seam: remote invites are not attempted.
+            // Remote invitee: the invite PDU goes over federation and the
+            // resident's returned event is persisted by the invite path.
+            crate::room_membership::update_membership(
+                ctx,
+                &crate::room_membership::MembershipRequest {
+                    requester: session.user_id.to_string(),
+                    target: invitee.to_string(),
+                    room_id: room_id.clone(),
+                    remote_room_hosts: Vec::new(),
+                    action: "invite".to_owned(),
+                    txn_id: None,
+                    content: json!({}),
+                    prev_event_ids: None,
+                    new_room: false,
+                    ratelimit: true,
+                    device_id: session.device_id.as_ref().map(|id| id.to_string()),
+                },
+            )
+            .await?;
             continue;
         }
         message::create_and_send_new_client_events(
@@ -698,6 +819,18 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
                 content: json!({ "membership": "invite" }),
             }],
             true,
+        )
+        .await?;
+    }
+    for third_party in &config.invite_3pid {
+        crate::room_membership::invite_3pid_core(
+            ctx,
+            &session,
+            &room_id,
+            third_party.medium.as_str(),
+            &third_party.address,
+            &third_party.id_server,
+            &third_party.id_access_token,
         )
         .await?;
     }
@@ -722,6 +855,7 @@ struct RoomCreationConfig {
     room_alias_name: Option<String>,
     initial_state: Vec<Value>,
     invite: Vec<ruma::OwnedUserId>,
+    invite_3pid: Vec<ruma::api::client::membership::Invite3pid>,
     power_level_content_override: Option<Value>,
     creation_content: Value,
 }
@@ -775,10 +909,11 @@ impl RoomCreationConfig {
             })?;
 
         let mut invite = request.invite.clone();
-        // 3PID invites need an identity server lookup — the seam is the
-        // invite list; `invite_3pid` is accepted and not fanned out here.
+        // 3PID invites go through the identity server, one
+        // `m.room.third_party_invite` each.
         invite.sort();
         invite.dedup();
+        let invite_3pid = request.invite_3pid.clone();
 
         Ok(Self {
             room_version,
@@ -789,6 +924,7 @@ impl RoomCreationConfig {
             room_alias_name: request.room_alias_name.clone(),
             initial_state,
             invite,
+            invite_3pid,
             power_level_content_override,
             creation_content,
         })
@@ -1368,7 +1504,25 @@ async fn copy_memberships(
             .unwrap_or(true)
             && membership == "join"
         {
-            // Federation seam: remote members are not moved.
+            // A remote joined member is invited into the replacement over
+            // federation; only that server can make its user join.
+            crate::room_membership::update_membership(
+                ctx,
+                &crate::room_membership::MembershipRequest {
+                    requester: session.user_id.to_string(),
+                    target: state_key.clone(),
+                    room_id: new_room_id.to_owned(),
+                    remote_room_hosts: Vec::new(),
+                    action: "invite".to_owned(),
+                    txn_id: None,
+                    content: content.clone(),
+                    prev_event_ids: None,
+                    new_room: false,
+                    ratelimit: false,
+                    device_id: session.device_id.as_ref().map(|id| id.to_string()),
+                },
+            )
+            .await?;
             continue;
         }
         message::create_and_send_new_client_events(
@@ -1635,9 +1789,14 @@ mod tests {
     //! default room version, and `upgradeRoom`'s predecessor pointer.
 
     use super::*;
+    use base64::Engine as _;
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
     use shitpost_data::sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
     };
+    use std::sync::{Arc, Mutex};
 
     fn split_sql(sql: &str) -> Vec<String> {
         let mut stripped = String::new();
@@ -1698,6 +1857,71 @@ mod tests {
         assert!(state_path_has_key(&keyed));
     }
 
+    /// A state key from the path is limited to 255 UTF-8 bytes (400
+    /// `M_INVALID_PARAM`); the boundary itself is accepted.
+    #[tokio::test]
+    async fn state_key_over_255_bytes_is_invalid_param() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token").await;
+        seed_room(&db, "!r:example.org", "@alice:example.org", "10").await;
+        seed_membership(
+            &db,
+            "!r:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            2,
+        )
+        .await;
+
+        // 128 `é` = 256 UTF-8 bytes.
+        let too_long = "%C3%A9".repeat(128);
+        let error = get_room_state_with_key(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v3/rooms/!r:example.org/state/m.room.topic/{too_long}"),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_INVALID_PARAM");
+
+        let error = set_room_state_with_key(
+            &ctx,
+            request(
+                http::Method::PUT,
+                &format!("/_matrix/client/v3/rooms/!r:example.org/state/m.room.topic/{too_long}"),
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_INVALID_PARAM");
+
+        // 127 `é` (254 bytes) + one ASCII byte = exactly 255: accepted, so
+        // the failure is the missing state event rather than the key.
+        let boundary = format!("{}x", "%C3%A9".repeat(127));
+        let error = get_room_state_with_key(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v3/rooms/!r:example.org/state/m.room.topic/{boundary}"),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+    }
+
     /// The fixture `send_message`/`redact_event` persist through: accounts,
     /// auth, rooms, events, state, streams and the fan-out tables.
     async fn test_db() -> DatabaseConnection {
@@ -1706,6 +1930,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
@@ -1727,6 +1952,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
+            include_str!("../../shitpost-data/src/migrations/2200_federation_outbox.sql"),
         ] {
             for statement in split_sql(file) {
                 db.execute_unprepared(&statement).await.expect("migration");
@@ -1768,6 +1994,108 @@ mod tests {
         Ctx::new(config, db).await.unwrap()
     }
 
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            let signature = self.0.sign(bytes);
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    /// A context with a federation signer and `http://` transport, so signed
+    /// federation calls can reach an in-process stub.
+    async fn federated_ctx(db: DatabaseConnection) -> Ctx {
+        let mut ctx = test_ctx(db).await;
+        let signer: Arc<dyn FederationSigner> = Arc::new(TestSigner::new());
+        let directory = Arc::new(MemoryDirectory::default());
+        ctx.cluster = Some(Cluster::from_directory(
+            shitpost_core::config::ClusterConfig {
+                federation_insecure: true,
+                ..Default::default()
+            },
+            directory,
+        ));
+        ctx.signer = Some(signer);
+        ctx
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// Serve canned `(status, body)` replies in-process; capture each request
+    /// as `(method, uri, body)`.
+    async fn spawn_stub(
+        responder: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + Clone + 'static,
+    ) -> (String, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_name = format!("127.0.0.1:{port}");
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_stub = seen.clone();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let responder = responder.clone();
+            let seen = seen_stub.clone();
+            async move {
+                let method = request.method().to_string();
+                let uri = request.uri().to_string();
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), uri.clone(), body.clone()));
+                let (status, response) = responder(&method, &uri, &body);
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(response))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        (server_name, seen)
+    }
+
     async fn seed_user(db: &DatabaseConnection, user_id: &str, token: &str) {
         shitpost_data::repo::accounts::register_user(
             db, user_id, None, false, false, None, None, false,
@@ -1791,6 +2119,24 @@ mod tests {
         shitpost_data::repo::rooms::store_room(db, room_id, creator, false, version)
             .await
             .expect("room");
+    }
+
+    /// The `room_stats_*` rows the summary builder reads.
+    async fn seed_stats(db: &DatabaseConnection, room_id: &str, name: Option<&str>) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO room_stats_current (room_id, current_state_events, joined_members, \
+             invited_members, left_members, banned_members, local_users_in_room, \
+             completed_delta_stream_id) VALUES ('{room_id}', 1, 1, 0, 0, 0, 1, 0)"
+        ))
+        .await
+        .expect("stats current");
+        db.execute_unprepared(&format!(
+            "INSERT INTO room_stats_state (room_id, name) VALUES ('{room_id}', {})",
+            name.map(|name| format!("'{}'", name.replace('\'', "''")))
+                .unwrap_or_else(|| "NULL".to_owned())
+        ))
+        .await
+        .expect("stats state");
     }
 
     /// One seeded timeline event: `events` + `event_json` (+ the
@@ -2346,6 +2692,54 @@ mod tests {
         assert_eq!(version, "11");
     }
 
+    #[tokio::test]
+    async fn create_room_honours_a_per_user_msc4242_disable() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4242', FALSE)",
+            )
+            .await
+            .unwrap();
+
+        let error = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_version": "org.matrix.msc4242"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_UNSUPPORTED_ROOM_VERSION");
+
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4242'",
+            )
+            .await
+            .unwrap();
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_version": "org.matrix.msc4242"})),
+            ),
+        )
+        .await
+        .expect("enabled create");
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
+
     /// v12 create IDs are the create event reference hash with `!`; storage
     /// omits `room_id` and the client serializer restores it (MSC4291).
     #[tokio::test]
@@ -2849,5 +3243,549 @@ mod tests {
         let raw: String = row.expect("create event row").try_get("", "json").unwrap();
         let body: Value = serde_json::from_str(&raw).unwrap();
         body["content"].clone()
+    }
+
+    /// `createRoom.invite_3pid` runs the identity server `store-invite` and
+    /// leaves one `m.room.third_party_invite` state event per 3PID.
+    #[tokio::test]
+    async fn create_room_stores_third_party_invites() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let (id_server, seen) = spawn_stub(|method, uri, _body| {
+            if method == "POST" && uri.contains("/_matrix/identity/v2/store-invite") {
+                (
+                    200,
+                    json!({
+                        "token": "tok123",
+                        "display_name": "Bob",
+                        "public_keys": [
+                            {"public_key": "pkey", "key_validity_url": "https://id/key"}
+                        ],
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "invite_3pid": [{
+                        "id_server": format!("http://{id_server}"),
+                        "id_access_token": "secret",
+                        "medium": "email",
+                        "address": "bob@example.org",
+                    }],
+                })),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let body = body_json(response).await;
+        let room_id = body["room_id"].as_str().expect("room_id").to_owned();
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let posted: Value = serde_json::from_str(&calls[0].2).unwrap();
+        assert_eq!(posted["address"], json!("bob@example.org"));
+        assert_eq!(posted["room_id"], json!(room_id));
+
+        let event_id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            &room_id,
+            "m.room.third_party_invite",
+            "tok123",
+        )
+        .await
+        .unwrap()
+        .expect("third party invite state event");
+        let raw = shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
+            .await
+            .unwrap()
+            .expect("stored event");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored["content"]["display_name"], json!("Bob"));
+        assert_eq!(stored["content"]["public_key"], json!("pkey"));
+        assert_eq!(
+            stored["content"]["public_keys"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    /// A remote invitee in a `createRoom` body is invited over the signed
+    /// federation `/invite/v2` handshake, and the event the resident returns
+    /// (signature included) is what is persisted.
+    #[tokio::test]
+    async fn create_room_remote_invite_posts_signed_federation_invite() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let (remote, seen) = spawn_stub(|method, uri, body| {
+            if method == "POST" && uri.contains("/_matrix/federation/v2/invite/") {
+                let value: Value = serde_json::from_str(body).unwrap();
+                let mut event = value["event"].clone();
+                event["signatures"] = json!({"remote": {"ed25519:test": "c2ln"}});
+                (200, json!({"event": event}).to_string())
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        let invitee = format!("@bob:{remote}");
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"invite": [invitee]})),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let body = body_json(response).await;
+        let room_id = body["room_id"].as_str().expect("room_id").to_owned();
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].1.contains("/_matrix/federation/v2/invite/"),
+            "{calls:?}"
+        );
+        let posted: Value = serde_json::from_str(&calls[0].2).unwrap();
+        assert_eq!(posted["event"]["content"]["membership"], json!("invite"));
+        assert_eq!(posted["event"]["state_key"], json!(invitee));
+        let stripped = posted["invite_room_state"].as_array().expect("state strip");
+        assert!(
+            stripped
+                .iter()
+                .any(|event| event["type"] == json!("m.room.create")),
+            "{stripped:?}"
+        );
+
+        let event_id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            &room_id,
+            "m.room.member",
+            &invitee,
+        )
+        .await
+        .unwrap()
+        .expect("invite state event");
+        let raw = shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
+            .await
+            .unwrap()
+            .expect("stored invite");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored["content"]["membership"], json!("invite"));
+        assert_eq!(
+            stored["signatures"]["remote"]["ed25519:test"],
+            json!("c2ln")
+        );
+    }
+
+    /// An upgrade moves a remote joined member into the replacement with a
+    /// federation invite instead of dropping them.
+    #[tokio::test]
+    async fn upgrade_room_invites_remote_members_over_federation() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+
+        let (remote, seen) = spawn_stub(|method, uri, body| {
+            if method == "POST" && uri.contains("/_matrix/federation/v2/invite/") {
+                let value: Value = serde_json::from_str(body).unwrap();
+                let mut event = value["event"].clone();
+                event["signatures"] = json!({"remote": {"ed25519:test": "c2ln"}});
+                (200, json!({"event": event}).to_string())
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        let bob = format!("@bob:{remote}");
+
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$pl",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({"users": {"@alice:example.org": 100}, "tombstone": 100}),
+            103,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joinb",
+            "!old:example.org",
+            &bob,
+            "m.room.member",
+            Some(&bob),
+            json!({"membership": "join"}),
+            104,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            &bob,
+            "$joinb",
+            "join",
+            104,
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$joinb").await;
+        seed_state_snapshot(
+            &ctx.database,
+            102,
+            "!old:example.org",
+            "$joinb",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.power_levels", "", "$pl"),
+                ("m.room.member", &bob, "$joinb"),
+            ],
+        )
+        .await;
+
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "11"})),
+            ),
+        )
+        .await
+        .expect("upgradeRoom");
+        let body = body_json(response).await;
+        let new_room = body["replacement_room"].as_str().expect("replacement_room");
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let posted: Value = serde_json::from_str(&calls[0].2).unwrap();
+        assert_eq!(posted["event"]["state_key"], json!(bob));
+
+        let invite_id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            new_room,
+            "m.room.member",
+            &bob,
+        )
+        .await
+        .unwrap()
+        .expect("replacement invite");
+        let raw = shitpost_data::repo::events::get_event_json(&ctx.database, invite_id.as_str())
+            .await
+            .unwrap()
+            .expect("stored invite");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored["content"]["membership"], json!("invite"));
+        assert_eq!(
+            stored["signatures"]["remote"]["ed25519:test"],
+            json!("c2ln")
+        );
+    }
+
+    /// An unauthenticated caller gets a world-readable local summary, without
+    /// the authenticated-only `membership` field.
+    #[tokio::test]
+    async fn get_room_summary_allows_anonymous_world_readable() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_stats(&ctx.database, "!room:example.org", Some("Open")).await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$history",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.history_visibility",
+            Some(""),
+            json!({"history_visibility": "world_readable"}),
+            2,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$name",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.name",
+            Some(""),
+            json!({"name": "Open"}),
+            3,
+        )
+        .await;
+
+        let response = get_room_summary(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/room_summary/!room:example.org",
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("anonymous summary");
+        let body = body_json(response).await;
+        assert_eq!(body["name"], json!("Open"));
+        assert_eq!(body["world_readable"], json!(true));
+        assert!(body.get("membership").is_none(), "{body}");
+    }
+
+    /// An invite-only, non-world-readable local room stays hidden from an
+    /// anonymous caller.
+    #[tokio::test]
+    async fn get_room_summary_refuses_anonymous_private_room() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$rules",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.join_rules",
+            Some(""),
+            json!({"join_rule": "invite"}),
+            2,
+        )
+        .await;
+
+        let error = get_room_summary(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/room_summary/!room:example.org",
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect_err("private summary");
+        assert_eq!(errcode_of(&error), "M_NOT_FOUND");
+    }
+
+    /// An unknown room is summarized from its server over the federation
+    /// hierarchy endpoint, honouring `via`.
+    #[tokio::test]
+    async fn get_room_summary_fetches_unknown_room_via_federation() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+        let (remote, seen) = spawn_stub(|method, uri, _body| {
+            if method == "GET" && uri.contains("/_matrix/federation/v1/hierarchy/") {
+                (
+                    200,
+                    json!({
+                        "room": {
+                            "room_id": "!remote:example.net",
+                            "name": "Remote",
+                            "num_joined_members": 3,
+                            "world_readable": true,
+                            "join_rule": "public",
+                        },
+                        "children_state": [],
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        let room_id = format!("!remote:{remote}");
+
+        let response = get_room_summary(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v1/room_summary/{room_id}?via={remote}"),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("remote summary");
+        let body = body_json(response).await;
+        assert_eq!(body["room_id"], json!(room_id));
+        assert_eq!(body["name"], json!("Remote"));
+        assert_eq!(body["num_joined_members"], json!(3));
+        assert!(body.get("membership").is_none(), "{body}");
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].1.contains("/_matrix/federation/v1/hierarchy/"));
+    }
+
+    /// An unknown remote alias is resolved through the federation directory.
+    /// The directory answer names other servers, which the summary fetch must
+    /// use instead of the alias's own server.
+    #[tokio::test]
+    async fn get_room_summary_resolves_unknown_alias_through_directory() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+
+        // The room's server: serves only the hierarchy summary. Its name is
+        // only known after the listener binds, so the responder reads it from
+        // a cell.
+        let room_name: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let room_cell = room_name.clone();
+        let (room_server, room_seen) = spawn_stub(move |method, uri, _body| {
+            let name = room_cell.lock().unwrap().clone();
+            if method == "GET" && uri.contains("/_matrix/federation/v1/hierarchy/") {
+                (
+                    200,
+                    json!({
+                        "room": {
+                            "room_id": format!("!remote:{name}"),
+                            "name": "Aliased",
+                            "world_readable": true,
+                            "join_rule": "public",
+                        },
+                        "children_state": [],
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        *room_name.lock().unwrap() = room_server.clone();
+
+        // The alias's server: resolves the alias to the other server.
+        let alias_room = room_server.clone();
+        let (alias_server, alias_seen) = spawn_stub(move |method, uri, _body| {
+            if method == "GET" && uri.contains("/_matrix/federation/v1/query/directory") {
+                (
+                    200,
+                    json!({"room_id": format!("!remote:{alias_room}"), "servers": [alias_room]})
+                        .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+
+        let response = get_room_summary(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v1/room_summary/%23space:{alias_server}"),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("alias summary");
+        let body = body_json(response).await;
+        assert_eq!(body["name"], json!("Aliased"));
+        assert_eq!(body["room_id"], json!(format!("!remote:{room_server}")));
+
+        let alias_calls = alias_seen.lock().unwrap().clone();
+        assert_eq!(alias_calls.len(), 1, "{alias_calls:?}");
+        assert!(
+            alias_calls[0].1.contains("/query/directory"),
+            "{alias_calls:?}"
+        );
+        let room_calls = room_seen.lock().unwrap().clone();
+        assert_eq!(room_calls.len(), 1, "{room_calls:?}");
+        assert!(
+            room_calls[0]
+                .1
+                .contains("/_matrix/federation/v1/hierarchy/"),
+            "{room_calls:?}"
+        );
     }
 }

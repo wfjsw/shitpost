@@ -485,27 +485,41 @@ pub async fn get_who_is(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     }
 
     let rows = accounts::get_user_ip_and_agents(&ctx.database, request.user_id.as_str()).await?;
-    // Synapse `handlers/admin.py:get_whois`: every `user_ips` row becomes a
-    // connection, all under the one `""` device and one session. Hand-built
-    // (not the ruma response type) so the empty case matches Synapse's
-    // `"connections": []` rather than being skipped.
-    let connections: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            serde_json::json!({
+    // Synapse `handlers/admin.py:get_whois`: connections group under their
+    // actual device id (`""` when the row has none) and then under their user
+    // agent, one session per agent. Hand-built (not the ruma response type) so
+    // the empty case is `"devices": {}` rather than being skipped.
+    let mut devices: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<Value>>,
+    > = std::collections::BTreeMap::new();
+    for row in &rows {
+        devices
+            .entry(row.device_id.clone().unwrap_or_default())
+            .or_default()
+            .entry(row.user_agent.clone())
+            .or_default()
+            .push(serde_json::json!({
                 "ip": row.ip,
                 "last_seen": row.last_seen,
                 "user_agent": row.user_agent,
-            })
+            }));
+    }
+    let devices: Map<String, Value> = devices
+        .into_iter()
+        .map(|(device_id, agents)| {
+            let sessions: Vec<Value> = agents
+                .into_values()
+                .map(|connections| serde_json::json!({ "connections": connections }))
+                .collect();
+            (device_id, serde_json::json!({ "sessions": sessions }))
         })
         .collect();
     json_response(
         StatusCode::OK,
         &serde_json::json!({
             "user_id": request.user_id.as_str(),
-            "devices": {
-                "": { "sessions": [ { "connections": connections } ] },
-            },
+            "devices": devices,
         }),
     )
 }

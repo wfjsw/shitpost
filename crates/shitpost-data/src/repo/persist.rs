@@ -866,19 +866,31 @@ pub fn redact_event_json(
     {
         censored.insert("prev_state_events".to_owned(), keep);
     }
-    // MSC2716 historical events keep `content.historical` on every room
-    // version: ruma's redaction rules strip it like any other content key.
-    if let Some(historical) = pdu
-        .get("content")
-        .and_then(|content| content.get("historical"))
-        && let Ok(historical) =
-            serde_json::from_value::<ruma::canonical_json::CanonicalJsonValue>(historical.clone())
-    {
-        let content = censored.entry("content".to_owned()).or_insert_with(|| {
-            ruma::canonical_json::CanonicalJsonValue::Object(Default::default())
-        });
-        if let ruma::canonical_json::CanonicalJsonValue::Object(content) = content {
-            content.insert("historical".to_owned(), historical);
+    // MSC2716: the historical content keys survive redaction on every room
+    // version: ruma's redaction rules strip them like any other content key.
+    // That is `historical` on every event (including the `power_levels`
+    // `historical` level) plus the insertion/batch references.
+    if let Some(source) = pdu.get("content") {
+        for key in [
+            "historical",
+            "next_batch_id",
+            "batch_id",
+            "insertion_event_reference",
+        ] {
+            let Some(value) = source.get(key) else {
+                continue;
+            };
+            let Ok(value) =
+                serde_json::from_value::<ruma::canonical_json::CanonicalJsonValue>(value.clone())
+            else {
+                continue;
+            };
+            let content = censored.entry("content".to_owned()).or_insert_with(|| {
+                ruma::canonical_json::CanonicalJsonValue::Object(Default::default())
+            });
+            if let ruma::canonical_json::CanonicalJsonValue::Object(content) = content {
+                content.insert(key.to_owned(), value);
+            }
         }
     }
     serde_json::to_string(&censored).ok()
@@ -1804,9 +1816,10 @@ mod tests {
     }
 
     #[test]
-    fn redaction_keeps_content_historical_on_every_room_version() {
-        // MSC2716: `content.historical` survives redaction regardless of the
-        // room version, unlike ordinary message content.
+    fn redaction_keeps_historical_content_keys_on_every_room_version() {
+        // MSC2716: `content.historical` and the insertion/batch references
+        // survive redaction regardless of the room version, unlike ordinary
+        // message content.
         let stub = json!({"event_id": "$red", "sender": "@a:test", "origin_server_ts": 1});
         for version in [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
@@ -1815,9 +1828,16 @@ mod tests {
                 "event_id": "$hist",
                 "room_id": "!r:test",
                 "sender": "@a:test",
-                "type": "m.room.message",
+                "type": "m.room.insertion",
                 "origin_server_ts": 1,
-                "content": {"msgtype": "m.text", "body": "old", "historical": true},
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "old",
+                    "historical": true,
+                    "next_batch_id": "next",
+                    "batch_id": "batch",
+                    "insertion_event_reference": "$insert"
+                },
             });
             let censored = redact_event_json(&pdu, &stub, version).expect("redact");
             let censored: serde_json::Value = serde_json::from_str(&censored).unwrap();
@@ -1825,9 +1845,33 @@ mod tests {
                 censored["content"]["historical"], true,
                 "version {version} must keep content.historical"
             );
+            assert_eq!(censored["content"]["next_batch_id"], json!("next"));
+            assert_eq!(censored["content"]["batch_id"], json!("batch"));
+            assert_eq!(
+                censored["content"]["insertion_event_reference"],
+                json!("$insert")
+            );
             assert!(
                 censored["content"].get("body").is_none(),
                 "version {version} still prunes ordinary content"
+            );
+
+            // The `historical` power level is the same content key on the
+            // power-levels event.
+            let pdu = json!({
+                "event_id": "$pl",
+                "room_id": "!r:test",
+                "sender": "@a:test",
+                "type": "m.room.power_levels",
+                "state_key": "",
+                "origin_server_ts": 1,
+                "content": {"historical": 100, "users": {"@a:test": 100}, "events": {"x": 0}},
+            });
+            let censored = redact_event_json(&pdu, &stub, version).expect("redact");
+            let censored: serde_json::Value = serde_json::from_str(&censored).unwrap();
+            assert_eq!(
+                censored["content"]["historical"], 100,
+                "version {version} must keep power_levels.historical"
             );
         }
     }

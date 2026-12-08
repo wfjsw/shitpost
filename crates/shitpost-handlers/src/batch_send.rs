@@ -14,10 +14,15 @@
 //! inside its slot (`repo::room_batch`).
 //!
 //! Redaction retention: the three event types (`m.room.insertion`,
-//! `m.room.batch`, `m.room.marker`) and the `historical` content key are not
-//! covered by ruma's `RedactionRules`, so redactions of MSC2716 events keep
-//! `historical` only through the `event_json` body; this module leaves a
-//! marker in the response for clients that cache.
+//! `m.room.batch`, `m.room.marker`) and the `historical` / `next_batch_id` /
+//! `batch_id` / `insertion_event_reference` content keys are not covered by
+//! ruma's `RedactionRules`, so redactions of MSC2716 events keep them only
+//! through the `event_json` body; this module leaves a marker in the response
+//! for clients that cache.
+//!
+//! MSC4242: the chain events name the state DAG's live extremities as their
+//! `prev_state_events` (persisted to `event_prev_state`; a state event in the
+//! batch supersedes the tips it names) instead of carrying `auth_events`.
 
 use axum::body::Body;
 use axum::response::Response;
@@ -156,6 +161,7 @@ fn build_pdu(
     depth: i64,
     prev_events: &[String],
     auth_events: &[String],
+    prev_state_events: Option<&[String]>,
     event_type: &str,
     state_key: Option<&str>,
     content: &Value,
@@ -170,10 +176,23 @@ fn build_pdu(
         "prev_events".to_owned(),
         json!(prev_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
     );
-    pdu.insert(
-        "auth_events".to_owned(),
-        json!(auth_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
-    );
+    // MSC4242 replaces the on-wire auth set with the state DAG edges.
+    if let Some(prev_state_events) = prev_state_events {
+        pdu.insert(
+            "prev_state_events".to_owned(),
+            json!(
+                prev_state_events
+                    .iter()
+                    .map(|id| json!(id))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    } else {
+        pdu.insert(
+            "auth_events".to_owned(),
+            json!(auth_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
+        );
+    }
     if let Some(state_key) = state_key {
         pdu.insert("state_key".to_owned(), json!(state_key));
     }
@@ -194,6 +213,7 @@ async fn prepare(
     depth: i64,
     spec: NewEvent,
     prev_events: Vec<String>,
+    prev_state_events: Option<Vec<String>>,
     state: &StateMap<String>,
     outlier: bool,
 ) -> Result<HistoricalEvent> {
@@ -225,6 +245,7 @@ async fn prepare(
         depth,
         &prev_events,
         &auth_events,
+        prev_state_events.as_deref(),
         &spec.event_type,
         spec.state_key.as_deref(),
         &content,
@@ -260,6 +281,7 @@ async fn prepare(
         auth_events,
         depth,
         pdu_json,
+        prev_state_events,
         state_after,
         outlier,
         insertion_event_id: None,
@@ -368,6 +390,22 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         .await
         .map_err(db)?;
 
+    // MSC4242: every event names the state DAG's extremities. The batch
+    // floats beside the room, but its state edges start from the live ones
+    // (state events in the batch then supersede the tips they name). Outliers
+    // carry the same starting set but never move the extremities.
+    let state_dag =
+        shitpost_core::room_version::is_state_dag(room.room_version.as_deref().unwrap_or("11"));
+    let mut state_extremities: Option<Vec<String>> = if state_dag {
+        Some(
+            repo::rooms::get_state_forward_extremities_for_room(&ctx.database, &room_id)
+                .await
+                .map_err(db)?,
+        )
+    } else {
+        None
+    };
+
     let mut batch_state = base_state;
     let mut prepared: Vec<HistoricalEvent> = Vec::new();
 
@@ -383,6 +421,7 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             depth,
             spec,
             outlier_prev.clone(),
+            state_extremities.clone(),
             &batch_state,
             true,
         )
@@ -424,11 +463,13 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             depth,
             spec,
             vec![prev_event_id.clone()],
+            state_extremities.clone(),
             &batch_state_at_chain,
             false,
         )
         .await?;
-        check_historical_power_level(ctx, &base.event, &batch_state_at_chain, &rules).await?;
+        event_auth::check_historical_power_level(ctx, &base.event, &batch_state_at_chain, &rules)
+            .await?;
         base.insertion_event_id = Some(base.event.event_id.clone());
         base.batch_id = Some(batch_id.clone());
         base_insertion_event_id = Some(base.event.event_id.clone());
@@ -451,11 +492,13 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         depth,
         insertion_spec,
         Vec::new(),
+        state_extremities.clone(),
         &batch_state_at_chain,
         false,
     )
     .await?;
-    check_historical_power_level(ctx, &insertion.event, &batch_state_at_chain, &rules).await?;
+    event_auth::check_historical_power_level(ctx, &insertion.event, &batch_state_at_chain, &rules)
+        .await?;
     let insertion_event_id = insertion.event.event_id.clone();
 
     let last_ts = events
@@ -475,6 +518,7 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             depth,
             spec,
             std::mem::take(&mut chain_prev),
+            state_extremities.clone(),
             &chain_state,
             false,
         )
@@ -484,6 +528,9 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
                 (prepared_event.event.event_type.clone(), state_key.clone()),
                 prepared_event.event.event_id.clone(),
             );
+            if state_extremities.is_some() {
+                state_extremities = Some(vec![prepared_event.event.event_id.clone()]);
+            }
         }
         chain_prev = vec![prepared_event.event.event_id.clone()];
         event_ids.push(prepared_event.event.event_id.clone());
@@ -504,11 +551,12 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         depth,
         batch_spec,
         std::mem::take(&mut chain_prev),
+        state_extremities.clone(),
         &chain_state,
         false,
     )
     .await?;
-    check_historical_power_level(ctx, &batch_event.event, &chain_state, &rules).await?;
+    event_auth::check_historical_power_level(ctx, &batch_event.event, &chain_state, &rules).await?;
     let batch_event_id = batch_event.event.event_id.clone();
     chain.push(batch_event);
 
@@ -541,26 +589,6 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         response.insert("base_insertion_event_id".to_owned(), json!(base));
     }
     respond_json(&Value::Object(response))
-}
-
-/// MSC2716's `historical` power level: the sender must reach the named level
-/// (default 100) to emit insertion/batch/marker events. The field lives in
-/// `m.room.power_levels.content.historical`; old room versions just carry it
-/// as an unknown key (MSC2716 §"Power levels").
-async fn check_historical_power_level(
-    ctx: &Ctx,
-    event: &EventBase,
-    state: &StateMap<String>,
-    rules: &RoomVersionRules,
-) -> Result<()> {
-    let user = event_auth::user_power_level_with(ctx, &event.sender, state, rules).await?;
-    let required = event_auth::named_power_level(ctx, "historical", 100, state).await?;
-    if user < required {
-        return Err(ApiError::forbidden(
-            "You don't have permission to send historical related events (\"insertion\", \"batch\", and \"marker\")",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -865,13 +893,24 @@ mod tests {
         })
     }
 
-    async fn call(ctx: &Ctx, query: &str, token: &str, body: Value) -> Result<Value> {
-        let uri = format!("/_matrix/client/v1/rooms/{ROOM}/batch_send?prev_event_id={PREV}{query}");
+    async fn call_room(
+        ctx: &Ctx,
+        room_id: &str,
+        query: &str,
+        token: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let uri =
+            format!("/_matrix/client/v1/rooms/{room_id}/batch_send?prev_event_id={PREV}{query}");
         let response = batch_send(ctx, request(&uri, Some(token), Some(body))).await?;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn call(ctx: &Ctx, query: &str, token: &str, body: Value) -> Result<Value> {
+        call_room(ctx, ROOM, query, token, body).await
     }
 
     async fn event_json(db: &DatabaseConnection, event_id: &str) -> Value {
@@ -1077,5 +1116,340 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.errcode().as_str(), "M_INVALID_PARAM");
+    }
+
+    /// Replace the permissive power levels with `historical` at `required`
+    /// and the AS (and only the AS) at `level`.
+    async fn set_historical_level(db: &DatabaseConnection, level: i64, required: i64) {
+        for table in ["events", "event_json"] {
+            db.execute_unprepared(&format!("DELETE FROM {table} WHERE event_id = '$pl2'"))
+                .await
+                .unwrap();
+        }
+        seed_event(
+            db,
+            "$pl2",
+            ROOM,
+            "@creator:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({
+                "users": {"@as:example.org": level},
+                "users_default": 0,
+                "events_default": 0,
+                "state_default": 0,
+                "historical": required,
+                "invite": 0
+            }),
+            11,
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE current_state_events SET event_id = '$pl2' \
+             WHERE room_id = '{ROOM}' AND type = 'm.room.power_levels'"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "UPDATE state_groups_state SET event_id = '$pl2' \
+             WHERE state_group = 1 AND type = 'm.room.power_levels'",
+        )
+        .await
+        .unwrap();
+    }
+
+    fn auth_state() -> StateMap<String> {
+        let mut state = StateMap::new();
+        for (event_type, state_key, id) in [
+            ("m.room.create", "", "$create"),
+            ("m.room.power_levels", "", "$pl2"),
+            ("m.room.member", "@as:example.org", "$asjoin"),
+        ] {
+            state.insert((event_type.to_owned(), state_key.to_owned()), id.to_owned());
+        }
+        state
+    }
+
+    fn historical_event(event_type: &str, state_key: Option<&str>) -> EventBase {
+        EventBase {
+            event_id: "$new".to_owned(),
+            room_id: ROOM.to_owned(),
+            sender: "@as:example.org".to_owned(),
+            event_type: event_type.to_owned(),
+            state_key: state_key.map(str::to_owned),
+            content: json!({"historical": true}),
+            origin_server_ts: 1000,
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_send_and_state_require_historical_power_level() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        // The AS sits at 0 while `historical` is 100: both the `/send` shape
+        // (no state key) and the `/state` shape (state key) are refused by
+        // the insertion, batch, and marker types.
+        set_historical_level(&db, 0, 100).await;
+        for (event_type, state_key) in [
+            ("m.room.insertion", None),
+            ("m.room.batch", None),
+            ("m.room.marker", Some("")),
+        ] {
+            let event = historical_event(event_type, state_key);
+            let error = event_auth::check_auth_rules_for_event(
+                &ctx,
+                &event,
+                &auth_state(),
+                &[PREV.to_owned()],
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.errcode().as_str(), "M_FORBIDDEN", "{event_type}");
+        }
+
+        // Ordinary messages are not gated.
+        let message = historical_event("m.room.message", None);
+        event_auth::check_auth_rules_for_event(
+            &ctx,
+            &message,
+            &auth_state(),
+            &[PREV.to_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The level itself is enough.
+        set_historical_level(&db, 100, 100).await;
+        for (event_type, state_key) in [
+            ("m.room.insertion", None),
+            ("m.room.batch", None),
+            ("m.room.marker", Some("")),
+        ] {
+            let event = historical_event(event_type, state_key);
+            event_auth::check_auth_rules_for_event(
+                &ctx,
+                &event,
+                &auth_state(),
+                &[PREV.to_owned()],
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_send_requires_historical_power_level() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        set_historical_level(&db, 0, 100).await;
+        let error = call(&ctx, "", "as-token", body()).await.unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+
+        set_historical_level(&db, 100, 100).await;
+        call(&ctx, "", "as-token", body()).await.unwrap();
+    }
+
+    const DAG_ROOM: &str = "!dag:example.org";
+    const DAG_CREATE: &str = "$dag:example.org";
+
+    /// The same room on the MSC4242 state-DAG version. `$prev` is the live
+    /// forward tip; the current state events are the state extremities.
+    async fn seed_dag_room(db: &DatabaseConnection) {
+        seed_appservice(db).await;
+        seed_user(db, "@as:example.org").await;
+        seed_user(db, "@hist:example.org").await;
+        shitpost_data::repo::rooms::store_room(
+            db,
+            DAG_ROOM,
+            "@creator:example.org",
+            false,
+            shitpost_core::room_version::MSC4242,
+        )
+        .await
+        .unwrap();
+        seed_event(
+            db,
+            DAG_CREATE,
+            DAG_ROOM,
+            "@creator:example.org",
+            "m.room.create",
+            Some(""),
+            json!({
+                "creator": "@creator:example.org",
+                "room_version": shitpost_core::room_version::MSC4242
+            }),
+            1,
+        )
+        .await;
+        seed_event(
+            db,
+            "$pl",
+            DAG_ROOM,
+            "@creator:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({
+                "users": {"@as:example.org": 100},
+                "users_default": 0,
+                "events_default": 0,
+                "state_default": 0,
+                "historical": 0,
+                "invite": 0
+            }),
+            2,
+        )
+        .await;
+        seed_event(
+            db,
+            "$joinrules",
+            DAG_ROOM,
+            "@creator:example.org",
+            "m.room.join_rules",
+            Some(""),
+            json!({"join_rule": "public"}),
+            3,
+        )
+        .await;
+        seed_event(
+            db,
+            "$asjoin",
+            DAG_ROOM,
+            "@as:example.org",
+            "m.room.member",
+            Some("@as:example.org"),
+            json!({"membership": "join"}),
+            4,
+        )
+        .await;
+        seed_event(
+            db,
+            PREV,
+            DAG_ROOM,
+            "@as:example.org",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "prev"}),
+            10,
+        )
+        .await;
+        let tips = [
+            ("m.room.create", "", DAG_CREATE),
+            ("m.room.power_levels", "", "$pl"),
+            ("m.room.join_rules", "", "$joinrules"),
+            ("m.room.member", "@as:example.org", "$asjoin"),
+        ];
+        for (event_type, state_key, event_id) in tips {
+            db.execute_unprepared(&format!(
+                "INSERT INTO current_state_events (event_id, room_id, type, state_key) \
+                 VALUES ('{event_id}', '{DAG_ROOM}', '{event_type}', '{state_key}')"
+            ))
+            .await
+            .unwrap();
+            db.execute_unprepared(&format!(
+                "INSERT INTO room_state_extremities (room_id, event_id) VALUES ('{DAG_ROOM}', '{event_id}')"
+            ))
+            .await
+            .unwrap();
+        }
+        seed_state_snapshot(
+            db,
+            1,
+            DAG_ROOM,
+            PREV,
+            &[
+                ("m.room.create", "", DAG_CREATE),
+                ("m.room.power_levels", "", "$pl"),
+                ("m.room.join_rules", "", "$joinrules"),
+                ("m.room.member", "@as:example.org", "$asjoin"),
+            ],
+        )
+        .await;
+    }
+
+    async fn prev_state(db: &DatabaseConnection, event_id: &str) -> Vec<String> {
+        shitpost_data::repo::rooms::get_prev_state_events_for_event(db, event_id)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn state_dag_batch_carries_prev_state_events_and_moves_extremities() {
+        let db = test_db().await;
+        seed_dag_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        let initial = vec![
+            DAG_CREATE.to_owned(),
+            "$pl".to_owned(),
+            "$joinrules".to_owned(),
+            "$asjoin".to_owned(),
+        ];
+        let response = call_room(
+            &ctx,
+            DAG_ROOM,
+            "",
+            "as-token",
+            json!({
+                "state_events_at_start": [{
+                    "type": "m.room.member",
+                    "sender": "@hist:example.org",
+                    "origin_server_ts": 900,
+                    "content": {"membership": "join"},
+                    "state_key": "@hist:example.org"
+                }],
+                "events": [
+                    {"type": "m.room.message", "sender": "@as:example.org", "origin_server_ts": 901,
+                     "content": {"msgtype": "m.text", "body": "one"}},
+                    {"type": "m.room.topic", "sender": "@as:example.org", "origin_server_ts": 902,
+                     "content": {"topic": "t"}, "state_key": ""},
+                    {"type": "m.room.message", "sender": "@as:example.org", "origin_server_ts": 903,
+                     "content": {"msgtype": "m.text", "body": "two"}}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+        let ids = |key: &str| -> Vec<String> {
+            serde_json::from_value(response[key].clone()).unwrap_or_default()
+        };
+        let base: String =
+            serde_json::from_value(response["base_insertion_event_id"].clone()).unwrap();
+        let insertion: String =
+            serde_json::from_value(response["insertion_event_id"].clone()).unwrap();
+        let batch: String = serde_json::from_value(response["batch_event_id"].clone()).unwrap();
+        let outlier: String = ids("state_event_ids")[0].clone();
+        let topic: String = ids("event_ids")[1].clone();
+
+        // The PDU carries the state DAG edges instead of `auth_events`, and
+        // the edges are the live extremities at the time.
+        let mut sorted_initial = initial.clone();
+        sorted_initial.sort();
+        for id in [&base, &insertion, &outlier] {
+            let json = event_json(&db, id).await;
+            assert!(json.get("auth_events").is_none(), "{id}");
+            let mut json_prev: Vec<String> =
+                serde_json::from_value(json["prev_state_events"].clone()).unwrap();
+            json_prev.sort();
+            assert_eq!(json_prev, sorted_initial, "{id}");
+            assert_eq!(prev_state(&db, id).await, sorted_initial, "{id}");
+        }
+        assert_eq!(prev_state(&db, &topic).await, sorted_initial);
+        assert_eq!(prev_state(&db, &batch).await, vec![topic.clone()]);
+
+        // The state event superseded the tips; the outlier never moves them.
+        let tips =
+            shitpost_data::repo::rooms::get_state_forward_extremities_for_room(&db, DAG_ROOM)
+                .await
+                .unwrap();
+        assert_eq!(tips, vec![topic.clone()]);
+        assert!(!tips.contains(&outlier));
     }
 }

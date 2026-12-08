@@ -64,14 +64,20 @@ pub struct MediaPart {
 /// Synapse: `rest/media/download_resource.py` `FederationDownloadResource`
 /// (multipart body built by
 /// `media/media_repository.py` `_get_multipart_response`).
-pub async fn download(ctx: &Ctx, media_id: &str, timeout_ms: Option<u64>) -> Result<Response> {
-    multipart_response(download_part(ctx, media_id, timeout_ms).await?)
+pub async fn download(
+    ctx: &Ctx,
+    media_id: &str,
+    timeout_ms: Option<u64>,
+    accept: Option<&str>,
+) -> Result<Response> {
+    multipart_response(download_part(ctx, media_id, timeout_ms).await?, accept)
 }
 
 /// `GET /_matrix/federation/v1/media/thumbnail/{mediaId}` — getFederationMediaThumbnail
 ///
 /// Synapse: `rest/media/thumbnail_resource.py` `ThumbnailResource` with the
 /// federation multipart wrapper.
+#[allow(clippy::too_many_arguments)]
 pub async fn thumbnail(
     ctx: &Ctx,
     media_id: &str,
@@ -80,9 +86,11 @@ pub async fn thumbnail(
     method: Option<&str>,
     animated: bool,
     timeout_ms: Option<u64>,
+    accept: Option<&str>,
 ) -> Result<Response> {
     multipart_response(
         thumbnail_part(ctx, media_id, width, height, method, animated, timeout_ms).await?,
+        accept,
     )
 }
 
@@ -109,7 +117,12 @@ pub async fn download_part(
         }
         Err(error) => return Err(error),
     };
-    ensure_servable(ctx, info.media_length, "Content is too large to serve")?;
+    ensure_servable(
+        ctx,
+        info.media_length,
+        StatusCode::BAD_GATEWAY,
+        "Content is too large to serve",
+    )?;
     touch(ctx, media_id).await?;
 
     let sha = info.sha256.as_deref().ok_or_else(media_missing)?;
@@ -156,7 +169,12 @@ pub async fn thumbnail_part(
         }
         Err(error) => return Err(error),
     };
-    ensure_servable(ctx, info.media_length, "Content is too large to thumbnail")?;
+    ensure_servable(
+        ctx,
+        info.media_length,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Content is too large to thumbnail",
+    )?;
     touch(ctx, media_id).await?;
 
     let stored = media_repo::get_local_media_thumbnails(&ctx.database, media_id)
@@ -182,13 +200,8 @@ pub async fn thumbnail_part(
         .get(&content_key(sha))
         .await?
         .ok_or_else(media_missing)?;
-    let generated = generate(&source, width, height, method, desired_type).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorKind::Unknown,
-            "Cannot generate thumbnails for the requested content",
-        )
-    })?;
+    let generated = generate(&source, width, height, method, desired_type)
+        .map_err(|failure| thumbnail_failure(failure, StatusCode::PAYLOAD_TOO_LARGE))?;
 
     let key = thumbnail_key(media_id, width, height, method);
     ctx.objects.put(&key, &generated).await?;
@@ -216,42 +229,135 @@ pub async fn thumbnail_part(
 // multipart framing
 // ---------------------------------------------------------------------------
 
-/// Frame one payload as the specification's `multipart/mixed` body. The
-/// metadata part is always the empty object; the boundary is unquoted and
-/// safe as a header parameter.
-fn multipart_body(boundary: &str, part: &MediaPart) -> Vec<u8> {
+/// One negotiated `Accept` range. `q == 0` excludes the type.
+struct AcceptRange {
+    media_type: String,
+    q: f32,
+}
+
+/// Parse an `Accept` header into ranges. Only the type and `q` parameter
+/// matter; other parameters are ignored.
+fn accept_ranges(accept: Option<&str>) -> Vec<AcceptRange> {
+    let Some(accept) = accept else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for entry in accept.split(',') {
+        let mut params = entry.split(';');
+        let media_type = params
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if media_type.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in params {
+            if let Some(value) = param.trim().strip_prefix("q=") {
+                q = value.trim().parse().unwrap_or(1.0);
+            }
+        }
+        ranges.push(AcceptRange {
+            media_type,
+            q: q.clamp(0.0, 1.0),
+        });
+    }
+    ranges
+}
+
+/// Does `media_type` match a live range? `type/*` and `*/*` are wildcards.
+fn acceptable(ranges: &[AcceptRange], media_type: &str) -> bool {
+    let media_type = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let (kind, subtype) = match media_type.split_once('/') {
+        Some(parts) => parts,
+        None => (media_type.as_str(), ""),
+    };
+    ranges.iter().any(|range| {
+        if range.q <= 0.0 {
+            return false;
+        }
+        let (range_kind, range_subtype) = match range.media_type.split_once('/') {
+            Some(parts) => parts,
+            None => (range.media_type.as_str(), ""),
+        };
+        range_kind == "*"
+            || (range_kind == kind && (range_subtype == "*" || range_subtype == subtype))
+    })
+}
+
+/// Pick the parts of the response `accept` allows. No `Accept` header (or an
+/// empty one) means the caller takes the whole multipart body; `multipart/mixed`
+/// likewise accepts every part. Returns `(metadata, bytes)`.
+fn select_parts(accept: Option<&str>, content_type: &str) -> (bool, bool) {
+    let ranges = accept_ranges(accept);
+    if ranges.is_empty() {
+        return (true, true);
+    }
+    if ranges
+        .iter()
+        .any(|range| range.q > 0.0 && range.media_type == "multipart/mixed")
+    {
+        return (true, true);
+    }
+    (
+        acceptable(&ranges, "application/json"),
+        acceptable(&ranges, content_type),
+    )
+}
+
+/// Frame the negotiated parts as the specification's `multipart/mixed` body.
+/// The metadata part is the empty object; the boundary is unquoted and safe as
+/// a header parameter. Parts keep the specification's order (metadata, bytes).
+fn multipart_body(boundary: &str, part: &MediaPart, metadata: bool, bytes: bool) -> Vec<u8> {
     let boundary = boundary.as_bytes();
     let mut body = Vec::with_capacity(part.bytes.len() + 192);
 
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary);
-    body.extend_from_slice(b"\r\nContent-Type: application/json\r\n\r\n{}\r\n");
+    if metadata {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary);
+        body.extend_from_slice(b"\r\nContent-Type: application/json\r\n\r\n{}\r\n");
+    }
+
+    if bytes {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary);
+        body.extend_from_slice(b"\r\nContent-Type: ");
+        body.extend_from_slice(part.content_type.as_bytes());
+        if let Some(disposition) = &part.content_disposition {
+            body.extend_from_slice(b"\r\nContent-Disposition: ");
+            body.extend_from_slice(disposition.as_bytes());
+        }
+        body.extend_from_slice(b"\r\n\r\n");
+        body.extend_from_slice(&part.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
 
     body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary);
-    body.extend_from_slice(b"\r\nContent-Type: ");
-    body.extend_from_slice(part.content_type.as_bytes());
-    if let Some(disposition) = &part.content_disposition {
-        body.extend_from_slice(b"\r\nContent-Disposition: ");
-        body.extend_from_slice(disposition.as_bytes());
-    }
-    body.extend_from_slice(b"\r\n\r\n");
-    body.extend_from_slice(&part.bytes);
-    body.extend_from_slice(b"\r\n--");
     body.extend_from_slice(boundary);
     body.extend_from_slice(b"--\r\n");
     body
 }
 
-fn multipart_response(part: MediaPart) -> Result<Response> {
+fn multipart_response(part: MediaPart, accept: Option<&str>) -> Result<Response> {
+    let (metadata, bytes) = select_parts(accept, &part.content_type);
+    if !metadata && !bytes {
+        return Err(bad_gateway("Could not negotiate a media type"));
+    }
     let boundary = new_boundary();
-    let body = multipart_body(&boundary, &part);
+    let body = multipart_body(&boundary, &part, metadata, bytes);
     http::Response::builder()
         .status(StatusCode::OK)
         .header(
             header::CONTENT_TYPE,
             format!("multipart/mixed; boundary={boundary}"),
         )
+        .header(header::VARY, "Accept")
         .body(Body::from(body))
         .map_err(|error| ApiError::internal_error(error.to_string()))
 }
@@ -444,21 +550,21 @@ fn generate(
     height: u32,
     method: &str,
     desired_type: &str,
-) -> Option<Vec<u8>> {
-    if !crate::media::thumbnail::header_within_pixel_limit(bytes) {
-        return None;
-    }
-    let source = image::load_from_memory(bytes).ok()?;
+) -> Result<Vec<u8>, crate::media::thumbnail::ThumbnailFailure> {
+    use crate::media::thumbnail::ThumbnailFailure;
+
+    crate::media::thumbnail::header_within_pixel_limit(bytes)?;
+    let source = image::load_from_memory(bytes).map_err(|_| ThumbnailFailure::Undecodable)?;
     let (src_w, src_h) = source.dimensions();
     if u64::from(src_w) * u64::from(src_h) > MAX_PIXELS {
-        return None;
+        return Err(ThumbnailFailure::TooLarge);
     }
     let transformed = match method {
         "crop" => crop(&source, width, height),
         "scale" => scale(&source, width, height),
-        _ => return None,
+        _ => return Err(ThumbnailFailure::Undecodable),
     };
-    encode(&transformed, desired_type)
+    encode(&transformed, desired_type).ok_or(ThumbnailFailure::Undecodable)
 }
 
 // ---------------------------------------------------------------------------
@@ -503,15 +609,41 @@ async fn local_media_info(
 
 /// The size gate runs before any bytes are read. `media_length` is only absent
 /// on a pending row, which `local_media_info` already rejected.
-fn ensure_servable(ctx: &Ctx, media_length: Option<i64>, message: &str) -> Result<()> {
+fn ensure_servable(
+    ctx: &Ctx,
+    media_length: Option<i64>,
+    status: StatusCode,
+    message: &str,
+) -> Result<()> {
     if media_length.unwrap_or(0).max(0) as u64 > ctx.config.media.max_upload_size {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            ErrorKind::TooLarge,
-            message,
-        ));
+        return Err(ApiError::new(status, ErrorKind::TooLarge, message));
     }
     Ok(())
+}
+
+/// `400 M_UNKNOWN` — the bytes are not something the thumbnailer can decode.
+fn cannot_thumbnail() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        ErrorKind::Unknown,
+        "Cannot generate thumbnails for this file",
+    )
+}
+
+/// Map a generator failure: pixel overflow gets `status` (`413` local, `502`
+/// remote), undecodable bytes are always a `400`.
+fn thumbnail_failure(
+    failure: crate::media::thumbnail::ThumbnailFailure,
+    status: StatusCode,
+) -> ApiError {
+    match failure {
+        crate::media::thumbnail::ThumbnailFailure::TooLarge => ApiError::new(
+            status,
+            ErrorKind::TooLarge,
+            "Content is too large to thumbnail",
+        ),
+        crate::media::thumbnail::ThumbnailFailure::Undecodable => cannot_thumbnail(),
+    }
 }
 
 async fn touch(ctx: &Ctx, media_id: &str) -> Result<()> {
@@ -631,9 +763,11 @@ impl Fetch<'_> {
 
     fn accept(&self) -> &'static str {
         match self {
-            Self::Download => "application/octet-stream",
-            Self::Thumbnail { animated: true, .. } => "image/webp, image/png;q=0.9, image/*;q=0.8",
-            Self::Thumbnail { .. } => "image/png, image/webp;q=0.9, image/*;q=0.8",
+            Self::Download => "multipart/mixed, application/octet-stream;q=0.9, */*;q=0.1",
+            Self::Thumbnail { animated: true, .. } => {
+                "multipart/mixed, image/webp, image/png;q=0.9, image/*;q=0.8"
+            }
+            Self::Thumbnail { .. } => "multipart/mixed, image/png, image/webp;q=0.9, image/*;q=0.8",
         }
     }
 }
@@ -726,7 +860,12 @@ async fn cached_media(
         return Ok(None);
     };
     authenticated_gate(ctx, row.authenticated, authenticated)?;
-    ensure_servable(ctx, row.media_length, "Content is too large to serve")?;
+    ensure_servable(
+        ctx,
+        row.media_length,
+        StatusCode::BAD_GATEWAY,
+        "Content is too large to serve",
+    )?;
     let Some(sha) = row.sha256.as_deref() else {
         return Ok(None);
     };
@@ -760,7 +899,12 @@ async fn cached_thumbnail(
         return Ok(None);
     };
     authenticated_gate(ctx, row.authenticated, authenticated)?;
-    ensure_servable(ctx, row.media_length, "Content is too large to thumbnail")?;
+    ensure_servable(
+        ctx,
+        row.media_length,
+        StatusCode::BAD_GATEWAY,
+        "Content is too large to thumbnail",
+    )?;
 
     let stored = media_repo::get_remote_media_thumbnails(&ctx.database, origin, media_id)
         .await
@@ -1132,6 +1276,11 @@ fn status_error(status: u16) -> ApiError {
         ),
         401 | 403 => ApiError::forbidden("Remote server denied the request"),
         404 => media_missing(),
+        413 => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            ErrorKind::TooLarge,
+            "Content is too large to thumbnail",
+        ),
         429 => ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorKind::LimitExceeded(ruma::api::error::LimitExceededErrorData::new()),
@@ -1179,7 +1328,12 @@ async fn remote_cached_download(ctx: &Ctx, media_id: &str) -> Result<Option<Medi
     if row.quarantined_by.is_some() {
         return Ok(None);
     }
-    ensure_servable(ctx, row.media_length, "Content is too large to serve")?;
+    ensure_servable(
+        ctx,
+        row.media_length,
+        StatusCode::BAD_GATEWAY,
+        "Content is too large to serve",
+    )?;
     let Some(sha) = row.sha256.as_deref() else {
         return Ok(None);
     };
@@ -1209,7 +1363,12 @@ async fn remote_cached_thumbnail(
     if row.quarantined_by.is_some() {
         return Ok(None);
     }
-    ensure_servable(ctx, row.media_length, "Content is too large to thumbnail")?;
+    ensure_servable(
+        ctx,
+        row.media_length,
+        StatusCode::BAD_GATEWAY,
+        "Content is too large to thumbnail",
+    )?;
 
     let stored =
         media_repo::get_remote_media_thumbnails(&ctx.database, &row.media_origin, media_id)
@@ -1240,13 +1399,8 @@ async fn remote_cached_thumbnail(
     let Some(source) = ctx.objects.get(&content_key(sha)).await? else {
         return Ok(None);
     };
-    let generated = generate(&source, width, height, method, desired_type).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorKind::Unknown,
-            "Cannot generate thumbnails for the requested content",
-        )
-    })?;
+    let generated = generate(&source, width, height, method, desired_type)
+        .map_err(|failure| thumbnail_failure(failure, StatusCode::BAD_GATEWAY))?;
 
     let key = remote_thumbnail_key(&row.media_origin, media_id, width, height, method);
     ctx.objects.put(&key, &generated).await?;
@@ -1316,7 +1470,7 @@ mod tests {
             content_disposition: Some("inline; filename=\"a b.png\"".to_owned()),
             bytes: Bytes::from_static(b"\x89PNG\r\n"),
         };
-        let body = multipart_body("BOUNDARY", &part);
+        let body = multipart_body("BOUNDARY", &part, true, true);
         assert_eq!(
             body,
             b"--BOUNDARY\r\nContent-Type: application/json\r\n\r\n{}\r\n\
@@ -1334,7 +1488,7 @@ mod tests {
             content_disposition: None,
             bytes: Bytes::from_static(b"x"),
         };
-        let body = multipart_body("B", &part);
+        let body = multipart_body("B", &part, true, true);
         let text = String::from_utf8(body).unwrap();
         assert_eq!(text.matches("Content-Type: ").count(), 2);
         assert!(!text.contains("Content-Disposition"));
@@ -1348,7 +1502,7 @@ mod tests {
             content_disposition: None,
             bytes: Bytes::from_static(b"hi"),
         };
-        let response = multipart_response(part).unwrap();
+        let response = multipart_response(part, None).unwrap();
         let value = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -1358,6 +1512,85 @@ mod tests {
         let boundary = value.strip_prefix("multipart/mixed; boundary=").unwrap();
         assert!(boundary.starts_with("shitpost-"));
         assert_eq!(boundary.len(), "shitpost-".len() + 32);
+        assert_eq!(response.headers().get(header::VARY).unwrap(), "Accept");
+    }
+
+    #[test]
+    fn accept_selects_only_the_parts_the_caller_allows() {
+        // No Accept, `*/*` and `multipart/mixed` all take the whole body.
+        assert_eq!(select_parts(None, "image/png"), (true, true));
+        assert_eq!(select_parts(Some(""), "image/png"), (true, true));
+        assert_eq!(select_parts(Some("*/*"), "image/png"), (true, true));
+        assert_eq!(
+            select_parts(Some("multipart/mixed, image/png;q=0.8"), "image/png"),
+            (true, true)
+        );
+
+        // A part the caller does not list is skipped.
+        assert_eq!(
+            select_parts(Some("application/json"), "image/png"),
+            (true, false)
+        );
+        assert_eq!(select_parts(Some("image/*"), "image/png"), (false, true));
+        assert_eq!(
+            select_parts(Some("image/png, application/json;q=0.5"), "image/png"),
+            (true, true)
+        );
+        // `q=0` is an explicit refusal.
+        assert_eq!(
+            select_parts(Some("application/json;q=0, image/*"), "image/png"),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn multipart_only_frames_the_negotiated_parts() {
+        let part = MediaPart {
+            content_type: "image/png".to_owned(),
+            content_disposition: None,
+            bytes: Bytes::from_static(b"x"),
+        };
+
+        let only_json = multipart_body("B", &part, true, false);
+        assert_eq!(
+            only_json,
+            b"--B\r\nContent-Type: application/json\r\n\r\n{}\r\n--B--\r\n".to_vec()
+        );
+
+        let only_bytes = multipart_body("B", &part, false, true);
+        assert_eq!(
+            only_bytes,
+            b"--B\r\nContent-Type: image/png\r\n\r\nx\r\n--B--\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn unnegotiable_accept_is_a_bad_gateway() {
+        let part = MediaPart {
+            content_type: "image/png".to_owned(),
+            content_disposition: None,
+            bytes: Bytes::from_static(b"x"),
+        };
+        let error = multipart_response(part, Some("text/html")).unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+    }
+
+    #[tokio::test]
+    async fn response_echoes_the_negotiated_headers() {
+        let part = MediaPart {
+            content_type: "image/png".to_owned(),
+            content_disposition: None,
+            bytes: Bytes::from_static(b"x"),
+        };
+        let response = multipart_response(part, Some("image/*")).unwrap();
+        assert_eq!(response.headers().get(header::VARY).unwrap(), "Accept");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("application/json"));
+        assert!(text.contains("Content-Type: image/png"));
     }
 
     #[test]
@@ -1447,7 +1680,7 @@ mod tests {
             (8, 8)
         );
 
-        assert!(generate(&encoded, 8, 8, "fit", "image/png").is_none());
-        assert!(generate(b"not an image", 8, 8, "scale", "image/png").is_none());
+        assert!(generate(&encoded, 8, 8, "fit", "image/png").is_err());
+        assert!(generate(b"not an image", 8, 8, "scale", "image/png").is_err());
     }
 }

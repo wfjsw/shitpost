@@ -29,7 +29,7 @@ use ruma::api::error::{Error as RumaError, ErrorBody, ErrorKind, UnknownTokenErr
 use ruma::api::{IncomingRequestExt, OutgoingResponse, OutgoingResponseExt};
 use ruma::serde::Raw;
 use ruma::thirdparty::{Medium, ThirdPartyIdentifier, ThirdPartyIdentifierInit};
-use ruma::{OwnedDeviceId, OwnedUserId};
+use ruma::{OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::{Value, json};
 use shitpost_core::{ApiError, Result, types::DeviceRow};
 use shitpost_data::repo::{
@@ -41,6 +41,7 @@ use shitpost_ephemeral::RateLimit;
 
 use crate::Ctx;
 use crate::auth::uia::UiAuthOutcome;
+use crate::message;
 use crate::push::{base_rules, clientformat};
 
 /// Synapse `handlers/auth.py:_failed_uia_attempts_ratelimiter` — the
@@ -895,6 +896,230 @@ pub(super) async fn force_leave_rooms(
     Ok(())
 }
 
+/// Synapse `ServerNoticeRoomTag`.
+const SERVER_NOTICE_ROOM_TAG: &str = "m.server_notice";
+
+/// Configured author of server notices, if the feature is on.
+fn server_notices_mxid(ctx: &Ctx) -> Option<&UserId> {
+    ctx.config.server_notices.mxid.as_deref()
+}
+
+/// Synapse `ServerNoticesManager.maybe_get_notice_room_for_user`: a room the
+/// user shares with the notices user, where the notices user is still joined.
+async fn notice_room_for_user(ctx: &Ctx, user_id: &str, mxid: &str) -> Result<Option<String>> {
+    let mut rooms: Vec<String> = rooms::get_rooms_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .collect();
+    rooms.extend(
+        rooms::get_invited_rooms_for_local_user(&ctx.database, user_id)
+            .await
+            .map_err(db_err)?,
+    );
+    rooms.sort();
+    rooms.dedup();
+    for room_id in rooms {
+        let membership =
+            rooms::get_local_current_membership_for_user_in_room(&ctx.database, mxid, &room_id)
+                .await
+                .map_err(db_err)?;
+        if membership
+            .as_ref()
+            .map(|(_, membership)| membership.as_str())
+            == Some("join")
+        {
+            return Ok(Some(room_id));
+        }
+    }
+    Ok(None)
+}
+
+/// Is the notice user joined to `room_id`? The invite-reject gate consults it.
+pub(crate) async fn is_server_notice_room(ctx: &Ctx, room_id: &str) -> Result<bool> {
+    let Some(mxid) = server_notices_mxid(ctx) else {
+        return Ok(false);
+    };
+    let membership =
+        rooms::get_local_current_membership_for_user_in_room(&ctx.database, mxid.as_str(), room_id)
+            .await
+            .map_err(db_err)?;
+    Ok(membership
+        .as_ref()
+        .map(|(_, membership)| membership.as_str())
+        == Some("join"))
+}
+
+fn notice_room_id(server_name: &str) -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = now_ms();
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (nanos >> (index % 8 * 8)) as u8;
+        }
+    }
+    let mut id = String::from("!");
+    for byte in bytes {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id.push(':');
+    id.push_str(server_name);
+    id
+}
+
+/// Synapse `ServerNoticesManager.get_or_create_notice_room_for_user` (create
+/// half): a private room owned by the notices user, locked down with a server
+/// ACL and negative `users_default`, tagged for the account.
+async fn create_notice_room(ctx: &Ctx, user_id: &str, mxid: &str) -> Result<String> {
+    let room_id = notice_room_id(ctx.config.server_name.as_str());
+    rooms::store_room(&ctx.database, &room_id, mxid, false, "10")
+        .await
+        .map_err(db_err)?;
+
+    let mut events = vec![
+        message::NewRoomEvent {
+            event_type: "m.room.create".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"creator": mxid, "room_version": "10"}),
+        },
+        message::NewRoomEvent {
+            event_type: "m.room.member".to_owned(),
+            state_key: Some(mxid.to_owned()),
+            content: json!({"membership": "join"}),
+        },
+        message::NewRoomEvent {
+            event_type: "m.room.power_levels".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({
+                "users": { mxid: 100 },
+                "users_default": -10,
+                "events": {
+                    "m.room.power_levels": 100,
+                    "m.room.server_acl": 100,
+                },
+                "events_default": 0,
+                "state_default": 50,
+                "ban": 50,
+                "kick": 50,
+                "redact": 50,
+                "invite": 50,
+            }),
+        },
+        message::NewRoomEvent {
+            event_type: "m.room.server_acl".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"allow": ["*"], "allow_ip_literals": false, "deny": []}),
+        },
+        message::NewRoomEvent {
+            event_type: "m.room.name".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"name": ctx.config.server_notices.room_name}),
+        },
+    ];
+    if let Some(topic) = &ctx.config.server_notices.room_topic {
+        events.push(message::NewRoomEvent {
+            event_type: "m.room.topic".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"topic": topic}),
+        });
+    }
+    let auto_join = ctx.config.server_notices.auto_join;
+    events.push(message::NewRoomEvent {
+        event_type: "m.room.member".to_owned(),
+        state_key: Some(user_id.to_owned()),
+        content: json!({"membership": if auto_join { "join" } else { "invite" }}),
+    });
+
+    let base = message::ClientEventRequest {
+        room_id: room_id.clone(),
+        sender: mxid.to_owned(),
+        device_id: None,
+        event_type: String::new(),
+        state_key: None,
+        content: Value::Null,
+        txn_id: None,
+        origin_server_ts: None,
+        redacts: None,
+    };
+    message::create_and_send_new_client_events(ctx, &base, &events, false).await?;
+    account_data::add_tag_to_room(
+        &ctx.database,
+        user_id,
+        &room_id,
+        SERVER_NOTICE_ROOM_TAG,
+        &json!({}),
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(room_id)
+}
+
+/// Synapse `ServerNoticesManager.send_notice`: ensure the room exists, invite
+/// the account (or add it directly), then post the message.
+pub(super) async fn send_server_notice(ctx: &Ctx, user_id: &str, body: &str) -> Result<()> {
+    let Some(mxid) = server_notices_mxid(ctx) else {
+        return Ok(());
+    };
+    let mxid = mxid.to_string();
+    let room_id = match notice_room_for_user(ctx, user_id, &mxid).await? {
+        Some(room_id) => room_id,
+        None => create_notice_room(ctx, user_id, &mxid).await?,
+    };
+
+    let membership =
+        rooms::get_local_current_membership_for_user_in_room(&ctx.database, user_id, &room_id)
+            .await
+            .map_err(db_err)?;
+    let membership = membership
+        .as_ref()
+        .map(|(_, membership)| membership.as_str());
+    if !matches!(membership, Some("join") | Some("invite")) {
+        let invite = message::ClientEventRequest {
+            room_id: room_id.clone(),
+            sender: mxid.clone(),
+            device_id: None,
+            event_type: "m.room.member".to_owned(),
+            state_key: Some(user_id.to_owned()),
+            content: json!({"membership": "invite"}),
+            txn_id: None,
+            origin_server_ts: None,
+            redacts: None,
+        };
+        message::create_and_send_member_event(ctx, &invite).await?;
+    }
+    if ctx.config.server_notices.auto_join && membership != Some("join") {
+        let join = message::ClientEventRequest {
+            room_id: room_id.clone(),
+            sender: user_id.to_owned(),
+            device_id: None,
+            event_type: "m.room.member".to_owned(),
+            state_key: Some(user_id.to_owned()),
+            content: json!({"membership": "join"}),
+            txn_id: None,
+            origin_server_ts: None,
+            redacts: None,
+        };
+        message::create_and_send_member_event(ctx, &join).await?;
+    }
+
+    message::create_and_send_nonmember_event(
+        ctx,
+        &message::ClientEventRequest {
+            room_id,
+            sender: mxid,
+            device_id: None,
+            event_type: "m.room.message".to_owned(),
+            state_key: None,
+            content: json!({"msgtype": "m.text", "body": body}),
+            txn_id: None,
+            origin_server_ts: None,
+            redacts: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Synapse `handlers/deactivate_account.py:DeactivateAccountHandler.deactivate_account`
 /// minus the thread-subscription purge (out of scope). The room parting runs
 /// out of band (a background worker consumes `users_pending_deactivation`);
@@ -978,6 +1203,17 @@ async fn apply_account_deactivation(
 
     accounts::delete_account_validity_for_user(&ctx.database, user_id).await?;
     accounts::set_user_deactivated_status(&ctx.database, user_id, true).await?;
+    // Synapse leaves a notice room behind for deactivated accounts; classify
+    // it before the parter removes the last local membership.
+    if let Err(error) = send_server_notice(
+        ctx,
+        user_id,
+        "Your account has been deactivated. The server administrator can restore it.",
+    )
+    .await
+    {
+        tracing::warn!(%user_id, %error, "server notices: deactivation");
+    }
     account_data::purge_account_data_for_user(&ctx.database, user_id)
         .await
         .map_err(db_err)?;
@@ -2006,6 +2242,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
             include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
@@ -2942,6 +3179,145 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    const NOTICES: &str = "@notices:example.org";
+
+    /// A context with server notices enabled and the notice author registered.
+    async fn notices_ctx() -> Ctx {
+        let mut ctx = test_ctx(test_db().await, true).await;
+        accounts::register_user(&ctx.database, NOTICES, None, true, false, None, None, false)
+            .await
+            .unwrap();
+        ctx.config.server_notices.mxid = Some(NOTICES.try_into().unwrap());
+        ctx
+    }
+
+    #[tokio::test]
+    async fn server_notice_creates_a_locked_room_and_invites_the_account() {
+        let ctx = notices_ctx().await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+
+        send_server_notice(&ctx, USER, "hello").await.unwrap();
+
+        let invited = rooms::get_invited_rooms_for_local_user(&ctx.database, USER)
+            .await
+            .unwrap();
+        assert_eq!(invited.len(), 1);
+        let room = &invited[0];
+        let membership =
+            rooms::get_local_current_membership_for_user_in_room(&ctx.database, NOTICES, room)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(membership.1, "join", "the notice author owns the room");
+
+        let acl = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            room,
+            "m.room.server_acl",
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(acl.is_some(), "notice rooms carry a server ACL");
+        let power = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            room,
+            "m.room.power_levels",
+            "",
+        )
+        .await
+        .unwrap()
+        .expect("power levels");
+        let stored = shitpost_data::repo::events::get_event(&ctx.database, power.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let content = shitpost_data::repo::events::get_event_json(&ctx.database, power.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let content: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(content["content"]["users_default"], json!(-10));
+        assert_eq!(stored.event.sender(), NOTICES);
+
+        let recent =
+            shitpost_data::repo::events::get_recent_event_jsons_for_room(&ctx.database, room, 10)
+                .await
+                .unwrap();
+        assert!(recent.iter().any(|json| json.contains("hello")));
+        let tags = account_data::get_tags_for_room(&ctx.database, USER, room)
+            .await
+            .unwrap();
+        assert!(tags.contains_key("m.server_notice"));
+    }
+
+    #[tokio::test]
+    async fn deactivation_writes_a_notice_invite() {
+        let ctx = notices_ctx().await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+
+        apply_account_deactivation(&ctx, USER, true, None)
+            .await
+            .unwrap();
+
+        let invited = rooms::get_invited_rooms_for_local_user(&ctx.database, USER)
+            .await
+            .unwrap();
+        assert_eq!(invited.len(), 1);
+        let recent = shitpost_data::repo::events::get_recent_event_jsons_for_room(
+            &ctx.database,
+            &invited[0],
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(
+            recent.iter().any(|json| json.contains("deactivated")),
+            "the account is told why"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejecting_a_notice_invite_is_refused() {
+        let ctx = notices_ctx().await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        send_server_notice(&ctx, USER, "hello").await.unwrap();
+        let room = rooms::get_invited_rooms_for_local_user(&ctx.database, USER)
+            .await
+            .unwrap()
+            .remove(0);
+
+        let error = crate::room_membership::leave_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                &format!("/_matrix/client/v3/rooms/{room}/leave"),
+                Some("tok"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        let body = match &error.0.body {
+            ErrorBody::Json(body) => body.clone(),
+            _ => json!({}),
+        };
+        assert_eq!(body["errcode"], json!("M_CANNOT_LEAVE_SERVER_NOTICE_ROOM"));
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn expiry_notice_is_sent_once_and_marks_the_row() {
+        let ctx = notices_ctx().await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        accounts::set_account_validity_for_user(&ctx.database, USER, 5, false)
+            .await
+            .unwrap();
+
+        assert_eq!(background::send_expiry_notices(&ctx).await.unwrap(), 1);
+        assert_eq!(background::send_expiry_notices(&ctx).await.unwrap(), 0);
     }
 
     #[tokio::test]

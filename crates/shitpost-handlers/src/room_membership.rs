@@ -25,7 +25,7 @@ use ruma::api::client::membership::{
 };
 use ruma::api::error::ErrorKind;
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
-use ruma::{OwnedRoomId, OwnedServerName, RoomAliasId, RoomId};
+use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId};
 use serde_json::{Value, json};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
@@ -34,7 +34,7 @@ use shitpost_ephemeral::RateLimit;
 
 use crate::Ctx;
 use crate::event_auth;
-use crate::message::{self, ClientEventRequest};
+use crate::message::{self, ClientEventPlan, ClientEventRequest};
 
 // ---------------------------------------------------------------------------
 // request plumbing: auth, path args, parse/respond
@@ -458,6 +458,19 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
     let state_before = current_state_ids(ctx, &request.room_id).await?;
     let prev_membership = current_membership(ctx, &request.room_id, &request.target).await?;
 
+    // Synapse: a user may not reject the server notices invite (they may
+    // leave once joined).
+    if membership == "leave"
+        && prev_membership.as_deref() == Some("invite")
+        && crate::account::is_server_notice_room(ctx, &request.room_id).await?
+    {
+        return Err(custom_code_error(
+            StatusCode::FORBIDDEN,
+            "M_CANNOT_LEAVE_SERVER_NOTICE_ROOM",
+            "You cannot reject this invite",
+        ));
+    }
+
     if membership == "join"
         && !request.new_room
         && let Some(room_version) = &room_version
@@ -562,6 +575,17 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
     // forward extremities (for the room-creation path those are the just-
     // persisted `m.room.create`), so the explicit `prev_event_ids` of
     // `MembershipRequest` only gate the "room unknown" seam above.
+    //
+    // A remote invitee is invited over federation instead: the signed invite
+    // PDU goes to the invitee's server, and only its returned copy is
+    // persisted (Synapse `room_member.py:_remote_invite`).
+    if membership == "invite"
+        && let Ok(target) = request.target.parse::<ruma::OwnedUserId>()
+        && target.server_name().as_str() != ctx.config.server_name.as_str()
+    {
+        return remote_invite(ctx, request, &content).await;
+    }
+
     let result = message::create_and_send_member_event(
         ctx,
         &ClientEventRequest {
@@ -585,6 +609,152 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
         .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?;
     let stream_ordering = result.stream_orderings.first().copied().unwrap_or(0);
     Ok((event_id, stream_ordering))
+}
+
+// ---------------------------------------------------------------------------
+// remote invites
+// ---------------------------------------------------------------------------
+
+/// The stripped state an invite carries for the invitee's client (Synapse
+/// `room_member.py:_remote_invite`'s `invite_room_state`).
+const INVITE_ROOM_STATE_TYPES: &[&str] = &[
+    "m.room.create",
+    "m.room.name",
+    "m.room.avatar",
+    "m.room.topic",
+    "m.room.join_rules",
+    "m.room.canonical_alias",
+    "m.room.encryption",
+    "m.room.server_acl",
+];
+
+/// The current state events of the types an invite strip carries.
+async fn invite_room_state(ctx: &Ctx, room_id: &str) -> Result<Vec<Value>> {
+    let state = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?;
+    let mut out = Vec::new();
+    for event_type in INVITE_ROOM_STATE_TYPES {
+        for ((kind, _), id) in &state {
+            if kind != event_type {
+                continue;
+            }
+            if let Some(body) =
+                shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
+                    .await
+                    .map_err(db)?
+                && let Ok(value) = serde_json::from_str::<Value>(&body)
+            {
+                out.push(value);
+            }
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// A refused invite keeps the resident's status/errcode when it has a Matrix
+/// error body (Synapse's `_remote_invite` re-raises the `MatrixError`).
+fn remote_invite_error(status: u16, bytes: &[u8]) -> ApiError {
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+        && let (Some(errcode), Some(message)) = (value["errcode"].as_str(), value["error"].as_str())
+        && let Ok(status) = http::StatusCode::from_u16(status)
+    {
+        return custom_code_error(status, errcode, message);
+    }
+    ApiError::internal_error(format!("remote invite returned {status}"))
+}
+
+/// Synapse `room_member.py:_remote_invite`: build the signed invite PDU, POST
+/// it to the invitee's server over `/invite/v2`, then persist the event the
+/// resident returns (its signature included) locally.
+async fn remote_invite(
+    ctx: &Ctx,
+    request: &MembershipRequest,
+    content: &Value,
+) -> Result<(String, i64)> {
+    let target: OwnedUserId = request
+        .target
+        .parse()
+        .map_err(|error: ruma::IdParseError| bad_request(error.to_string()))?;
+    let plan = message::plan_client_event(
+        ctx,
+        &ClientEventRequest {
+            room_id: request.room_id.clone(),
+            sender: request.requester.clone(),
+            device_id: request.device_id.clone(),
+            event_type: "m.room.member".to_owned(),
+            state_key: Some(request.target.clone()),
+            content: content.clone(),
+            txn_id: request.txn_id.clone(),
+            origin_server_ts: None,
+            redacts: None,
+        },
+    )
+    .await?;
+    let event_id = match &plan {
+        ClientEventPlan::Done(result) => {
+            return Ok((
+                result.event_ids.first().cloned().unwrap_or_default(),
+                result.stream_orderings.first().copied().unwrap_or(0),
+            ));
+        }
+        ClientEventPlan::Persist(prepared) => prepared.event_id().to_owned(),
+    };
+    let pdu = match &plan {
+        ClientEventPlan::Persist(prepared) => prepared.pdu_json().clone(),
+        ClientEventPlan::Done(_) => unreachable!("handled above"),
+    };
+    let room_version =
+        shitpost_data::repo::rooms::get_room_version(&ctx.database, &request.room_id)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| {
+                bad_request(format!(
+                    "Room {} is not known to this server",
+                    request.room_id
+                ))
+            })?;
+    let invite_room_state = invite_room_state(ctx, &request.room_id).await?;
+    let uri = format!(
+        "/_matrix/federation/v2/invite/{}/{}",
+        encode_component(&request.room_id),
+        encode_component(&event_id)
+    );
+    let body = json!({
+        "room_version": room_version,
+        "event": pdu,
+        "invite_room_state": invite_room_state,
+    });
+    let (status, bytes) =
+        crate::directory::federation_post(ctx, target.server_name().as_str(), &uri, &body).await?;
+    if status != 200 {
+        return Err(remote_invite_error(status, &bytes));
+    }
+    let answer: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::internal_error(format!("invite reply: {error}")))?;
+
+    let mut plan = plan;
+    if let Some(event) = answer.get("event")
+        && let ClientEventPlan::Persist(prepared) = &mut plan
+    {
+        prepared.set_pdu_json(event.clone());
+    }
+    let txn = ctx.database.begin().await.map_err(db)?;
+    let result = message::persist_planned_client_event(&txn, plan).await?;
+    txn.commit().await.map_err(db)?;
+    Ok((
+        result
+            .event_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?,
+        result.stream_orderings.first().copied().unwrap_or(0),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +1067,7 @@ fn historical_outlier(
         auth_events: item.auth_events.clone(),
         depth: item.depth,
         pdu_json: item.pdu_json.clone(),
+        prev_state_events: item.prev_state_events.clone(),
         state_after: Default::default(),
         outlier: true,
         insertion_event_id: None,
@@ -1385,8 +1556,32 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
             "`id_server` and `id_access_token` are required when doing 3pid invite",
         ));
     };
+    invite_3pid_core(
+        ctx,
+        &session,
+        &room_id,
+        medium,
+        address,
+        id_server,
+        id_access_token,
+    )
+    .await?;
+    respond(invite_user::v3::Response::new())
+}
+
+/// The shared 3PID invite path: `/invite` with a 3PID body and
+/// `/createRoom`'s `invite_3pid` list both land here.
+pub(crate) async fn invite_3pid_core(
+    ctx: &Ctx,
+    session: &Session,
+    room_id: &str,
+    medium: &str,
+    address: &str,
+    id_server: &str,
+    id_access_token: &str,
+) -> Result<()> {
     crate::threepid::validate_id_server(id_server)?;
-    ctx.ensure_room(&room_id).await?;
+    ctx.ensure_room(room_id).await?;
 
     // Rate limit before anything else would go out (Synapse do_3pid_invite).
     rate_limit(
@@ -1406,7 +1601,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
             .await?
         && user.shadow_banned
     {
-        return respond(invite_user::v3::Response::new());
+        return Ok(());
     }
 
     // The cosmetic fields the IS copies into the invite mail. Only state that
@@ -1416,34 +1611,35 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     invite.insert("medium".to_owned(), json!(medium));
     invite.insert("room_id".to_owned(), json!(room_id));
     invite.insert("sender".to_owned(), json!(session.user_id.as_str()));
-    if let Some(alias) = state_string(ctx, &room_id, "m.room.canonical_alias", "", "alias").await? {
+    if let Some(alias) = state_string(ctx, room_id, "m.room.canonical_alias", "", "alias").await? {
         invite.insert("room_alias".to_owned(), json!(alias));
     }
-    if let Some(avatar) = state_string(ctx, &room_id, "m.room.avatar", "", "url").await? {
+    if let Some(avatar) = state_string(ctx, room_id, "m.room.avatar", "", "url").await? {
         invite.insert("room_avatar_url".to_owned(), json!(avatar));
     }
-    if let Some(rules) = state_string(ctx, &room_id, "m.room.join_rules", "", "join_rule").await? {
+    if let Some(rules) = state_string(ctx, room_id, "m.room.join_rules", "", "join_rule").await? {
         invite.insert("room_join_rules".to_owned(), json!(rules));
     }
-    if let Some(name) = state_string(ctx, &room_id, "m.room.name", "", "name").await? {
+    if let Some(name) = state_string(ctx, room_id, "m.room.name", "", "name").await? {
         invite.insert("room_name".to_owned(), json!(name));
     }
-    if let Some(kind) = state_string(ctx, &room_id, "m.room.create", "", "type").await? {
+    if let Some(kind) = state_string(ctx, room_id, "m.room.create", "", "type").await? {
         invite.insert("room_type".to_owned(), json!(kind));
     }
-    if let Some(display_name) = shitpost_data::repo::accounts::get_profile_displayname(
+    // A user without a profile row still invites; both fields are optional.
+    if let Ok(Some(display_name)) = shitpost_data::repo::accounts::get_profile_displayname(
         &ctx.database,
         session.user_id.as_str(),
     )
-    .await?
+    .await
     {
         invite.insert("sender_display_name".to_owned(), json!(display_name));
     }
-    if let Some(avatar_url) = shitpost_data::repo::accounts::get_profile_avatar_url(
+    if let Ok(Some(avatar_url)) = shitpost_data::repo::accounts::get_profile_avatar_url(
         &ctx.database,
         session.user_id.as_str(),
     )
-    .await?
+    .await
     {
         invite.insert("sender_avatar_url".to_owned(), json!(avatar_url));
     }
@@ -1470,7 +1666,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     message::create_and_send_nonmember_event(
         ctx,
         &ClientEventRequest {
-            room_id,
+            room_id: room_id.to_owned(),
             sender: session.user_id.to_string(),
             device_id: session.device_id.as_ref().map(ToString::to_string),
             event_type: "m.room.third_party_invite".to_owned(),
@@ -1482,7 +1678,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         },
     )
     .await?;
-    respond(invite_user::v3::Response::new())
+    Ok(())
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/kick` — kick

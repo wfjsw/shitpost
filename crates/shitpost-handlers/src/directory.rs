@@ -130,7 +130,7 @@ fn bad_gateway(message: impl Into<String>) -> ApiError {
 
 /// Percent-encode one value for a federation query string (RFC 3986
 /// unreserved characters stay literal; everything else is `%XX`).
-fn encode_component(input: &str) -> String {
+pub(crate) fn encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
@@ -1269,6 +1269,7 @@ pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
                     room_id: root_room_id.to_string(),
                     via: Vec::new(),
                     depth: 0,
+                    remote_room: None,
                 }],
                 HashSet::new(),
             ),
@@ -1303,6 +1304,8 @@ pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
                 &mut room_queue,
                 &mut processed_rooms,
                 &children_state,
+                &BTreeMap::new(),
+                &[],
                 current_depth,
                 max_depth,
             )?;
@@ -1310,9 +1313,34 @@ pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
         }
 
         // A child on another server: the remote hierarchy decides access.
-        // Its direct children are queued (and re-fetched) so page limits and
-        // depth stay global; `inaccessible_children` is not retried.
-        let Some(remote) = remote_hierarchy(ctx, &room_id, suggested_only).await? else {
+        // A summary delivered with the parent's response is enough unless this
+        // room is a space whose children are still needed. `via` (plus any
+        // `other_servers` a parent named) supplies the servers to ask;
+        // `inaccessible_children` is not retried.
+        let prefetched = entry.remote_room.clone().filter(|room| {
+            remote_room_type(room) != Some("m.space")
+                || max_depth.is_some_and(|max| current_depth >= max)
+        });
+        let remote = match prefetched {
+            Some(room) => remote_room_from_summary(room).map(|chunk| RemoteHierarchy {
+                room: chunk,
+                children_state: Vec::new(),
+                children: BTreeMap::new(),
+                other_servers: Vec::new(),
+                inaccessible: Vec::new(),
+            }),
+            None => {
+                remote_hierarchy(
+                    ctx,
+                    &room_id,
+                    &entry.via,
+                    suggested_only,
+                    ctx.config.server_name.as_str(),
+                )
+                .await?
+            }
+        };
+        let Some(remote) = remote else {
             continue;
         };
         rooms_result.push(remote.room);
@@ -1321,6 +1349,8 @@ pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
             &mut room_queue,
             &mut processed_rooms,
             &remote.children_state,
+            &remote.children,
+            &remote.other_servers,
             current_depth,
             max_depth,
         )?;
@@ -1352,20 +1382,21 @@ pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
         .map(axum::body::Body::from))
 }
 
-/// One pending room in the hierarchy walk (Synapse `_RoomQueueEntry` minus
-/// the federation-only remote summary and `via` list).
+/// One pending room in the hierarchy walk (Synapse `_RoomQueueEntry`). `via`
+/// names the servers to try over federation for a room this server does not
+/// host; `remote_room` is a summary a parent's hierarchy response supplied for
+/// the child, usable without a second request when the walk needs no children.
 #[derive(Clone, Debug)]
 struct QueueEntry {
     room_id: String,
-    /// Recorded for parity with Synapse's stored queue; unused for the walk
-    /// itself because remote expansion is a banned seam.
     via: Vec<String>,
     depth: u32,
+    remote_room: Option<JsonValue>,
 }
 
 impl QueueEntry {
     fn to_json(&self) -> JsonValue {
-        json!([self.room_id, self.via, self.depth])
+        json!([self.room_id, self.via, self.depth, self.remote_room])
     }
 
     fn from_json(value: &JsonValue) -> Option<Self> {
@@ -1379,6 +1410,7 @@ impl QueueEntry {
                 .filter_map(|server| server.as_str().map(str::to_owned))
                 .collect(),
             depth: u32::try_from(array.get(2)?.as_u64()?).ok()?,
+            remote_room: array.get(3).filter(|room| room.is_object()).cloned(),
         })
     }
 }
@@ -1439,12 +1471,20 @@ async fn hosted_locally(ctx: &Ctx, room_id: &RoomId) -> Result<bool> {
         .is_some())
 }
 
+/// Synapse `MAX_SERVERS_PER_SPACE`: remote servers tried per child.
+const MAX_SERVERS_PER_SPACE: usize = 3;
+
 /// Push a room's children onto the work stack in reverse order so the next
-/// pop is the first child in the ordering.
+/// pop is the first child in the ordering. `children_summaries` are summaries
+/// the federation response supplied for these children (keyed by room ID);
+/// `extra_servers` are `other_servers` the response named, appended to each
+/// child's `via` so later walks can retry through them.
 fn enqueue_children(
     room_queue: &mut Vec<QueueEntry>,
     processed_rooms: &mut HashSet<String>,
     children_state: &[Raw<HierarchySpaceChildEvent>],
+    children_summaries: &BTreeMap<String, JsonValue>,
+    extra_servers: &[String],
     depth: u32,
     max_depth: Option<u32>,
 ) -> Result<()> {
@@ -1472,6 +1512,12 @@ fn enqueue_children(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        for server in extra_servers {
+            if !via.contains(server) {
+                via.push(server.clone());
+            }
+        }
+        via.truncate(MAX_SERVERS_PER_SPACE);
         if via.is_empty()
             && let Ok(child) = child_room_id.parse::<OwnedRoomId>()
             && let Some(server) = child.server_name()
@@ -1479,9 +1525,10 @@ fn enqueue_children(
             via.push(server.as_str().to_owned());
         }
         room_queue.push(QueueEntry {
-            room_id: child_room_id,
+            room_id: child_room_id.clone(),
             via,
             depth: depth + 1,
+            remote_room: children_summaries.get(&child_room_id).cloned(),
         });
     }
     Ok(())
@@ -1491,48 +1538,23 @@ fn enqueue_children(
 struct RemoteHierarchy {
     room: SpaceHierarchyRoomsChunk,
     children_state: Vec<Raw<HierarchySpaceChildEvent>>,
+    /// Summaries for direct children, supplied by the responder.
+    children: BTreeMap<String, JsonValue>,
+    /// Servers the responder says can detail this room's children.
+    other_servers: Vec<String>,
     inaccessible: Vec<String>,
 }
 
-/// Synapse `_get_room_hierarchy`'s federation arm: fetch a remote child's
-/// direct summary. `None` means the remote could not detail the room (404 or
-/// a transport failure), in which case it is omitted like any other room the
-/// responder cannot describe.
-async fn remote_hierarchy(
-    ctx: &Ctx,
-    room_id: &RoomId,
-    suggested_only: bool,
-) -> Result<Option<RemoteHierarchy>> {
-    let Some(server) = room_id.server_name() else {
-        return Ok(None);
-    };
-    let server = server.as_str();
-    let mut uri = format!(
-        "/_matrix/federation/v1/hierarchy/{}",
-        encode_component(room_id.as_str())
-    );
-    if suggested_only {
-        uri.push_str("?suggested_only=true");
-    }
-    let (status, bytes) = match federation_get(ctx, server, &uri).await {
-        Ok(reply) => reply,
-        Err(error) => {
-            tracing::warn!(%room_id, %server, %error, "remote hierarchy");
-            return Ok(None);
-        }
-    };
-    if status != 200 {
-        tracing::info!(%room_id, %server, %status, "remote hierarchy");
-        return Ok(None);
-    }
-    let Ok(value) = serde_json::from_slice::<JsonValue>(&bytes) else {
-        tracing::info!(%room_id, %server, "remote hierarchy returned invalid JSON");
-        return Ok(None);
-    };
-    let Some(mut room) = value.get("room").cloned() else {
-        tracing::info!(%room_id, %server, "remote hierarchy has no room");
-        return Ok(None);
-    };
+/// The room type carried by a remote summary (`room_type` wins; the federation
+/// spelling is `type`).
+fn remote_room_type(room: &JsonValue) -> Option<&str> {
+    room.get("room_type")
+        .or_else(|| room.get("type"))
+        .and_then(JsonValue::as_str)
+}
+
+/// Normalise one remote room summary into a hierarchy chunk.
+fn remote_room_from_summary(mut room: JsonValue) -> Option<SpaceHierarchyRoomsChunk> {
     if room.get("join_rule").is_none() {
         room["join_rule"] = json!("invite");
     }
@@ -1541,27 +1563,110 @@ async fn remote_hierarchy(
     {
         room["room_type"] = room_type;
     }
-    let Ok(chunk) = serde_json::from_value::<SpaceHierarchyRoomsChunk>(room) else {
-        tracing::info!(%room_id, %server, "remote hierarchy room summary is malformed");
-        return Ok(None);
-    };
-    let children_state = chunk.children_state.clone();
-    let inaccessible = value
-        .get("inaccessible_children")
-        .and_then(JsonValue::as_array)
-        .map(|rooms| {
-            rooms
-                .iter()
-                .filter_map(JsonValue::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Some(RemoteHierarchy {
-        room: chunk,
-        children_state,
-        inaccessible,
-    }))
+    if room.get("children_state").is_none() {
+        room["children_state"] = json!([]);
+    }
+    serde_json::from_value(room).ok()
+}
+
+/// Synapse `_get_room_hierarchy`'s federation arm: fetch a remote child's
+/// direct summary. Servers come from the queue entry's `via` (then the room's
+/// own server), deduped and capped like Synapse's `MAX_SERVERS_PER_SPACE`;
+/// each is tried in turn. `None` means nobody could detail the room (404 or a
+/// transport failure), in which case it is omitted like any other room the
+/// responder cannot describe.
+async fn remote_hierarchy(
+    ctx: &Ctx,
+    room_id: &RoomId,
+    via: &[String],
+    suggested_only: bool,
+    local_server: &str,
+) -> Result<Option<RemoteHierarchy>> {
+    let mut servers: Vec<String> = Vec::new();
+    for server in via {
+        if server != local_server && !servers.contains(server) {
+            servers.push(server.clone());
+        }
+    }
+    if let Some(server) = room_id.server_name() {
+        let server = server.as_str().to_owned();
+        if server != local_server && !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    servers.truncate(MAX_SERVERS_PER_SPACE);
+
+    let uri = format!(
+        "/_matrix/federation/v1/hierarchy/{}?suggested_only={}",
+        encode_component(room_id.as_str()),
+        suggested_only
+    );
+    for server in servers {
+        let server = server.as_str();
+        let (status, bytes) = match federation_get(ctx, server, &uri).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(%room_id, %server, %error, "remote hierarchy");
+                continue;
+            }
+        };
+        if status != 200 {
+            tracing::info!(%room_id, %server, %status, "remote hierarchy");
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<JsonValue>(&bytes) else {
+            tracing::info!(%room_id, %server, "remote hierarchy returned invalid JSON");
+            continue;
+        };
+        let Some(room) = value.get("room").cloned() else {
+            tracing::info!(%room_id, %server, "remote hierarchy has no room");
+            continue;
+        };
+        let Some(chunk) = remote_room_from_summary(room) else {
+            tracing::info!(%room_id, %server, "remote hierarchy room summary is malformed");
+            continue;
+        };
+        let children_state = chunk.children_state.clone();
+        let children = value
+            .get("children")
+            .and_then(JsonValue::as_array)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|child| {
+                        let room_id = child.get("room_id").and_then(JsonValue::as_str)?;
+                        Some((room_id.to_owned(), child.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let other_servers = value
+            .get("other_servers")
+            .and_then(JsonValue::as_array)
+            .map(|values| string_list(values))
+            .unwrap_or_default();
+        let inaccessible = value
+            .get("inaccessible_children")
+            .and_then(JsonValue::as_array)
+            .map(|values| string_list(values))
+            .unwrap_or_default();
+        return Ok(Some(RemoteHierarchy {
+            room: chunk,
+            children_state,
+            children,
+            other_servers,
+            inaccessible,
+        }));
+    }
+    Ok(None)
+}
+
+fn string_list(values: &[JsonValue]) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Synapse `_is_local_room_accessible` (the requester half): publicly
@@ -3504,7 +3609,7 @@ pub async fn set_room_visibility_on_directory(
         .map_err(db)?
         .is_none()
     {
-        return Err(bad_request("Unknown room"));
+        return Err(ApiError::not_found("Unknown room"));
     }
     if !user_can_send_canonical_alias(ctx, room_id, &session.user_id).await? {
         return Err(ApiError::forbidden(
@@ -4316,7 +4421,7 @@ mod tests {
         .await;
         assert_eq!(json["visibility"], json!("public"));
 
-        // Unknown rooms: 404 on GET, 400 on PUT (Synapse's shapes).
+        // Unknown rooms are 404 on both (Synapse's `Unknown room`).
         let error = get_room_visibility_on_directory(
             &ctx,
             request(
@@ -4340,7 +4445,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+        assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     }
 
     #[tokio::test]
@@ -4995,6 +5100,299 @@ mod tests {
     }
 
     // -- token codec ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn space_hierarchy_queries_via_servers_with_explicit_suggested_only() {
+        let ctx = federated_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+
+        seed_room(&ctx, "!space:example.org", alice, "public").await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.room.create",
+            "",
+            json!({"creator": alice, "room_version": "10", "type": "m.space"}),
+        )
+        .await;
+
+        let (remote, seen) = spawn_server(|_name, _method, uri, _body| {
+            if uri.contains("child") {
+                (
+                    200,
+                    json!({"room": {
+                        "room_id": "!child:example.org",
+                        "name": "Child",
+                        "num_joined_members": 1,
+                        "join_rule": "public",
+                        "world_readable": false,
+                        "guest_can_join": false,
+                        "children_state": [],
+                    }})
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        // The child's own server (example.org) is local and not reachable, so
+        // the only path is the `via` server.
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.space.child",
+            "!child:example.org",
+            json!({"via": [remote]}),
+        )
+        .await;
+
+        let (status, json) = response_json(
+            get_space_hierarchy(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v1/rooms/!space:example.org/hierarchy",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let ids: Vec<&str> = json["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|room| room["room_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["!space:example.org", "!child:example.org"]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1.contains("/hierarchy/"));
+        assert!(seen[0].1.contains("suggested_only=false"));
+    }
+
+    #[tokio::test]
+    async fn space_hierarchy_follows_other_servers_and_prefers_child_summaries() {
+        let ctx = federated_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+
+        seed_room(&ctx, "!space:example.org", alice, "public").await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.room.create",
+            "",
+            json!({"creator": alice, "room_version": "10", "type": "m.space"}),
+        )
+        .await;
+
+        let (other, other_seen) = spawn_server(|_name, _method, uri, _body| {
+            if uri.contains("grand") {
+                (
+                    200,
+                    json!({"room": {
+                        "room_id": "!grand:example.org",
+                        "name": "Grand",
+                        "num_joined_members": 1,
+                        "join_rule": "public",
+                        "world_readable": false,
+                        "guest_can_join": false,
+                        "children_state": [],
+                    }})
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        let other_name = other.clone();
+        let (remote, remote_seen) = spawn_server(move |_name, _method, uri, _body| {
+            if uri.contains("child") {
+                (
+                    200,
+                    json!({
+                        "room": {
+                            "room_id": "!child:example.org",
+                            "name": "Child",
+                            "num_joined_members": 1,
+                            "join_rule": "public",
+                            "world_readable": false,
+                            "guest_can_join": false,
+                            "room_type": "m.space",
+                            "children_state": [{
+                                "type": "m.space.child",
+                                "state_key": "!grand:example.org",
+                                "content": {"via": []},
+                                "sender": "@alice:example.org",
+                                "origin_server_ts": 0,
+                            }],
+                        },
+                        "other_servers": [other_name.clone()],
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.space.child",
+            "!child:example.org",
+            json!({"via": [remote]}),
+        )
+        .await;
+
+        let (status, json) = response_json(
+            get_space_hierarchy(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v1/rooms/!space:example.org/hierarchy",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let ids: Vec<&str> = json["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|room| room["room_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "!space:example.org",
+                "!child:example.org",
+                "!grand:example.org"
+            ]
+        );
+        // The child itself carries no `via`, so the walk must have used the
+        // response's `other_servers` entry.
+        assert_eq!(other_seen.lock().unwrap().len(), 1);
+        assert_eq!(remote_seen.lock().unwrap().len(), 1, "no duplicate fetch");
+    }
+
+    #[tokio::test]
+    async fn space_hierarchy_honours_the_page_limit() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+        seed_room(&ctx, "!space:example.org", alice, "public").await;
+        seed_state_event(
+            &ctx,
+            "!space:example.org",
+            alice,
+            "m.room.create",
+            "",
+            json!({"creator": alice, "room_version": "10", "type": "m.space"}),
+        )
+        .await;
+        for index in 0..3 {
+            let child = format!("!child{index}:example.org");
+            seed_room(&ctx, &child, alice, "public").await;
+            seed_state_event(
+                &ctx,
+                "!space:example.org",
+                alice,
+                "m.space.child",
+                &child,
+                json!({"via": ["example.org"]}),
+            )
+            .await;
+        }
+
+        let (status, json) = response_json(
+            get_space_hierarchy(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v1/rooms/!space:example.org/hierarchy?limit=1",
+                    Some(&token),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["rooms"].as_array().unwrap().len(), 1);
+        assert!(json["next_batch"].is_string());
+    }
+
+    #[tokio::test]
+    async fn remote_authoriser_comes_from_a_remote_joined_server() {
+        use shitpost_core::types::StateMap;
+        let ctx = federated_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let room = "!restricted:example.org";
+        seed_room(&ctx, room, alice, "restricted").await;
+
+        let (remote, seen) = spawn_server(|name, _method, uri, _body| {
+            if uri.contains("/state/") {
+                let bob = format!("@bob:{name}");
+                (
+                    200,
+                    json!({"pdus": [
+                        {"type": "m.room.create", "state_key": "", "sender": bob,
+                         "content": {"creator": bob}},
+                        {"type": "m.room.power_levels", "state_key": "",
+                         "content": {"invite": 50, "users_default": 0}},
+                        {"type": "m.room.member", "state_key": bob,
+                         "content": {"membership": "join"}},
+                    ]})
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        let bob = format!("@bob:{remote}");
+        let mut state_ids = StateMap::<String>::new();
+        let member_event = seed_state_event(
+            &ctx,
+            room,
+            alice,
+            "m.room.member",
+            &bob,
+            json!({"membership": "join"}),
+        )
+        .await;
+        state_ids.insert(("m.room.member".to_owned(), bob.clone()), member_event);
+        // No local joined user: the local authoriser search must miss.
+        ctx.database
+            .execute_unprepared(&format!(
+                "DELETE FROM local_current_membership WHERE room_id = '{room}'"
+            ))
+            .await
+            .unwrap();
+
+        let authoriser = crate::event_auth::get_user_which_could_invite(&ctx, room, &state_ids)
+            .await
+            .unwrap();
+        assert_eq!(authoriser, bob);
+        assert!(seen.lock().unwrap()[0].1.contains("/state/"));
+    }
 
     #[test]
     fn room_list_batch_tokens_round_trip() {

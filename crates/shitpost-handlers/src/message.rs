@@ -19,14 +19,18 @@
 //! verifies the missing signature locally; see the data-gaps note in the report.
 
 use ruma::canonical_json::{CanonicalJsonObject, CanonicalJsonValue, to_canonical_value};
-use ruma::events::TimelineEventType;
+use ruma::events::{StateEventType, TimelineEventType};
 use ruma::room_version_rules::RoomVersionRules;
+use ruma::state_res::{
+    StateMap as RumaStateMap, auth_types_for_event, check_state_dependent_auth_rules,
+};
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 use shitpost_core::types::{
     EventBase, PersistResult, StateMap, StoredEvent, UnpersistedEventContext,
 };
 use shitpost_core::{ApiError, Result};
-use shitpost_data::sea_orm::TransactionTrait;
+use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
 
 use crate::Ctx;
 use crate::event_auth;
@@ -125,6 +129,18 @@ impl PreparedClientEvent {
     pub fn event_id(&self) -> &str {
         &self.input.event.event_id
     }
+
+    /// The signed wire PDU of a planned event, for a federation handshake that
+    /// must send it before it is persisted (remote invite).
+    pub fn pdu_json(&self) -> &Value {
+        &self.input.pdu_json
+    }
+
+    /// Replace the wire PDU with the resident server's returned copy (which
+    /// carries its signature) before persisting.
+    pub fn set_pdu_json(&mut self, pdu: Value) {
+        self.input.pdu_json = pdu;
+    }
 }
 
 /// Synapse `EventCreationHandler.create_event`'s suspended-account gate
@@ -219,9 +235,16 @@ pub(crate) async fn reject_suspended_client_event(
 /// preflight (validation, DAG build, auth rules, push evaluation). All reads;
 /// run outside any persist transaction.
 pub async fn plan_client_event(ctx: &Ctx, request: &ClientEventRequest) -> Result<ClientEventPlan> {
-    if request.event_type == "m.room.member" {
+    if request.event_type == "m.room.member"
+        && (request.state_key.is_none()
+            || request
+                .content
+                .get("membership")
+                .and_then(|value| value.as_str())
+                .is_none())
+    {
         return Err(ApiError::internal_error(
-            "Tried to send member event through non-member codepath",
+            "member event without state_key and membership content",
         ));
     }
 
@@ -523,6 +546,28 @@ async fn lookup_txn_id(ctx: &Ctx, request: &ClientEventRequest) -> Result<Option
 // create_new_client_event
 // ---------------------------------------------------------------------------
 
+/// MSC4242 `prev_state_events`: the state DAG's 20 most recent extremities,
+/// ties broken by event id so every server emits the same list (the field is
+/// capped at 20, so the oldest ones are dropped).
+async fn state_extremity_tips(ctx: &Ctx, room_id: &str) -> Result<Vec<String>> {
+    let rows = ctx
+        .database
+        .query_all_raw(shitpost_data::repo::sql_stmt(
+            ctx.database.get_database_backend(),
+            "SELECT s.event_id FROM room_state_extremities AS s \
+             INNER JOIN events AS e USING (event_id) \
+             WHERE s.room_id = ? ORDER BY e.depth DESC, s.event_id ASC LIMIT 20",
+            [room_id.into()],
+        ))
+        .await
+        .map_err(db)?;
+    let mut tips = Vec::with_capacity(rows.len());
+    for row in rows {
+        tips.push(row.try_get::<String>("", "event_id").map_err(db)?);
+    }
+    Ok(tips)
+}
+
 /// Synapse `create_new_client_event` + `EventBuilder.build`: prev events from
 /// the forward extremities, depth one past the deepest prev, auth events from
 /// the current state, and the content hash / reference hash that mint the
@@ -561,12 +606,7 @@ async fn build_client_event(
         Some(if is_create {
             Vec::new()
         } else {
-            let tips = shitpost_data::repo::rooms::get_state_forward_extremities_for_room(
-                &ctx.database,
-                &request.room_id,
-            )
-            .await
-            .map_err(db)?;
+            let tips = state_extremity_tips(ctx, &request.room_id).await?;
             if tips.is_empty() {
                 return Err(ApiError::forbidden(format!(
                     "Room {} has no state extremities to build on",
@@ -687,12 +727,7 @@ async fn build_pdu_fields(
         let tips = if is_create {
             Vec::new()
         } else {
-            shitpost_data::repo::rooms::get_state_forward_extremities_for_room(
-                &ctx.database,
-                &event.room_id,
-            )
-            .await
-            .map_err(db)?
+            state_extremity_tips(ctx, &event.room_id).await?
         };
         Some(tips)
     } else {
@@ -702,6 +737,11 @@ async fn build_pdu_fields(
     let (current_state, _state_group) = state_before_at_tips(ctx, rules, state_tips).await?;
     if let Some(prev_state) = &mut prev_state_events {
         add_out_of_band_membership(ctx, event, &current_state, prev_state).await?;
+        // The field is capped at 20: a pushed supersession wins over the
+        // oldest other tip.
+        if prev_state.len() > 20 {
+            prev_state.remove(19);
+        }
     }
     let auth_event_ids = event_auth::compute_auth_events(
         rules,
@@ -902,6 +942,23 @@ fn mint_event_id(
 }
 
 pub fn reference_hash_for_pdu(pdu: &Value, rules: &RoomVersionRules) -> Result<String> {
+    // MSC4242: a create's room id is its event id, so the create must not
+    // carry a `room_id` at all (version 12 tolerates a matching one).
+    if pdu.get("type").and_then(Value::as_str) == Some("m.room.create")
+        && pdu.get("state_key").and_then(Value::as_str) == Some("")
+        && pdu.get("room_id").is_some()
+    {
+        let version = pdu
+            .get("content")
+            .and_then(|content| content.get("room_version"))
+            .and_then(Value::as_str)
+            .unwrap_or("1");
+        if shitpost_core::room_version::create_omits_room_id(version) {
+            return Err(ApiError::bad_json(format!(
+                "m.room.create must not carry a room_id in {version}"
+            )));
+        }
+    }
     let mut canonical: CanonicalJsonObject =
         match to_canonical_value(pdu).map_err(signature_error)? {
             CanonicalJsonValue::Object(object) => object,
@@ -1920,6 +1977,8 @@ struct StoredPdu {
     room_id: Option<ruma::OwnedRoomId>,
     sender: ruma::OwnedUserId,
     origin_server_ts: ruma::MilliSecondsSinceUnixEpoch,
+    /// The event's depth, the v1 resolver's primary ordering key.
+    depth: i64,
     event_type: ruma::events::TimelineEventType,
     content: Box<serde_json::value::RawValue>,
     state_key: Option<String>,
@@ -2009,6 +2068,7 @@ fn stored_pdu_from_json(id: &str, body: &str) -> Result<StoredPdu> {
             std::time::UNIX_EPOCH + std::time::Duration::from_millis(ts.max(0) as u64),
         )
         .unwrap_or_else(ruma::MilliSecondsSinceUnixEpoch::now),
+        depth: value.get("depth").and_then(Value::as_i64).unwrap_or(0),
         event_type: ruma::events::TimelineEventType::from(get_str("type").unwrap_or_default()),
         content: content_raw,
         state_key: get_str("state_key"),
@@ -2021,8 +2081,9 @@ fn stored_pdu_from_json(id: &str, body: &str) -> Result<StoredPdu> {
 /// The state before an event built on `tips` (Synapse
 /// `state.calculate_context_info`): when every tip shares one state group the
 /// group is reused; when the tips disagree (a forked DAG) the maps are state
-/// resolved (ruma v2 algorithm) and the caller persist snapshots the result
-/// as a fresh group.
+/// resolved — with ruma's v2 algorithm, or the v1 resolver for room version 1,
+/// the only version that predates it — and the caller persist snapshots the
+/// result as a fresh group.
 pub(crate) async fn state_before_at_tips(
     ctx: &Ctx,
     rules: &RoomVersionRules,
@@ -2074,6 +2135,11 @@ pub(crate) async fn state_before_at_tips(
         return Ok((map, groups[0]));
     }
 
+    // Only version 1 predates state resolution v2.
+    if rules.state_res.v2_rules().is_none() {
+        return state_before_at_tips_v1(ctx, rules, maps).await;
+    }
+
     // Auth chains per map (one set per input map).
     let mut auth_chains: Vec<std::collections::HashSet<String>> = Vec::with_capacity(maps.len());
     let mut preload: std::collections::BTreeMap<String, String> = Default::default();
@@ -2100,17 +2166,11 @@ pub(crate) async fn state_before_at_tips(
         pdus.insert(id.clone(), stored_pdu_from_json(id, body)?);
     }
 
-    // Ruma models state resolution v1 without any v2 rules, while real room
-    // versions 1 and 2 predate v2. Versions 1, 2 therefore run v2's algorithm
-    // here with v6's rules — a documented divergence from the spec's v1
-    // algorithm, which this server does not implement.
-    let v2_rules = match rules.state_res.v2_rules() {
-        Some(v2_rules) => *v2_rules,
-        None => *RoomVersionRules::V6
-            .state_res
-            .v2_rules()
-            .expect("room version 6 uses state resolution v2"),
-    };
+    // Version 1 returned above; every other version has v2 rules.
+    let v2_rules = *rules
+        .state_res
+        .v2_rules()
+        .expect("versions returned above use state resolution v2");
     let chain_sets: Vec<ruma::state_res::utils::event_id_set::EventIdSet<ruma::OwnedEventId>> =
         auth_chains
             .into_iter()
@@ -2174,6 +2234,271 @@ pub(crate) async fn state_before_at_tips(
             .collect(),
         None,
     ))
+}
+
+/// State resolution v1 (Synapse `state/v1.py`), for room version 1.
+///
+/// ruma implements only v2, so this carries the version-1 algorithm: split
+/// the tips' maps into unconflicted and conflicted state, then walk the
+/// conflicted events — power levels, join rules, memberships, everything else
+/// — under the auth rules of the state resolved so far.
+async fn state_before_at_tips_v1(
+    ctx: &Ctx,
+    rules: &RoomVersionRules,
+    maps: Vec<RumaStateMap<ruma::OwnedEventId>>,
+) -> Result<(StateMap<String>, Option<i64>)> {
+    let (unconflicted, conflicted) = separate_state_sets(&maps);
+
+    let mut pdus: std::collections::HashMap<String, StoredPdu> = Default::default();
+    let mut conflicted_events: std::collections::BTreeMap<
+        (StateEventType, String),
+        Vec<StoredPdu>,
+    > = Default::default();
+    for (key, ids) in conflicted {
+        let mut events = Vec::with_capacity(ids.len());
+        for id in ids {
+            let body = shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
+                .await
+                .map_err(db)?
+                .ok_or_else(|| {
+                    ApiError::internal_error(format!("state resolution: event {id} missing"))
+                })?;
+            let pdu = stored_pdu_from_json(id.as_str(), &body)?;
+            pdus.insert(id.to_string(), pdu.clone());
+            events.push(pdu);
+        }
+        conflicted_events.insert(key, events);
+    }
+
+    // The auth state comes from the unconflicted map, restricted to the auth
+    // types the conflicted events actually read (Synapse
+    // `_create_auth_events_from_maps`). The events themselves are fetched
+    // here; ones missing from the store are pruned.
+    let mut wanted: std::collections::BTreeSet<(StateEventType, String)> = Default::default();
+    for events in conflicted_events.values() {
+        for event in events {
+            for key in auth_types_for_event(
+                &event.event_type,
+                &event.sender,
+                event.state_key.as_deref(),
+                &event.content,
+                &rules.authorization,
+            )
+            .map_err(|error| ApiError::internal_error(format!("auth_types_for_event: {error}")))?
+            {
+                wanted.insert(key);
+            }
+        }
+    }
+    let mut auth: RumaStateMap<ruma::OwnedEventId> = Default::default();
+    for key in wanted {
+        let Some(id) = unconflicted.get(&key) else {
+            continue;
+        };
+        if !pdus.contains_key(id.as_str()) {
+            let Some(body) =
+                shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
+                    .await
+                    .map_err(db)?
+            else {
+                continue;
+            };
+            pdus.insert(id.to_string(), stored_pdu_from_json(id.as_str(), &body)?);
+        }
+        auth.insert(key, id.clone());
+    }
+
+    let resolved = resolve_state_v1(rules, unconflicted, &conflicted_events, auth, &pdus)?;
+    Ok((
+        resolved
+            .into_iter()
+            .map(|((ty, key), id)| ((ty.to_string(), key), id.to_string()))
+            .collect(),
+        None,
+    ))
+}
+
+/// Split the state sets into the state no set disagrees on and the state at
+/// least two sets do (Synapse `_seperate`).
+#[allow(clippy::type_complexity)]
+fn separate_state_sets(
+    maps: &[RumaStateMap<ruma::OwnedEventId>],
+) -> (
+    RumaStateMap<ruma::OwnedEventId>,
+    std::collections::BTreeMap<
+        (StateEventType, String),
+        std::collections::BTreeSet<ruma::OwnedEventId>,
+    >,
+) {
+    let mut maps = maps.iter();
+    let mut unconflicted = maps.next().cloned().unwrap_or_default();
+    let mut conflicted: std::collections::BTreeMap<_, std::collections::BTreeSet<_>> =
+        Default::default();
+    for map in maps {
+        for (key, value) in map {
+            match unconflicted.get(key) {
+                None => match conflicted.get_mut(key) {
+                    Some(values) => {
+                        values.insert(value.clone());
+                    }
+                    None => {
+                        unconflicted.insert(key.clone(), value.clone());
+                    }
+                },
+                Some(existing) if existing != value => {
+                    let mut values = std::collections::BTreeSet::new();
+                    values.insert(existing.clone());
+                    values.insert(value.clone());
+                    unconflicted.remove(key);
+                    conflicted.insert(key.clone(), values);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    (unconflicted, conflicted)
+}
+
+fn sha1_hex(id: &ruma::EventId) -> String {
+    format!("{:x}", Sha1::digest(id.as_str().as_bytes()))
+}
+
+/// Resolve one conflicted key whose events decide later auth (power levels,
+/// join rules, memberships): ascending depth then descending event id hash,
+/// accept the first, then each next only while it authenticates against the
+/// resolved-so-far state; stop at the first failure (Synapse
+/// `_resolve_auth_events`; spec v1 "resolution" step 3).
+fn resolve_auth_events(
+    rules: &RoomVersionRules,
+    events: &[StoredPdu],
+    auth: &RumaStateMap<ruma::OwnedEventId>,
+    pdus: &std::collections::HashMap<String, StoredPdu>,
+) -> Result<ruma::OwnedEventId> {
+    let mut ordered: Vec<&StoredPdu> = events.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| sha1_hex(&b.id).cmp(&sha1_hex(&a.id)))
+    });
+
+    // Only the auth types of this conflict's events matter, so a resolved
+    // join rule (say) does not leak into a power-level check.
+    let mut auth_types: std::collections::BTreeSet<(StateEventType, String)> = Default::default();
+    for event in &ordered {
+        for key in auth_types_for_event(
+            &event.event_type,
+            &event.sender,
+            event.state_key.as_deref(),
+            &event.content,
+            &rules.authorization,
+        )
+        .map_err(|error| ApiError::internal_error(format!("auth_types_for_event: {error}")))?
+        {
+            auth_types.insert(key);
+        }
+    }
+    let mut state: RumaStateMap<ruma::OwnedEventId> = auth
+        .iter()
+        .filter(|(key, _)| auth_types.contains(*key))
+        .map(|(key, id)| (key.clone(), id.clone()))
+        .collect();
+
+    let mut previous = ordered[0];
+    for event in &ordered[1..] {
+        state.insert(
+            (
+                StateEventType::from(previous.event_type.to_string()),
+                previous.state_key.clone().unwrap_or_default(),
+            ),
+            previous.id.clone(),
+        );
+        if check_state_dependent_auth_rules(
+            &rules.authorization,
+            *event,
+            |event_type, state_key| {
+                state
+                    .get(&(event_type.clone(), state_key.to_owned()))
+                    .and_then(|id| pdus.get(id.as_str()))
+            },
+        )
+        .is_ok()
+        {
+            previous = event;
+        } else {
+            return Ok(previous.id.clone());
+        }
+    }
+    Ok(previous.id.clone())
+}
+
+/// Resolve a conflicted key with no say over auth: the highest depth and
+/// lowest event id hash that authenticates, else the last of that order
+/// (Synapse `_resolve_normal_events`).
+fn resolve_normal_events(
+    rules: &RoomVersionRules,
+    events: &[StoredPdu],
+    auth: &RumaStateMap<ruma::OwnedEventId>,
+    pdus: &std::collections::HashMap<String, StoredPdu>,
+) -> ruma::OwnedEventId {
+    let mut ordered: Vec<&StoredPdu> = events.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.depth
+            .cmp(&a.depth)
+            .then_with(|| sha1_hex(&a.id).cmp(&sha1_hex(&b.id)))
+    });
+    let mut last = None;
+    for event in &ordered {
+        if check_state_dependent_auth_rules(
+            &rules.authorization,
+            *event,
+            |event_type, state_key| {
+                auth.get(&(event_type.clone(), state_key.to_owned()))
+                    .and_then(|id| pdus.get(id.as_str()))
+            },
+        )
+        .is_ok()
+        {
+            return event.id.clone();
+        }
+        last = Some(event.id.clone());
+    }
+    last.expect("a conflicted key always has at least two events")
+}
+
+/// The resolved state of a conflicting map set: the unconflicted state, plus
+/// the authored conflicts resolved in spec order (Synapse
+/// `_resolve_state_events`).
+fn resolve_state_v1(
+    rules: &RoomVersionRules,
+    mut unconflicted: RumaStateMap<ruma::OwnedEventId>,
+    conflicted: &std::collections::BTreeMap<(StateEventType, String), Vec<StoredPdu>>,
+    mut auth: RumaStateMap<ruma::OwnedEventId>,
+    pdus: &std::collections::HashMap<String, StoredPdu>,
+) -> Result<RumaStateMap<ruma::OwnedEventId>> {
+    let mut resolved: RumaStateMap<ruma::OwnedEventId> = Default::default();
+    for phase in [
+        StateEventType::RoomPowerLevels,
+        StateEventType::RoomJoinRules,
+        StateEventType::RoomMember,
+    ] {
+        for (key, events) in conflicted {
+            if key.0 != phase {
+                continue;
+            }
+            let id = resolve_auth_events(rules, events, &auth, pdus)?;
+            auth.insert(key.clone(), id.clone());
+            resolved.insert(key.clone(), id);
+        }
+    }
+    for (key, events) in conflicted {
+        if resolved.contains_key(key) {
+            continue;
+        }
+        let id = resolve_normal_events(rules, events, &auth, pdus);
+        resolved.insert(key.clone(), id);
+    }
+    unconflicted.extend(resolved);
+    Ok(unconflicted)
 }
 
 /// `(type, state_key) -> event_id` at one event.
@@ -2419,6 +2744,7 @@ mod tests {
         json.insert("type".to_owned(), json!(event_type));
         json.insert("origin_server_ts".to_owned(), json!(1000));
         json.insert("content".to_owned(), content.clone());
+        json.insert("depth".to_owned(), json!(stream));
         if let Some(state_key) = state_key {
             json.insert("state_key".to_owned(), json!(state_key));
         }
@@ -2972,6 +3298,82 @@ mod tests {
         assert!(pdu.get("auth_events").is_none());
     }
 
+    /// MSC4242 create events have no `room_id` (the create event id is the
+    /// room id), and a wire `room_id` is refused; version 12 accepts one.
+    #[test]
+    fn state_dag_create_rejects_room_id() {
+        let rules = event_auth::room_version_rules(shitpost_core::room_version::MSC4242).unwrap();
+        let create = ClientEventRequest {
+            room_id: "!room:example.org".to_owned(),
+            sender: "@alice:example.org".to_owned(),
+            device_id: None,
+            event_type: "m.room.create".to_owned(),
+            state_key: Some(String::new()),
+            content: json!({"room_version": shitpost_core::room_version::MSC4242}),
+            txn_id: None,
+            origin_server_ts: Some(1000),
+            redacts: None,
+        };
+        let pdu = build_pdu_json(&create, &[], Some(&[]), &[], 1, 1000, &rules).unwrap();
+        assert!(pdu.get("room_id").is_none());
+        assert!(reference_hash_for_pdu(&pdu, &rules).is_ok());
+
+        let mut with_room_id = pdu;
+        with_room_id["room_id"] = json!("!room:example.org");
+        let error = reference_hash_for_pdu(&with_room_id, &rules).unwrap_err();
+        assert!(
+            error_text(&error).contains("room_id"),
+            "{}",
+            error_text(&error)
+        );
+
+        // Version 12 derives the id too, but tolerates the field.
+        let v12 = event_auth::room_version_rules("12").unwrap();
+        let mut v12_pdu = with_room_id;
+        v12_pdu["content"]["room_version"] = json!("12");
+        assert!(reference_hash_for_pdu(&v12_pdu, &v12).is_ok());
+    }
+
+    /// `prev_state_events` is capped at the 20 most recent extremities; equal
+    /// depths break on event id, and the oldest ones are dropped.
+    #[tokio::test]
+    async fn state_extremity_tips_cap_at_the_newest_twenty() {
+        let ctx = test_ctx(test_db().await).await;
+        let room = "!room:example.org";
+        // 25 extremities on unique streams; `$e24z` is then given the depth
+        // `$e24` already has, so the tie-break decides which comes first.
+        for index in 1..=25_i64 {
+            let id = format!("$e{index:02}");
+            seed_event(
+                &ctx.database,
+                &id,
+                "@alice:example.org",
+                "m.room.topic",
+                Some(""),
+                json!({}),
+                index,
+            )
+            .await;
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO room_state_extremities (room_id, event_id) VALUES \
+                     ('{room}', '{id}')"
+                ))
+                .await
+                .unwrap();
+        }
+        ctx.database
+            .execute_unprepared("UPDATE events SET depth = 24 WHERE event_id = '$e25'")
+            .await
+            .unwrap();
+
+        let tips = state_extremity_tips(&ctx, room).await.unwrap();
+        assert_eq!(tips.len(), 20);
+        assert_eq!(tips[0], "$e24", "the event-id tie-break puts $e24 first");
+        assert_eq!(tips[1], "$e25");
+        assert_eq!(tips[19], "$e06", "the five oldest are dropped");
+    }
+
     /// The state-DAG version is advertised as stateful, version 12 keeps the
     /// old wire shape.
     #[test]
@@ -3022,18 +3424,16 @@ mod tests {
         assert_eq!(wire["content"]["membership"], "join");
     }
 
-    /// A conflicting state path on a room version below 6: ruma has no
-    /// state-resolution v1, so `state_before_at_tips` falls back to version
-    /// 6's v2 rules instead of erroring.
-    #[tokio::test]
-    async fn conflicting_state_below_v6_resolves() {
+    /// Seed a room with two forks whose state groups disagree on the topic,
+    /// for `version`.
+    async fn conflict_fixture(version: &str) -> Ctx {
         let ctx = test_ctx(test_db().await).await;
         shitpost_data::repo::rooms::store_room(
             &ctx.database,
             "!room:example.org",
             "@alice:example.org",
             false,
-            "1",
+            version,
         )
         .await
         .unwrap();
@@ -3045,7 +3445,7 @@ mod tests {
             "@alice:example.org",
             "m.room.create",
             Some(""),
-            json!({"creator": "@alice:example.org", "room_version": "1"}),
+            json!({"creator": "@alice:example.org", "room_version": version}),
             1,
         )
         .await;
@@ -3165,12 +3565,19 @@ mod tests {
                 .await
                 .unwrap();
         }
+        ctx
+    }
 
+    /// Version 1 runs the v1 resolver: the unconflicted state survives and the
+    /// conflicted topic resolves to the deeper of the two authentic events.
+    #[tokio::test]
+    async fn conflicting_state_in_version_one_resolves() {
+        let ctx = conflict_fixture("1").await;
         let rules = event_auth::room_version_rules("1").unwrap();
         let (state, group) =
             state_before_at_tips(&ctx, &rules, &["$tipA".to_owned(), "$tipB".to_owned()])
                 .await
-                .expect("version 1 conflict must resolve through the v2 fallback");
+                .expect("version 1 conflict must resolve with the v1 algorithm");
         assert!(group.is_none());
         assert_eq!(
             state.get(&("m.room.create".to_owned(), String::new())),
@@ -3179,6 +3586,29 @@ mod tests {
         assert_eq!(
             state.get(&("m.room.member".to_owned(), "@alice:example.org".to_owned())),
             Some(&"$join".to_owned())
+        );
+        assert_eq!(
+            state.get(&("m.room.topic".to_owned(), String::new())),
+            Some(&"$topicB".to_owned()),
+            "the deeper topic must win"
+        );
+    }
+
+    /// Version 2 has never used v1: its conflict resolves through ruma's v2
+    /// algorithm and still keeps the unconflicted state.
+    #[tokio::test]
+    async fn conflicting_state_in_version_two_uses_v2() {
+        let ctx = conflict_fixture("2").await;
+        let rules = event_auth::room_version_rules("2").unwrap();
+        assert!(rules.state_res.v2_rules().is_some());
+        let (state, group) =
+            state_before_at_tips(&ctx, &rules, &["$tipA".to_owned(), "$tipB".to_owned()])
+                .await
+                .expect("version 2 conflict must resolve");
+        assert!(group.is_none());
+        assert_eq!(
+            state.get(&("m.room.create".to_owned(), String::new())),
+            Some(&"$create".to_owned())
         );
         assert!(
             matches!(

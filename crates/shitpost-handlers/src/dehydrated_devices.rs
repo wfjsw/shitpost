@@ -121,8 +121,33 @@ fn parse_device_data<T>(raw: &Raw<T>) -> Result<JsonValue> {
     Ok(value)
 }
 
+/// The dehydrated-device endpoints are hidden when the feature is off for
+/// this user (global switch + per-user override).
+async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc3814",
+        ctx.config.dehydrated_devices_enabled,
+    )
+    .await?
+    {
+        return Err(ApiError::not_found("Dehydrated devices are disabled"));
+    }
+    Ok(())
+}
+
 /// The public Curve25519 identity key must be the device id, unpadded Base64.
 fn check_device_id_is_identity_key(device_id: &str) -> Result<()> {
+    // `Base64::parse` also accepts padded input; MSC3814 requires the unpadded
+    // form (43 characters for a 32-byte key).
+    if device_id.contains('=')
+        || !device_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return Err(ApiError::invalid_param("device_id must be unpadded Base64"));
+    }
     let key: ruma::serde::Base64 = ruma::serde::Base64::parse(device_id)
         .map_err(|_| ApiError::invalid_param("device_id must be unpadded Base64"))?;
     if key.as_bytes().len() != 32 {
@@ -190,6 +215,7 @@ async fn check_device_keys(
 /// `PUT /_matrix/client/v3/dehydrated_device` — upload a dehydrated device.
 pub async fn put_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = crate::auth::login::authenticate(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let request = parse_request::<put_dehydrated_device::unstable::Request>(request, 0)?;
     let device_id = request.device_id.clone();
     check_device_id_is_identity_key(device_id.as_str())?;
@@ -327,6 +353,7 @@ pub async fn put_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 /// `GET /_matrix/client/v3/dehydrated_device` — read the device metadata.
 pub async fn get_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = crate::auth::login::authenticate(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let _ = parse_request::<get_dehydrated::unstable::Request>(request, 0)?;
     let row = dehydrated_repo::get_dehydrated_device(&ctx.database, &session.user_id)
         .await
@@ -353,6 +380,7 @@ pub async fn get_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
 /// `next_batch` body field. Both are served. Reads are non-destructive.
 pub async fn get_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = crate::auth::login::authenticate(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
 
     // Both the stable and unstable prefixes end in `.../{deviceId}/events`;
     // read the segment before the final `events` for either method.
@@ -436,6 +464,7 @@ pub async fn get_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 /// `DELETE /_matrix/client/v3/dehydrated_device` — delete without UIAA.
 pub async fn delete_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = crate::auth::login::authenticate(ctx, &request).await?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let _ = parse_request::<delete_dehydrated_device::unstable::Request>(request, 0)?;
 
     let txn = ctx.database.begin().await.map_err(db_error)?;
@@ -504,7 +533,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    const USER: &str = "@alice:example.org";
+    pub(super) const USER: &str = "@alice:example.org";
 
     async fn test_db() -> DatabaseConnection {
         let mut opt = ConnectOptions::new("sqlite::memory:");
@@ -512,6 +541,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -537,7 +567,7 @@ mod tests {
         db
     }
 
-    async fn test_ctx() -> Ctx {
+    pub(super) async fn test_ctx() -> Ctx {
         let config = shitpost_core::Config {
             public_base_url: None,
             ldap: shitpost_core::config::LdapConfig::default(),
@@ -888,6 +918,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_rejects_a_padded_device_id() {
+        let ctx = test_ctx().await;
+        let (key, key_id) = seed_self_signing(&ctx).await;
+        // A 32-byte key with standard Base64 padding (44 chars) is valid
+        // Base64 but not the unpadded form MSC3814 requires.
+        let device = format!("{}=", device_id());
+        let err = put_dehydrated_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                Some(put_body(&device, &key, &key_id)),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(errcode(&err), "M_INVALID_PARAM");
+    }
+
+    #[tokio::test]
     async fn events_page_without_deleting_and_reject_a_wrong_device() {
         let ctx = test_ctx().await;
         let (key, key_id) = seed_self_signing(&ctx).await;
@@ -1048,5 +1098,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod feature_gate_tests {
+    use super::tests::{USER, test_ctx};
+    use super::*;
+    use shitpost_data::sea_orm::ConnectionTrait;
+
+    #[tokio::test]
+    async fn per_user_override_controls_the_dehydrated_gate() {
+        let mut ctx = test_ctx().await;
+        ensure_enabled(&ctx, USER).await.expect("default on");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('{USER}', 'org.matrix.msc3814', FALSE)"
+            ))
+            .await
+            .unwrap();
+        let error = ensure_enabled(&ctx, USER).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+
+        ctx.config.dehydrated_devices_enabled = false;
+        ctx.database
+            .execute_unprepared(&format!(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '{USER}' AND feature = 'org.matrix.msc3814'"
+            ))
+            .await
+            .unwrap();
+        ensure_enabled(&ctx, USER)
+            .await
+            .expect("enabled by override");
     }
 }

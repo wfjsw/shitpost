@@ -6,7 +6,7 @@
 //! reads before it knows what it may do; every one of them is a pure function of
 //! (`Ctx`, request) and answers from `Config` plus SQL, never process memory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -17,7 +17,6 @@ use ruma::api::client::discovery::{
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use serde_json::{Value as JsonValue, json};
 use shitpost_core::{ApiError, Result};
-use shitpost_data::sea_orm::{ConnectionTrait, DbErr, Value as DbValue};
 
 use crate::Ctx;
 use crate::auth::login;
@@ -135,55 +134,20 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
     }
 
     // Per-user overrides (Synapse: the `per_user_experimental_features` table,
-    // `storage/databases/main/experimental_features.py`). The overlay is SQL
-    // or it does not exist — there is no process-local feature map.
+    // `storage/databases/main/experimental_features.py`). A row beats the
+    // server-wide default in both directions.
     if let Some(user_id) = user_id {
-        for feature in per_user_enabled_features(ctx, user_id).await? {
-            features.insert(feature, true);
+        for (feature, enabled) in
+            crate::experimental_features::overrides(&ctx.database, user_id).await?
+        {
+            if enabled {
+                features.insert(feature, true);
+            } else {
+                features.remove(&feature);
+            }
         }
     }
     Ok(features)
-}
-
-/// Synapse `ExperimentalFeaturesStore.list_enabled_features`: the feature
-/// names enabled for this user in `per_user_experimental_features`.
-///
-/// The table is Synapse delta `76/03` and is not in this tree's migrations yet
-/// (see the report's data gaps). Until it lands, an absent table reads as "no
-/// overrides" — the same answer a table with no rows for this user gives —
-/// so `/versions` keeps serving; the query is still the only source of
-/// overrides.
-async fn per_user_enabled_features(ctx: &Ctx, user_id: &str) -> Result<BTreeSet<String>> {
-    let statement = shitpost_data::repo::sql_stmt(
-        ctx.database.get_database_backend(),
-        "SELECT feature FROM per_user_experimental_features \
-         WHERE user_id = ? AND enabled = TRUE",
-        [DbValue::from(user_id)],
-    );
-    match ctx.database.query_all_raw(statement).await {
-        Ok(rows) => {
-            let mut out = BTreeSet::new();
-            for row in rows {
-                let feature: String = row.try_get_by_index(0).map_err(db)?;
-                out.insert(feature);
-            }
-            Ok(out)
-        }
-        // `no such table` / `does not exist`: the migration is a data-layer
-        // seam (see data gaps). Any other error is a real fault.
-        Err(error) if is_missing_table(&error) => Ok(BTreeSet::new()),
-        Err(error) => Err(db(error)),
-    }
-}
-
-/// The two "table is not there yet" wordings SQLite and Postgres use.
-fn is_missing_table(error: &DbErr) -> bool {
-    let text = error.to_string().to_ascii_lowercase();
-    text.contains("no such table") || text.contains("does not exist")
-}
-
-fn db(error: DbErr) -> ApiError {
-    ApiError::internal_error(format!("database error: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +465,7 @@ mod tests {
         EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
     use shitpost_data::DatabaseConnection;
+    use shitpost_data::sea_orm::ConnectionTrait;
     // `ConnectionTrait` is already in scope through `use super::*`.
     use shitpost_data::sea_orm::{ConnectOptions, Database};
 
@@ -544,6 +509,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
@@ -681,6 +647,32 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert!(json_body(response).await["unstable_features"].is_object());
+    }
+
+    #[tokio::test]
+    async fn get_versions_honours_per_user_feature_overrides() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEVICE", "alice-token").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4306', TRUE), \
+                        ('@alice:example.org', 'org.matrix.msc4140', FALSE)",
+            )
+            .await
+            .unwrap();
+
+        let response = get_versions(
+            &ctx,
+            request("/_matrix/client/versions", Some("alice-token")),
+        )
+        .await
+        .unwrap();
+        let body = json_body(response).await;
+        let features = body["unstable_features"].as_object().unwrap();
+        assert_eq!(features["org.matrix.msc4306"], json!(true));
+        assert!(!features.contains_key("org.matrix.msc4140"));
+        assert_eq!(features["org.matrix.msc3814"], json!(true));
     }
 
     #[tokio::test]

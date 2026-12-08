@@ -388,6 +388,14 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         .query()
         .and_then(|query| old_sync::query_pairs(query).get("filter").cloned());
     let parsed: SyncRequest = parse_request(request, "/_matrix/client/v3/sync")?;
+    // sync.yaml (`set_presence`): polling marks the client online by default,
+    // `offline` leaves the stored presence alone, and `unavailable` marks it
+    // idle.
+    match parsed.set_presence {
+        PresenceState::Offline => {}
+        PresenceState::Unavailable => apply_presence(ctx, &user_id, "unavailable", None).await?,
+        _ => apply_presence(ctx, &user_id, "online", None).await?,
+    }
     let filter = FilterCollection::resolve(ctx, &user_id, filter_arg.as_deref()).await?;
 
     let instances = stream_instances(ctx).await?;
@@ -3102,6 +3110,24 @@ pub async fn set_typing(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
+    // `thread_id` must be a non-empty string when present. ruma would report
+    // a non-string as `M_BAD_JSON`, so the raw body is checked first for the
+    // spec's `M_INVALID_PARAM`.
+    let body = request.body().as_ref();
+    if !body.is_empty() {
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|error| ApiError::bad_json(format!("Content not JSON: {error}")))?;
+        if let Some(thread_id) = value.get("thread_id") {
+            match thread_id {
+                Value::String(thread_id) if !thread_id.is_empty() => {}
+                _ => {
+                    return Err(ApiError::invalid_param(
+                        "thread_id field must be a non-empty string",
+                    ));
+                }
+            }
+        }
+    }
     let parsed: create_receipt::v3::Request = parse_request(
         request,
         "/_matrix/client/v3/rooms/{roomId}/receipt/{receiptType}/{eventId}",
@@ -3119,11 +3145,51 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             parsed.room_id
         )));
     }
+    let receipt_type = receipt_type_str(&parsed.receipt_type);
     let thread_id = receipt_thread_str(&parsed.thread);
+    // `m.fully_read` is room account data, not a receipt, and takes no
+    // thread (`receipts.yaml`'s incompatible-receipt-type row).
+    if receipt_type == "m.fully_read" {
+        if thread_id.is_some() {
+            return Err(ApiError::invalid_param(
+                "thread_id is not supported for m.fully_read receipts",
+            ));
+        }
+        let content = json!({ "event_id": parsed.event_id });
+        let txn = ctx.database.begin().await.map_err(db)?;
+        shitpost_data::repo::account_data::add_account_data_to_room_txn(
+            &txn,
+            &user_id,
+            parsed.room_id.as_str(),
+            "m.fully_read",
+            &content,
+        )
+        .await
+        .map_err(db)?;
+        txn.commit().await.map_err(db)?;
+        ctx.notify.publish("account_data");
+        return respond(create_receipt::v3::Response::new());
+    }
+    // A thread receipt must name the thread the event is actually in;
+    // `main` must name a main-timeline event (Synapse `ReceiptsHandler`).
+    if let Some(thread_id) = &thread_id {
+        let actual =
+            shitpost_data::repo::relations::get_thread_id(&ctx.database, parsed.event_id.as_str())
+                .await
+                .map_err(db)?;
+        if &actual != thread_id {
+            let message = if thread_id == "main" {
+                format!("event_id {} is not in the main timeline", parsed.event_id)
+            } else {
+                format!("event_id {} is not in thread {thread_id}", parsed.event_id)
+            };
+            return Err(ApiError::invalid_param(message));
+        }
+    }
     shitpost_data::repo::ephemeral::insert_receipt(
         &ctx.database,
         &parsed.room_id,
-        receipt_type_str(&parsed.receipt_type),
+        receipt_type,
         session.user_id.as_ref(),
         std::slice::from_ref(&parsed.event_id),
         thread_id.as_deref(),
@@ -3139,10 +3205,12 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
 /// to the path parameter has moved between releases, so the mapping goes
 /// through `Debug` rather than a fragile variant path.
 fn receipt_type_str(receipt_type: &impl std::fmt::Debug) -> &'static str {
-    match format!("{receipt_type:?}").as_str() {
-        "Read" => "m.read",
-        "ReadPrivate" => "m.read.private",
-        "FullyRead" => "m.fully_read",
+    // `StringEnum`'s `Debug` prints the wire value quoted (through `str`'s
+    // `Debug`); older ruma releases printed the variant name.
+    match format!("{receipt_type:?}").trim_matches('"') {
+        "Read" | "m.read" => "m.read",
+        "ReadPrivate" | "m.read.private" => "m.read.private",
+        "FullyRead" | "m.fully_read" => "m.fully_read",
         _ => "m.read",
     }
 }
@@ -3334,30 +3402,47 @@ pub async fn set_presence(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         PresenceState::Unavailable => "unavailable",
         _ => "online",
     };
+    apply_presence(ctx, &user_id, state, parsed.status_msg.clone()).await?;
+    respond(SetPresenceResponse::new())
+}
+
+/// Write one presence transition: the durable `presence` row and the live
+/// Redis TTL (status setPresence and the `/sync` `set_presence` half share
+/// this).
+async fn apply_presence(
+    ctx: &Ctx,
+    user_id: &str,
+    state: &str,
+    status_msg: Option<String>,
+) -> Result<()> {
     let now = shitpost_data::repo::auth::now_ms();
     let update = shitpost_core::types::UserPresenceState {
-        user_id: parsed.user_id.to_string(),
+        user_id: user_id.to_owned(),
         state: state.to_owned(),
         last_active_ts: now,
         last_user_sync_ts: now,
-        status_msg: parsed.status_msg.clone(),
+        status_msg,
         currently_active: state == "online",
     };
     shitpost_data::repo::ephemeral::update_presence(&ctx.database, std::slice::from_ref(&update))
         .await
         .map_err(db)?;
-    ctx.temp
-        .set_presence_live(
-            &user_id,
-            shitpost_ephemeral::PresenceLive {
-                last_active_ts: now as u64,
-                currently_active: state == "online",
-            },
-            Duration::from_secs(30 * 60),
-        )
-        .await
-        .map_err(|error| ApiError::internal_error(format!("presence: {error}")))?;
-    respond(SetPresenceResponse::new())
+    // The live TTL is Redis-only; without Redis the durable row above is the
+    // whole effect (same as the other Temp-backed limits).
+    if ctx.temp.is_available() {
+        ctx.temp
+            .set_presence_live(
+                user_id,
+                shitpost_ephemeral::PresenceLive {
+                    last_active_ts: now as u64,
+                    currently_active: state == "online",
+                },
+                Duration::from_secs(30 * 60),
+            )
+            .await
+            .map_err(|error| ApiError::internal_error(format!("presence: {error}")))?;
+    }
+    Ok(())
 }
 
 /// `GET /_matrix/client/v3/presence/{userId}/status` — getPresence
@@ -3594,6 +3679,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
@@ -9342,5 +9428,279 @@ mod tests {
             (WAITERS..=WAITERS + WAITERS / 10).contains(&reads),
             "{reads} frontier reads for {WAITERS} waiters"
         );
+    }
+
+    fn receipt_error(error: &ApiError) -> Value {
+        let response = error.0.clone().try_into_http_response::<Vec<u8>>().unwrap();
+        serde_json::from_slice(response.body()).unwrap()
+    }
+
+    /// Rows in `receipts_linearized` for one receipt type.
+    async fn receipt_rows(db: &DatabaseConnection, receipt_type: &str) -> i64 {
+        let rows = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                format!(
+                    "SELECT COUNT(*) FROM receipts_linearized WHERE receipt_type = '{receipt_type}'"
+                ),
+            ))
+            .await
+            .unwrap();
+        rows[0].try_get_by_index::<i64>(0).unwrap()
+    }
+
+    /// One `event_relations` edge (`get_thread_id` reads only this table).
+    async fn seed_relation(
+        db: &DatabaseConnection,
+        event_id: &str,
+        relates_to: &str,
+        relation_type: &str,
+    ) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+             VALUES ('{event_id}', '{relates_to}', '{relation_type}')"
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn receipt_fixture() -> (DatabaseConnection, Ctx) {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        (db, ctx)
+    }
+
+    /// `m.fully_read` through postReceipt is the same account-data marker as
+    /// `setReadMarker`, not an ephemeral receipt; `m.read` stays ephemeral.
+    #[tokio::test]
+    async fn post_receipt_fully_read_writes_the_account_data_marker() {
+        let (db, ctx) = receipt_fixture().await;
+        let response = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/receipt/m.fully_read/$fully",
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .expect("fully read");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let data = shitpost_data::repo::account_data::get_account_data_for_room(
+            &db,
+            "@alice:example.org",
+            "!room:example.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["m.fully_read"], json!({"event_id": "$fully"}));
+        assert_eq!(receipt_rows(&db, "m.fully_read").await, 0);
+
+        let response = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$read",
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .expect("read receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(receipt_rows(&db, "m.read").await, 1);
+        // The marker did not move and no receipt was stored under it.
+        let data = shitpost_data::repo::account_data::get_account_data_for_room(
+            &db,
+            "@alice:example.org",
+            "!room:example.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["m.fully_read"], json!({"event_id": "$fully"}));
+        assert_eq!(receipt_rows(&db, "m.fully_read").await, 0);
+    }
+
+    /// setReadMarker's fully-read half writes the same marker and its receipt
+    /// halves stay ephemeral.
+    #[tokio::test]
+    async fn set_read_marker_writes_the_fully_read_marker_and_receipts() {
+        let (db, ctx) = receipt_fixture().await;
+        let response = set_read_marker(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/read_markers",
+                Some("alice-token"),
+                Some(json!({"m.fully_read": "$fully", "m.read": "$read"})),
+            ),
+        )
+        .await
+        .expect("read marker");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let data = shitpost_data::repo::account_data::get_account_data_for_room(
+            &db,
+            "@alice:example.org",
+            "!room:example.org",
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["m.fully_read"], json!({"event_id": "$fully"}));
+        assert_eq!(receipt_rows(&db, "m.read").await, 1);
+    }
+
+    /// The `thread_id` rows of receipts.yaml's 400: non-string, empty,
+    /// incompatible receipt type, and an event outside the named thread.
+    #[tokio::test]
+    async fn post_receipt_validates_the_thread_id() {
+        let (db, ctx) = receipt_fixture().await;
+        seed_relation(&db, "$in-thread", "$root", "m.thread").await;
+
+        let post = |event: &str, body: Value| {
+            let ctx = &ctx;
+            let uri = format!("/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/{event}");
+            async move {
+                post_receipt(
+                    ctx,
+                    request(http::Method::POST, &uri, Some("alice-token"), Some(body)),
+                )
+                .await
+            }
+        };
+
+        for body in [json!({"thread_id": 7}), json!({"thread_id": ""})] {
+            let error = post("$event", body).await.unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+            assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+        }
+
+        // `m.fully_read` takes no thread at all.
+        let uri = "/_matrix/client/v3/rooms/!room:example.org/receipt/m.fully_read/$fully";
+        let error = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                uri,
+                Some("alice-token"),
+                Some(json!({"thread_id": "main"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+
+        // A thread receipt for an event in another thread / the main timeline.
+        let error = post("$main-event", json!({"thread_id": "$root"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+        let error = post("$in-thread", json!({"thread_id": "main"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+
+        // Matching thread and a main-timeline event under `main` both store.
+        let response = post("$in-thread", json!({"thread_id": "$root"}))
+            .await
+            .expect("thread receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let response = post("$root", json!({"thread_id": "main"}))
+            .await
+            .expect("main receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let rows = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT event_id, thread_id FROM receipts_linearized ORDER BY event_id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let stored: Vec<(String, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get_by_index::<String>(0).unwrap(),
+                    row.try_get_by_index::<String>(1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("$in-thread".to_owned(), "$root".to_owned()),
+                ("$root".to_owned(), "main".to_owned()),
+            ]
+        );
+    }
+
+    /// sync.yaml's `set_presence`: omitted marks the client online, `offline`
+    /// leaves the stored state alone, `unavailable` marks it idle.
+    #[tokio::test]
+    async fn sync_applies_set_presence() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let alice = ruma::user_id!("@alice:example.org");
+
+        let presence = |uri: &'static str| {
+            let ctx = &ctx;
+            async move {
+                sync(
+                    ctx,
+                    request(http::Method::GET, uri, Some("alice-token"), None),
+                )
+                .await
+            }
+        };
+
+        // Omitted (ruma's default is `online`).
+        let response = presence("/_matrix/client/v3/sync?timeout=0")
+            .await
+            .expect("default sync");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let stored = shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+            .await
+            .unwrap()
+            .expect("presence row");
+        assert_eq!(stored.state, "online");
+        assert!(stored.currently_active);
+
+        // `offline` does not mark the client online: the stored state stays.
+        let response = presence("/_matrix/client/v3/sync?timeout=0&set_presence=offline")
+            .await
+            .expect("offline sync");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let stored = shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+            .await
+            .unwrap()
+            .expect("presence row");
+        assert_eq!(stored.state, "online");
+
+        // `unavailable` marks the client idle.
+        let response = presence("/_matrix/client/v3/sync?timeout=0&set_presence=unavailable")
+            .await
+            .expect("unavailable sync");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let stored = shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+            .await
+            .unwrap()
+            .expect("presence row");
+        assert_eq!(stored.state, "unavailable");
+        assert!(!stored.currently_active);
     }
 }

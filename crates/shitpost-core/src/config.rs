@@ -65,6 +65,8 @@ pub struct Config {
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
     pub ldap: LdapConfig,
+    /// Server notices room and system user (Synapse `config/server_notices.py`).
+    pub server_notices: Box<ServerNoticesConfig>,
     pub cluster: ClusterConfig,
 }
 
@@ -94,6 +96,7 @@ impl Default for Config {
             threepid: ThreepidConfig::default(),
             idp: IdpConfig::default(),
             ldap: LdapConfig::default(),
+            server_notices: Box::new(ServerNoticesConfig::default()),
             cluster: ClusterConfig::default(),
         }
     }
@@ -141,6 +144,7 @@ impl Config {
             threepid: ThreepidConfig::from_env()?,
             idp: IdpConfig::from_env()?,
             ldap: LdapConfig::from_env()?,
+            server_notices: Box::new(ServerNoticesConfig::from_env(&server_name)?),
             cluster: crate::cluster::ClusterConfig::from_env(&server_name)?,
         })
     }
@@ -489,6 +493,57 @@ impl SupportConfig {
         Ok(Self {
             contacts,
             support_page,
+        })
+    }
+}
+
+/// Synapse `config/server_notices.py`: the local system user that authors
+/// notices, and the room it opens for each account. Notices are off unless
+/// `SHITPOST_SERVER_NOTICES_MXID` names a local user.
+#[derive(Clone, Debug)]
+pub struct ServerNoticesConfig {
+    /// Author of the notices. `None` disables the feature.
+    pub mxid: Option<ruma::OwnedUserId>,
+    /// Name of a created notice room.
+    pub room_name: String,
+    pub room_topic: Option<String>,
+    /// Add the account to its notice room immediately (a normal invite
+    /// otherwise).
+    pub auto_join: bool,
+}
+
+impl Default for ServerNoticesConfig {
+    fn default() -> Self {
+        Self {
+            mxid: None,
+            room_name: "Server Notices".to_owned(),
+            room_topic: None,
+            auto_join: false,
+        }
+    }
+}
+
+impl ServerNoticesConfig {
+    fn from_env(server_name: &OwnedServerName) -> anyhow::Result<Self> {
+        let mxid = optional("SHITPOST_SERVER_NOTICES_MXID")?
+            .map(|value| {
+                value
+                    .parse::<ruma::OwnedUserId>()
+                    .map_err(|error| anyhow::anyhow!("SHITPOST_SERVER_NOTICES_MXID: {error}"))
+            })
+            .transpose()?;
+        if let Some(mxid) = &mxid
+            && mxid.server_name() != server_name
+        {
+            anyhow::bail!("SHITPOST_SERVER_NOTICES_MXID is not on this server: {mxid}");
+        }
+        let default = Self::default();
+        Ok(Self {
+            mxid,
+            room_name: optional_with("SHITPOST_SERVER_NOTICES_ROOM_NAME", &default.room_name)?,
+            room_topic: optional("SHITPOST_SERVER_NOTICES_ROOM_TOPIC")?,
+            auto_join: optional_t("SHITPOST_SERVER_NOTICES_AUTO_JOIN")?
+                .unwrap_or(default.auto_join),
         })
     }
 }

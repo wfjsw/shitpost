@@ -20,6 +20,7 @@ x-service-env: &service-env
   SHITPOST_FEDERATION_SIGNER_FILE: /key.pem
   SHITPOST_FEDERATION_SIGNER_KEY_ID: "1"
   SHITPOST_FEDERATION_INSECURE: "1"
+  SHITPOST_MSC4306_ENABLED: "true"
 
 x-b-service-env: &b-service-env
   <<: *service-env

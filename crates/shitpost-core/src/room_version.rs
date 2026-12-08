@@ -33,6 +33,16 @@ pub fn numeric_version(version: &str) -> Option<u8> {
     version.parse::<u8>().ok()
 }
 
+/// Does a create event of this version omit its top-level `room_id`?
+///
+/// Only the state-DAG version does so strictly: its room id *is* the create
+/// event id, so a `room_id` can only be a stale copy and is rejected. Version
+/// 12 derives the same id but still tolerates the field when it agrees;
+/// everything below requires it.
+pub fn create_omits_room_id(version: &str) -> bool {
+    is_state_dag(version)
+}
+
 /// The full rule set of `version` (event id format, auth tweaks, redaction,
 /// state resolution).
 ///
@@ -40,7 +50,8 @@ pub fn numeric_version(version: &str) -> Option<u8> {
 /// default: applying the wrong auth rules is worse than refusing.
 pub fn rules(version: &str) -> Result<RoomVersionRules> {
     Ok(match version {
-        "1" | "2" => RoomVersionRules::V1,
+        "1" => RoomVersionRules::V1,
+        "2" => RoomVersionRules::V2,
         "3" => RoomVersionRules::V3,
         "4" => RoomVersionRules::V4,
         "5" => RoomVersionRules::V5,
@@ -124,19 +135,22 @@ mod tests {
         assert!(rules("13").is_err());
     }
 
-    /// Versions 1 and 2 predate state resolution v2, which ruma cannot
-    /// express (`v2_rules()` is `None`): conflict resolution falls back to
-    /// version 6's v2 rules.
+    /// Only version 1 predates state resolution v2 (ruma cannot express it:
+    /// `v2_rules()` is `None`). Version 2 introduces the v2 algorithm, so it
+    /// and everything above it resolve conflicts with ruma.
     #[test]
-    fn v2_state_resolution_rules_start_at_version_three() {
+    fn v2_state_resolution_rules_start_at_version_two() {
         assert!(rules("1").unwrap().state_res.v2_rules().is_none());
-        assert!(rules("2").unwrap().state_res.v2_rules().is_none());
-        for version in ["3", "4", "5", "6"] {
+        for version in ["2", "3", "4", "5", "6"] {
             assert!(
                 rules(version).unwrap().state_res.v2_rules().is_some(),
                 "version {version} uses state resolution v2"
             );
         }
+        assert_eq!(
+            rules("2").unwrap().state_res.v2_rules(),
+            RoomVersionRules::V2.state_res.v2_rules()
+        );
         assert_eq!(
             rules("6").unwrap().state_res.v2_rules(),
             RoomVersionRules::V6.state_res.v2_rules()

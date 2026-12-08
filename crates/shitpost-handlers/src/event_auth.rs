@@ -166,6 +166,14 @@ pub async fn check_auth_rules_for_event(
     )
     .map_err(forbidden)?;
 
+    // MSC2716: insertion, batch, and marker events additionally need the
+    // named `historical` power level. Every direct `/send` or `/state` of
+    // those types lands here; the AS batch writer calls the same helper with
+    // its batch state (which the floating chain auths against).
+    if is_historical_event_type(&event.event_type) {
+        check_historical_power_level(ctx, event, auth_events, &rules).await?;
+    }
+
     Ok(())
 }
 
@@ -692,6 +700,34 @@ pub async fn named_power_level(
         .unwrap_or(default))
 }
 
+/// The MSC2716 event types gated on the `historical` power level.
+pub fn is_historical_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "m.room.insertion" | "m.room.batch" | "m.room.marker"
+    )
+}
+
+/// MSC2716's `historical` gate: the sender must reach the named level
+/// (default 100) to emit insertion, batch, or marker events. The field lives
+/// in `m.room.power_levels.content.historical`; old room versions just carry
+/// it as an unknown key (MSC2716 §"Power levels").
+pub async fn check_historical_power_level(
+    ctx: &Ctx,
+    event: &EventBase,
+    state: &StateMap<String>,
+    rules: &RoomVersionRules,
+) -> Result<()> {
+    let user = user_power_level_with(ctx, &event.sender, state, rules).await?;
+    let required = named_power_level(ctx, "historical", 100, state).await?;
+    if user < required {
+        return Err(ApiError::forbidden(
+            "You don't have permission to send historical related events (\"insertion\", \"batch\", and \"marker\")",
+        ));
+    }
+    Ok(())
+}
+
 /// [`user_power_level`] with the room version rules already in hand.
 pub async fn user_power_level_with(
     ctx: &Ctx,
@@ -800,8 +836,11 @@ fn event_content(
 }
 
 // ---------------------------------------------------------------------------
-// restricted-room joins (Synapse handlers/event_auth.py:200-372, local-only)
+// restricted-room joins (Synapse handlers/event_auth.py:200-372)
 // ---------------------------------------------------------------------------
+
+/// Remote servers tried when looking for an authoriser.
+const MAX_AUTHORISER_SERVERS: usize = 3;
 
 /// Does the room gate entry behind `allow` rules (Synapse
 /// `EventAuthHandler.has_restricted_join_rules`)? True for `restricted`
@@ -989,11 +1028,167 @@ pub async fn get_user_which_could_invite(
     if let Some(user) = candidates.iter().find(|user| local.contains(*user)) {
         return Ok(user.clone());
     }
+
+    // No local user can invite (the room is remote to this server). Ask a
+    // remote joined server what its own state says, and authorise through a
+    // user it hosts: `join_authorised_via_users_server` must be a resident.
+    if let Some(user) =
+        remote_user_which_could_invite(ctx, room_id, state_ids, &local, &creator).await?
+    {
+        return Ok(user);
+    }
+
     Err(custom_code_error(
         http::StatusCode::BAD_REQUEST,
         "M_UNABLE_TO_GRANT_JOIN",
         "Unable to find a user which could issue an invite",
     ))
+}
+
+/// Synapse's remote half of `get_user_which_could_invite`: pick joined
+/// servers from `state_ids` (plus the room's own server), fetch a remote
+/// server's current state over federation, and return a user hosted there
+/// whose power level reaches `invite`.
+async fn remote_user_which_could_invite(
+    ctx: &Ctx,
+    room_id: &str,
+    state_ids: &StateMap<String>,
+    local_users: &std::collections::HashSet<String>,
+    _creator: &str,
+) -> Result<Option<String>> {
+    let local_server = ctx.config.server_name.as_str();
+    let mut servers: Vec<String> = Vec::new();
+    for ((event_type, state_key), event_id) in state_ids {
+        if event_type != "m.room.member" || local_users.contains(state_key) {
+            continue;
+        }
+        let is_join = state_content_by_id(ctx, event_id)
+            .await?
+            .and_then(|member| member.get("membership").cloned())
+            .and_then(|membership| membership.as_str().map(|value| value == "join"))
+            .unwrap_or(false);
+        if !is_join {
+            continue;
+        }
+        let Ok(user) = state_key.parse::<OwnedUserId>() else {
+            continue;
+        };
+        let server = user.server_name().as_str().to_owned();
+        if server != local_server && !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    if let Ok(room_id) = room_id.parse::<OwnedRoomId>()
+        && let Some(server) = room_id.server_name()
+        && server.as_str() != local_server
+        && !servers.contains(&server.as_str().to_owned())
+    {
+        servers.push(server.as_str().to_owned());
+    }
+    servers.sort();
+    servers.truncate(MAX_AUTHORISER_SERVERS);
+
+    let uri = format!(
+        "/_matrix/federation/v1/state/{}",
+        crate::directory::encode_component(room_id)
+    );
+    for server in servers {
+        let (status, bytes) = match crate::directory::federation_get(ctx, &server, &uri).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(%room_id, %server, %error, "remote authoriser state");
+                continue;
+            }
+        };
+        if status != 200 {
+            tracing::info!(%room_id, %server, %status, "remote authoriser state");
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(pdus) = value.get("pdus").and_then(|pdus| pdus.as_array()) else {
+            continue;
+        };
+        if let Some(user) = authoriser_from_state(pdus, &server) {
+            return Ok(Some(user));
+        }
+    }
+    Ok(None)
+}
+
+/// Highest-power joined user hosted on `server`, honouring the remote state's
+/// power levels. Returns `None` when no hosted user reaches the invite level.
+fn authoriser_from_state(pdus: &[serde_json::Value], server: &str) -> Option<String> {
+    let event = |event_type: &str| {
+        pdus.iter().find(|pdu| {
+            pdu.get("type").and_then(|value| value.as_str()) == Some(event_type)
+                && pdu.get("state_key").and_then(|value| value.as_str()) == Some("")
+        })
+    };
+    let power_levels = event("m.room.power_levels")
+        .and_then(|pdu| pdu.get("content"))
+        .and_then(|content| content.as_object());
+    let users_default = power_levels
+        .and_then(|content| content.get("users_default"))
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let invite_level = power_levels
+        .and_then(|content| content.get("invite"))
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let users = power_levels
+        .and_then(|content| content.get("users"))
+        .and_then(|value| value.as_object());
+    let creator = event("m.room.create")
+        .and_then(|pdu| {
+            pdu.get("content")
+                .and_then(|content| content.get("creator"))
+                .and_then(|value| value.as_str())
+                .or_else(|| pdu.get("sender").and_then(|value| value.as_str()))
+        })
+        .unwrap_or("");
+
+    let mut best: Option<(i64, String)> = None;
+    for pdu in pdus {
+        if pdu.get("type").and_then(|value| value.as_str()) != Some("m.room.member") {
+            continue;
+        }
+        let Some(user) = pdu.get("state_key").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Ok(parsed) = user.parse::<OwnedUserId>() else {
+            continue;
+        };
+        if parsed.server_name().as_str() != server {
+            continue;
+        }
+        if pdu
+            .get("content")
+            .and_then(|content| content.get("membership"))
+            .and_then(|value| value.as_str())
+            != Some("join")
+        {
+            continue;
+        }
+        let level = if user == creator {
+            i64::MAX
+        } else {
+            users
+                .and_then(|users| users.get(user))
+                .and_then(|value| value.as_i64())
+                .unwrap_or(users_default)
+        };
+        if level < invite_level {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_level, best_user)| {
+            level > *best_level || (level == *best_level && user < best_user.as_str())
+        }) {
+            best = Some((level, user.to_owned()));
+        }
+    }
+    best.map(|(_, user)| user)
 }
 
 /// Content of the current state event at `(event_type, state_key)`.

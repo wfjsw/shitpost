@@ -14,7 +14,9 @@ use ruma::api::error::ErrorKind;
 use ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId};
 use serde_json::{Map, Value, json};
 use shitpost_cluster::federation::{FederationVerifier, VerifyError};
-use shitpost_core::types::{EventBase, JsonDict, StateFilter, StateMap, UnpersistedEventContext};
+use shitpost_core::types::{
+    EventBase, JsonDict, StateFilter, StateMap, StoredEvent, UnpersistedEventContext,
+};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
 use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
@@ -2215,8 +2217,11 @@ async fn send_join_state_dag(
     omit_members: bool,
     timeline_limit: Option<u32>,
 ) -> Result<Value> {
-    // The join's `prev_state_events` must all be known and the state DAG must
-    // reach the create event. A gap means the join helper is faulty.
+    // The state DAG is what is reachable backwards from the join's state
+    // tips: its `prev_state_events` and the live extremities. A superseded
+    // branch is not in it, and an outlier never was. The join's
+    // `prev_state_events` must all be known and the walk must reach the
+    // create event. A gap means the join helper is faulty.
     let mut stack: Vec<String> = prev_state_events.to_vec();
     stack.extend(
         repo::rooms::get_state_forward_extremities_for_room(&ctx.database, room_id)
@@ -2225,6 +2230,7 @@ async fn send_join_state_dag(
     );
     let mut seen = BTreeSet::new();
     let mut reached_create = false;
+    let mut dag: BTreeMap<(i64, String), Value> = BTreeMap::new();
     while let Some(id) = stack.pop() {
         if !seen.insert(id.clone()) {
             continue;
@@ -2240,6 +2246,10 @@ async fn send_join_state_dag(
         if value["type"].as_str() == Some("m.room.create") {
             reached_create = true;
         }
+        let depth = value["depth"].as_i64().unwrap_or(0);
+        dag.insert((depth, id.clone()), value.clone());
+        // Soft-failed state is not served, but its ancestors still are: walk
+        // through it rather than stopping.
         for prev in value["prev_state_events"]
             .as_array()
             .into_iter()
@@ -2255,13 +2265,72 @@ async fn send_join_state_dag(
         ));
     }
 
-    let state_dag: Vec<Value> =
-        repo::events::get_state_event_jsons_for_room(&ctx.database, room_id)
-            .await
-            .map_err(db)?
-            .iter()
-            .filter_map(|body| serde_json::from_str(body).ok())
-            .collect();
+    // One flag query over the reachable set: outliers, rejected and
+    // soft-failed events are not served as state. Whitening is deterministic
+    // because `dag` is ordered by (depth, event id).
+    let ids: Vec<String> = dag.keys().map(|(_, id)| id.clone()).collect();
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let rows = ctx
+        .database
+        .query_all_raw(repo::sql_stmt(
+            ctx.database.get_database_backend(),
+            format!(
+                "SELECT event_id, outlier, rejection_reason, soft_failed FROM events \
+                 WHERE event_id IN ({placeholders})"
+            ),
+            ids.iter()
+                .map(|id| shitpost_data::sea_orm::Value::from(id.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .await
+        .map_err(db)?;
+    let mut servable: BTreeSet<String> = BTreeSet::new();
+    for row in rows {
+        let id: String = row.try_get("", "event_id").map_err(db)?;
+        let outlier: bool = row.try_get("", "outlier").map_err(db)?;
+        let rejected: Option<String> = row.try_get("", "rejection_reason").map_err(db)?;
+        let soft_failed: bool = row.try_get("", "soft_failed").map_err(db)?;
+        if !outlier && !soft_failed && rejected.is_none() {
+            servable.insert(id);
+        }
+    }
+
+    // The join's auth events live in the state at its tips; the receiver
+    // cannot derive the join if the served DAG filters one out.
+    let version = room_version(ctx, room_id).await?;
+    let rules = event_auth::room_version_rules(&version)?;
+    if let (Some(event_type), Some(sender)) = (
+        event.get("type").and_then(Value::as_str),
+        event.get("sender").and_then(Value::as_str),
+    ) {
+        let content = event.get("content").cloned().unwrap_or_else(|| json!({}));
+        let raw = serde_json::value::to_raw_value(&content)
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let (state, _) = message::state_before_at_tips(ctx, &rules, prev_state_events).await?;
+        let auth = event_auth::compute_auth_events(
+            &rules,
+            &ruma::events::TimelineEventType::from(event_type.to_owned()),
+            &sender
+                .parse::<OwnedUserId>()
+                .map_err(|error| ApiError::internal_error(format!("sender {sender}: {error}")))?,
+            event.get("state_key").and_then(Value::as_str),
+            &raw,
+            &state,
+        )?;
+        for id in auth {
+            if !servable.contains(&id) {
+                return Err(ApiError::internal_error(format!(
+                    "state DAG is missing auth event {id}"
+                )));
+            }
+        }
+    }
+
+    let state_dag: Vec<Value> = dag
+        .into_iter()
+        .filter(|((_, id), _)| servable.contains(id))
+        .map(|(_, value)| value)
+        .collect();
 
     let mut response = json!({
         "state_dag": state_dag,
@@ -2275,13 +2344,40 @@ async fn send_join_state_dag(
     // Partial join (MSC3902 shape): claimed current state minus members,
     // except timeline senders and the create sender.
     let timeline_limit = timeline_limit.unwrap_or(10).clamp(1, 64) as usize;
-    let timeline: Vec<Value> =
-        repo::events::get_recent_event_jsons_for_room(&ctx.database, room_id, timeline_limit)
+    // Newest-first window over the timeline (outliers, rejected and
+    // soft-failed already dropped), filtered for what the joining user may
+    // see: they are not a member at these events, so pre-join visibility
+    // applies. Served oldest first.
+    let recent = repo::events::admin_room_events(&ctx.database, room_id, 0, timeline_limit as u64)
+        .await
+        .map_err(db)?;
+    let mut timeline: Vec<Value> = Vec::new();
+    if !recent.is_empty() {
+        let stored: Vec<StoredEvent> = repo::events::get_events_as_list(&ctx.database, &recent)
             .await
             .map_err(db)?
-            .iter()
-            .filter_map(|body| serde_json::from_str(body).ok())
+            .into_iter()
+            .flatten()
             .collect();
+        let joining_user = event["sender"].as_str().unwrap_or_default();
+        let visible = if joining_user.is_empty() {
+            stored
+        } else {
+            let always_include = std::collections::HashSet::new();
+            crate::visibility::filter_events_for_client(
+                ctx,
+                joining_user,
+                stored,
+                true,
+                &always_include,
+            )
+            .await?
+        };
+        for stored in &visible {
+            timeline.push(message::wire_stored(stored, &Default::default())?);
+        }
+        timeline.reverse();
+    }
     let mut keep_senders = BTreeSet::new();
     for event in &timeline {
         if let Some(sender) = event["sender"].as_str() {
@@ -2699,6 +2795,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
+            include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
@@ -2905,6 +3002,69 @@ mod tests {
             ctx.database
                 .execute_unprepared(&format!(
                     "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) VALUES ({group}, '{room_id}', '{event_type}', '{state_key}', '{event_id}')"
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A DAG event (state, or a message with `None` state key) with explicit
+    /// `prev_state_events`, depth and flags.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_dag_event(
+        ctx: &Ctx,
+        room_id: &str,
+        event_id: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        depth: i64,
+        parents: &[&str],
+        outlier: bool,
+        soft_failed: bool,
+    ) {
+        let ordering = STREAM.fetch_add(1, Ordering::Relaxed);
+        let mut json = json!({
+            "event_id": event_id,
+            "room_id": room_id,
+            "sender": "@creator:example.org",
+            "type": event_type,
+            "origin_server_ts": 1_000,
+            "depth": depth,
+            "prev_events": [],
+            "prev_state_events": parents,
+            "content": content,
+        });
+        if let Some(state_key) = state_key {
+            json["state_key"] = json!(state_key);
+        }
+        let state_key_sql = match state_key {
+            Some(key) => format!("'{key}'"),
+            None => "NULL".to_owned(),
+        };
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+                 soft_failed, depth, origin_server_ts, sender, stream_ordering, state_key) \
+                 VALUES ({ordering}, '{event_id}', '{event_type}', '{room_id}', {}, {}, {depth}, \
+                 1000, '@creator:example.org', {ordering}, {state_key_sql})",
+                outlier as i32, soft_failed as i32,
+            ))
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json) VALUES \
+                 ('{event_id}', '{room_id}', '{{}}', '{}')",
+                json.to_string().replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+        for parent in parents {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_prev_state (event_id, room_id, state_event_id) VALUES \
+                     ('{event_id}', '{room_id}', '{parent}')"
                 ))
                 .await
                 .unwrap();
@@ -3650,5 +3810,273 @@ mod tests {
         assert!(response["partial_state_event_ids"].as_array().is_some());
         assert!(response["partial_auth_chain_ids"].is_object());
         assert!(response["timeline"].as_array().is_some());
+    }
+
+    /// The served DAG is what the join can reach backwards: the live fork,
+    /// never a superseded branch, an outlier or a soft-failed event.
+    #[tokio::test]
+    async fn send_join_state_dag_serves_only_reachable_live_state() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let room = "!dag:example.org";
+        seed_room(&ctx, room, "org.matrix.msc4242").await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$create",
+            "m.room.create",
+            Some(""),
+            json!({"room_version": "org.matrix.msc4242"}),
+            1,
+            &[],
+            false,
+            false,
+        )
+        .await;
+        // Superseded: still stored, no live tip reaches it.
+        seed_dag_event(
+            &ctx,
+            room,
+            "$stale",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "stale"}),
+            2,
+            &["$create"],
+            false,
+            false,
+        )
+        .await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$topic",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "live"}),
+            2,
+            &["$create"],
+            false,
+            false,
+        )
+        .await;
+        // An outlier is never part of the DAG.
+        seed_dag_event(
+            &ctx,
+            room,
+            "$outlier",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "outlier"}),
+            2,
+            &["$create"],
+            true,
+            false,
+        )
+        .await;
+        // A soft-failed state event is not served, but the walk continues
+        // through it.
+        seed_dag_event(
+            &ctx,
+            room,
+            "$soft",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "soft"}),
+            3,
+            &["$topic"],
+            false,
+            true,
+        )
+        .await;
+        for id in ["$topic", "$soft", "$outlier"] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO room_state_extremities (room_id, event_id) VALUES ('{room}', '{id}')"
+                ))
+                .await
+                .unwrap();
+        }
+        // The join's state tips resolve to create, so its auth is reachable.
+        seed_snapshot(&ctx, "$topic", room, &[("m.room.create", "", "$create")]).await;
+
+        let join = json!({
+            "event_id": "$join",
+            "room_id": room,
+            "sender": "@joiner:other.org",
+            "type": "m.room.member",
+            "state_key": "@joiner:other.org",
+            "content": {"membership": "join"},
+        });
+        let response = send_join_state_dag(
+            &ctx,
+            room,
+            "$join",
+            &["$topic".to_owned()],
+            join,
+            true,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = response["state_dag"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value["event_id"].as_str())
+            .collect();
+        assert_eq!(ids, ["$create", "$topic"]);
+    }
+
+    /// The partial-join timeline is pre-join filtered: world-readable events
+    /// show, `joined` ones before the join do not, and the order is oldest
+    /// first.
+    #[tokio::test]
+    async fn send_join_partial_timeline_applies_pre_join_visibility() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let room = "!dag:example.org";
+        seed_room(&ctx, room, "org.matrix.msc4242").await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$create",
+            "m.room.create",
+            Some(""),
+            json!({"room_version": "org.matrix.msc4242"}),
+            1,
+            &[],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(&ctx, "$create", room, &[("m.room.create", "", "$create")]).await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$hv_world",
+            "m.room.history_visibility",
+            Some(""),
+            json!({"history_visibility": "world_readable"}),
+            2,
+            &["$create"],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(
+            &ctx,
+            "$hv_world",
+            room,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.history_visibility", "", "$hv_world"),
+            ],
+        )
+        .await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$visible",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "visible"}),
+            3,
+            &["$hv_world"],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(
+            &ctx,
+            "$visible",
+            room,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.history_visibility", "", "$hv_world"),
+            ],
+        )
+        .await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$hv_joined",
+            "m.room.history_visibility",
+            Some(""),
+            json!({"history_visibility": "joined"}),
+            4,
+            &["$visible"],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(
+            &ctx,
+            "$hv_joined",
+            room,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.history_visibility", "", "$hv_joined"),
+            ],
+        )
+        .await;
+        seed_dag_event(
+            &ctx,
+            room,
+            "$hidden",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "hidden"}),
+            5,
+            &["$hv_joined"],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(
+            &ctx,
+            "$hidden",
+            room,
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.history_visibility", "", "$hv_joined"),
+            ],
+        )
+        .await;
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO room_state_extremities (room_id, event_id) VALUES ('{room}', '$hidden')"
+            ))
+            .await
+            .unwrap();
+
+        let join = json!({
+            "event_id": "$join",
+            "room_id": room,
+            "sender": "@joiner:other.org",
+            "type": "m.room.member",
+            "state_key": "@joiner:other.org",
+            "content": {"membership": "join"},
+        });
+        let response = send_join_state_dag(
+            &ctx,
+            room,
+            "$join",
+            &["$hidden".to_owned()],
+            join,
+            true,
+            Some(64),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = response["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value["event_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["$hv_world", "$visible", "$hv_joined"],
+            "world-readable window and its boundary change, oldest first"
+        );
     }
 }

@@ -883,8 +883,9 @@ async fn suspend_user_follows_the_admin_yaml_contract() {
 // ---------------------------------------------------------------------------
 
 /// Synapse `WhoisRestServlet`: self or admin, local only, and the
-/// `devices: {"": {sessions: [{connections}]}}` document built from
-/// `user_ips` (`handlers/admin.py:get_whois`).
+/// `devices` document built from `user_ips` — connections grouped under the
+/// row's device id (`""` when absent) and one session per user agent
+/// (`handlers/admin.py:get_whois`).
 #[tokio::test]
 async fn whois_serves_the_user_ips_connections() {
     let ctx = test_ctx().await;
@@ -898,6 +899,42 @@ async fn whois_serves_the_user_ips_connections() {
         "1.2.3.4",
         "curl/7.31.0",
         1_411_996_332_123,
+    )
+    .await
+    .unwrap();
+    // Same device, different agent: a second session under `DEV`.
+    accounts::insert_user_ip(
+        &ctx.database,
+        "@alice:example.org",
+        "alice-token",
+        Some("DEV"),
+        "5.6.7.8",
+        "Firefox/121",
+        1_411_996_332_500,
+    )
+    .await
+    .unwrap();
+    // Another device keeps its own entry.
+    accounts::insert_user_ip(
+        &ctx.database,
+        "@alice:example.org",
+        "alice-token",
+        Some("OTHER"),
+        "9.9.9.9",
+        "curl/7.31.0",
+        1_411_996_331_000,
+    )
+    .await
+    .unwrap();
+    // A row without a device lands under `""`.
+    accounts::insert_user_ip(
+        &ctx.database,
+        "@alice:example.org",
+        "alice-token",
+        None,
+        "10.0.0.1",
+        "",
+        1_411_996_330_000,
     )
     .await
     .unwrap();
@@ -925,8 +962,43 @@ async fn whois_serves_the_user_ips_connections() {
                         {
                             "connections": [
                                 {
+                                    "ip": "10.0.0.1",
+                                    "last_seen": 1_411_996_330_000_u64,
+                                    "user_agent": "",
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "DEV": {
+                    "sessions": [
+                        {
+                            "connections": [
+                                {
+                                    "ip": "5.6.7.8",
+                                    "last_seen": 1_411_996_332_500_u64,
+                                    "user_agent": "Firefox/121",
+                                }
+                            ]
+                        },
+                        {
+                            "connections": [
+                                {
                                     "ip": "1.2.3.4",
                                     "last_seen": 1_411_996_332_123_u64,
+                                    "user_agent": "curl/7.31.0",
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "OTHER": {
+                    "sessions": [
+                        {
+                            "connections": [
+                                {
+                                    "ip": "9.9.9.9",
+                                    "last_seen": 1_411_996_331_000_u64,
                                     "user_agent": "curl/7.31.0",
                                 }
                             ]
@@ -978,6 +1050,29 @@ async fn whois_serves_the_user_ips_connections() {
     .unwrap_err();
     assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
     assert_eq!(error_json(&error)["error"], "Can only whois a local user");
+}
+
+/// No `user_ips` rows: `devices` is empty, not a synthetic `""` device.
+#[tokio::test]
+async fn whois_with_no_connections_serves_empty_devices() {
+    let ctx = test_ctx().await;
+    seed_user(&ctx, "@alice:example.org", "alice-token").await;
+    let response = get_who_is(
+        &ctx,
+        request(
+            http::Method::GET,
+            "/_matrix/client/v3/admin/whois/@alice:example.org",
+            Some("alice-token"),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await,
+        json!({"user_id": "@alice:example.org", "devices": {}})
+    );
 }
 
 // ---------------------------------------------------------------------------

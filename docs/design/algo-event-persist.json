@@ -99,7 +99,7 @@
  ],
  "open_questions": [
   "Chain cover (event_auth_chains / event_auth_chain_links) is kept because ruma state-res's auth-chain difference needs Synapse's cover-index algorithm. Confirm we port that DB differencer rather than an on-the-fly walk; correctness on state forks is CS-visible.",
-  "ruma-state-res 0.18 has no v1. Room versions 1–5 are accepted; on a state fork they resolve with the v2 algorithm and v6 rules, a documented divergence from the v1 algorithm rather than a half-present create path.",
+  "Room version 1 uses the local state-resolution v1 implementation; version 2+ use ruma state-res v2. Room versions 1–12 are accepted.",
   "Soft-fail is dropped. That also drops the CS visibility filter (visibility.py soft-fail gate, admin return_soft_failed_events). Correct for local-only; 'must not be half-present' forbids a soft_failed bit that is never set and never filtered.",
   "Rejected-event persistence is dropped (local auth failure is request failure). schema:rejections / events.rejection_reason must not remain as unused columns.",
   "Multi-writer events stream: stream_ordering must be allocated inside the same transaction as the events insert (rollback leaves a gap that a later writer may pass, matching MultiWriterIdGenerator). Stream token encoding is already in crates/shitpost-core/src/token.rs.",

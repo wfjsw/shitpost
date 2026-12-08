@@ -658,9 +658,14 @@ async fn federation_media(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(response) = federation_request(&state, request).await {
-        return *response;
-    }
+    let (parts, _body, _origin) = match federation_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let accept = parts
+        .headers
+        .get(http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
     let timeout = query.get("timeout_ms").and_then(|v| v.parse().ok());
     let result = if uri.path().contains("/thumbnail/") {
         shitpost_handlers::federation_media::thumbnail(
@@ -673,10 +678,11 @@ async fn federation_media(
                 .get("animated")
                 .is_some_and(|v| v == "true" || v == "1"),
             timeout,
+            accept,
         )
         .await
     } else {
-        shitpost_handlers::federation_media::download(state.ctx(), &media_id, timeout).await
+        shitpost_handlers::federation_media::download(state.ctx(), &media_id, timeout, accept).await
     };
     match result {
         Ok(response) => response,

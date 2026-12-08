@@ -103,9 +103,18 @@ async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session
     crate::auth::login::authenticate(ctx, request).await
 }
 
-fn ensure_enabled(ctx: &Ctx) -> Result<()> {
-    if !ctx.config.delayed_events.enabled {
-        return Err(ApiError::forbidden("Delayed events are disabled"));
+/// Delayed events are hidden from users whose switch (global or per-user)
+/// disables MSC4140.
+async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc4140",
+        ctx.config.delayed_events.enabled,
+    )
+    .await?
+    {
+        return Err(ApiError::not_found("Delayed events are disabled"));
     }
     Ok(())
 }
@@ -160,6 +169,31 @@ fn random_delay_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Serialize concurrent schedules of one user by locking their `users` row in
+/// the caller's transaction. Without this the `max_scheduled` count-read and
+/// the insert can interleave and both pass the cap. PostgreSQL takes a row
+/// lock; SQLite serializes writes anyway, so the suffix is skipped there.
+///
+/// A missing user row (deactivated mid-flight) still holds the transaction's
+/// write lock in practice; it cannot schedule anything either way.
+async fn lock_user(txn: &shitpost_data::sea_orm::DatabaseTransaction, user_id: &str) -> Result<()> {
+    use shitpost_data::sea_orm::{ConnectionTrait, DbBackend};
+    let backend = txn.get_database_backend();
+    let suffix = if backend == DbBackend::Postgres {
+        " FOR UPDATE"
+    } else {
+        ""
+    };
+    txn.query_one_raw(shitpost_data::repo::sql_stmt(
+        backend,
+        format!("SELECT name FROM users WHERE name = ?{suffix}"),
+        vec![user_id.to_owned().into()],
+    ))
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // schedule
 // ---------------------------------------------------------------------------
@@ -180,7 +214,7 @@ struct Schedule {
 /// `PUT /_matrix/client/*/rooms/{roomId}/delayed_event/{eventType}/{txnId}`
 pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    ensure_enabled(ctx)?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
 
     let path = request.uri().path().to_owned();
     let [room_id]: [String; 1] = after(&path, "rooms", 1)
@@ -238,10 +272,16 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
     }
 
     // `?ts=` is application-service-only, and becomes the eventual
-    // `origin_server_ts`. `finalised_ts` stays the wall clock.
-    let origin_server_ts = query_param(&request, "ts")
-        .filter(|_| session.appservice_id.is_some())
-        .and_then(|value| value.parse::<i64>().ok());
+    // `origin_server_ts`. `finalised_ts` stays the wall clock. A malformed
+    // value is a 400, not a silently dropped timestamp.
+    let origin_server_ts =
+        match query_param(&request, "ts").filter(|_| session.appservice_id.is_some()) {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<i64>()
+                    .map_err(|_| ApiError::invalid_param("ts must be a millisecond timestamp"))?,
+            ),
+        };
 
     let sender = session.user_id.to_string();
     consume(ctx, &format!("rc_delayed_schedule:{sender}"), RC_SCHEDULE).await?;
@@ -253,7 +293,7 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         event_type: event_type.to_string(),
         state_key,
         content_json: content.to_string(),
-        delay_ms: delay_ms as i64,
+        delay_ms: i64::try_from(delay_ms).unwrap_or(i64::MAX),
         origin_server_ts,
         region: self_region(ctx),
         created_ts: now_ms(),
@@ -277,6 +317,9 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         async { Ok::<_, ApiError>(Arc::clone(&schedule)) },
         move |txn, schedule| {
             Box::pin(async move {
+                // Serialize against a concurrent schedule by this user so the
+                // cap check and the insert below are one atomic step.
+                lock_user(txn, &schedule.user_id).await?;
                 let scheduled = repo::count_scheduled(txn, &schedule.user_id)
                     .await
                     .map_err(db)?;
@@ -336,7 +379,7 @@ enum Action {
 /// `POST /_matrix/client/*/delayed_events/{delayId}/{action}`
 pub async fn update_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    ensure_enabled(ctx)?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let path = request.uri().path().to_owned();
     let [delay_id, action]: [String; 2] = after(&path, "delayed_events", 2)
         .ok_or_else(|| ApiError::unrecognized("Bad delayed_events path"))?
@@ -432,7 +475,7 @@ pub async fn update_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 /// `GET /_matrix/client/*/delayed_events/{delayId}`
 pub async fn get_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    ensure_enabled(ctx)?;
+    ensure_enabled(ctx, session.user_id.as_str()).await?;
     let path = request.uri().path().to_owned();
     let [delay_id]: [String; 1] = after(&path, "delayed_events", 1)
         .ok_or_else(|| ApiError::unrecognized("Bad delayed_events path"))?
@@ -769,12 +812,13 @@ mod tests {
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
     };
 
-    async fn test_db() -> DatabaseConnection {
+    pub(super) async fn test_db() -> DatabaseConnection {
         let mut options = ConnectOptions::new("sqlite::memory:");
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -812,7 +856,7 @@ mod tests {
         db
     }
 
-    async fn test_ctx(db: DatabaseConnection) -> Ctx {
+    pub(super) async fn test_ctx(db: DatabaseConnection) -> Ctx {
         let config = shitpost_core::Config {
             public_base_url: None,
             server_name: "example.org".try_into().unwrap(),
@@ -1206,6 +1250,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_appservice_ts_is_rejected() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO application_services (id, token, sender, namespaces, protocols) \
+                 VALUES ('as', 'as-token', '@alice:example.org', '{}', '{}')",
+            )
+            .await
+            .unwrap();
+        let uri = "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/m.room.message/txn-ts?ts=soon";
+        let error = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                uri,
+                "as-token",
+                Some(json!({"delay_ms": 10, "content": {}})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert!(matches!(error.0.body, ErrorBody::Standard(ref body)
+            if body.kind.errcode().as_str() == "M_INVALID_PARAM"));
+    }
+
+    #[tokio::test]
+    async fn a_delay_beyond_i64_is_clamped_not_wrapped() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        ctx.config.delayed_events.max_delay_ms = u64::MAX;
+        let response = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/m.room.message/txn-max",
+                "alice-token",
+                Some(json!({"delay_ms": u64::MAX, "content": {}})),
+            ),
+        )
+        .await
+        .unwrap();
+        let id = delay_id(response).await;
+        let row = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.delay_ms, i64::MAX);
+    }
+
+    #[tokio::test]
     async fn delay_above_the_capability_limit_is_rejected() {
         let ctx = test_ctx(test_db().await).await;
         seed_room_state(&ctx.database).await;
@@ -1221,7 +1317,7 @@ mod tests {
         seed_room_state(&ctx.database).await;
         ctx.config.delayed_events.enabled = false;
         let error = schedule(&ctx, "off", 10).await.unwrap_err();
-        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1511,5 +1607,41 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod feature_gate_tests {
+    use super::tests::{test_ctx, test_db};
+    use super::*;
+    use shitpost_data::sea_orm::ConnectionTrait;
+
+    const USER: &str = "@alice:example.org";
+
+    #[tokio::test]
+    async fn per_user_override_controls_the_delayed_gate() {
+        let mut ctx = test_ctx(test_db().await).await;
+        ensure_enabled(&ctx, USER).await.expect("default on");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('{USER}', 'org.matrix.msc4140', FALSE)"
+            ))
+            .await
+            .unwrap();
+        let error = ensure_enabled(&ctx, USER).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+
+        ctx.config.delayed_events.enabled = false;
+        ctx.database
+            .execute_unprepared(&format!(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '{USER}' AND feature = 'org.matrix.msc4140'"
+            ))
+            .await
+            .unwrap();
+        ensure_enabled(&ctx, USER)
+            .await
+            .expect("enabled by override");
     }
 }

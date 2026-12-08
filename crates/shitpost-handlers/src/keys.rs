@@ -700,6 +700,40 @@ const FEDERATION_QUERY_KEYS: &str = "/_matrix/federation/v1/user/keys/query";
 /// The federation endpoint that serves remote one-time keys.
 const FEDERATION_CLAIM_KEYS: &str = "/_matrix/federation/v1/user/keys/claim";
 
+/// Remote-key wait when the client sends no `timeout` — the spec's
+/// recommended 10 seconds.
+const DEFAULT_REMOTE_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ceiling for a client `timeout`: the service deadline layer answers `408`
+/// at 30 s, so waiting longer cannot reach the client.
+const MAX_REMOTE_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The per-request wait budget for remote key queries: the client's `timeout`
+/// (zero returns without waiting), capped by the request deadline.
+fn remote_key_wait(timeout: Option<std::time::Duration>) -> std::time::Duration {
+    timeout
+        .unwrap_or(DEFAULT_REMOTE_KEY_TIMEOUT)
+        .min(MAX_REMOTE_KEY_TIMEOUT)
+}
+
+/// Wait for one remote key reply, turning the elapsed budget into a per-domain
+/// `504` failure instead of failing the whole request.
+async fn awaited_remote_keys(
+    wait: std::time::Duration,
+    reply: impl Future<Output = std::result::Result<JsonDict, (u16, String)>>,
+) -> std::result::Result<JsonDict, (u16, String)> {
+    match tokio::time::timeout(wait, reply).await {
+        Ok(reply) => reply,
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT.as_u16(),
+            format!(
+                "Remote server did not answer within {} ms",
+                wait.as_millis()
+            ),
+        )),
+    }
+}
+
 /// One signed federation key request. A `200` yields the reply body; a
 /// non-200, a transport failure (reported as `502`), or a body that is not a
 /// JSON object yields `(status, reason)` for the per-domain failure entry.
@@ -949,10 +983,16 @@ pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     }
 
     // One signed request per destination, each carrying only that server's
-    // users (Synapse `query_remote_devices`).
+    // users (Synapse `query_remote_devices`). The client's `timeout` bounds
+    // each remote wait; an elapsed wait is a per-domain `504` failure.
+    let wait = remote_key_wait(request.timeout);
     let remote_requests = remote_users.iter().map(|(domain, users)| async move {
         let body = json!({"device_keys": users});
-        let result = federated_keys_post(ctx, domain, FEDERATION_QUERY_KEYS, &body).await;
+        let result = awaited_remote_keys(
+            wait,
+            federated_keys_post(ctx, domain, FEDERATION_QUERY_KEYS, &body),
+        )
+        .await;
         (domain.as_str(), result)
     });
     let remote_results = futures_util::future::join_all(remote_requests).await;
@@ -1070,10 +1110,16 @@ pub async fn claim_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     }
 
     // One signed request per destination, each carrying only that server's
-    // users (Synapse `claim_remote_one_time_keys`).
+    // users (Synapse `claim_remote_one_time_keys`). The client's `timeout`
+    // bounds each remote wait; an elapsed wait is a per-domain `504` failure.
+    let wait = remote_key_wait(request.timeout);
     let remote_requests = remote_users.iter().map(|(domain, users)| async move {
         let body = json!({"one_time_keys": users});
-        let result = federated_keys_post(ctx, domain, FEDERATION_CLAIM_KEYS, &body).await;
+        let result = awaited_remote_keys(
+            wait,
+            federated_keys_post(ctx, domain, FEDERATION_CLAIM_KEYS, &body),
+        )
+        .await;
         (domain.as_str(), result)
     });
     let remote_results = futures_util::future::join_all(remote_requests).await;
@@ -1876,13 +1922,8 @@ async fn process_other_signatures(
     };
 
     if !is_local(ctx, target_user) {
-        for (device_id, _) in devicemap.iter() {
-            failures.push((
-                device_id.to_string(),
-                signature_failure("Federation is not supported"),
-            ));
-        }
-        return Ok((signature_list, failures));
+        return process_remote_other_signatures(ctx, user_id, target_user, devicemap, user_signing)
+            .await;
     }
 
     // Synapse `_get_e2e_cross_signing_verify_key(target_user, "master",
@@ -1972,6 +2013,139 @@ async fn process_other_signatures(
         }
     }
     Ok((signature_list, failures))
+}
+
+/// Remote half of [`process_other_signatures`]: fetch the target's master key
+/// from its own server with a signed user-key query, then verify the submitted
+/// user-signing signature against it. The key object is never trusted for a
+/// different user or key id.
+async fn process_remote_other_signatures(
+    ctx: &Ctx,
+    user_id: &OwnedUserId,
+    target_user: &OwnedUserId,
+    devicemap: &upload_signatures::v3::SignedKeys,
+    user_signing: (String, Vec<u8>, JsonDict),
+) -> Result<(
+    Vec<SignatureListItem>,
+    Vec<(String, upload_signatures::v3::Failure)>,
+)> {
+    let mut failures = Vec::new();
+    let fail_all = |failures: &mut Vec<(String, upload_signatures::v3::Failure)>, message: &str| {
+        for (device_id, _) in devicemap.iter() {
+            failures.push((device_id.to_string(), signature_failure(message)));
+        }
+    };
+
+    let mut users: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    users.insert(target_user.to_string(), BTreeMap::new());
+    let body = json!({"device_keys": users});
+    let reply = match federated_keys_post(
+        ctx,
+        target_user.server_name().as_str(),
+        FEDERATION_QUERY_KEYS,
+        &body,
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err((_, message)) => {
+            fail_all(&mut failures, &message);
+            return Ok((Vec::new(), failures));
+        }
+    };
+    let reply: RemoteKeyReply = serde_json::from_value(JsonValue::Object(reply))
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let Some(master_key) = reply.master_keys.get(target_user) else {
+        fail_all(&mut failures, "No master key found");
+        return Ok((Vec::new(), failures));
+    };
+    if master_key.get("user_id").and_then(JsonValue::as_str) != Some(target_user.as_str()) {
+        fail_all(&mut failures, "No master key found");
+        return Ok((Vec::new(), failures));
+    }
+    let Some((master_key_id, _public)) = master_key
+        .get("keys")
+        .and_then(JsonValue::as_object)
+        .and_then(|keys| {
+            keys.iter().find_map(|(key_id, value)| {
+                let key_id = key_id.strip_prefix("ed25519:")?;
+                Some((format!("ed25519:{key_id}"), value.as_str()?.to_owned()))
+            })
+        })
+    else {
+        fail_all(&mut failures, "No master key found");
+        return Ok((Vec::new(), failures));
+    };
+    let Some(target_device_id) = master_key_id.strip_prefix("ed25519:") else {
+        fail_all(&mut failures, "No master key found");
+        return Ok((Vec::new(), failures));
+    };
+
+    for (device_id, _) in devicemap.iter() {
+        if device_id != target_device_id {
+            failures.push((device_id.to_string(), signature_failure("Unknown device")));
+        }
+    }
+    let Some((_, signed)) = devicemap
+        .iter()
+        .find(|(device_id, _)| *device_id == target_device_id)
+    else {
+        return Ok((Vec::new(), failures));
+    };
+
+    let (user_signing_key_id, user_signing_public_key, _) = user_signing;
+    let existing = keys_repo::get_e2e_cross_signing_signatures_for_devices(
+        &ctx.database,
+        target_user.as_str(),
+        [target_device_id],
+    )
+    .await
+    .map_err(db_error)?;
+    if existing
+        .get(target_device_id)
+        .and_then(|signers| signers.get(user_id.as_str()))
+        .and_then(|signatures| signatures.get(&user_signing_key_id))
+        .is_some()
+    {
+        return Ok((Vec::new(), failures));
+    }
+
+    let signed: JsonValue = serde_json::from_str(signed.get())
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let signed = json_dict(&signed)?;
+    let signature = signed
+        .get("signatures")
+        .and_then(JsonValue::as_object)
+        .and_then(|map| map.get(user_id.as_str()))
+        .and_then(JsonValue::as_object)
+        .and_then(|map| map.get(&user_signing_key_id))
+        .and_then(JsonValue::as_str);
+    let verify = check_device_signature(
+        user_id.as_str(),
+        &user_signing_key_id,
+        &user_signing_public_key,
+        &signed,
+        master_key,
+    );
+    match signature {
+        Some(signature) if verify.is_ok() => Ok((
+            vec![SignatureListItem {
+                user_id: user_id.to_string(),
+                key_id: user_signing_key_id.clone(),
+                target_user_id: target_user.to_string(),
+                target_device_id: target_device_id.to_owned(),
+                signature: signature.to_owned(),
+            }],
+            failures,
+        )),
+        _ => {
+            failures.push((
+                target_device_id.to_owned(),
+                signature_failure("Invalid signature"),
+            ));
+            Ok((Vec::new(), failures))
+        }
+    }
 }
 
 /// Load one cross-signing key and its verify key. `from_user_id`'s signatures
@@ -3404,6 +3578,153 @@ mod tests {
         );
     }
 
+    /// A federation stub that answers `{}` only after `delay`.
+    async fn spawn_stalling_stub(delay: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = axum::Router::new().fallback(
+            move |_request: http::Request<axum::body::Body>| async move {
+                tokio::time::sleep(delay).await;
+                http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap()
+            },
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        server_name
+    }
+
+    /// `timeout=0` returns without an additional wait: the stalled domain is
+    /// a `504` failure entry and the request does not hang.
+    #[tokio::test]
+    async fn query_keys_with_zero_timeout_does_not_wait_for_a_stalled_domain() {
+        let server = standalone_server().await;
+        let remote = spawn_stalling_stub(Duration::from_secs(5)).await;
+        let bob = format!("@bob:{remote}");
+
+        let started = std::time::Instant::now();
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {(bob.clone()): []}, "timeout": 0}),
+            ),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        let json = response_json(response).await;
+        assert_eq!(json["failures"][&remote]["status"], 504);
+        assert!(json["device_keys"].get(&bob).is_some());
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+    }
+
+    /// A nonzero timeout bounds the wait: the stalled domain still answers
+    /// `504` after roughly the budget, not the full stall.
+    #[tokio::test]
+    async fn query_keys_with_a_timeout_caps_the_remote_wait() {
+        let server = standalone_server().await;
+        let remote = spawn_stalling_stub(Duration::from_secs(5)).await;
+        let bob = format!("@bob:{remote}");
+
+        let started = std::time::Instant::now();
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {(bob.clone()): []}, "timeout": 50}),
+            ),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        let json = response_json(response).await;
+        assert_eq!(json["failures"][&remote]["status"], 504);
+        assert!(elapsed >= Duration::from_millis(50), "waited {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+    }
+
+    /// claimKeys applies the same per-domain budget.
+    #[tokio::test]
+    async fn claim_keys_with_zero_timeout_does_not_wait_for_a_stalled_domain() {
+        let server = standalone_server().await;
+        let remote = spawn_stalling_stub(Duration::from_secs(5)).await;
+        let bob = format!("@bob:{remote}");
+
+        let started = std::time::Instant::now();
+        let response = claim_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/claim",
+                json!({
+                    "one_time_keys": {(bob.clone()): {"BOBDEVICE": "signed_curve25519"}},
+                    "timeout": 0,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        let json = response_json(response).await;
+        assert_eq!(json["failures"][&remote]["status"], 504);
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+    }
+
+    /// A timeout large enough for the answer leaves the success path intact.
+    #[tokio::test]
+    async fn query_keys_with_a_generous_timeout_still_reads_the_reply() {
+        let server = standalone_server().await;
+        let (remote, _seen) = spawn_federation_stub(|name, _method, _path, _body| {
+            let bob = format!("@bob:{name}");
+            (
+                200,
+                json!({
+                    "device_keys": {
+                        (bob.clone()): {
+                            "BOBDEVICE": {
+                                "user_id": bob,
+                                "device_id": "BOBDEVICE",
+                                "algorithms": [],
+                                "keys": {},
+                                "signatures": {},
+                            },
+                        },
+                    },
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let bob = format!("@bob:{remote}");
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {(bob.clone()): []}, "timeout": 2000}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert_eq!(
+            json["device_keys"][&bob]["BOBDEVICE"]["device_id"],
+            "BOBDEVICE"
+        );
+        assert!(
+            json.get("failures")
+                .is_none_or(|failures| failures.as_object().is_some_and(|map| map.is_empty()))
+        );
+    }
+
     // -----------------------------------------------------------------------
     // getKeysChanges
     // -----------------------------------------------------------------------
@@ -3676,6 +3997,111 @@ mod tests {
         let json = response_json(response).await;
         let signatures = &json["device_keys"]["@alice:example.org"]["DEVICE"]["signatures"];
         assert!(signatures["@alice:example.org"][format!("ed25519:{self_public}")].is_string());
+    }
+
+    #[tokio::test]
+    async fn upload_cross_signing_signatures_verifies_a_remote_master_key() {
+        let server = federated_server().await;
+        let (local_master, local_master_public) = cross_signing_keypair();
+        let (_self_signing, self_public) = cross_signing_keypair();
+        let (user_signing, user_public) = cross_signing_keypair();
+        upload_cross_signing_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/device_signing/upload",
+                json!({
+                    "master_key": cross_signing_key_json(
+                        server.user_id.as_str(), "master", &local_master_public, None),
+                    "self_signing_key": cross_signing_key_json(
+                        server.user_id.as_str(), "self_signing", &self_public,
+                        Some((&local_master, &local_master_public))),
+                    "user_signing_key": cross_signing_key_json(
+                        server.user_id.as_str(), "user_signing", &user_public,
+                        Some((&local_master, &local_master_public))),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let (remote, seen) = spawn_federation_stub(|_name, _method, path, body| {
+            assert_eq!(path, FEDERATION_QUERY_KEYS);
+            let value: JsonValue = serde_json::from_str(body).unwrap();
+            let bob = value["device_keys"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            (
+                200,
+                json!({
+                    "master_keys": {
+                        (bob.clone()): {
+                            "user_id": bob,
+                            "usage": ["master"],
+                            "keys": {"ed25519:REMOTE": "REMOTE"},
+                        },
+                    },
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        let bob = format!("@bob:{remote}");
+        let remote_master_public = "REMOTE".to_owned();
+        let (remote_device, remote_device_public) = cross_signing_keypair();
+        let master = cross_signing_key_json(
+            &bob,
+            "master",
+            &remote_master_public,
+            Some((&remote_device, &remote_device_public)),
+        );
+        let mut object: CanonicalJsonObject =
+            serde_json::from_value(JsonValue::Object(master)).unwrap();
+        sign_json(server.user_id.as_str(), &user_signing, &mut object).unwrap();
+        let signed: JsonValue = serde_json::from_value(JsonValue::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::to_value(value).unwrap()))
+                .collect(),
+        ))
+        .unwrap();
+
+        let response = upload_cross_signing_signatures(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/signatures/upload",
+                json!({(&bob): {(remote_master_public.clone()): signed}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(
+            json.get("failures")
+                .is_none_or(|failures| failures.as_object().is_some_and(|map| map.is_empty())),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let stored = keys_repo::get_e2e_cross_signing_signatures_for_devices(
+            &server.ctx.database,
+            &bob,
+            [remote_master_public.as_str()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            stored
+                .get(&remote_master_public)
+                .and_then(|signers| signers.get(server.user_id.as_str()))
+                .and_then(|signatures| signatures.get(&format!("ed25519:{user_public}")))
+                .is_some()
+        );
     }
 
     #[tokio::test]

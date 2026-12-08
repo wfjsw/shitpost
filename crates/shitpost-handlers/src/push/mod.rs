@@ -1473,7 +1473,7 @@ mod tests {
         // MSC4306 default rules, in order and with the documented actions.
         assert_eq!(
             global["postcontent"][0]["rule_id"],
-            json!(".m.rule.unsubscribed_thread")
+            json!(".io.element.msc4306.rule.unsubscribed_thread")
         );
         assert_eq!(global["postcontent"][0]["actions"], json!([]));
         assert_eq!(
@@ -1482,7 +1482,7 @@ mod tests {
         );
         assert_eq!(
             global["postcontent"][1]["rule_id"],
-            json!(".m.rule.subscribed_thread")
+            json!(".io.element.msc4306.rule.subscribed_thread")
         );
         assert_eq!(
             global["postcontent"][1]["actions"],

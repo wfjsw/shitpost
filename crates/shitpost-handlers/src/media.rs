@@ -249,6 +249,9 @@ pub async fn get_config(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 #[allow(deprecated)]
 pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let request = parse_request::<get_content::v3::Request>(request, 2)?;
+    if !request.allow_remote && request.server_name != ctx.config.server_name {
+        return Err(media_missing());
+    }
     serve_local_media(
         ctx,
         &request.server_name,
@@ -266,6 +269,9 @@ pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 #[allow(deprecated)]
 pub async fn get_content_override_name(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let request = parse_request::<get_content_as_filename::v3::Request>(request, 3)?;
+    if !request.allow_remote && request.server_name != ctx.config.server_name {
+        return Err(media_missing());
+    }
     serve_local_media(
         ctx,
         &request.server_name,
@@ -293,6 +299,9 @@ pub async fn get_url_preview(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 #[allow(deprecated)]
 pub async fn get_content_thumbnail(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let request = parse_request::<get_content_thumbnail::v3::Request>(request, 2)?;
+    if !request.allow_remote && request.server_name != ctx.config.server_name {
+        return Err(media_missing());
+    }
     serve_thumbnail(
         ctx,
         &request.server_name,
@@ -583,14 +592,23 @@ async fn serve_thumbnail(
             )
         }
     };
-    let Some(generated) = thumbnail::generate(
+    let generated = match thumbnail::generate(
         &source,
         desired_width,
         desired_height,
         &desired_method,
         &desired_type,
-    ) else {
-        return Err(media_missing());
+    ) {
+        Ok(generated) => generated,
+        Err(thumbnail::ThumbnailFailure::Undecodable) => return Err(cannot_thumbnail()),
+        Err(thumbnail::ThumbnailFailure::TooLarge) => {
+            let status = if server_name != ctx.config.server_name {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            };
+            return Err(too_large_to_thumbnail(status));
+        }
     };
 
     let length = i32::try_from(generated.len()).unwrap_or(i32::MAX);
@@ -931,14 +949,15 @@ async fn generate_upload_thumbnails(
     source: &[u8],
 ) -> Result<()> {
     for size in &ctx.config.media.thumbnail_sizes {
-        let Some(generated) = thumbnail::generate(
+        let generated = match thumbnail::generate(
             source,
             size.width,
             size.height,
             size.method.as_str(),
             "image/png",
-        ) else {
-            continue;
+        ) {
+            Ok(generated) => generated,
+            Err(_) => continue,
         };
         let length = i32::try_from(generated.len()).unwrap_or(i32::MAX);
         let key = store::thumbnail_key(media_id, size.width, size.height, size.method.as_str());
@@ -1142,6 +1161,25 @@ fn cannot_overwrite_media() -> ApiError {
 /// `M_NOT_FOUND`.
 fn media_missing() -> ApiError {
     ApiError::not_found("Not found")
+}
+
+/// `400 M_UNKNOWN` — the bytes are not something the thumbnailer can decode.
+fn cannot_thumbnail() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        ErrorKind::Unknown,
+        "Cannot generate thumbnails for this file",
+    )
+}
+
+/// `M_TOO_LARGE` for content the thumbnailer refuses to decode: `413` for
+/// local content, `502` for remote content.
+fn too_large_to_thumbnail(status: StatusCode) -> ApiError {
+    ApiError::new(
+        status,
+        ErrorKind::TooLarge,
+        "Content is too large to thumbnail",
+    )
 }
 
 /// `403` `M_LIMIT_EXCEEDED` with `info_uri` / `can_upgrade` — Synapse
