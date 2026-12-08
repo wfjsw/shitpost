@@ -239,11 +239,12 @@ fn check_user_id(user_id: &str) -> Result<ruma::OwnedUserId> {
 
 /// Synapse `ProfileFieldRestServlet` field-name checks (`on_GET`, `on_PUT`,
 /// `on_DELETE` all run them): empty, longer than `MAX_CUSTOM_FIELD_LEN`
-/// UTF-8 bytes, or outside `util/stringutils.py:is_namedspaced_grammar`.
+/// UTF-8 bytes, or outside the spec's exact `keyName` pattern.
 ///
-/// Note the grammar is Synapse's `^[a-z][a-z0-9_.-]{0,254}$`, which also
-/// admits the built-in names and loose keys like `custom_field`; it is
-/// deliberately looser than the spec's `keyName` pattern.
+/// The pattern is the spec's (profile.yaml, `keyName`):
+/// `^(avatar_url|displayname|m\.tz|[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+)$`.
+/// Custom keys must be namespaced (at least one dot) and use only lowercase
+/// alphanumerics and `_` inside each dot-separated segment.
 fn check_field_name(field: &str) -> Result<()> {
     if field.is_empty() {
         return Err(ApiError::invalid_param("Field name too short"));
@@ -255,20 +256,30 @@ fn check_field_name(field: &str) -> Result<()> {
             "Field name too long",
         ));
     }
-    if !is_namedspaced_grammar(field) {
+    if !is_valid_key_name(field) {
         return Err(ApiError::invalid_param(
-            "Field name does not follow Common Namespaced Identifier Grammar",
+            "Field name does not match the keyName grammar",
         ));
     }
     Ok(())
 }
 
-fn is_namedspaced_grammar(field: &str) -> bool {
-    let mut chars = field.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
-        && chars.all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.' || c == '-'
-        })
+/// The spec's `keyName` pattern (see [`check_field_name`]).
+fn is_valid_key_name(field: &str) -> bool {
+    if matches!(field, "avatar_url" | "displayname" | "m.tz") {
+        return true;
+    }
+    let mut segments = field.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let segment_ok = |segment: &str| {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    // Custom keys are namespaced: at least one dot.
+    segment_ok(first) && segments.clone().next().is_some() && segments.all(segment_ok)
 }
 
 /// Synapse `parse_json_object_from_request`: the body must be a JSON object.
@@ -926,14 +937,10 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
 /// `GET /_matrix/client/v3/profile/{userId}/{keyName}` — getProfileField
 ///
 /// Synapse: `ProfileFieldRestServlet.on_GET`. The body is
-/// `{keyName: value}`. Two distinct "absent" behaviours, both Synapse's:
-/// an unset `displayname` / `avatar_url` on a profile row that exists answers
-/// `200` with a **JSON null** (`get_displayname` returns `None`), while a
-/// missing custom field answers `404 M_NOT_FOUND "Profile was not found"`
-/// (the storage lookup raises 404). The remote profile is the same contract:
-/// the federation query is asked for the field, and a custom field the remote
-/// omits from its body is a 404 while an omitted static field stays a 200
-/// null.
+/// `{keyName: value}`; an unset field — static or custom — is
+/// `404 M_NOT_FOUND "Profile was not found"`, the contract the spec's 404
+/// describes. The remote profile is the same contract: a field the remote
+/// omits from its body is a 404.
 pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (parts, body) = request.into_parts();
     let (user_arg, key_arg) = profile_path_args(parts.uri.path());
@@ -948,14 +955,9 @@ pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
 
     if !is_local(ctx, &target) {
         let profile = remote_profile(ctx, &target, Some(&field)).await?;
-        let value = match profile.get(&field) {
-            Some(value) => value.clone(),
-            // The remote omits absent custom keys, the same 404 a local
-            // missing key raises.
-            None if !matches!(field.as_str(), "displayname" | "avatar_url") => {
-                return Err(ApiError::not_found("Profile was not found"));
-            }
-            None => Value::Null,
+        let Some(value) = profile.get(&field).cloned() else {
+            // The remote omits absent keys; an unset field is a 404.
+            return Err(ApiError::not_found("Profile was not found"));
         };
         let mut object = Map::new();
         object.insert(field, value);
@@ -971,23 +973,17 @@ pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             .map(Value::String),
         _ => {
             let found = accounts::get_profile_field(&ctx.database, target.as_str(), &field).await?;
-            match found {
-                // A stored JSON null is present and comes back as a JSON null
-                // (Synapse `test_non_string`); only a missing key is a 404.
-                Some(value) => Some(value),
-                // Synapse's `store.get_profile_field` raises 404 for both a
-                // missing row and a missing key.
-                None => return Err(ApiError::not_found("Profile was not found")),
-            }
+            // A stored JSON null is present and comes back as a JSON null
+            // (Synapse `test_non_string`); only a missing key is a 404.
+            found
         }
     };
+    let Some(value) = value else {
+        return Err(ApiError::not_found("Profile was not found"));
+    };
 
-    // Synapse returns `{field_name: field_value}` with an explicit null for an
-    // unset static field. ruma's `ProfileFieldValue` has no null arm for
-    // `displayname` / `avatar_url` (it serialises "unset" as `{}`), so the
-    // body is built here — byte-for-byte the servlet's shape.
     let mut object = Map::new();
-    object.insert(field, value.unwrap_or(Value::Null));
+    object.insert(field, value);
     let body = serde_json::to_vec(&Value::Object(object))
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
     http::Response::builder()
@@ -1024,10 +1020,12 @@ pub async fn set_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     ensure_profile_write_enabled(ctx, &field)?;
 
     let content = parse_json_object(&body)?;
-    let value = content
-        .get(&field)
-        .cloned()
-        .ok_or_else(|| ApiError::missing_param(format!("Missing key '{field}'")))?;
+    if content.len() != 1 || !content.contains_key(&field) {
+        return Err(ApiError::bad_json(format!(
+            "Expected exactly one property named '{field}'"
+        )));
+    }
+    let value = content.get(&field).cloned().expect("checked present");
 
     if accounts::get_user_suspended_status(&ctx.database, session.user_id.as_str()).await? {
         return Err(ApiError::new(
@@ -1637,15 +1635,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_profile_field_returns_a_remote_null_for_an_absent_field() {
+    async fn get_profile_field_404s_for_an_absent_remote_field() {
         let mock = spawn_profile(200, json!({})).await;
         let ctx = federation_ctx().await;
         let uri = format!("/_matrix/client/v3/profile/@bob:{}/displayname", mock.addr);
-        let response = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
+        let error = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(json_body(response).await, json!({"displayname": null}));
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
     }
 
     #[tokio::test]
@@ -1704,12 +1702,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_profile_field_returns_a_null_for_an_unset_static_field() {
+    async fn get_profile_field_404s_for_an_unset_static_field() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
 
         for field in ["displayname", "avatar_url"] {
-            let response = get_profile_field(
+            let error = get_profile_field(
                 &ctx,
                 request(
                     http::Method::GET,
@@ -1719,9 +1717,9 @@ mod tests {
                 ),
             )
             .await
-            .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(json_body(response).await, json!({ field: Value::Null }));
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+            assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
         }
     }
 
@@ -1733,9 +1731,9 @@ mod tests {
             &ctx,
             request(
                 http::Method::PUT,
-                "/_matrix/client/v3/profile/@alice:example.org/custom_field",
+                "/_matrix/client/v3/profile/@alice:example.org/com.example.custom",
                 Some("tok"),
-                Some(json!({ "custom_field": "test" })),
+                Some(json!({ "com.example.custom": "test" })),
             ),
         )
         .await
@@ -1745,20 +1743,23 @@ mod tests {
             &ctx,
             request(
                 http::Method::GET,
-                "/_matrix/client/v3/profile/@alice:example.org/custom_field",
+                "/_matrix/client/v3/profile/@alice:example.org/com.example.custom",
                 None,
                 None,
             ),
         )
         .await
         .unwrap();
-        assert_eq!(json_body(response).await, json!({ "custom_field": "test" }));
+        assert_eq!(
+            json_body(response).await,
+            json!({ "com.example.custom": "test" })
+        );
 
         let error = get_profile_field(
             &ctx,
             request(
                 http::Method::GET,
-                "/_matrix/client/v3/profile/@alice:example.org/never_set",
+                "/_matrix/client/v3/profile/@alice:example.org/never.set",
                 None,
                 None,
             ),
@@ -1778,7 +1779,7 @@ mod tests {
             &ctx,
             request(
                 http::Method::GET,
-                "/_matrix/client/v3/profile/@alice:example.org/[custom_field]",
+                "/_matrix/client/v3/profile/@alice:example.org/[com.example.custom]",
                 None,
                 None,
             ),
@@ -1808,7 +1809,7 @@ mod tests {
     async fn set_profile_field_round_trips_and_deletes() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
-        let uri = "/_matrix/client/v3/profile/@alice:example.org/custom_field";
+        let uri = "/_matrix/client/v3/profile/@alice:example.org/com.example.custom";
 
         let response = set_profile_field(
             &ctx,
@@ -1816,7 +1817,7 @@ mod tests {
                 http::Method::PUT,
                 uri,
                 Some("tok"),
-                Some(json!({ "custom_field": "test" })),
+                Some(json!({ "com.example.custom": "test" })),
             ),
         )
         .await
@@ -1827,7 +1828,10 @@ mod tests {
         let response = get_profile_field(&ctx, request(http::Method::GET, uri, None, None))
             .await
             .unwrap();
-        assert_eq!(json_body(response).await, json!({ "custom_field": "test" }));
+        assert_eq!(
+            json_body(response).await,
+            json!({ "com.example.custom": "test" })
+        );
 
         let response = set_profile_field(
             &ctx,
@@ -1835,7 +1839,7 @@ mod tests {
                 http::Method::PUT,
                 uri,
                 Some("tok"),
-                Some(json!({ "custom_field": "new_Value" })),
+                Some(json!({ "com.example.custom": "new_Value" })),
             ),
         )
         .await
@@ -1846,7 +1850,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             json_body(response).await,
-            json!({ "custom_field": "new_Value" })
+            json!({ "com.example.custom": "new_Value" })
         );
 
         let response =
@@ -1902,7 +1906,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let response = get_profile_field(
+        let error = get_profile_field(
             &ctx,
             request(
                 http::Method::GET,
@@ -1912,18 +1916,15 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(
-            json_body(response).await,
-            json!({ "displayname": Value::Null })
-        );
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn set_profile_field_requires_a_token() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
-        let uri = "/_matrix/client/v3/profile/@alice:example.org/custom_field";
+        let uri = "/_matrix/client/v3/profile/@alice:example.org/com.example.custom";
 
         let error = set_profile_field(
             &ctx,
@@ -1931,7 +1932,7 @@ mod tests {
                 http::Method::PUT,
                 uri,
                 None,
-                Some(json!({ "custom_field": "x" })),
+                Some(json!({ "com.example.custom": "x" })),
             ),
         )
         .await
@@ -1945,7 +1946,7 @@ mod tests {
                 http::Method::PUT,
                 uri,
                 Some("wrong-token"),
-                Some(json!({ "custom_field": "x" })),
+                Some(json!({ "com.example.custom": "x" })),
             ),
         )
         .await
@@ -1980,9 +1981,9 @@ mod tests {
             &ctx,
             request(
                 http::Method::PUT,
-                "/_matrix/client/v3/profile/@bob:example.org/custom_field",
+                "/_matrix/client/v3/profile/@bob:example.org/com.example.custom",
                 Some("alice-tok"),
-                Some(json!({ "custom_field": "test" })),
+                Some(json!({ "com.example.custom": "test" })),
             ),
         )
         .await
@@ -2008,23 +2009,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_profile_field_rejects_a_mismatched_or_missing_body_key() {
+    async fn set_profile_field_requires_exactly_the_matching_body_key() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
 
-        let error = set_profile_field(
-            &ctx,
-            request(
-                http::Method::PUT,
-                "/_matrix/client/v3/profile/@alice:example.org/custom_field",
-                Some("tok"),
-                Some(json!({ "diff_key": "test" })),
-            ),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
-        assert_eq!(error_json(&error)["errcode"], "M_MISSING_PARAM");
+        for body in [
+            json!({ "diff_key": "test" }),
+            json!({}),
+            json!({ "com.example.custom": "test", "extra": "x" }),
+        ] {
+            let error = set_profile_field(
+                &ctx,
+                request(
+                    http::Method::PUT,
+                    "/_matrix/client/v3/profile/@alice:example.org/com.example.custom",
+                    Some("tok"),
+                    Some(body),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+            assert_eq!(error_json(&error)["errcode"], "M_BAD_JSON");
+        }
 
         let error = set_profile_field(
             &ctx,
@@ -2110,9 +2117,9 @@ mod tests {
             &ctx,
             request(
                 http::Method::PUT,
-                "/_matrix/client/v3/profile/@alice:example.org/custom_field",
+                "/_matrix/client/v3/profile/@alice:example.org/com.example.custom",
                 Some("tok"),
-                Some(json!({ "custom_field": "v" })),
+                Some(json!({ "com.example.custom": "v" })),
             ),
         )
         .await
@@ -2158,7 +2165,7 @@ mod tests {
         .await
         .unwrap();
 
-        for field in ["avatar_url", "custom_field"] {
+        for field in ["avatar_url", "com.example.custom"] {
             let error = set_profile_field(
                 &ctx,
                 request(
@@ -2205,7 +2212,7 @@ mod tests {
             &ctx,
             request(
                 http::Method::DELETE,
-                "/_matrix/client/v3/profile/@bob:example.org/custom_field",
+                "/_matrix/client/v3/profile/@bob:example.org/com.example.custom",
                 Some("alice-tok"),
                 None,
             ),
@@ -2243,7 +2250,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(json_body(response).await, json!({}));
-        let response = get_profile_field(
+        let error = get_profile_field(
             &ctx,
             request(
                 http::Method::GET,
@@ -2253,11 +2260,8 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(
-            json_body(response).await,
-            json!({ "displayname": Value::Null })
-        );
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2320,9 +2324,9 @@ mod tests {
             &ctx,
             request(
                 http::Method::PUT,
-                "/_matrix/client/v3/profile/@alice:example.org/big",
+                "/_matrix/client/v3/profile/@alice:example.org/big.field",
                 Some("tok"),
-                Some(json!({ "big": "a".repeat(MAX_PROFILE_SIZE) })),
+                Some(json!({ "big.field": "a".repeat(MAX_PROFILE_SIZE) })),
             ),
         )
         .await
@@ -2340,11 +2344,11 @@ mod tests {
         user_with_token(&ctx, "@alice:example.org", "tok").await;
 
         let cases = [
-            ("bool_field", json!(true)),
-            ("array_field", json!(["test"])),
-            ("object_field", json!({"test": "test"})),
-            ("numeric_field", json!(1)),
-            ("null_field", Value::Null),
+            ("test.bool_field", json!(true)),
+            ("test.array_field", json!(["test"])),
+            ("test.object_field", json!({"test": "test"})),
+            ("test.numeric_field", json!(1)),
+            ("test.null_field", Value::Null),
         ];
         for (key, value) in cases {
             let response = set_profile_field(
@@ -2392,11 +2396,11 @@ mod tests {
         assert_eq!(
             json_body(response).await,
             json!({
-                "bool_field": true,
-                "array_field": ["test"],
-                "object_field": {"test": "test"},
-                "numeric_field": 1,
-                "null_field": Value::Null,
+                "test.bool_field": true,
+                "test.array_field": ["test"],
+                "test.object_field": {"test": "test"},
+                "test.numeric_field": 1,
+                "test.null_field": Value::Null,
             })
         );
     }

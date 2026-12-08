@@ -12,11 +12,11 @@
 //! * `rest/client/user_directory.py` (`UserDirectorySearchRestServlet`) +
 //!   `handlers/user_directory.py` (`UserDirectoryHandler.search_users`).
 //!
-//! Federation (remote alias lookup, remote `/publicRooms` lists, remote space
-//! hierarchy expansion) is out of scope: those paths return the explicit
-//! "not supported" seam rather than faking a result. Everything else is a pure
-//! function of `(Ctx, request)` over the repo layer — no process-local cache,
-//! no linearizer, no ambient "current user".
+//! Federation is implemented for the remote arms the CS API needs: remote
+//! alias lookup, remote `/publicRooms` lists, and remote space-hierarchy
+//! expansion over signed federation. Everything is a pure function of
+//! `(Ctx, request)` over the repo layer — no process-local cache, no
+//! linearizer, no ambient "current user".
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -675,11 +675,27 @@ fn join_rule(state: &StateContents) -> Option<&str> {
 /// matching Synapse, which only consults `m.room.create` when the power-level
 /// event is absent.
 fn power_level_for_user(state: &StateContents, user_id: &str) -> i64 {
+    let create = state.get(&("m.room.create".to_owned(), String::new()));
+    let creator = create
+        .and_then(|content| content.get("creator"))
+        .and_then(JsonValue::as_str);
+    // v12 gives the creator and `additional_creators` implicit 100 even though
+    // they are deliberately absent from `power_levels.users`.
+    if let Some(create) = create
+        && create
+            .get("room_version")
+            .and_then(JsonValue::as_str)
+            .and_then(|version| crate::event_auth::room_version_rules(version).ok())
+            .is_some_and(|rules| rules.authorization.additional_room_creators)
+        && (creator == Some(user_id)
+            || create
+                .get("additional_creators")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|list| list.iter().any(|value| value.as_str() == Some(user_id))))
+    {
+        return 100;
+    }
     let Some(power_levels) = state.get(&("m.room.power_levels".to_owned(), String::new())) else {
-        let creator = state
-            .get(&("m.room.create".to_owned(), String::new()))
-            .and_then(|content| content.get("creator"))
-            .and_then(JsonValue::as_str);
         return if creator == Some(user_id) { 100 } else { 0 };
     };
     if let Some(level) = power_levels
@@ -1208,9 +1224,9 @@ async fn local_public_room_list(
 /// Synapse: synapse/rest/client/room.py:RoomHierarchyRestServlet +
 /// synapse/handlers/room_summary.py:get_room_hierarchy
 ///
-/// Local-only BFS over `m.space.child` state (federation expansion is a
-/// banned seam; children the server does not host are omitted). The walk is
-/// resumable through the durable `sessions` table, exactly Synapse's
+/// BFS over `m.space.child` state; a child on another server is expanded over
+/// signed federation (`remote_hierarchy`). The walk is resumable through the
+/// durable `sessions` table, exactly Synapse's
 /// `room_hierarchy_pagination` session — never a process-local queue.
 pub async fn get_space_hierarchy(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let room_id_arg = path_arg_before(request.uri().path(), "hierarchy")?;
@@ -5507,6 +5523,26 @@ mod tests {
         assert_eq!(power_level_for_user(&state, "@bob:example.org"), 55);
         assert_eq!(send_level_for_state(&state, "m.room.canonical_alias"), 30);
         assert_eq!(send_level_for_state(&state, "m.room.name"), 40);
+    }
+
+    #[test]
+    fn v12_creator_and_additional_creators_have_implicit_power() {
+        let mut state = StateContents::new();
+        state.insert(
+            ("m.room.create".to_owned(), String::new()),
+            json!({
+                "creator": "@alice:example.org",
+                "room_version": "12",
+                "additional_creators": ["@bob:example.org"],
+            }),
+        );
+        state.insert(
+            ("m.room.power_levels".to_owned(), String::new()),
+            json!({"users": {}, "users_default": 0, "state_default": 50}),
+        );
+        assert_eq!(power_level_for_user(&state, "@alice:example.org"), 100);
+        assert_eq!(power_level_for_user(&state, "@bob:example.org"), 100);
+        assert_eq!(power_level_for_user(&state, "@carol:example.org"), 0);
     }
     // -- remote directory -----------------------------------------------------
 

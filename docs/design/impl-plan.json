@@ -479,7 +479,7 @@
    "group": "account",
    "handler_fn": "update_device",
    "synapse": "synapse/rest/client/devices.py:DeviceRestServlet + synapse/handlers/device.py",
-   "notes": ""
+   "notes": "Validates the id through the shared device-id collision helper; an appservice may create the device (201, MSC4190)."
   },
   {
    "op": "setAccountData",
@@ -619,7 +619,7 @@
    "group": "directory",
    "handler_fn": "get_space_hierarchy",
    "synapse": "synapse/rest/client/room.py:RoomHierarchyRestServlet + synapse/handlers/room_summary.py:get_room_hierarchy",
-   "notes": "Local-only BFS over m.space.child; see blockers_resolved space-hierarchy. No federation room filtering."
+   "notes": "BFS over m.space.child with remote children expanded over signed /hierarchy federation."
   },
   {
    "op": "deleteRoomAlias",
@@ -892,7 +892,7 @@
    "group": "media",
    "handler_fn": "get_content_thumbnail_authed",
    "synapse": "synapse/rest/client/media.py + synapse/rest/media/thumbnail_resource.py",
-   "notes": "Local thumbnails generated on demand; remote thumbnail is the remote-media seam."
+   "notes": "Local thumbnails generated on demand and served only as their stored/generated type (`Accept` negotiated, 406 otherwise); remote thumbnails come from the remote-media cache."
   },
   {
    "op": "createContent",
@@ -934,7 +934,7 @@
    "group": "media",
    "handler_fn": "get_content_thumbnail",
    "synapse": "synapse/rest/media/thumbnail_resource.py",
-   "notes": ""
+   "notes": "Local thumbnails negotiate Accept against the stored type only (406 otherwise)."
   },
   {
    "op": "uploadContent",
@@ -1053,7 +1053,7 @@
    "group": "push",
    "handler_fn": "get_pushers",
    "synapse": "synapse/rest/client/pusher.py:PushersRestServlet + synapse/handlers/pusher.py",
-   "notes": ""
+   "notes": "MSC3881 re-exposes stored `enabled` / `device_id` under `org.matrix.msc3881.` when the feature is enabled for the caller."
   },
   {
    "op": "getPushRules",
@@ -1095,7 +1095,7 @@
    "group": "push",
    "handler_fn": "post_pusher",
    "synapse": "synapse/rest/client/pusher.py:PusherSetRestServlet + synapse/handlers/pusher.py",
-   "notes": "Pusher delivery is a background loop in the push binary (SQL cursor + worker_locks lease)."
+   "notes": "Pusher delivery is a background loop in the push binary (SQL cursor + worker_locks lease). Unknown kinds are a 400; MSC3881 `enabled` / `device_id` ride the unstable `org.matrix.msc3881.` keys behind the per-user feature."
   },
   {
    "op": "setPushRule",

@@ -60,6 +60,14 @@ const RC_LOGIN_FAILED: RateLimit = RateLimit {
     rate_hz: 0.17,
 };
 
+/// The `/refresh` bucket: ten rotations in a burst, refilling at one every
+/// two seconds. A device that rotates normally never notices; a runaway loop
+/// is stopped before it can mint pairs without bound.
+const RC_REFRESH: RateLimit = RateLimit {
+    burst_count: 10,
+    rate_hz: 0.5,
+};
+
 /// Synapse `login_via_existing_token_timeout` default (`config/auth.py`).
 const LOGIN_TOKEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -632,6 +640,18 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
             }),
         );
     }
+    if ctx.config.recaptcha.is_configured() {
+        // Between the real flows and the always-last application-service
+        // fallback, as Synapse appends it.
+        let at = flows.len().saturating_sub(1);
+        flows.insert(
+            at,
+            serde_json::json!({
+                "type": "m.login.recaptcha",
+                "public_key": ctx.config.recaptcha.site_key.clone().unwrap_or_default(),
+            }),
+        );
+    }
     // One source of truth for the flow list: the JSON `login_flows` builds is
     // what ruma's `LoginType` deserialises back into its typed variants.
     let flows = flows
@@ -976,6 +996,18 @@ pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         }
     }
 
+    // A configured recaptcha is a UIAA stage in front of every interactive
+    // login: no `auth` creates the session and returns its 401; a presented
+    // response completes it. Appservice logins returned above.
+    if ctx.config.recaptcha.is_configured() {
+        let flows = vec![vec!["m.login.recaptcha".to_owned()]];
+        let params = serde_json::json!({ "m.login.recaptcha": ctx.config.recaptcha.params() });
+        match uia::check_ui_auth(ctx, &raw, &flows, &body, "login", Some(&params)).await? {
+            uia::Checked::Done(_) => {}
+            uia::Checked::More { error, .. } => return Err(error),
+        }
+    }
+
     // Synapse `validate_login(ratelimit=True)`: peek the failed-attempt bucket
     // on the resolved identity (`update=False`), and charge it only for
     // `LoginError` — a `Bad parameter` rejection must not lock the account out.
@@ -1208,6 +1240,30 @@ pub async fn logout_all(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 // refresh
 // ---------------------------------------------------------------------------
 
+/// A spent, expired, or unknown refresh token is the same
+/// `401 M_UNKNOWN_TOKEN` with `soft_logout: true` (Synapse's
+/// `TokenRefreshRestServlet` answers every "this token cannot be used"
+/// with an unknown-token error, which tells the client to log in again
+/// rather than retry).
+fn refresh_unknown_token() -> ApiError {
+    ApiError::unknown_token(true)
+}
+
+/// The `/refresh` bucket, keyed on the token's account and device so a
+/// rotating pair cannot dodge its own bucket and one busy device does not
+/// starve another's.
+async fn refresh_rate_limit(
+    ctx: &Ctx,
+    existing: &repo::auth::RefreshTokenLookupResult,
+) -> Result<()> {
+    let key = format!(
+        "refresh:{}:{}",
+        existing.user_id.to_lowercase(),
+        existing.device_id
+    );
+    rate_limit(ctx, &key, RC_REFRESH).await
+}
+
 /// `POST /_matrix/client/v3/refresh` — refresh
 ///
 /// Synapse: synapse/rest/client/login.py:RefreshTokenServlet +
@@ -1222,26 +1278,21 @@ pub async fn refresh(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response>
         .await
         .map_err(credentials::db_err)?
     else {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            ErrorKind::UnknownToken(ruma::api::error::UnknownTokenErrorData::new()),
-            "refresh token does not exist",
-        ));
+        return Err(refresh_unknown_token());
     };
+    refresh_rate_limit(ctx, &existing).await?;
 
     // MSC2918 reuse detection: once the replacement has been used (or itself
     // rotated), this token is spent for good.
     if existing.has_next_access_token_been_used || existing.has_next_refresh_token_been_refreshed {
-        return Err(ApiError::forbidden("refresh token isn't valid anymore"));
+        return Err(refresh_unknown_token());
     }
 
     let now = credentials::now_ms();
     if let Some(expiry_ts) = existing.expiry_ts
         && expiry_ts < now
     {
-        return Err(ApiError::forbidden(
-            "The supplied refresh token has expired",
-        ));
+        return Err(refresh_unknown_token());
     }
 
     let txn = ctx
@@ -2602,6 +2653,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_login_flows_advertises_recaptcha_only_when_configured() {
+        let mut ctx = test_ctx().await;
+        ctx.config.recaptcha.site_key = Some("site".to_owned());
+        ctx.config.recaptcha.secret = Some("secret".to_owned());
+        let json = ok_json(
+            get_login_flows(&ctx, get("/_matrix/client/v3/login"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let flows = json["flows"].as_array().unwrap();
+        let recaptcha = flows
+            .iter()
+            .position(|flow| flow["type"] == "m.login.recaptcha")
+            .expect("recaptcha advertised");
+        assert_eq!(flows[recaptcha]["public_key"], "site");
+        assert_eq!(flows[recaptcha + 1]["type"], "m.login.application_service");
+    }
+
+    #[tokio::test]
+    async fn login_with_recaptcha_requires_the_stage_and_verifies_it() {
+        let mut ctx = test_ctx().await;
+        register_user(&ctx, "alice", "s3cret!").await;
+        async fn verify(body: String) -> String {
+            if body.contains("response=good") && body.contains("secret=sekret") {
+                "{\"success\":true}".to_owned()
+            } else {
+                "{\"success\":false}".to_owned()
+            }
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route("/siteverify", axum::routing::post(verify));
+            axum::serve(listener, app).await.unwrap()
+        });
+        ctx.config.recaptcha.site_key = Some("site".to_owned());
+        ctx.config.recaptcha.secret = Some("sekret".to_owned());
+        ctx.config.recaptcha.verify_url = format!("http://{addr}/siteverify");
+
+        let body = json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": "alice" },
+            "password": "s3cret!",
+        });
+        let error = login(&ctx, post("/_matrix/client/v3/login", &body))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        let uiaa = uiaa_json(&error);
+        let session = uiaa["session"].as_str().expect("session").to_owned();
+        assert_eq!(uiaa["params"]["m.login.recaptcha"]["public_key"], "site");
+        assert_eq!(uiaa["flows"], json!([{ "stages": ["m.login.recaptcha"] }]));
+
+        let mut bad = body.clone();
+        bad["auth"] = json!({
+            "type": "m.login.recaptcha",
+            "response": "bad",
+            "session": session,
+        });
+        let error = login(&ctx, post("/_matrix/client/v3/login", &bad))
+            .await
+            .unwrap_err();
+        let failed = uiaa_json(&error);
+        assert_eq!(failed["errcode"], "M_CAPTCHA_INVALID");
+        let mut good = body.clone();
+        good["auth"] = json!({
+            "type": "m.login.recaptcha",
+            "response": "good",
+            "session": session,
+        });
+        let json = ok_json(
+            login(&ctx, post("/_matrix/client/v3/login", &good))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(json["user_id"], "@alice:example.org");
+    }
+
+    #[tokio::test]
     async fn get_login_flows_honours_the_login_switches() {
         let mut ctx = test_ctx().await;
         ctx.config.auth.login_via_existing_enabled = false;
@@ -3479,7 +3613,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN_TOKEN");
+        assert!(unknown_token_soft_logout(&error));
 
         // The live refresh token keeps working.
         let json = ok_json(
@@ -3497,8 +3633,19 @@ mod tests {
         assert!(json["access_token"].as_str().is_some());
     }
 
+    /// The `soft_logout` flag of an `M_UNKNOWN_TOKEN` body.
+    fn unknown_token_soft_logout(error: &ApiError) -> bool {
+        match &error.0.body {
+            ruma::api::error::ErrorBody::Standard(standard) => match &standard.kind {
+                ErrorKind::UnknownToken(data) => data.soft_logout,
+                other => panic!("expected an unknown-token error, got {other:?}"),
+            },
+            _ => panic!("expected a standard error body"),
+        }
+    }
+
     #[tokio::test]
-    async fn refresh_with_an_unknown_token_is_401() {
+    async fn refresh_with_an_unknown_token_is_401_soft_logout() {
         let error = refresh(
             &test_ctx().await,
             post(
@@ -3508,7 +3655,264 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
         assert_eq!(error.errcode().as_str(), "M_UNKNOWN_TOKEN");
+        assert!(unknown_token_soft_logout(&error));
+    }
+
+    #[tokio::test]
+    async fn refresh_with_an_expired_token_is_401_soft_logout() {
+        let ctx = test_ctx().await;
+        let (_, user_id) = register_user(&ctx, "alice", "s3cret!").await;
+        let json = ok_json(
+            login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                        "refresh_token": true,
+                    }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let refresh_token = json["refresh_token"].as_str().unwrap().to_owned();
+        ctx.database
+            .execute_unprepared(&format!(
+                "UPDATE refresh_tokens SET expiry_ts = 1 WHERE user_id = '{user_id}'"
+            ))
+            .await
+            .unwrap();
+
+        let error = refresh(
+            &ctx,
+            post(
+                "/_matrix/client/v3/refresh",
+                &json!({ "refresh_token": &refresh_token }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::UNAUTHORIZED);
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN_TOKEN");
+        assert!(unknown_token_soft_logout(&error));
+    }
+
+    /// A `Ctx` whose rate-limit store is reachable, or `None` when no Redis is
+    /// configured for the test run (the limit is hardening, and is skipped
+    /// without one).
+    async fn redis_ctx() -> Option<Ctx> {
+        let url = std::env::var("SHITPOST_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+        let mut ctx = test_ctx().await;
+        ctx.temp = shitpost_ephemeral::Temp::connect(Some(&url)).await.ok()?;
+        // A fresh namespace per run: the bucket is keyed on user + device and
+        // the database (and so the device id) is new, but the token prefix
+        // makes collisions with leftovers impossible.
+        Some(ctx)
+    }
+
+    #[tokio::test]
+    async fn refresh_is_rate_limited_per_device_with_retry_after() {
+        let Some(ctx) = redis_ctx().await else {
+            return;
+        };
+        register_user(&ctx, "alice", "s3cret!").await;
+        let json = ok_json(
+            login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                        "refresh_token": true,
+                        "device_id": "RATE-LIMITED",
+                    }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let mut refresh_token = json["refresh_token"].as_str().unwrap().to_owned();
+
+        let mut limited = None;
+        // Each rotation spends one unit; the bucket leaks slowly, so allow
+        // slack before the refused call.
+        for _ in 0..RC_REFRESH.burst_count * 2 {
+            match refresh(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/refresh",
+                    &json!({ "refresh_token": &refresh_token }),
+                ),
+            )
+            .await
+            {
+                Ok(response) => {
+                    let json = ok_json(response).await;
+                    refresh_token = json["refresh_token"].as_str().unwrap().to_owned();
+                }
+                Err(error) if error.0.status_code == StatusCode::TOO_MANY_REQUESTS => {
+                    limited = Some(error);
+                    break;
+                }
+                Err(error) => panic!("unexpected error: {error:?}"),
+            }
+        }
+        let error = limited.expect("the bucket runs out");
+        assert_eq!(error.errcode().as_str(), "M_LIMIT_EXCEEDED");
+        let response = error.0.try_into_http_response::<Vec<u8>>().unwrap();
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+
+        // Another device's bucket is independent.
+        let other = ok_json(
+            login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                        "refresh_token": true,
+                        "device_id": "OTHER",
+                    }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let other_refresh = other["refresh_token"].as_str().unwrap().to_owned();
+        ok_json(
+            refresh(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/refresh",
+                    &json!({ "refresh_token": other_refresh }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+    }
+
+    // -- device id ---------------------------------------------------------
+
+    #[tokio::test]
+    async fn login_rejects_a_device_id_over_512_characters() {
+        let ctx = test_ctx().await;
+        register_user(&ctx, "alice", "s3cret!").await;
+        let error = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({
+                    "type": "m.login.password",
+                    "identifier": { "type": "m.id.user", "user": "alice" },
+                    "password": "s3cret!",
+                    "device_id": "d".repeat(513),
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn login_rejects_a_device_id_shadowing_a_cross_signing_key() {
+        let ctx = test_ctx().await;
+        let (_, user_id) = register_user(&ctx, "alice", "s3cret!").await;
+        for (index, key_type) in ["master", "self_signing"].into_iter().enumerate() {
+            let key = json!({
+                "user_id": user_id,
+                "usage": [key_type],
+                "keys": { "ed25519:SIGNING": "OrN0u4n8n0aA4lIduFQd7TUQz0dQeP0l+" },
+            });
+            repo::keys::set_e2e_cross_signing_key(
+                &ctx.database,
+                &user_id,
+                key_type,
+                key.as_object().unwrap(),
+                index as i64 + 1,
+            )
+            .await
+            .unwrap();
+
+            let error = login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                        "device_id": "SIGNING",
+                    }),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST, "{key_type}");
+            assert_eq!(message(&error), "Device ID SIGNING is already in use");
+        }
+
+        // A device id that only shares the key's algorithm part is fine.
+        ok_json(
+            login(
+                &ctx,
+                post(
+                    "/_matrix/client/v3/login",
+                    &json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": "alice" },
+                        "password": "s3cret!",
+                        "device_id": "ed25519",
+                    }),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_an_over_long_device_id() {
+        // Registration and login share `issue_session`; this pins the
+        // registration leg of the device-id validation too. (A brand-new
+        // account has no cross-signing keys yet, so the length half is the
+        // observable one here.)
+        let ctx = test_ctx().await;
+        let error = register(
+            &ctx,
+            post(
+                "/_matrix/client/v3/register",
+                &json!({
+                    "username": "bob",
+                    "password": "s3cret!",
+                    "auth": { "type": "m.login.dummy" },
+                    "device_id": "d".repeat(513),
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message(&error),
+            "device_id cannot be longer than 512 characters."
+        );
     }
 
     // -- register ----------------------------------------------------------

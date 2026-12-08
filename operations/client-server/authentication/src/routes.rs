@@ -28,6 +28,8 @@ pub fn routes() -> Router<ServiceState> {
 // BEGIN HAND routes
 .route("/_matrix/client/v3/register/email/submitToken", routing::post(submit_token))
 .route("/_matrix/client/v3/register/msisdn/submitToken", routing::post(submit_token))
+.route("/_matrix/client/v1/auth/{stagetype}/fallback/web", routing::get(fallback_web).post(fallback_web))
+.route("/_matrix/client/v3/auth/{stagetype}/fallback/web", routing::get(fallback_web).post(fallback_web))
     // END HAND routes
 }
 // BEGIN HAND helpers
@@ -45,6 +47,24 @@ async fn submit_token(State(state): State<ServiceState>, request: Request) -> Re
     };
     let request = axum::http::Request::from_parts(parts, body);
     match shitpost_handlers::threepid::submit_token(state.ctx(), request).await {
+        Ok(response) => response,
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
+/// `auth/{stagetype}/fallback/web` is likewise outside ruma's catalogue.
+async fn fallback_web(State(state): State<ServiceState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 1 << 20).await {
+        Ok(body) => body,
+        Err(error) => {
+            return shitpost_http::error_response(shitpost_core::ApiError::bad_json(format!(
+                "cannot read request body: {error}"
+            )));
+        }
+    };
+    let request = axum::http::Request::from_parts(parts, body);
+    match shitpost_handlers::auth::fallback::handle(state.ctx(), request).await {
         Ok(response) => response,
         Err(error) => shitpost_http::error_response(error),
     }

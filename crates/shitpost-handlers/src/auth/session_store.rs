@@ -63,11 +63,23 @@ pub async fn create(
     Ok(data)
 }
 
+/// A session past `SESSION_EXPIRE_MS` is invisible. Checked before the Redis
+/// write in [`get`], so an expired session is not re-cached with a fresh
+/// lease that would outlive its own deadline.
+fn live(data: repo::auth::UIAuthSessionData) -> Option<repo::auth::UIAuthSessionData> {
+    if data.creation_time <= repo::auth::now_ms() - super::uia::SESSION_EXPIRE_MS {
+        None
+    } else {
+        Some(data)
+    }
+}
+
 pub async fn get(ctx: &Ctx, id: &str) -> Result<Option<repo::auth::UIAuthSessionData>> {
     if !ctx.temp.is_available() {
-        return repo::auth::get_ui_auth_session(&ctx.database, id)
+        return Ok(repo::auth::get_ui_auth_session(&ctx.database, id)
             .await
-            .map_err(db);
+            .map_err(db)?
+            .and_then(live));
     }
     if let Some(stored) = ctx
         .temp
@@ -75,12 +87,15 @@ pub async fn get(ctx: &Ctx, id: &str) -> Result<Option<repo::auth::UIAuthSession
         .await
         .map_err(unavailable)?
     {
-        return Ok(Some(stored.data));
+        return Ok(live(stored.data));
     }
     let Some(data) = repo::auth::get_ui_auth_session(&ctx.database, id)
         .await
         .map_err(db)?
     else {
+        return Ok(None);
+    };
+    let Some(data) = live(data) else {
         return Ok(None);
     };
     let creds = repo::auth::get_completed_ui_auth_stages(&ctx.database, id)

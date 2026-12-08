@@ -43,6 +43,7 @@ pub const SESSION_KEY_SSO: &str = "m.login.sso";
 pub const SESSION_EXPIRE_MS: i64 = 48 * 60 * 60 * 1000;
 
 /// What a completed UIAA sequence hands back.
+#[derive(Debug)]
 pub struct UiAuthOutcome {
     pub session_id: String,
     /// `stage type -> stage result`, straight from `ui_auth_sessions_credentials`.
@@ -59,6 +60,7 @@ pub struct UiAuthOutcome {
 /// whose `session_id` the register servlet needs in order to stash the
 /// password hash against the session before returning the 401. `More` is that
 /// shape: the caller does its bookkeeping and then returns `error`.
+#[derive(Debug)]
 pub enum Checked {
     Done(UiAuthOutcome),
     More { session_id: String, error: ApiError },
@@ -123,6 +125,9 @@ pub fn uiaa_info(
 /// channel, SSO needs an IdP.
 pub fn registration_flows(ctx: &Ctx) -> Vec<Vec<String>> {
     let mut required: Vec<String> = Vec::new();
+    if ctx.config.recaptcha.is_configured() {
+        required.push("m.login.recaptcha".to_owned());
+    }
     if !ctx
         .config
         .registration
@@ -159,6 +164,12 @@ pub fn registration_flows(ctx: &Ctx) -> Vec<Vec<String>> {
 /// one is configured.
 pub fn registration_stage_params(ctx: &Ctx) -> JsonValue {
     let mut params = serde_json::Map::new();
+    if ctx.config.recaptcha.is_configured() {
+        params.insert(
+            "m.login.recaptcha".to_owned(),
+            ctx.config.recaptcha.params(),
+        );
+    }
     if ctx.config.terms.is_configured() {
         params.insert("m.login.terms".to_owned(), ctx.config.terms.params());
     }
@@ -217,30 +228,22 @@ pub async fn check_ui_auth(
                     format!("Unknown session ID: {sid}"),
                 ));
             };
-            // Synapse `SESSION_EXPIRE_MS` (handlers/auth.py:195): a session
-            // older than 48h is invisible here as well as being reaped, so an
-            // abandoned session cannot complete UIAA later.
-            if session.creation_time <= login::now_ms() - SESSION_EXPIRE_MS {
-                return Err(ApiError::new(
-                    http::StatusCode::BAD_REQUEST,
-                    ErrorKind::Unknown,
-                    format!("Unknown session ID: {sid}"),
+            // The operation is checked BEFORE the body is written: a stage
+            // presented against the wrong endpoint must not overwrite the
+            // stored parameters (Synapse checks uri+method strictly, and the
+            // session's clientdict stays whatever the operation started with).
+            if (session.uri, session.method) != (uri, method) {
+                return Err(ApiError::forbidden(
+                    "Requested operation has changed during the UI authentication session.",
                 ));
             }
             if clientdict.as_object().is_some_and(|o| !o.is_empty()) {
-                // Parameters may be refined between stages; the operation
-                // itself must not change (Synapse checks uri+method strictly
-                // and only warns about the client dict).
+                // Parameters may be refined between stages.
                 crate::auth::session_store::set_clientdict(ctx, &sid, &clientdict).await?;
             } else {
                 // A stage-only request (the usual second call) reuses the
                 // parameters the session started with.
                 clientdict = session.clientdict.clone();
-            }
-            if (session.uri, session.method) != (uri, method) {
-                return Err(ApiError::forbidden(
-                    "Requested operation has changed during the UI authentication session.",
-                ));
             }
             sid
         }
@@ -333,6 +336,7 @@ async fn check_stage(
         // Synapse `DummyAuthChecker`.
         "m.login.dummy" => Ok(JsonValue::Bool(true)),
         "m.login.terms" => check_terms(ctx, authdict),
+        "m.login.recaptcha" => check_recaptcha(ctx, authdict).await,
         "m.login.registration_token" => check_registration_token(ctx, session_id, authdict).await,
         SESSION_KEY_THREEPID_EMAIL => check_threepid(ctx, session_id, "email", authdict).await,
         SESSION_KEY_THREEPID_MSISDN => check_threepid(ctx, session_id, "msisdn", authdict).await,
@@ -345,6 +349,57 @@ async fn check_stage(
             Ok(JsonValue::String(validated.user_id.to_string()))
         }
     }
+}
+
+/// Synapse `RecaptchaAuthChecker.check_auth`: POST the response to Google's
+/// siteverify endpoint with the configured secret. A refusal carries the
+/// `M_CAPTCHA_NEEDED` code Synapse uses, so a client can retry the widget.
+async fn check_recaptcha(
+    ctx: &Ctx,
+    authdict: &serde_json::Map<String, JsonValue>,
+) -> Result<JsonValue> {
+    if !ctx.config.recaptcha.is_configured() {
+        return Ok(JsonValue::Bool(true));
+    }
+    let response = authdict
+        .get("response")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing 'response' argument"))?;
+    let secret = ctx.config.recaptcha.secret.as_deref().unwrap_or_default();
+    let reply = ctx
+        .http
+        .post(&ctx.config.recaptcha.verify_url)
+        .form(&[("secret", secret), ("response", response)])
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("siteverify: {error}")))?;
+    let body: JsonValue = reply
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("siteverify body: {error}")))?;
+    if body.get("success").and_then(JsonValue::as_bool) == Some(true) {
+        Ok(JsonValue::Bool(true))
+    } else {
+        Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ErrorKind::CaptchaInvalid,
+            "Captcha incorrect",
+        ))
+    }
+}
+
+/// Complete one out-of-band stage outside the request's own body — the
+/// fallback web page's POST (`Synapse AuthHandler.add_oob_auth`). The stage
+/// checker still runs, so a terms version or a threepid validation session is
+/// verified exactly as in a normal UIAA submission.
+pub async fn complete_oob_stage(
+    ctx: &Ctx,
+    session_id: &str,
+    stage: &str,
+    authdict: &serde_json::Map<String, JsonValue>,
+) -> Result<()> {
+    let result = check_stage(ctx, session_id, stage, authdict).await?;
+    crate::auth::session_store::mark_complete(ctx, session_id, stage, &result).await
 }
 
 /// Synapse `TermsAuthChecker.check_auth` / `TermsHandler.check_terms`: every
@@ -616,6 +671,28 @@ mod tests {
     }
 
     #[test]
+    fn recaptcha_is_required_only_when_both_halves_are_configured() {
+        let mut ctx = test_ctx();
+        ctx.config.recaptcha.site_key = Some("site".to_owned());
+        assert_eq!(
+            registration_flows(&ctx),
+            vec![vec!["m.login.dummy".to_owned()]]
+        );
+        ctx.config.recaptcha.secret = Some("secret".to_owned());
+        assert_eq!(
+            registration_flows(&ctx),
+            vec![vec![
+                "m.login.recaptcha".to_owned(),
+                "m.login.dummy".to_owned()
+            ]]
+        );
+        assert_eq!(
+            registration_stage_params(&ctx)["m.login.recaptcha"]["public_key"],
+            json!("site")
+        );
+    }
+
+    #[test]
     fn uiaa_info_serialises_the_bare_incomplete_shape() {
         let info = uiaa_info(&[vec!["m.login.dummy".to_owned()]], "sess", &[], None, None);
         let json = serde_json::to_value(&info).unwrap();
@@ -740,6 +817,36 @@ mod tests {
             check_sso(&ctx, &session_id).await.unwrap(),
             JsonValue::Bool(true)
         );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_operation_does_not_overwrite_the_clientdict() {
+        let ctx = db_ctx().await;
+        let session_id = start_session(&ctx).await;
+        // A body for a different endpoint, carrying the session id.
+        let body = json!({ "username": "bob", "auth": { "session": session_id } });
+        let request = HttpRequest::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/login")
+            .body(Bytes::from(body.to_string()))
+            .unwrap();
+        let error = check_ui_auth(
+            &ctx,
+            &request,
+            &[vec!["m.login.dummy".to_owned()]],
+            &body,
+            "log in",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::FORBIDDEN);
+
+        let session = repo::auth::get_ui_auth_session(&ctx.database, &session_id)
+            .await
+            .unwrap()
+            .expect("session");
+        assert_eq!(session.clientdict, json!({}));
     }
 
     async fn start_session(ctx: &Ctx) -> String {

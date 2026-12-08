@@ -2966,7 +2966,7 @@ mod tests {
 
     /// A `createRoom` body without `room_version` must land on the version
     /// `getCapabilities` advertises as default (Synapse
-    /// `config/server.py:DEFAULT_ROOM_VERSION` = 11 for both).
+    /// `config/server.py:DEFAULT_ROOM_VERSION` = 12 for both).
     #[tokio::test]
     async fn create_room_defaults_to_capabilities_version() {
         let db = test_db().await;
@@ -2992,7 +2992,7 @@ mod tests {
             .unwrap()
             .expect("room version row");
         assert_eq!(version, crate::discovery::DEFAULT_ROOM_VERSION);
-        assert_eq!(version, "11");
+        assert_eq!(version, "12");
     }
 
     #[tokio::test]

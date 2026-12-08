@@ -27,6 +27,10 @@ fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
     ApiError::internal_error(error.to_string())
 }
 
+/// How long a duplicate `/send` waits for the request that won the
+/// transaction claim. Long enough for a whole transaction to process.
+const TRANSACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn verify(error: VerifyError) -> ApiError {
     match error {
         VerifyError::Malformed(value) | VerifyError::Unauthorized(value) => ApiError::new(
@@ -695,6 +699,83 @@ async fn pdu_response_key(ctx: &Ctx, pdu: &Value, index: usize) -> String {
         .unwrap_or_else(|_| index.to_string())
 }
 
+/// Outbound `m.receipt` EDU for one user's receipt to every remote server in
+/// the room except the receipt's origin server (Synapse
+/// `ReceiptsHandler._push_remote_receipts`). Only the two federated receipt
+/// types go out; `stream_id` keeps the outbox row id stable across retries of
+/// the same receipt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_receipt_edu(
+    ctx: &Ctx,
+    room_id: &str,
+    receipt_type: &str,
+    user_id: &str,
+    event_id: &str,
+    thread_id: Option<&str>,
+    ts: i64,
+    stream_id: i64,
+) {
+    if !matches!(receipt_type, "m.read" | "m.read.private") {
+        return;
+    }
+    let Ok(user) = user_id.parse::<OwnedUserId>() else {
+        return;
+    };
+    let origin = user.server_name().as_str();
+    let destinations = match shitpost_data::repo::federation_outbox::remote_destinations_in_room(
+        &ctx.database,
+        room_id,
+        ctx.config.server_name.as_str(),
+    )
+    .await
+    {
+        Ok(destinations) => destinations,
+        Err(error) => {
+            tracing::debug!(%error, "receipt EDU destinations");
+            return;
+        }
+    };
+
+    let mut data = Map::new();
+    data.insert("ts".to_owned(), json!(ts));
+    if let Some(thread_id) = thread_id {
+        data.insert("thread_id".to_owned(), json!(thread_id));
+    }
+    let mut users = Map::new();
+    users.insert(user_id.to_owned(), Value::Object(data));
+    let mut events = Map::new();
+    events.insert(event_id.to_owned(), Value::Object(users));
+    let mut types = Map::new();
+    types.insert(receipt_type.to_owned(), Value::Object(events));
+    let mut content = Map::new();
+    content.insert(room_id.to_owned(), Value::Object(types));
+    let content = Value::Object(content);
+
+    let id = format!("edu-receipt-{room_id}-{receipt_type}-{stream_id}");
+    let region = ctx
+        .cluster
+        .as_ref()
+        .map(|cluster| cluster.self_region().to_owned())
+        .unwrap_or_default();
+    for destination in destinations {
+        if destination == origin {
+            continue;
+        }
+        let result = shitpost_data::repo::federation_outbox::enqueue_edu(
+            &ctx.database,
+            &region,
+            &destination,
+            &id,
+            "m.receipt",
+            &content,
+        )
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, %destination, "receipt EDU enqueue");
+        }
+    }
+}
+
 pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result<(u16, Value)> {
     let replay = |status: i32, response: &str| {
         (
@@ -710,23 +791,28 @@ pub async fn send(ctx: &Ctx, origin: &str, txn_id: &str, body: &Value) -> Result
             return Ok(replay(status, &response));
         }
         repo::federation::Claim::Existing(_, _) => {
-            // Another request won the claim; give it time to finish. If it
-            // never does (crashed worker), fall through and process afresh.
-            let mut done = None;
-            for _ in 0..100 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Another request won the claim and is still processing. Poll for
+            // its committed response rather than processing the transaction a
+            // second time (which would duplicate its PDUs/EDUs). The backoff
+            // caps at 250ms and the deadline is long enough for a whole
+            // transaction; only a claim whose worker died falls through to a
+            // fresh attempt.
+            let deadline = std::time::Instant::now() + TRANSACTION_WAIT;
+            let mut wait = std::time::Duration::from_millis(25);
+            loop {
+                tokio::time::sleep(wait).await;
                 if let Some((status, response)) =
                     repo::federation::get_transaction(&ctx.database, origin, txn_id)
                         .await
                         .map_err(db)?
                     && status != 0
                 {
-                    done = Some((status, response));
+                    return Ok(replay(status, &response));
+                }
+                if std::time::Instant::now() >= deadline {
                     break;
                 }
-            }
-            if let Some((status, response)) = done {
-                return Ok(replay(status, &response));
+                wait = (wait * 2).min(std::time::Duration::from_millis(250));
             }
         }
         repo::federation::Claim::New => {}
@@ -994,6 +1080,11 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                     continue;
                 };
                 for (receipt_type, events) in types {
+                    // Only the two federated receipt types; Synapse ignores
+                    // anything else on the wire.
+                    if !matches!(receipt_type.as_str(), "m.read" | "m.read.private") {
+                        continue;
+                    }
                     let Some(events) = events.as_object() else {
                         continue;
                     };
@@ -1011,7 +1102,20 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                             if user.server_name() != origin {
                                 continue;
                             }
-                            let thread = data["thread_id"].as_str();
+                            // The receipt data is an object carrying the
+                            // integer `ts`; only those keys are retained
+                            // (Synapse `FederationHandler.on_receipt`).
+                            let Some(data) = data.as_object() else {
+                                continue;
+                            };
+                            let Some(ts) = data.get("ts").and_then(Value::as_i64) else {
+                                continue;
+                            };
+                            let mut kept = Map::new();
+                            kept.insert("ts".to_owned(), json!(ts));
+                            if let Some(thread) = data.get("thread_id").and_then(Value::as_str) {
+                                kept.insert("thread_id".to_owned(), json!(thread));
+                            }
                             let txn = ctx.database.begin().await.map_err(db)?;
                             let position = repo::ephemeral::insert_receipt_txn(
                                 &txn,
@@ -1019,8 +1123,8 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                                 receipt_type,
                                 &user,
                                 std::slice::from_ref(&event),
-                                thread,
-                                data.clone(),
+                                data.get("thread_id").and_then(Value::as_str),
+                                Value::Object(kept),
                             )
                             .await
                             .map_err(db)?;
@@ -2813,6 +2917,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/2100_federation.sql"),
+            include_str!("../../shitpost-data/src/migrations/2200_federation_outbox.sql"),
             include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
         ] {
             for statement in split_sql(file) {
@@ -3282,6 +3387,258 @@ mod tests {
             .unwrap();
         assert_eq!(status, 400);
         assert_eq!(body["errcode"], "M_TOO_LARGE");
+    }
+
+    async fn outbox_rows(ctx: &Ctx) -> Vec<(String, String, Value)> {
+        let rows = ctx
+            .database
+            .query_all_raw(repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT destination, edu_type, payload_json FROM federation_outbox ORDER BY destination",
+                vec![],
+            ))
+            .await
+            .unwrap();
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String>("", "destination").unwrap(),
+                    row.try_get::<String>("", "edu_type").unwrap(),
+                    serde_json::from_str(&row.try_get::<String>("", "payload_json").unwrap())
+                        .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn receipt_rows(ctx: &Ctx) -> Vec<(String, String, String, String)> {
+        let rows = ctx
+            .database
+            .query_all_raw(repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT receipt_type, user_id, event_id, data FROM receipts_linearized",
+                vec![],
+            ))
+            .await
+            .unwrap();
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String>("", "receipt_type").unwrap(),
+                    row.try_get::<String>("", "user_id").unwrap(),
+                    row.try_get::<String>("", "event_id").unwrap(),
+                    row.try_get::<String>("", "data").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Receipts federate as `m.receipt` EDUs to remote residents, never back
+    /// to the receipt's origin server, and never for unfederated types.
+    #[tokio::test]
+    async fn receipt_edu_goes_to_remote_residents_except_origin() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+        for (id, user) in [
+            ("$alice", "@alice:example.org"),
+            ("$bob", "@bob:origin.org"),
+            ("$carol", "@carol:other.example"),
+        ] {
+            seed_state(
+                &ctx,
+                "!r:example.org",
+                id,
+                user,
+                "m.room.member",
+                user,
+                json!({"membership": "join"}),
+            )
+            .await;
+        }
+
+        send_receipt_edu(
+            &ctx,
+            "!r:example.org",
+            "m.read",
+            "@alice:example.org",
+            "$event",
+            Some("$thread"),
+            1234,
+            7,
+        )
+        .await;
+        let rows = outbox_rows(&ctx).await;
+        let destinations: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(destinations, ["origin.org", "other.example"]);
+        for (_, edu_type, payload) in &rows {
+            assert_eq!(edu_type, "m.receipt");
+            assert_eq!(
+                payload["!r:example.org"]["m.read"]["$event"]["@alice:example.org"],
+                json!({"ts": 1234, "thread_id": "$thread"})
+            );
+        }
+
+        // A receipt whose own server is remote does not go back to it.
+        send_receipt_edu(
+            &ctx,
+            "!r:example.org",
+            "m.read.private",
+            "@bob:origin.org",
+            "$event2",
+            None,
+            99,
+            8,
+        )
+        .await;
+        let destinations: Vec<String> = outbox_rows(&ctx)
+            .await
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        // The first call's rows stay; this receipt adds only `other.example`.
+        assert_eq!(
+            destinations,
+            ["origin.org", "other.example", "other.example"]
+        );
+
+        // `m.fully_read` is account data, not a federated receipt.
+        send_receipt_edu(
+            &ctx,
+            "!r:example.org",
+            "m.fully_read",
+            "@alice:example.org",
+            "$event3",
+            None,
+            1,
+            9,
+        )
+        .await;
+        assert_eq!(outbox_rows(&ctx).await.len(), 3);
+    }
+
+    fn receipt_edu(room: &str, receipt_type: &str, user: &str, data: Value) -> Value {
+        json!({
+            "edu_type": "m.receipt",
+            "content": { room: { receipt_type: { "$event": { user: data } } } },
+        })
+    }
+
+    /// Inbound receipt EDUs: unknown types, non-object content/data and a
+    /// missing or non-integer `ts` are ignored; `ts` is retained and a replay
+    /// writes nothing new.
+    #[tokio::test]
+    async fn inbound_receipt_edu_validates_and_is_idempotent() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!r:example.org", "10").await;
+
+        // Unknown receipt type.
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &json!({
+                "edu_type": "m.receipt",
+                "content": { "!r:example.org": { "m.fully_read": { "$event": { "@bob:origin.org": {"ts": 1} } } } },
+            }),
+        )
+        .await
+        .unwrap();
+        // Non-object content and non-object receipt data.
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &json!({"edu_type": "m.receipt", "content": []}),
+        )
+        .await
+        .unwrap();
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &receipt_edu("!r:example.org", "m.read", "@bob:origin.org", json!("ts")),
+        )
+        .await
+        .unwrap();
+        // Missing and non-integer `ts`.
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &receipt_edu("!r:example.org", "m.read", "@bob:origin.org", json!({})),
+        )
+        .await
+        .unwrap();
+        handle_edu(
+            &ctx,
+            "origin.org",
+            &receipt_edu(
+                "!r:example.org",
+                "m.read",
+                "@bob:origin.org",
+                json!({"ts": "1"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(receipt_rows(&ctx).await.is_empty());
+
+        let edu = receipt_edu(
+            "!r:example.org",
+            "m.read",
+            "@bob:origin.org",
+            json!({"ts": 1234, "thread_id": "main", "extra": true}),
+        );
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        let rows = receipt_rows(&ctx).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "m.read");
+        assert_eq!(rows[0].1, "@bob:origin.org");
+        assert_eq!(
+            serde_json::from_str::<Value>(&rows[0].3).unwrap(),
+            json!({"ts": 1234, "thread_id": "main"})
+        );
+    }
+
+    /// A duplicate `/send` whose transaction is still being processed waits
+    /// for that request instead of processing the EDUs a second time.
+    #[tokio::test]
+    async fn send_waits_for_a_slow_winner_without_duplicate_edu() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        // Claim first so the spawned task is certainly the winner even if the
+        // scheduler runs `send` before it.
+        assert!(matches!(
+            repo::federation::claim(&ctx.database, "origin.org", "slow")
+                .await
+                .unwrap(),
+            repo::federation::Claim::New
+        ));
+        let db = ctx.database.clone();
+        let winner = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+            repo::federation::complete_transaction(
+                &db,
+                "origin.org",
+                "slow",
+                200,
+                r#"{"pdus":{"$winner":{}}}"#,
+            )
+            .await
+            .unwrap();
+        });
+        let body = json!({
+            "origin": "origin.org",
+            "origin_server_ts": 1,
+            "pdus": [],
+            "edus": [receipt_edu("!r:example.org", "m.read", "@bob:origin.org", json!({"ts": 5}))],
+        });
+        let started = std::time::Instant::now();
+        let (status, response) = send(&ctx, "origin.org", "slow", &body).await.unwrap();
+        let elapsed = started.elapsed();
+        winner.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(response["pdus"], json!({"$winner": {}}));
+        // Past the old 5s give-up point, so the fall-through would have shown.
+        assert!(elapsed >= std::time::Duration::from_secs(5));
+        // The loser never processed the transaction's receipt EDU.
+        assert!(receipt_rows(&ctx).await.is_empty());
     }
 
     #[tokio::test]

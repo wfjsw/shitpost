@@ -476,7 +476,7 @@ xsign() {
             -H 'Content-Type: application/json' -d @- | jq -r .header
 }
 
-MJ_URI="/_matrix/federation/v1/make_join/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=11"
+MJ_URI="/_matrix/federation/v1/make_join/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=12&ver=11"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makejoin.json -w '%{http_code}' \
     "$EDGE$MJ_URI" -H "Authorization: $(xsign GET "$MJ_URI" '{}')")
 TEMPLATE=$(jq -c '.event' /tmp/fed-makejoin.json 2>/dev/null)
@@ -594,7 +594,7 @@ CREATE_STATE=$(curl -sS --max-time "$TIMEOUT" \
 CREATE_STRIPPED=$(printf %s "$CREATE_STATE" | jq -c '.[] | select(.type == "m.room.create") | {type,state_key,content,sender}')
 echo "CREATE room=$(printf %s "$CREATE_STATE" | jq -r '.[] | select(.type == "m.room.create") | .room_id // "none"') want=$ROOM"
 INVITE_BODY=$(jq -cn --argjson event "$SIGNED_INVITE" --argjson create "$CREATE_STRIPPED" \
-    '{room_version:"11",event:$event,invite_room_state:[$create]}')
+    '{room_version:"12",event:$event,invite_room_state:[$create]}')
 IV_URI="/_matrix/federation/v2/invite/$ROOM_ENC/$(printf %s "$INVITE_ID" | jq -sRr @uri)"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-invite.json -w '%{http_code}' \
     -X PUT "$EDGE$IV_URI" -H "Authorization: $(xsign PUT "$IV_URI" "$INVITE_BODY")" \
@@ -655,7 +655,7 @@ KNOCK_ROOM_ENC=$(printf %s "$KNOCK_ROOM" | jq -sRr @uri)
 
 JOIN2="@remote2:remote:8448"
 JOIN2_ENC=$(printf %s "$JOIN2" | jq -sRr @uri)
-MK_URI="/_matrix/federation/v1/make_knock/$KNOCK_ROOM_ENC/$JOIN2_ENC?origin=remote%3A8448&ver=11"
+MK_URI="/_matrix/federation/v1/make_knock/$KNOCK_ROOM_ENC/$JOIN2_ENC?origin=remote%3A8448&ver=12&ver=11"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makeknock.json -w '%{http_code}' \
     "$EDGE$MK_URI" -H "Authorization: $(xsign GET "$MK_URI" '{}')")
 [ "$status" = "200" ] && ok "federation make_knock" || no "federation make_knock ($status: $(cat /tmp/fed-makeknock.json 2>/dev/null))"
@@ -685,7 +685,7 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-policy.json -w '%{http_code}
 [ "$status" = "200" ] && json /tmp/fed-policy.json '.["example.org"]["ed25519:policy_server"]' >/dev/null \
     && ok "federation policy sign" || no "federation policy sign ($status: $(cat /tmp/fed-policy.json 2>/dev/null))"
 
-ML_URI="/_matrix/federation/v1/make_leave/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=11"
+ML_URI="/_matrix/federation/v1/make_leave/$ROOM_ENC/$REMOTE_ENC?origin=remote%3A8448&ver=12&ver=11"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-makeleave.json -w '%{http_code}' \
     "$EDGE$ML_URI" -H "Authorization: $(xsign GET "$ML_URI" '{}')")
 LEAVE_ID="\$leave-$(date +%s%N)"

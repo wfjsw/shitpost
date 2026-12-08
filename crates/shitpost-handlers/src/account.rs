@@ -2241,6 +2241,7 @@ pub async fn update_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
         ));
     }
     let user = owned_user_id(&lookup.user_id)?;
+    crate::auth::login::validate_device_id_for_user(ctx, &user, &request.device_id).await?;
     if lookup.appservice_id.is_some() {
         // MSC4190: an application service may create the device here.
         let created = devices::store_device(
@@ -2795,6 +2796,46 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(errcode(&err), "M_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn update_device_rejects_a_device_id_owned_by_cross_signing() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        // A cross-signing public key occupies its own id in the device
+        // namespace (`ed25519:<pubkey>`); the appservice upsert path must not
+        // silently create a device under it.
+        keys::set_e2e_cross_signing_key(
+            &ctx.database,
+            USER,
+            "master",
+            &json!({
+                "user_id": USER,
+                "usage": ["master"],
+                "keys": {"ed25519:PUBKEY": "PUBKEY"},
+                "signatures": {},
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let err = update_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/devices/PUBKEY",
+                Some("tok"),
+                Some(json!({"display_name": "x"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0.status_code, StatusCode::BAD_REQUEST);
+        assert!(err.0.to_string().contains("already in use"));
     }
 
     #[tokio::test]

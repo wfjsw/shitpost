@@ -382,12 +382,43 @@ async fn bundled_aggregations(
                 shitpost_data::repo::events::get_event(&ctx.database, &summary.latest_event_id)
                     .await
                     .map_err(db)?;
+            // Synapse `get_bundled_aggregations` subtracts the requester's
+            // ignored users' replies from the thread count, and derives
+            // participation from the whole thread (the root's sender plus
+            // every earlier reply), not just the latest reply.
+            let ignored = shitpost_data::repo::relations::get_ignored_users(&ctx.database, user_id)
+                .await
+                .map_err(db)?;
+            let mut count = summary.count;
+            if !ignored.is_empty() {
+                let per_user = shitpost_data::repo::relations::get_threaded_messages_per_user(
+                    &ctx.database,
+                    std::slice::from_ref(&event_id),
+                    &ignored,
+                )
+                .await
+                .map_err(db)?;
+                count -= per_user
+                    .iter()
+                    .filter(|((thread, _), _)| thread == &event_id)
+                    .map(|(_, replies)| *replies)
+                    .sum::<i64>();
+            }
+            let participated = shitpost_data::repo::relations::get_threads_participated(
+                &ctx.database,
+                std::slice::from_ref(&event_id),
+                user_id,
+            )
+            .await
+            .map_err(db)?;
             let mut thread = json!({
-                "count": summary.count,
+                "count": count,
                 "current_user_participated":
-                    latest.as_ref().map(|e| e.event.sender().to_string()).as_deref()
-                        == Some(user_id)
-                        || event.event.sender() == user_id,
+                    event.event.sender() == user_id
+                        || participated.contains(&event_id)
+                        || latest
+                            .as_ref()
+                            .is_some_and(|e| e.event.sender() == user_id),
             });
             if let Some(latest) = latest {
                 // The bundled `latest_event` is folded with the base unsigned
@@ -712,6 +743,66 @@ fn label_filter_from_query(query: &str) -> LabelFilter {
     LabelFilter { labels, not_labels }
 }
 
+/// MSC3440 `related_by_senders` / `related_by_rel_types` out of the same raw
+/// `filter=` query value [`label_filter_from_query`] reads (ruma drops them).
+fn related_by_from_query(query: &str) -> (Vec<String>, Vec<String>) {
+    let raw = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "filter")
+        .map(|(_, value)| crate::sync::percent_decode(value));
+    let Some(raw) = raw else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (Vec::new(), Vec::new());
+    };
+    let list = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (list("related_by_senders"), list("related_by_rel_types"))
+}
+
+/// Keep only events that have at least one relation from `senders` of
+/// `rel_types` (Synapse `Filter._check_fields`, backing MSC3440). Empty
+/// lists restrict nothing.
+async fn apply_related_by_filter(
+    ctx: &Ctx,
+    related_by: &(Vec<String>, Vec<String>),
+    events: Vec<StoredEvent>,
+) -> Result<Vec<StoredEvent>> {
+    let (senders, rel_types) = related_by;
+    if senders.is_empty() && rel_types.is_empty() {
+        return Ok(events);
+    }
+    let ids: Vec<String> = events
+        .iter()
+        .map(|event| event.event.event_id().to_string())
+        .collect();
+    let with_relations = shitpost_data::repo::relations::events_have_relations(
+        &ctx.database,
+        &ids,
+        senders,
+        rel_types,
+    )
+    .await
+    .map_err(db)?;
+    Ok(events
+        .into_iter()
+        .filter(|event| with_relations.contains(event.event.event_id().as_str()))
+        .collect())
+}
+
 /// Synapse's `m.room.message`-style type filter: exact match, or a trailing
 /// `*` prefix match (`m.room.*`).
 fn type_matches(pattern: &str, event_type: &str) -> bool {
@@ -958,6 +1049,18 @@ async fn relate_page(
     .await
     .map_err(db)?;
 
+    // `prev_batch` names the position immediately *before* the first returned
+    // relation (the page's own start, not the live request `from`), so a
+    // client can resume in either direction. The data layer walks relation
+    // pages by `(topological, stream)`; the preceding position subtracts one
+    // from the first row's stream.
+    let prev_bound = rows.first().map(|row| {
+        (
+            Some(row.topological_ordering),
+            row.stream_ordering.saturating_sub(1),
+        )
+    });
+
     // Synapse drops `m.replace` rows of an already-redacted parent (they
     // would leak the original content).
     let rows: Vec<_> = rows
@@ -987,8 +1090,9 @@ async fn relate_page(
         let room = room_token_from_bound(next);
         response.next_batch = Some(encode_page_token(ctx, &room, None).await?);
     }
-    if let Some(from) = &from {
-        response.prev_batch = Some(from.clone());
+    if let Some(prev) = prev_bound {
+        let room = room_token_from_bound(prev);
+        response.prev_batch = Some(encode_page_token(ctx, &room, None).await?);
     }
     respond(response)
 }
@@ -1540,6 +1644,7 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
     let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""));
+    let related_by = related_by_from_query(request.uri().query().unwrap_or(""));
     let request = parse_request::<get_message_events::v3::Request>(
         request,
         "/_matrix/client/v3/rooms/{room_id}/messages",
@@ -1651,6 +1756,7 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     // labels rules `filter_to_clause` deliberately left out of the SQL
     // (stream.py:536-538).
     let events = apply_label_filter(ctx, &label_filter, events).await?;
+    let events = apply_related_by_filter(ctx, &related_by, events).await?;
     let filtered = filter_events_for_client(
         ctx,
         session.user_id.as_str(),
@@ -3333,6 +3439,90 @@ mod tests {
         );
     }
 
+    /// MSC3440 `related_by_senders` / `related_by_rel_types`: keep only
+    /// events that have a matching relation.
+    #[tokio::test]
+    async fn messages_filter_by_related_senders_and_rel_types() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        for (id, sender, stream) in [
+            ("$rel-b", "@bob:example.org", 30),
+            ("$rel-c", "@alice:example.org", 31),
+        ] {
+            seed_event(
+                &ctx.database,
+                id,
+                "!room:example.org",
+                sender,
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": id}),
+                1000,
+                stream,
+                stream,
+            )
+            .await;
+        }
+        for (id, stream, target) in [("$b", 32, "$rel-b"), ("$c", 33, "$rel-c")] {
+            seed_event(
+                &ctx.database,
+                id,
+                "!room:example.org",
+                "@alice:example.org",
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": id}),
+                1000,
+                stream,
+                stream,
+            )
+            .await;
+            let rel_type = if target == "$rel-b" {
+                "m.thread"
+            } else {
+                "m.annotation"
+            };
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                     VALUES ('{target}', '{id}', '{rel_type}')"
+                ))
+                .await
+                .unwrap();
+        }
+
+        let get = |filter: &str| {
+            let ctx = &ctx;
+            let filter = filter.to_owned();
+            async move {
+                get_room_events(
+                    ctx,
+                    request(
+                        http::Method::GET,
+                        &format!(
+                            "/_matrix/client/v3/rooms/!room:example.org/messages?dir=b&filter={filter}"
+                        ),
+                        Some("alice-token"),
+                        None,
+                    ),
+                )
+                .await
+            }
+        };
+
+        let response = get("%7B%22related_by_senders%22%3A%5B%22%40bob%3Aexample.org%22%5D%7D")
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$b"]);
+
+        let response = get("%7B%22related_by_rel_types%22%3A%5B%22m.annotation%22%5D%7D")
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$c"]);
+    }
+
     // -- /context ---------------------------------------------------------
 
     #[tokio::test]
@@ -3471,6 +3661,147 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(errcode_of(&error), "M_INVALID_PARAM");
+    }
+
+    /// `/threads?include=participated` keeps a thread the requester replied
+    /// into earlier even when the latest reply (and the root) are someone
+    /// else's, and drops threads they never took part in.
+    #[tokio::test]
+    async fn get_thread_roots_participated_keeps_earlier_reply_threads() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        for (id, sender, stream) in [
+            ("$root-participated", "@bob:example.org", 40),
+            ("$root-other", "@bob:example.org", 41),
+            ("$alice-earlier", "@alice:example.org", 42),
+            ("$bob-latest", "@bob:example.org", 43),
+        ] {
+            seed_event(
+                &ctx.database,
+                id,
+                "!room:example.org",
+                sender,
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": id}),
+                1000,
+                stream,
+                stream,
+            )
+            .await;
+        }
+        for (child, root) in [
+            ("$alice-earlier", "$root-participated"),
+            ("$bob-latest", "$root-participated"),
+        ] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                     VALUES ('{child}', '{root}', 'm.thread')"
+                ))
+                .await
+                .unwrap();
+        }
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO threads (room_id, thread_id, latest_event_id, \
+                 topological_ordering, stream_ordering) VALUES \
+                 ('!room:example.org', '$root-participated', '$bob-latest', 40, 43), \
+                 ('!room:example.org', '$root-other', '$root-other', 41, 41)",
+            )
+            .await
+            .unwrap();
+
+        let response = get_thread_roots(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/threads?include=participated",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$root-participated"]);
+
+        // Without `include`, both threads are listed.
+        let response = get_thread_roots(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/threads",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["chunk"].as_array().unwrap().len(), 2);
+    }
+
+    // -- thread bundles ---------------------------------------------------
+
+    /// A bundled thread subtracts the viewer's ignored users' replies and
+    /// still reports participation from an earlier reply, not just the latest.
+    #[tokio::test]
+    async fn thread_bundle_subtracts_ignored_users_and_keeps_earlier_participation() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        for (id, sender, stream) in [
+            ("$thread-root", "@bob:example.org", 10),
+            ("$alice-earlier", "@alice:example.org", 11),
+            ("$bob-latest", "@bob:example.org", 12),
+        ] {
+            seed_event(
+                &ctx.database,
+                id,
+                "!room:example.org",
+                sender,
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": id}),
+                1000,
+                stream,
+                stream,
+            )
+            .await;
+        }
+        for child in ["$alice-earlier", "$bob-latest"] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                     VALUES ('{child}', '$thread-root', 'm.thread')"
+                ))
+                .await
+                .unwrap();
+        }
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO ignored_users (ignorer_user_id, ignored_user_id) \
+                 VALUES ('@alice:example.org', '@bob:example.org')",
+            )
+            .await
+            .unwrap();
+
+        let root = shitpost_data::repo::events::get_event(&ctx.database, "$thread-root")
+            .await
+            .unwrap()
+            .expect("root");
+        let bundles = bundled_aggregations(&ctx, "@alice:example.org", &root)
+            .await
+            .unwrap()
+            .expect("bundles");
+        let thread = bundles
+            .iter()
+            .find(|(rel, _)| rel == "m.thread")
+            .map(|(_, value)| value)
+            .expect("m.thread bundle");
+        // Two replies, one by ignored Bob.
+        assert_eq!(thread["count"], json!(1));
+        assert_eq!(thread["current_user_participated"], json!(true));
     }
 
     // -- relations --------------------------------------------------------
@@ -3685,6 +4016,49 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(chunk_ids(&body), ["$direct"]);
         assert!(body.get("recursion_depth").is_none());
+    }
+
+    /// `prev_batch` names the position before the page's first relation, so
+    /// feeding it back with `dir=f` resumes at the page start (Synapse's
+    /// bidirectional relation pagination tokens).
+    #[tokio::test]
+    async fn relation_prev_batch_round_trips_to_the_page_start() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_relation_chain(&ctx).await;
+
+        let response = get_relating_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?limit=1&dir=b&recurse=true",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$past_bound"]);
+        let prev = body["prev_batch"].as_str().expect("prev_batch").to_owned();
+        assert!(body.get("next_batch").is_some());
+
+        // Forward from `prev_batch`: `from` is an exclusive minimum, so the
+        // page starts at the relation `prev_batch` precedes.
+        let response = get_relating_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?limit=1&dir=f&recurse=true&from={prev}"
+                ),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$past_bound"]);
     }
 
     // -- send / redact ----------------------------------------------------

@@ -152,6 +152,7 @@ pub async fn get_content_thumbnail_authed(
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let _session = authed_session(ctx, &request).await?;
+    let accept = accept_header(&request);
     let request = parse_request::<get_content_thumbnail_authed_api::v1::Request>(request, 2)?;
     serve_thumbnail(
         ctx,
@@ -161,6 +162,7 @@ pub async fn get_content_thumbnail_authed(
         request.height,
         request.method,
         request.animated.unwrap_or(false),
+        accept.as_deref(),
         request.timeout_ms,
         true,
     )
@@ -324,6 +326,7 @@ pub async fn get_url_preview(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 /// Synapse: `rest/media/thumbnail_resource.py` `ThumbnailResource`.
 #[allow(deprecated)]
 pub async fn get_content_thumbnail(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let accept = accept_header(&request);
     let request = parse_request::<get_content_thumbnail::v3::Request>(request, 2)?;
     if !request.allow_remote && request.server_name != ctx.config.server_name {
         return Err(media_missing());
@@ -336,6 +339,7 @@ pub async fn get_content_thumbnail(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
         request.height,
         request.method,
         request.animated.unwrap_or(false),
+        accept.as_deref(),
         request.timeout_ms,
         false,
     )
@@ -533,6 +537,7 @@ async fn serve_thumbnail(
     height: UInt,
     method: Option<ruma::api::client::media::get_content_thumbnail::v3::Method>,
     animated: bool,
+    accept: Option<&str>,
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
@@ -569,7 +574,8 @@ async fn serve_thumbnail(
         .map(|m| m.to_string().to_lowercase())
         .unwrap_or_else(|| "scale".to_owned());
     // Synapse requests `image/webp` for animated thumbnails and `image/png`
-    // otherwise (the Accept-header negotiation is a TODO there too).
+    // otherwise. There is no transcoding on the local path: the stored or
+    // generated type must itself be acceptable, or the answer is `406`.
     let desired_type = if animated { "image/webp" } else { "image/png" }.to_owned();
 
     let stored = media_repo::get_local_media_thumbnails(&ctx.database, media_id)
@@ -588,10 +594,12 @@ async fn serve_thumbnail(
     )
     .cloned();
 
-    if let Some(info) = picked {
+    if let Some(info) = picked
+        && let Some(served_type) = thumbnail_type_allowed(accept, &info.thumbnail_type)
+    {
         let key = store::thumbnail_key(media_id, info.width, info.height, &info.method);
         if let Some(bytes) = ctx.objects.get(&key).await? {
-            return respond_with_media(bytes.to_vec(), &info.thumbnail_type, None, true);
+            return respond_with_thumbnail(bytes.to_vec(), &served_type);
         }
         let path = storage::local_thumbnail_path(
             &ctx.config.media.media_store_path,
@@ -604,11 +612,15 @@ async fn serve_thumbnail(
         if let Some(bytes) = storage::read_file(&path)
             .map_err(|error| ApiError::internal_error(error.to_string()))?
         {
-            return respond_with_media(bytes, &info.thumbnail_type, None, true);
+            return respond_with_thumbnail(bytes, &served_type);
         }
         // Row without a file: fall through and regenerate, as Synapse does
         // after a partial disk cleanup.
     }
+
+    // Nothing stored can be served as an acceptable type; the generator's one
+    // type has to fit.
+    thumbnail_type_allowed(accept, &desired_type).ok_or_else(|| not_acceptable(&desired_type))?;
 
     // On-demand generation (Synapse `generate_local_exact_thumbnail`). The
     // source is the stored content; pixels in, pixels out.
@@ -661,7 +673,7 @@ async fn serve_thumbnail(
     .await
     .map_err(db_error)?;
 
-    respond_with_media(generated, &desired_type, None, true)
+    respond_with_thumbnail(generated, &desired_type)
 }
 
 /// Serve (and cache) a download from another server over federation.
@@ -734,7 +746,9 @@ async fn local_media_info(
     media_id: &str,
     timeout: Duration,
 ) -> Result<shitpost_core::types::LocalMedia> {
-    // The network seam: remote media is not fetched, ever.
+    // Local rows only: callers route another server's media through the
+    // federation fetch paths (`serve_remote_media` / `serve_remote_thumbnail`)
+    // before getting here.
     if server_name != ctx.config.server_name {
         return Err(ApiError::not_found("Remote media is not supported"));
     }
@@ -1094,6 +1108,26 @@ fn not_acceptable(media_type: &str) -> ApiError {
         ErrorKind::Unknown,
         format!("Cannot serve {media_type}"),
     )
+}
+
+/// The stored/generated type when `accept` allows it. Thumbnails are always
+/// images, so unlike a download there is no `application/octet-stream`
+/// relabel and no transcoding: the one type on offer either fits or is a
+/// `406`. No `Accept` header offers the type.
+fn thumbnail_type_allowed(accept: Option<&str>, media_type: &str) -> Option<String> {
+    let ranges = crate::federation_media::accept_ranges(accept);
+    (ranges.is_empty() || crate::federation_media::acceptable(&ranges, media_type))
+        .then(|| media_type.to_owned())
+}
+
+/// A local thumbnail response: inline, unnamed, and negotiated (`Vary:
+/// Accept`).
+fn respond_with_thumbnail(file: Vec<u8>, media_type: &str) -> Result<Response> {
+    let mut response = respond_with_media(file, media_type, None, true)?;
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    Ok(response)
 }
 
 /// Synapse `INLINE_CONTENT_TYPES` (`media/_base.py`): the media types a browser

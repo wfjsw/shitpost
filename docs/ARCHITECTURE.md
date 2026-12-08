@@ -16,7 +16,7 @@ includes remote device keys, remote-alias membership, remote leave/reject/rescin
 ephemeral fan-out. Room versions 1–12 are accepted;
 version 1 uses the implemented state-resolution v1 algorithm, 2+ use v2. Application-service URLs may
 be `http` or `https`. UIAA offers terms, email, msisdn and SSO stages when their provider/config exists.
-Auth authority applies account lock/expiry on every authenticated route; logout cascades device keys, to-device rows and pushers. Presence, user-directory search and filter timeline limits are configurable; local media negotiates `Accept`; appservices answer user-existence queries; browser CORS is enabled; key-backup and pusher writes are rate-limited, and email pushers use the configured SMTP relay. One homeserver, many processes.
+Auth authority applies account lock/expiry on every authenticated route; logout cascades device keys, to-device rows and pushers; refresh tokens are soft-logout 401s and device IDs cannot collide with cross-signing keys. v12 treats creator/additional creators as implicit PL 100. Presence, user-directory search and filter timeline limits are configurable; local media negotiates `Accept`; appservices answer user-existence queries; browser CORS is enabled; key-backup, refresh and pusher writes are rate-limited; email pushers use SMTP. Public and private receipts federate; related-by filters, recursive relations, thread-bundle participation and UIAA recaptcha/fallback web are supported; deleted backup versions remain readable. One homeserver, many processes.
 
 Out of scope: unlisted MSCs, Matrix 2.0 identity-model work, and future extensions with no implemented
 surface. A missing key in `/versions` is the capability signal.

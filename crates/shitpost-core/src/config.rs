@@ -44,6 +44,9 @@ pub struct Config {
     pub registration: RegistrationConfig,
     /// Login method switches (Synapse `config/auth.py`).
     pub auth: Box<AuthConfig>,
+    /// `m.login.recaptcha` site key and verification secret. Off unless both
+    /// are configured (Synapse `config/recaptcha.py`).
+    pub recaptcha: RecaptchaConfig,
     /// Terms-of-service policy shown by the `m.login.terms` UIAA stage.
     pub terms: Box<TermsConfig>,
     /// MSC3814 dehydrated devices. The unstable feature is only advertised
@@ -60,6 +63,13 @@ pub struct Config {
     /// `postcontent` push rules, the `thread_subscription` condition and the
     /// `org.matrix.msc4306` unstable feature advertisement.
     pub msc4306_enabled: bool,
+    /// MSC3773 unread thread notifications (`unread_thread_notifications`).
+    /// The response field is stable since Matrix 1.4; this only gates the
+    /// unstable advertisement.
+    pub msc3773_enabled: bool,
+    /// Synapse `room.forget_on_leave`: `leave` also forgets the room, which
+    /// clients learn from `m.forget_forced_upon_leave`.
+    pub forget_forced_on_leave: bool,
     pub turn: Box<TurnConfig>,
     pub ephemeral: EphemeralConfig,
     /// Presence switch (Synapse `presence.enabled`).
@@ -89,6 +99,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             registration: RegistrationConfig::default(),
             auth: Box::new(AuthConfig::default()),
+            recaptcha: RecaptchaConfig::default(),
             terms: Box::new(TermsConfig::default()),
             dehydrated_devices_enabled: true,
             guest: GuestConfig::default(),
@@ -98,6 +109,8 @@ impl Default for Config {
             delayed_events: DelayedEventsConfig::default(),
             sliding_sync: SlidingSyncConfig::default(),
             msc4306_enabled: false,
+            msc3773_enabled: true,
+            forget_forced_on_leave: false,
             turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig::default(),
             presence: PresenceConfig::default(),
@@ -139,6 +152,7 @@ impl Config {
             media: MediaConfig::from_env()?,
             registration: RegistrationConfig::from_env()?,
             auth: Box::new(AuthConfig::from_env()?),
+            recaptcha: RecaptchaConfig::from_env()?,
             terms: Box::new(TermsConfig::from_env()?),
             dehydrated_devices_enabled: optional_t("SHITPOST_DEHYDRATED_DEVICES_ENABLED")?
                 .unwrap_or(true),
@@ -149,6 +163,8 @@ impl Config {
             delayed_events: DelayedEventsConfig::from_env()?,
             sliding_sync: SlidingSyncConfig::from_env()?,
             msc4306_enabled: optional_t("SHITPOST_MSC4306_ENABLED")?.unwrap_or(false),
+            msc3773_enabled: optional_t("SHITPOST_MSC3773_ENABLED")?.unwrap_or(true),
+            forget_forced_on_leave: optional_t("SHITPOST_FORGET_FORCED_ON_LEAVE")?.unwrap_or(false),
             turn: Box::new(TurnConfig::from_env()?),
             ephemeral: EphemeralConfig::from_env()?,
             presence: PresenceConfig::from_env()?,
@@ -801,6 +817,56 @@ impl AuthConfig {
     /// Synapse `AuthHandler.can_change_password`.
     pub fn can_change_password(&self) -> bool {
         self.password_enabled_for_login && self.password_localdb_enabled
+    }
+}
+
+/// `m.login.recaptcha` settings (Synapse `config/recaptcha.py`).
+///
+/// The stage is off unless both the public site key and the verification
+/// secret are configured. `verify_url` is Google's endpoint by default and
+/// overridable so a deployment (or a test) can point at a local verifier.
+#[derive(Clone, Debug)]
+pub struct RecaptchaConfig {
+    /// `recaptcha_public_key`: the key the widget renders with.
+    pub site_key: Option<String>,
+    /// `recaptcha_private_key`: the siteverify secret.
+    pub secret: Option<String>,
+    /// Where the secret and response are POSTed.
+    pub verify_url: String,
+}
+
+impl Default for RecaptchaConfig {
+    fn default() -> Self {
+        Self {
+            site_key: None,
+            secret: None,
+            verify_url: "https://www.google.com/recaptcha/api/siteverify".to_owned(),
+        }
+    }
+}
+
+impl RecaptchaConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        let verify_url = optional_with("SHITPOST_RECAPTCHA_VERIFY_URL", &default.verify_url)?;
+        if !is_http_url(&verify_url) {
+            anyhow::bail!("SHITPOST_RECAPTCHA_VERIFY_URL is not an http(s) URL: {verify_url}");
+        }
+        Ok(Self {
+            site_key: optional("SHITPOST_RECAPTCHA_SITE_KEY")?,
+            secret: optional("SHITPOST_RECAPTCHA_SECRET")?,
+            verify_url,
+        })
+    }
+
+    /// Whether the stage can complete: both halves of the credential exist.
+    pub fn is_configured(&self) -> bool {
+        self.site_key.is_some() && self.secret.is_some()
+    }
+
+    /// The `m.login.recaptcha` stage params (`public_key`).
+    pub fn params(&self) -> serde_json::Value {
+        serde_json::json!({ "public_key": self.site_key.clone().unwrap_or_default() })
     }
 }
 

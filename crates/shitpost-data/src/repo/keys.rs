@@ -1692,7 +1692,11 @@ pub async fn create_e2e_room_keys_version_retrying(
     }))
 }
 
-async fn live_version_row(
+/// The row the CS API reads. `None` picks the current version only
+/// (`MAX(version) WHERE deleted = 0`); an explicit version is read without the
+/// `deleted` predicate (Synapse `get_version_info` does the same, so a client
+/// can still fetch the metadata of a backup it just deleted).
+async fn version_row(
     db: &impl ConnectionTrait,
     user_id: &str,
     version: Option<i64>,
@@ -1714,15 +1718,19 @@ async fn live_version_row(
     e2e_room_keys_versions::Entity::find()
         .filter(e2e_room_keys_versions::Column::UserId.eq(user_id))
         .filter(e2e_room_keys_versions::Column::Version.eq(this_version))
-        .filter(e2e_room_keys_versions::Column::Deleted.eq(0i16))
         .one(db)
         .await?
-        .ok_or_else(|| not_found("no live e2e_room_keys_version"))
+        .ok_or_else(|| not_found("no e2e_room_keys_version"))
 }
 
 /// Version metadata for the CS API. `version = None` selects the current
-/// version (`MAX(version) WHERE deleted = 0`). Deleted or missing versions
-/// surface as [`DbErr::RecordNotFound`] (404).
+/// version (`MAX(version) WHERE deleted = 0`); an explicit version is read
+/// whether or not it is deleted. A version that never existed is
+/// [`DbErr::RecordNotFound`] (404).
+///
+/// The room-key read/upload paths additionally want a *live* version and use
+/// [`require_live_e2e_room_keys_version`]; only `DELETE` and the explicit
+/// version `GET` tolerate the `deleted` flag.
 ///
 /// Returns Synapse's JSON exactly: `{"auth_data": ..., "version": "<n>",
 /// "algorithm": ..., "etag": <n>}` — `version` is a string and `etag` is 0
@@ -1732,7 +1740,7 @@ pub async fn get_e2e_room_keys_version_info(
     user_id: &str,
     version: Option<i64>,
 ) -> Result<JsonDict, DbErr> {
-    let row = live_version_row(db, user_id, version).await?;
+    let row = version_row(db, user_id, version).await?;
     let mut out = JsonDict::new();
     out.insert("auth_data".to_owned(), parse_json_text(&row.auth_data)?);
     out.insert(
@@ -1742,6 +1750,26 @@ pub async fn get_e2e_room_keys_version_info(
     out.insert("algorithm".to_owned(), JsonValue::String(row.algorithm));
     out.insert("etag".to_owned(), JsonValue::from(row.etag.unwrap_or(0)));
     Ok(out)
+}
+
+/// The room-key read/upload paths' "make sure the backup version exists" step
+/// (Synapse `get_room_keys`/`upload_room_keys`): a deleted or never-created
+/// version is [`DbErr::RecordNotFound`] (404), never an empty 200 that a
+/// client would mistake for a valid empty backup. `DELETE` does not call this
+/// — deleting an already-deleted version stays idempotent.
+pub async fn require_live_e2e_room_keys_version(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    version: i64,
+) -> Result<(), DbErr> {
+    e2e_room_keys_versions::Entity::find()
+        .filter(e2e_room_keys_versions::Column::UserId.eq(user_id))
+        .filter(e2e_room_keys_versions::Column::Version.eq(version))
+        .filter(e2e_room_keys_versions::Column::Deleted.eq(0i16))
+        .one(db)
+        .await?
+        .ok_or_else(|| not_found("no live e2e_room_keys_version"))?;
+    Ok(())
 }
 
 /// PUT `/room_keys/version/{version}`: update `auth_data` (only when `info`
@@ -2566,10 +2594,22 @@ mod tests {
         .unwrap();
         delete_e2e_room_keys_version(&db, user, 2).await.unwrap();
         assert_eq!(count_e2e_room_keys(&db, user, 2).await.unwrap(), 0);
+        // A deleted version is still readable by its explicit number...
+        let deleted = get_e2e_room_keys_version_info(&db, user, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(deleted["version"], json!("2"));
+        assert_eq!(deleted["etag"], json!(7), "the delete keeps the last etag");
+        // ...but the read/upload paths require a live version.
         assert!(matches!(
-            get_e2e_room_keys_version_info(&db, user, Some(2)).await,
+            require_live_e2e_room_keys_version(&db, user, 2).await,
             Err(DbErr::RecordNotFound(_))
         ));
+        assert!(
+            require_live_e2e_room_keys_version(&db, user, 1)
+                .await
+                .is_ok()
+        );
         // Deleting the same version again succeeds (the row still exists);
         // only a version that never existed is a 404.
         delete_e2e_room_keys_version(&db, user, 2).await.unwrap();

@@ -654,6 +654,7 @@ async fn remote_thumbnail_caches_content_metadata_and_the_thumbnail() {
         UInt::from(32u8),
         None,
         false,
+        None,
         Duration::ZERO,
         true,
     )
@@ -686,6 +687,7 @@ async fn remote_thumbnail_caches_content_metadata_and_the_thumbnail() {
         UInt::from(32u8),
         None,
         false,
+        None,
         Duration::ZERO,
         true,
     )
@@ -1090,7 +1092,7 @@ async fn download_handlers_forward_the_accept_header() {
 }
 
 #[tokio::test]
-async fn thumbnails_ignore_the_accept_header() {
+async fn local_thumbnails_negotiate_accept_against_the_stored_type() {
     let root = temp_root();
     let mut ctx = test_ctx(root.clone()).await;
     ctx.config.media.enable_authenticated_media = false;
@@ -1103,19 +1105,40 @@ async fn thumbnails_ignore_the_accept_header() {
     let media_id = store_content(&ctx, &session(), None, Some("image/png"), None, &png)
         .await
         .unwrap();
+    let uri = format!("/_matrix/media/v3/thumbnail/{server}/{media_id}?width=8&height=8");
 
-    let mut request = request(&format!(
-        "/_matrix/media/v3/thumbnail/{server}/{media_id}?width=8&height=8"
-    ));
-    request
-        .headers_mut()
-        .insert(header::ACCEPT, header::HeaderValue::from_static("text/*"));
-    let response = get_content_thumbnail(&ctx, request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::CONTENT_TYPE].to_str().unwrap(),
-        "image/png"
-    );
+    // The stored type and image class wildcards are acceptable.
+    for accept in ["image/png", "image/*", "*/*"] {
+        let mut request = request(&uri);
+        request.headers_mut().insert(
+            header::ACCEPT,
+            header::HeaderValue::try_from(accept).unwrap(),
+        );
+        let response = get_content_thumbnail(&ctx, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{accept}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+            "image/png",
+            "{accept}"
+        );
+        assert_eq!(
+            response.headers()[header::VARY].to_str().unwrap(),
+            "Accept",
+            "{accept}"
+        );
+    }
+
+    // Thumbnails are not relabelled as octet-stream and are not transcoded:
+    // anything else is a 406.
+    for accept in ["text/*", "image/jpeg", "application/octet-stream"] {
+        let mut request = request(&uri);
+        request.headers_mut().insert(
+            header::ACCEPT,
+            header::HeaderValue::try_from(accept).unwrap(),
+        );
+        let error = get_content_thumbnail(&ctx, request).await.unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_ACCEPTABLE, "{accept}");
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1143,6 +1166,7 @@ async fn thumbnails_are_always_inline_and_unnamed() {
         UInt::from(8u8),
         None,
         false,
+        None,
         Duration::ZERO,
         true,
     )
@@ -1230,6 +1254,7 @@ async fn thumbnail_error(ctx: &Ctx, media_id: &str) -> ApiError {
         UInt::from(8u8),
         None,
         false,
+        None,
         Duration::ZERO,
         true,
     )

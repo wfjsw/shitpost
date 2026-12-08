@@ -1126,6 +1126,48 @@ pub struct IssuedSession {
     pub refresh_token: Option<String>,
 }
 
+/// Synapse `RegistrationHandler.check_device_id` (`handlers/register.py`):
+/// a client-chosen `device_id` is at most 512 characters and must not collide
+/// with one of the user's current cross-signing key ids (a key id is
+/// `ed25519:<device_id>`, so the suffix is the device id it would shadow).
+///
+/// Called from [`issue_session`] for every explicit `device_id` (login and
+/// registration) and by `updateDevice`, which may create a device for an
+/// application service.
+pub(crate) async fn validate_device_id_for_user(
+    ctx: &Ctx,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<()> {
+    if device_id.as_str().len() > 512 {
+        return Err(ApiError::invalid_param(
+            "device_id cannot be longer than 512 characters.",
+        ));
+    }
+    let keys = repo::keys::get_e2e_cross_signing_key(&ctx.database, user_id.as_str(), None)
+        .await
+        .map_err(db_err)?;
+    for key_type in ["master", "self_signing"] {
+        let Some(key_ids) = keys
+            .get(key_type)
+            .and_then(|key| key.get("keys"))
+            .and_then(JsonValue::as_object)
+        else {
+            continue;
+        };
+        for key_id in key_ids.keys() {
+            if key_id.rsplit(':').next() == Some(device_id.as_str()) {
+                return Err(ApiError::new(
+                    http::StatusCode::BAD_REQUEST,
+                    ruma::api::error::ErrorKind::Unknown,
+                    format!("Device ID {device_id} is already in use"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create (or reuse) the device and mint its access token — Synapse
 /// `RegistrationHandler.register_device`.
 ///
@@ -1144,11 +1186,7 @@ pub async fn issue_session(
 ) -> Result<IssuedSession> {
     let device_id: OwnedDeviceId = match device_id {
         Some(device_id) => {
-            if device_id.as_str().len() > 512 {
-                return Err(ApiError::invalid_param(
-                    "device_id cannot be longer than 512 characters.",
-                ));
-            }
+            validate_device_id_for_user(ctx, user_id, device_id).await?;
             device_id.to_owned()
         }
         None if is_guest => GUEST_DEVICE_ID.into(),

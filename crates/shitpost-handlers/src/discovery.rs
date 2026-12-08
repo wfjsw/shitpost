@@ -111,16 +111,18 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
         // MSC3773 unread thread notifications: RESOLVED.md "unread-thread-
         // notifications" — sync emits `unread_thread_notifications` and the
         // `org.matrix.msc3773.unread_thread_notifications` twin, so clients
-        // gate on this key to read either.
-        ("org.matrix.msc3773", true),
+        // gate on this key to read either. The stable response field is
+        // implemented; the unstable advertisement follows the config switch
+        // (below).
         // MSC2659 appservice ping: `pingAppservice`.
         ("fi.mau.msc2659.stable", true),
         // `m.login.token` / `generateLoginToken` are served, which is what
         // Synapse's `org.matrix.msc3882` signals; the switch that turns the
         // login method off removes the advertisement too (below).
-        // MSC4133 arbitrary profile fields (stable name): `getProfileField` /
-        // `setProfileField` / `deleteProfileField`.
+        // MSC4133 arbitrary profile fields: the stable v1.16 name plus the
+        // unstable key the MSC's route alias is registered under.
         ("uk.tcpip.msc4133.stable", true),
+        ("uk.tcpip.msc4133", true),
         // MSC2716 historical batch import.
         ("org.matrix.msc2716", true),
         // MSC4242 state DAG room version support.
@@ -132,6 +134,9 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
 
     if ctx.config.auth.login_via_existing_enabled {
         features.insert("org.matrix.msc3882".to_owned(), true);
+    }
+    if ctx.config.msc3773_enabled {
+        features.insert("org.matrix.msc3773".to_owned(), true);
     }
     if ctx.config.delayed_events.enabled {
         features.insert("org.matrix.msc4140".to_owned(), true);
@@ -339,7 +344,7 @@ pub(crate) const AVAILABLE_ROOM_VERSIONS: &[(&str, &str)] = &[
 /// request omits `room_version`. One constant for both — a client that trusts
 /// capabilities and a client that omits the field must land on the same
 /// version.
-pub(crate) const DEFAULT_ROOM_VERSION: &str = "11";
+pub(crate) const DEFAULT_ROOM_VERSION: &str = "12";
 
 /// `GET /_matrix/client/v3/capabilities` — getCapabilities
 ///
@@ -445,8 +450,11 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     }
     let profile_fields = JsonValue::Object(profile_fields);
     capabilities.insert("m.profile_fields".to_owned(), profile_fields.clone());
-    // MSC4133's unstable alias of the same document.
-    capabilities.insert("uk.tcpip.msc4133.profile_fields".to_owned(), profile_fields);
+    // MSC4133's unstable alias of the same document; only while the stable
+    // capability itself is advertised.
+    if capabilities.contains_key("m.profile_fields") {
+        capabilities.insert("uk.tcpip.msc4133.profile_fields".to_owned(), profile_fields);
+    }
     let delayed_events = if delayed_events_enabled {
         json!({
             "max_delay_ms": ctx.config.delayed_events.max_delay_ms,
@@ -461,11 +469,17 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         "org.matrix.msc4140.delayed_events".to_owned(),
         delayed_events,
     );
-    // Synapse `m.forget_forced_upon_leave` (`capabilities.py`): a client may
-    // always rely on forgetting a room after leaving it.
+    // Synapse `m.forget_forced_upon_leave` (`capabilities.py`): whether
+    // leaving also forgets the room. The stable key and the MSC4267 unstable
+    // twin carry the same configured answer.
+    let forget_forced = json!({ "enabled": ctx.config.forget_forced_on_leave });
     capabilities.insert(
         "m.forget_forced_upon_leave".to_owned(),
-        json!({ "enabled": false }),
+        forget_forced.clone(),
+    );
+    capabilities.insert(
+        "org.matrix.msc4267.forget_forced_upon_leave".to_owned(),
+        forget_forced,
     );
     // Synapse `m.preview_url` (`capabilities.py`): whether `preview_url`
     // serves anything.
@@ -684,6 +698,7 @@ mod tests {
         assert_eq!(features["org.matrix.msc3882"], json!(true));
         assert_eq!(features["fi.mau.msc2659.stable"], json!(true));
         assert_eq!(features["uk.tcpip.msc4133.stable"], json!(true));
+        assert_eq!(features["uk.tcpip.msc4133"], json!(true));
         // Config-gated features are on at their defaults; thread subscriptions
         // stay opt-in.
         assert_eq!(features["org.matrix.msc4140"], json!(true));
@@ -780,6 +795,24 @@ mod tests {
         let on = features(&ctx).await;
         assert_eq!(on["org.matrix.msc4140"], json!(true));
         assert_eq!(on["org.matrix.msc4140.stable"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn get_versions_msc3773_follows_the_config_switch() {
+        let mut ctx = anonymous_ctx().await;
+        ctx.config.msc3773_enabled = false;
+        let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap()).await;
+        assert!(
+            features["unstable_features"]
+                .get("org.matrix.msc3773")
+                .is_none()
+        );
+        ctx.config.msc3773_enabled = true;
+        let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap()).await;
+        assert_eq!(
+            features["unstable_features"]["org.matrix.msc3773"],
+            json!(true)
+        );
     }
 
     #[tokio::test]
@@ -1025,11 +1058,23 @@ mod tests {
             body["capabilities"].clone()
         }
         let capabilities = caps(&ctx).await;
-        assert_eq!(
-            capabilities["m.forget_forced_upon_leave"]["enabled"],
-            json!(false)
-        );
+        for key in [
+            "m.forget_forced_upon_leave",
+            "org.matrix.msc4267.forget_forced_upon_leave",
+        ] {
+            assert_eq!(capabilities[key]["enabled"], json!(false));
+        }
         assert_eq!(capabilities["m.preview_url"]["enabled"], json!(false));
+
+        ctx.config.forget_forced_on_leave = true;
+        let capabilities = caps(&ctx).await;
+        for key in [
+            "m.forget_forced_upon_leave",
+            "org.matrix.msc4267.forget_forced_upon_leave",
+        ] {
+            assert_eq!(capabilities[key]["enabled"], json!(true));
+        }
+        ctx.config.forget_forced_on_leave = false;
 
         ctx.config.media.url_preview_enabled = true;
         let capabilities = caps(&ctx).await;

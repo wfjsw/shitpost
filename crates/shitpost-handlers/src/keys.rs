@@ -452,9 +452,10 @@ fn consume_room_keys_in_process(key: &str) -> shitpost_ephemeral::RateLimitOutco
 /// Synapse `get_room_keys`'s "make sure the backup version exists" step: a
 /// deleted or never-created version is `404 M_NOT_FOUND`, never an empty 200
 /// (`handlers/e2e_room_keys.py` raises `NotFoundError("Unknown backup
-/// version")` before reading rows).
+/// version")` before reading rows). The explicit version `GET` and `DELETE`
+/// do not use this — they tolerate the `deleted` flag.
 async fn require_backup_version(ctx: &Ctx, user_id: &str, version: i64) -> Result<()> {
-    keys_repo::get_e2e_room_keys_version_info(&ctx.database, user_id, Some(version))
+    keys_repo::require_live_e2e_room_keys_version(&ctx.database, user_id, version)
         .await
         .map_err(db_error)?;
     Ok(())
@@ -881,6 +882,10 @@ struct RemoteKeyReply {
 }
 
 /// Fold one remote key-query reply into the response maps.
+///
+/// Returns the reply's device dicts per user so the caller can refresh the
+/// remote-device cache with exactly what the server answered.
+#[allow(clippy::too_many_arguments)]
 fn merge_remote_keys(
     reply: JsonDict,
     device_keys: &mut BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Raw<DeviceKeys>>>,
@@ -888,17 +893,25 @@ fn merge_remote_keys(
     self_signing_keys: &mut BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
     user_signing_keys: &mut BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
     failures: &mut BTreeMap<String, JsonValue>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<(OwnedUserId, Vec<JsonDict>)>, String> {
     let reply: RemoteKeyReply =
         serde_json::from_value(JsonValue::Object(reply)).map_err(|error| error.to_string())?;
+    let mut resynced = Vec::with_capacity(reply.device_keys.len());
     for (user_id, devices) in &reply.device_keys {
+        let mut cached = Vec::with_capacity(devices.len());
         for (device_id, device) in devices {
             let keys = raw_device_keys(device).map_err(|error| error.to_string())?;
             device_keys
                 .entry(user_id.clone())
                 .or_default()
                 .insert(device_id.clone(), keys);
+            let mut device = device.clone();
+            device
+                .entry("device_id".to_owned())
+                .or_insert_with(|| JsonValue::String(device_id.to_string()));
+            cached.push(device);
         }
+        resynced.push((user_id.clone(), cached));
     }
     for (user_id, key) in &reply.master_keys {
         master_keys.insert(
@@ -927,7 +940,7 @@ fn merge_remote_keys(
                 .collect::<serde_json::Map<_, _>>(),
         )),
     );
-    Ok(())
+    Ok(resynced)
 }
 
 /// A remote key-claim reply, before conversion into ruma's raw-key maps.
@@ -973,9 +986,11 @@ fn merge_remote_claims(
 /// Synapse: `rest/client/keys.py:KeyQueryServlet` +
 /// `handlers/e2e_keys.py:query_devices` + `query_local_devices` +
 /// `get_cross_signing_keys_from_cache`. Local users are served from the
-/// repository; remote users are split per destination server and queried over
-/// signed federation, one concurrent request per server, with a failure for a
-/// server recorded under `failures` while the others still answer.
+/// repository; remote users with a fresh durable device cache are served from
+/// it, the rest are split per destination server and queried over signed
+/// federation, one concurrent request per server. A user's cache is marked
+/// stale for the duration of the resync and unmarked by the reply. A failure
+/// for a server is recorded under `failures` while the others still answer.
 pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_session(ctx, &request, true).await?;
     let request = parse_request::<get_keys::v3::Request>(request, 0)?;
@@ -1061,6 +1076,52 @@ pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         }
     }
 
+    // Remote users whose device list is in the durable cache (known
+    // extremity, no stale mark) are served from it without a federation
+    // round-trip — Synapse `_query_devices_for_destination`'s cached path.
+    let remote_user_ids: Vec<OwnedUserId> = remote_users
+        .values()
+        .flat_map(|users| users.keys().cloned())
+        .collect();
+    let cached_users = devices::get_users_whose_devices_are_cached(&ctx.database, &remote_user_ids)
+        .await
+        .map_err(db_error)?;
+    for user_id in &cached_users {
+        let requested = request.device_keys.get(user_id);
+        let cached = devices::get_cached_device_content_for_user(&ctx.database, user_id)
+            .await
+            .map_err(db_error)?;
+        for (device_id, device) in cached {
+            if requested.is_some_and(|ids| !ids.is_empty() && !ids.contains(&device_id)) {
+                continue;
+            }
+            device_keys
+                .entry(user_id.clone())
+                .or_default()
+                .insert(device_id, raw_device_keys(&device)?);
+        }
+    }
+    for users in remote_users.values_mut() {
+        users.retain(|user_id, _| !cached_users.contains(user_id));
+    }
+    remote_users.retain(|_, users| !users.is_empty());
+
+    // Everything left needs a resync: mark the cache stale before asking, so a
+    // crash mid-request leaves it marked; the successful path below clears the
+    // mark again (Synapse `multi_user_device_resync` /
+    // `mark_remote_users_device_caches_as_stale`).
+    let to_resync: Vec<OwnedUserId> = remote_users
+        .values()
+        .flat_map(|users| users.keys().cloned())
+        .collect();
+    if !to_resync.is_empty() {
+        let txn = ctx.database.begin().await.map_err(db_error)?;
+        devices::mark_remote_users_device_caches_as_stale(&txn, &to_resync, now_ms())
+            .await
+            .map_err(db_error)?;
+        txn.commit().await.map_err(db_error)?;
+    }
+
     // One signed request per destination, each carrying only that server's
     // users (Synapse `query_remote_devices`). The client's `timeout` bounds
     // each remote wait; an elapsed wait is a per-domain `504` failure.
@@ -1089,8 +1150,32 @@ pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             )
             .map_err(|message| (StatusCode::BAD_GATEWAY.as_u16(), message))
         });
-        if let Err(failure) = result {
-            per_domain_failure(&mut failures, domain, failure);
+        match result {
+            Ok(resynced) => {
+                // A successful resync replaces that user's cache and clears
+                // the stale mark, so the next query is answered locally.
+                let txn = ctx.database.begin().await.map_err(db_error)?;
+                for user_id in remote_users
+                    .get(domain)
+                    .into_iter()
+                    .flatten()
+                    .map(|(u, _)| u)
+                {
+                    let devices = resynced
+                        .iter()
+                        .find(|(user, _)| *user == *user_id)
+                        .map(|(_, devices)| devices.as_slice())
+                        .unwrap_or(&[]);
+                    devices::update_remote_device_list_cache(&txn, user_id, devices, 0)
+                        .await
+                        .map_err(db_error)?;
+                    devices::mark_remote_user_device_cache_as_valid(&txn, user_id)
+                        .await
+                        .map_err(db_error)?;
+                }
+                txn.commit().await.map_err(db_error)?;
+            }
+            Err(failure) => per_domain_failure(&mut failures, domain, failure),
         }
     }
 
@@ -2598,6 +2683,10 @@ pub async fn get_room_keys_version_current(
 }
 
 /// `GET /_matrix/client/v3/room_keys/version/{version}` — getRoomKeysVersion
+///
+/// An explicit version is read even after it was deleted (Synapse
+/// `get_version_info` drops the `deleted` predicate when a version is
+/// addressed); only the current-version lookup filters it.
 pub async fn get_room_keys_version(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_room_keys_session(ctx, &request).await?;
     let request = parse_request::<get_backup_info::v3::Request>(request, 1)?;
@@ -3656,6 +3745,105 @@ mod tests {
                 .iter()
                 .any(|(method, path, _)| method == "POST" && path == FEDERATION_QUERY_KEYS)
         );
+    }
+
+    #[tokio::test]
+    async fn remote_query_resyncs_a_miss_and_serves_the_next_from_cache() {
+        let server = standalone_server().await;
+        let (remote, seen) = spawn_federation_stub(|name, _method, _path, _body| {
+            let bob = format!("@bob:{name}");
+            (
+                200,
+                json!({
+                    "device_keys": {
+                        (bob.clone()): {
+                            "BOBDEVICE": {
+                                "user_id": bob,
+                                "device_id": "BOBDEVICE",
+                                "algorithms": [],
+                                "keys": {},
+                                "signatures": {},
+                            },
+                        },
+                    },
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let bob: OwnedUserId = format!("@bob:{remote}").try_into().unwrap();
+        let query = json!({"device_keys": {(bob.to_string()): []}});
+
+        let response = query_keys(
+            &server.ctx,
+            server.request("POST", "/_matrix/client/v3/keys/query", query.clone()),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert_eq!(
+            json["device_keys"][bob.as_str()]["BOBDEVICE"]["device_id"],
+            "BOBDEVICE"
+        );
+
+        // The reply replaced the cache and cleared the resync mark.
+        let stale = devices::get_user_ids_requiring_device_list_resync(&server.ctx.database, None)
+            .await
+            .unwrap();
+        assert!(
+            !stale.contains(&bob),
+            "resync clears the stale marker: {stale:?}"
+        );
+        let cached = devices::get_cached_device_content_for_user(&server.ctx.database, &bob)
+            .await
+            .unwrap();
+        assert!(cached.contains_key(&OwnedDeviceId::from("BOBDEVICE")));
+
+        // The next query is answered from that cache, with no new federation
+        // request.
+        let before = seen.lock().unwrap().len();
+        let response = query_keys(
+            &server.ctx,
+            server.request("POST", "/_matrix/client/v3/keys/query", query),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert_eq!(
+            json["device_keys"][bob.as_str()]["BOBDEVICE"]["device_id"],
+            "BOBDEVICE"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "cached query stays local"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_query_failure_leaves_the_device_cache_marked_stale() {
+        let server = standalone_server().await;
+        let (remote, _seen) =
+            spawn_federation_stub(|_name, _method, _path, _body| (500, "{}".to_owned())).await;
+        let bob: OwnedUserId = format!("@bob:{remote}").try_into().unwrap();
+
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {(bob.to_string()): []}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert_eq!(json["failures"][&remote]["status"], json!(500));
+
+        let stale = devices::get_user_ids_requiring_device_list_resync(&server.ctx.database, None)
+            .await
+            .unwrap();
+        assert!(stale.contains(&bob), "failed resync keeps the stale marker");
     }
 
     /// A federation stub that answers `{}` only after `delay`.
@@ -4815,7 +5003,22 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let error = get_room_keys_version(
+        // The read paths need a live version...
+        let error = get_room_keys(
+            &server.ctx,
+            server.request(
+                "GET",
+                &format!("/_matrix/client/v3/room_keys/keys?version={version}"),
+                JsonValue::Null,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_shape(&error).0, StatusCode::NOT_FOUND);
+
+        // ...but the explicit version GET still answers with the (now
+        // deleted) version's metadata instead of a 404.
+        let response = get_room_keys_version(
             &server.ctx,
             server.request(
                 "GET",
@@ -4824,8 +5027,11 @@ mod tests {
             ),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error_shape(&error).0, StatusCode::NOT_FOUND);
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["version"], json!(version));
+        assert_eq!(json["count"], json!(0));
 
         // Deleting the same version again still succeeds; only a version that
         // never existed is a 404.

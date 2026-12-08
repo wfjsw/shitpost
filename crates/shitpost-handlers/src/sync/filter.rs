@@ -224,6 +224,12 @@ pub struct FilterCollection {
     /// `org.matrix.labels` / `org.matrix.not_labels` off each section's own
     /// JSON, so `room.state` labels never leak into the timeline filter.
     room_sections: [LabelRule; 4],
+    /// MSC3440 `related_by_senders` / `related_by_rel_types` of the timeline
+    /// section (ruma's `RoomEventFilter` drops them). Empty is no
+    /// restriction; both are matched together through
+    /// `relations::events_have_relations`.
+    related_by_senders: Vec<String>,
+    related_by_rel_types: Vec<String>,
     /// MSC3773's unstable filter spelling
     /// (`room.timeline.org.matrix.msc3773.unread_thread_notifications`). It is
     /// equal in meaning to the stable field; keeping which one the client used
@@ -268,9 +274,27 @@ impl FilterCollection {
             .and_then(|timeline| timeline.get("org.matrix.msc3773.unread_thread_notifications"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let timeline = room.and_then(|room| room.get(FilterSection::Timeline.key()));
+        let string_list = |key: &str| -> Vec<String> {
+            timeline
+                .and_then(|timeline| timeline.get(key))
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let related_by_senders = string_list("related_by_senders");
+        let related_by_rel_types = string_list("related_by_rel_types");
         Self {
             definition,
             room_sections,
+            related_by_senders,
+            related_by_rel_types,
             unstable_unread_thread_notifications,
             timeline_limit_cap,
         }
@@ -402,9 +426,24 @@ impl FilterCollection {
         self.labels_for(FilterSection::Timeline)
     }
 
-    /// Synapse `Filter.not_labels` for the `room.timeline` section.
+    /// Synapse `Filter.not_labels` (MSC2326) for the `room.timeline` section.
     pub fn not_labels(&self) -> &[String] {
         self.not_labels_for(FilterSection::Timeline)
+    }
+
+    /// MSC3440 `related_by_senders` for the `room.timeline` section.
+    pub fn related_by_senders(&self) -> &[String] {
+        &self.related_by_senders
+    }
+
+    /// MSC3440 `related_by_rel_types` for the `room.timeline` section.
+    pub fn related_by_rel_types(&self) -> &[String] {
+        &self.related_by_rel_types
+    }
+
+    /// Whether the timeline has an MSC3440 relation restriction.
+    pub fn has_related_by(&self) -> bool {
+        !self.related_by_senders.is_empty() || !self.related_by_rel_types.is_empty()
     }
 
     /// Synapse `FilterCollection.filter_room_timeline`'s `include_leave`.
@@ -764,13 +803,7 @@ pub fn validate_labels_value(value: &serde_json::Value) -> Result<()> {
         let Some(field) = object.get(key) else {
             continue;
         };
-        let bad = |detail: &str| {
-            ApiError::new(
-                http::StatusCode::BAD_REQUEST,
-                ruma::api::error::ErrorKind::Unknown,
-                format!("{key} {detail}"),
-            )
-        };
+        let bad = |detail: &str| ApiError::invalid_param(format!("{key} {detail}"));
         let Some(items) = field.as_array() else {
             return Err(bad("must be an array of strings"));
         };
@@ -784,7 +817,7 @@ pub fn validate_labels_value(value: &serde_json::Value) -> Result<()> {
 /// `check_valid_filter` over the four room sections Synapse builds one
 /// `Filter` for (api/filtering.py:205-208): `room.timeline`, `room.state`,
 /// `room.ephemeral`, `room.account_data`.
-fn validate_sections_labels(raw: &serde_json::Value) -> Result<()> {
+pub(crate) fn validate_sections_labels(raw: &serde_json::Value) -> Result<()> {
     let Some(room) = raw.get("room") else {
         return Ok(());
     };
@@ -800,7 +833,15 @@ fn validate_sections_labels(raw: &serde_json::Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use ruma::api::OutgoingResponseExt;
+
     use super::*;
+
+    fn errcode(error: &ApiError) -> String {
+        let response = error.0.clone().try_into_http_response::<Vec<u8>>().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        value["errcode"].as_str().unwrap_or_default().to_owned()
+    }
 
     #[test]
     fn a_filterless_sync_uses_synapses_default_timeline_limit() {
@@ -939,16 +980,19 @@ mod tests {
             http::StatusCode::BAD_REQUEST,
             "Synapse raises SynapseError(400, ...) for a schema violation"
         );
+        assert_eq!(errcode(&error), "M_INVALID_PARAM");
 
         // A bare string instead of an array.
         let error = validate_labels_value(&json!({ "org.matrix.labels": "pin" }))
             .expect_err("a bare string is not an array");
         assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode(&error), "M_INVALID_PARAM");
 
         // Same for not_labels.
         let error = validate_labels_value(&json!({ "org.matrix.not_labels": [null] }))
             .expect_err("null items are not strings");
         assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode(&error), "M_INVALID_PARAM");
 
         // Well-formed values pass, and unknown keys are ignored.
         validate_labels_value(&json!({ "org.matrix.labels": ["pin"] })).expect("strings");

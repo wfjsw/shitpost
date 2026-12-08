@@ -1610,6 +1610,23 @@ async fn apply_section_filter(
             out.push(event);
         }
     }
+    // MSC3440 `related_by_senders` / `related_by_rel_types` (timeline only):
+    // keep events that have at least one matching relation.
+    if section == filter::FilterSection::Timeline && filter.has_related_by() {
+        let ids: Vec<String> = out
+            .iter()
+            .map(|event| event.event.event_id().to_string())
+            .collect();
+        let with_relations = shitpost_data::repo::relations::events_have_relations(
+            &ctx.database,
+            &ids,
+            filter.related_by_senders(),
+            filter.related_by_rel_types(),
+        )
+        .await
+        .map_err(db)?;
+        out.retain(|event| with_relations.contains(event.event.event_id().as_str()));
+    }
     Ok(out)
 }
 
@@ -3230,21 +3247,33 @@ async fn send_typing_edu(ctx: &Ctx, room_id: &str, user_id: &str, typing: bool, 
 pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
-    // `thread_id` must be a non-empty string when present. ruma would report
-    // a non-string as `M_BAD_JSON`, so the raw body is checked first for the
-    // spec's `M_INVALID_PARAM`.
+    // Receipts require a JSON object body (Synapse
+    // `parse_json_object_from_request`). `thread_id` must be a non-empty
+    // string when present; ruma would report a non-string as `M_BAD_JSON`, so
+    // the raw body is checked first for the spec's `M_INVALID_PARAM`.
     let body = request.body().as_ref();
-    if !body.is_empty() {
-        let value: Value = serde_json::from_slice(body)
-            .map_err(|error| ApiError::bad_json(format!("Content not JSON: {error}")))?;
-        if let Some(thread_id) = value.get("thread_id") {
-            match thread_id {
-                Value::String(thread_id) if !thread_id.is_empty() => {}
-                _ => {
-                    return Err(ApiError::invalid_param(
-                        "thread_id field must be a non-empty string",
-                    ));
-                }
+    let value: Value = if body.iter().all(u8::is_ascii_whitespace) {
+        // Synapse `parse_json_object_from_request`: no body at all is
+        // `M_NOT_JSON`, not `M_BAD_JSON`.
+        return Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ruma::api::error::ErrorKind::NotJson,
+            "Content not JSON",
+        ));
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ApiError::bad_json(format!("Content not JSON: {error}")))?
+    };
+    if !value.is_object() {
+        return Err(ApiError::bad_json("Content must be a JSON object."));
+    }
+    if let Some(thread_id) = value.get("thread_id") {
+        match thread_id {
+            Value::String(thread_id) if !thread_id.is_empty() => {}
+            _ => {
+                return Err(ApiError::invalid_param(
+                    "thread_id field must be a non-empty string",
+                ));
             }
         }
     }
@@ -3265,8 +3294,34 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             parsed.room_id
         )));
     }
-    let receipt_type = receipt_type_str(&parsed.receipt_type);
+    let Some(receipt_type) = receipt_type_str(&parsed.receipt_type) else {
+        return Err(ApiError::invalid_param("Unknown receipt type"));
+    };
     let thread_id = receipt_thread_str(&parsed.thread);
+    let (_membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
+        ctx,
+        parsed.room_id.as_str(),
+        &user_id,
+        true,
+    )
+    .await?;
+    // The receipted event must exist in this room and be visible to the user.
+    let event = shitpost_data::repo::events::get_event(&ctx.database, parsed.event_id.as_str())
+        .await
+        .map_err(db)?
+        .filter(|event| event.event.room_id() == parsed.room_id)
+        .ok_or_else(|| ApiError::not_found("Event not found"))?;
+    let visible = visibility::filter_events_for_client(
+        ctx,
+        &user_id,
+        vec![event],
+        visibility::is_peeking(member_event_id.as_deref()),
+        &std::collections::HashSet::new(),
+    )
+    .await?;
+    if visible.is_empty() {
+        return Err(ApiError::not_found("Event not found"));
+    }
     // `m.fully_read` is room account data, not a receipt, and takes no
     // thread (`receipts.yaml`'s incompatible-receipt-type row).
     if receipt_type == "m.fully_read" {
@@ -3288,16 +3343,22 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         .map_err(db)?;
         txn.commit().await.map_err(db)?;
         ctx.notify.publish("account_data");
+        bump_presence_activity(ctx, &user_id).await?;
         return respond(create_receipt::v3::Response::new());
     }
     // A thread receipt must name the thread the event is actually in;
     // `main` must name a main-timeline event (Synapse `ReceiptsHandler`).
+    // `get_thread_id` follows the event's relations up to the thread root, so
+    // annotations and other related events resolve to their thread. A receipt
+    // on the root itself is valid even though the root has no parent: its
+    // thread id is the event id, while `get_thread_id(root)` says `main`.
     if let Some(thread_id) = &thread_id {
         let actual =
             shitpost_data::repo::relations::get_thread_id(&ctx.database, parsed.event_id.as_str())
                 .await
                 .map_err(db)?;
-        if &actual != thread_id {
+        let is_thread_root = thread_id == parsed.event_id.as_str() && actual == "main";
+        if &actual != thread_id && !is_thread_root {
             let message = if thread_id == "main" {
                 format!("event_id {} is not in the main timeline", parsed.event_id)
             } else {
@@ -3306,6 +3367,7 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             return Err(ApiError::invalid_param(message));
         }
     }
+    let receipt_ts = shitpost_data::repo::auth::now_ms();
     let position = shitpost_data::repo::ephemeral::insert_receipt(
         &ctx.database,
         &parsed.room_id,
@@ -3313,28 +3375,43 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         session.user_id.as_ref(),
         std::slice::from_ref(&parsed.event_id),
         thread_id.as_deref(),
-        serde_json::json!({}),
+        serde_json::json!({ "ts": receipt_ts }),
     )
     .await
     .map_err(db)?;
     ctx.notify.publish("receipts");
     if let Some(position) = position {
         crate::appservice::ephemeral::notify_receipt(ctx, position.stream_id).await;
+        crate::federation::send_receipt_edu(
+            ctx,
+            parsed.room_id.as_str(),
+            receipt_type,
+            &user_id,
+            parsed.event_id.as_str(),
+            thread_id.as_deref(),
+            receipt_ts,
+            position.stream_id,
+        )
+        .await;
     }
+    // Synapse `ReceiptsHandler.received_client_receipt` bumps presence activity
+    // for any receipt, not just `m.fully_read`.
+    bump_presence_activity(ctx, &user_id).await?;
     respond(create_receipt::v3::Response::new())
 }
 
 /// Map ruma's receipt-type enum to the wire name. The exact enum ruma binds
 /// to the path parameter has moved between releases, so the mapping goes
-/// through `Debug` rather than a fragile variant path.
-fn receipt_type_str(receipt_type: &impl std::fmt::Debug) -> &'static str {
+/// through `Debug` rather than a fragile variant path. An unrecognised type
+/// is `None` (the caller 400s).
+fn receipt_type_str(receipt_type: &impl std::fmt::Debug) -> Option<&'static str> {
     // `StringEnum`'s `Debug` prints the wire value quoted (through `str`'s
     // `Debug`); older ruma releases printed the variant name.
     match format!("{receipt_type:?}").trim_matches('"') {
-        "Read" | "m.read" => "m.read",
-        "ReadPrivate" | "m.read.private" => "m.read.private",
-        "FullyRead" | "m.fully_read" => "m.fully_read",
-        _ => "m.read",
+        "Read" | "m.read" => Some("m.read"),
+        "ReadPrivate" | "m.read.private" => Some("m.read.private"),
+        "FullyRead" | "m.fully_read" => Some("m.fully_read"),
+        _ => None,
     }
 }
 
@@ -3393,6 +3470,7 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         ("m.read.private", parsed.private_read_receipt.as_ref()),
     ] {
         let Some(event_id) = event_id else { continue };
+        let receipt_ts = shitpost_data::repo::auth::now_ms();
         let position = shitpost_data::repo::ephemeral::insert_receipt(
             &ctx.database,
             &parsed.room_id,
@@ -3400,13 +3478,24 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
             session.user_id.as_ref(),
             std::slice::from_ref(event_id),
             None,
-            serde_json::json!({}),
+            serde_json::json!({ "ts": receipt_ts }),
         )
         .await
         .map_err(db)?;
         if let Some(position) = position {
             ctx.notify.publish("receipts");
             crate::appservice::ephemeral::notify_receipt(ctx, position.stream_id).await;
+            crate::federation::send_receipt_edu(
+                ctx,
+                parsed.room_id.as_str(),
+                receipt_type,
+                &user_id,
+                event_id.as_str(),
+                None,
+                receipt_ts,
+                position.stream_id,
+            )
+            .await;
         }
     }
     respond(set_read_marker::v3::Response::new())
@@ -3665,6 +3754,48 @@ async fn apply_presence(
     Ok(())
 }
 
+/// Synapse `PresenceHandler.bump_presence_active_time`: mark the user
+/// currently active with a fresh `last_active_ts`, preserving the stored
+/// state (defaulting to `online` when they have no presence row). Used by
+/// receipts, which count as activity.
+async fn bump_presence_activity(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !ctx.config.presence.enabled {
+        return Ok(());
+    }
+    let user: OwnedUserId = user_id
+        .parse()
+        .map_err(|error| ApiError::internal_error(format!("user_id {user_id}: {error}")))?;
+    let now = shitpost_data::repo::auth::now_ms();
+    let current = shitpost_data::repo::ephemeral::get_presence_for_user(&ctx.database, &user)
+        .await
+        .map_err(db)?;
+    let state = current
+        .as_ref()
+        .map(|presence| presence.state.clone())
+        .unwrap_or_else(|| "online".to_owned());
+    let update = shitpost_core::types::UserPresenceState {
+        user_id: user_id.to_owned(),
+        state,
+        last_active_ts: now,
+        last_user_sync_ts: now,
+        status_msg: current.and_then(|presence| presence.status_msg),
+        currently_active: true,
+    };
+    let (_, token) = shitpost_data::repo::ephemeral::update_presence(
+        &ctx.database,
+        std::slice::from_ref(&update),
+    )
+    .await
+    .map_err(db)?;
+    crate::appservice::ephemeral::notify_presence(
+        ctx,
+        std::slice::from_ref(&user_id.to_owned()),
+        token,
+    )
+    .await;
+    Ok(())
+}
+
 /// Outbound `m.presence` EDU to every remote server sharing a room with the
 /// user (Synapse `PresenceHandler._push_to_remotes`). No destination means no
 /// row.
@@ -3902,6 +4033,9 @@ pub async fn define_filter(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
     let _ = &parsed.filter; // ruma's decode is the validity check
     let mut filter_json: Value = serde_json::from_slice(&raw_body)
         .map_err(|error| ApiError::invalid_param(format!("filter: {error}")))?;
+    // Synapse `check_valid_filter` (api/filtering.py:175-186) over the MSC2326
+    // labels entries ruma's decode drops.
+    filter::validate_sections_labels(&filter_json)?;
     // Synapse `filter_timeline_limit`: clamp the stored `room.timeline.limit`
     // (the read path clamps again, so an old row stays bounded too).
     if let Some(limit) = filter_json
@@ -6227,6 +6361,80 @@ mod tests {
         assert_eq!(ids, vec!["$a", "$c"]);
     }
 
+    /// MSC3440 `related_by_senders` / `related_by_rel_types` on the timeline
+    /// section keep only events that have a matching relation.
+    #[tokio::test]
+    async fn related_by_filter_keeps_only_events_with_matching_relations() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        let event = |id: &str, stream: i64| -> StoredEvent {
+            let json = json!({
+                "event_id": id,
+                "room_id": "!room:example.org",
+                "sender": "@alice:example.org",
+                "type": "m.room.message",
+                "origin_server_ts": 1000,
+                "content": { "msgtype": "m.text", "body": id },
+            });
+            StoredEvent {
+                event: std::sync::Arc::new(serde_json::from_value(json).expect("timeline event")),
+                stream_ordering: stream,
+                topological_ordering: stream,
+                replaces_state: None,
+            }
+        };
+        // Relation children must exist as events for `events_have_relations`'
+        // join.
+        for (id, sender, stream) in [
+            ("$rel-b", "@bob:example.org", 4),
+            ("$rel-c", "@alice:example.org", 5),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+                 depth, origin_server_ts, sender, stream_ordering, state_key) VALUES \
+                 ({stream}, '{id}', 'm.room.message', '!room:example.org', 0, 1, 1000, \
+                 '{sender}', {stream}, NULL)"
+            ))
+            .await
+            .unwrap();
+        }
+        db.execute_unprepared(
+            "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+             VALUES ('$rel-b', '$b', 'm.thread')",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+             VALUES ('$rel-c', '$c', 'm.annotation')",
+        )
+        .await
+        .unwrap();
+
+        let events = vec![event("$a", 1), event("$b", 2), event("$c", 3)];
+
+        let raw = json!({ "room": { "timeline": { "related_by_senders": ["@bob:example.org"] } } });
+        let collection = FilterCollection::from_raw(FilterDefinition::default(), &raw);
+        let kept = apply_section_filter(
+            &ctx,
+            &collection,
+            filter::FilterSection::Timeline,
+            events.clone(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = kept.iter().map(|e| e.event.event_id().as_str()).collect();
+        assert_eq!(ids, vec!["$b"]);
+
+        let raw = json!({ "room": { "timeline": { "related_by_rel_types": ["m.annotation"] } } });
+        let collection = FilterCollection::from_raw(FilterDefinition::default(), &raw);
+        let kept = apply_section_filter(&ctx, &collection, filter::FilterSection::Timeline, events)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = kept.iter().map(|e| e.event.event_id().as_str()).collect();
+        assert_eq!(ids, vec!["$c"]);
+    }
+
     /// Synapse `FilterCollection.__init__` (api/filtering.py:205-212) builds
     /// one `Filter` per room section, and `filter_room_state`
     /// (handlers/sync.py:1230) applies the `room.state` section's own
@@ -6384,6 +6592,37 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// Synapse `check_valid_filter` (api/filtering.py:175-186) runs on
+    /// `defineFilter` too, so a malformed `org.matrix.labels` value is a 400
+    /// `M_INVALID_PARAM` at write time.
+    #[tokio::test]
+    async fn define_filter_rejects_malformed_labels() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+
+        for body in [
+            json!({ "room": { "timeline": { "org.matrix.labels": [1, 2] } } }),
+            json!({ "room": { "state": { "org.matrix.not_labels": "spam" } } }),
+        ] {
+            let error = define_filter(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/user/@alice:example.org/filter",
+                    Some("alice-token"),
+                    Some(body),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+            let response = error.0.clone().try_into_http_response::<Vec<u8>>().unwrap();
+            let value: Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(value["errcode"], json!("M_INVALID_PARAM"));
         }
     }
 
@@ -10074,6 +10313,25 @@ mod tests {
             1,
         )
         .await;
+        // Receipts now require a visible event; seed the ids the tests use.
+        for (stream, id) in [
+            (2, "$fully"),
+            (3, "$read"),
+            (4, "$event"),
+            (5, "$main-event"),
+            (6, "$root"),
+            (7, "$in-thread"),
+        ] {
+            seed_event_row(
+                &db,
+                id,
+                "m.room.message",
+                None,
+                stream,
+                json!({"msgtype": "m.text", "body": id}),
+            )
+            .await;
+        }
         (db, ctx)
     }
 
@@ -10264,6 +10522,147 @@ mod tests {
                 ("$root".to_owned(), "main".to_owned()),
             ]
         );
+    }
+
+    /// Receipts require a JSON object body, reject unknown receipt types, and
+    /// record the receipt time while bumping local presence.
+    #[tokio::test]
+    async fn post_receipt_requires_json_and_stores_the_receipt_time() {
+        let (db, ctx) = receipt_fixture().await;
+        let uri = "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$read";
+
+        // No body at all.
+        let error = post_receipt(
+            &ctx,
+            request(http::Method::POST, uri, Some("alice-token"), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_NOT_JSON");
+
+        // Unknown receipt type.
+        let unknown = "/_matrix/client/v3/rooms/!room:example.org/receipt/m.unknown/$read";
+        let error = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                unknown,
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(receipt_error(&error)["errcode"], "M_INVALID_PARAM");
+
+        // An event that does not exist is a 404.
+        let missing = "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$missing";
+        let error = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                missing,
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+
+        // A valid receipt stores its `ts` and bumps presence activity.
+        let response = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                uri,
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .expect("receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let rows = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT data FROM receipts_linearized WHERE event_id = '$read'".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let data: String = rows[0].try_get_by_index(0).unwrap();
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert!(
+            data["ts"].as_i64().is_some_and(|ts| ts > 0),
+            "the receipt time is stored: {data}"
+        );
+        let presence = shitpost_data::repo::ephemeral::get_presence_for_user(&db, &session_user())
+            .await
+            .unwrap()
+            .expect("presence");
+        assert!(presence.currently_active);
+        assert!(presence.last_active_ts > 0);
+    }
+
+    /// A receipt on the thread root names the root itself as `thread_id`, which
+    /// is valid even though `get_thread_id(root)` reports `main`.
+    #[tokio::test]
+    async fn post_receipt_accepts_the_thread_root_as_thread_id() {
+        let (db, ctx) = receipt_fixture().await;
+        let response = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$root",
+                Some("alice-token"),
+                Some(json!({"thread_id": "$root"})),
+            ),
+        )
+        .await
+        .expect("root thread receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let rows = db
+            .query_all_raw(shitpost_data::sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                "SELECT event_id, thread_id FROM receipts_linearized".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].try_get_by_index::<String>(0).unwrap(), "$root");
+        assert_eq!(rows[0].try_get_by_index::<String>(1).unwrap(), "$root");
+    }
+
+    /// With presence disabled, a receipt stores no presence row.
+    #[tokio::test]
+    async fn post_receipt_skips_presence_when_disabled() {
+        let (db, mut ctx) = receipt_fixture().await;
+        ctx.config.presence.enabled = false;
+        let response = post_receipt(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!room:example.org/receipt/m.read/$read",
+                Some("alice-token"),
+                Some(json!({})),
+            ),
+        )
+        .await
+        .expect("receipt");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(
+            shitpost_data::repo::ephemeral::get_presence_for_user(&db, &session_user())
+                .await
+                .unwrap()
+                .is_none(),
+            "presence disabled: no presence row is written"
+        );
+    }
+
+    fn session_user() -> ruma::OwnedUserId {
+        ruma::user_id!("@alice:example.org").to_owned()
     }
 
     /// sync.yaml's `set_presence`: omitted marks the client online, `offline`

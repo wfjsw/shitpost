@@ -41,7 +41,7 @@ use http::{HeaderMap, Request as HttpRequest, StatusCode};
 // operation name so the handlers read like the route table.
 use ruma::OwnedDeviceId;
 use ruma::api::client::push::{
-    Pusher, delete_pushrule::v3 as delete_pushrule, get_pushers::v3 as get_pushers,
+    delete_pushrule::v3 as delete_pushrule, get_pushers::v3 as get_pushers,
     get_pushrule::v3 as get_pushrule, get_pushrule_actions::v3 as get_pushrule_actions,
     get_pushrule_enabled::v3 as get_pushrule_enabled, get_pushrules_all::v3 as get_pushrules_all,
     get_pushrules_global_scope::v3 as get_pushrules_global_scope, set_pusher::v3 as set_pusher,
@@ -69,6 +69,10 @@ const RULE_COUNT_LIMIT: u64 = 10_000;
 /// Spec bounds on the two pusher identifiers (`PusherIds`).
 const APP_ID_LENGTH_LIMIT: usize = 64;
 const PUSHKEY_LENGTH_LIMIT: usize = 512;
+
+/// MSC3881 per-user feature: `enabled` / `device_id` on pushers, under the
+/// unstable `org.matrix.msc3881.` prefix.
+const MSC3881: &str = "org.matrix.msc3881";
 
 /// Per-user `POST /pushers/set` registration bucket: five registrations, then
 /// one per second. The bucket is the Redis leaky bucket
@@ -926,10 +930,10 @@ pub async fn delete_push_rule(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
 
 /// `GET /_matrix/client/v3/pushers` — getPushers
 ///
-/// Synapse: `rest/client/pusher.py:PushersRestServlet` + `PusherConfig.as_dict`.
-/// MSC3881 (`enabled` / `device_id`) is off by default and ruma's `Pusher` has
-/// no fields for it, so those two keys are absent exactly as on a default
-/// Synapse.
+/// Synapse: `rest/client/push/pusher.py:PushersRestServlet` +
+/// `PusherConfig.as_dict`. The stored `enabled` / `device_id` columns are
+/// always removed from the base dict; MSC3881 re-exposes them under the
+/// `org.matrix.msc3881.` prefix when the feature is enabled for the caller.
 pub async fn get_pushers(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (parts, body) = request.into_parts();
     let session = authenticate(ctx, &parts.headers, parts.uri.query()).await?;
@@ -939,22 +943,22 @@ pub async fn get_pushers(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
     )?;
     let _ = request;
     let user_id = session.user_id.to_string();
+    let msc3881 =
+        crate::experimental_features::enabled(&ctx.database, &user_id, MSC3881, false).await?;
     let rows = repo::push::get_pushers_by_user_id(&ctx.database, &user_id)
         .await
         .map_err(db_err)?;
     let mut pushers = Vec::with_capacity(rows.len());
     for row in &rows {
-        pushers.push(pusher_from_row(row)?);
+        pushers.push(pusher_json(row, msc3881));
     }
-    let response = get_pushers::Response::new(pushers);
-    Ok(response
-        .try_into_http_response::<Vec<u8>>()?
-        .map(axum::body::Body::from))
+    json_response(&json!({"pushers": pushers}))
 }
 
-/// `PusherConfig.as_dict` (minus the MSC3881 keys) -> ruma `Pusher`.
-fn pusher_from_row(row: &shitpost_core::types::PusherConfig) -> Result<Pusher> {
-    let value = json!({
+/// One pusher as `PusherConfig.as_dict` (minus the two MSC3881 keys), with
+/// those keys re-added under their unstable names when enabled.
+fn pusher_json(row: &shitpost_core::types::PusherConfig, msc3881: bool) -> Value {
+    let mut value = json!({
         "pushkey": row.pushkey,
         "app_id": row.app_id,
         "kind": row.kind,
@@ -964,7 +968,11 @@ fn pusher_from_row(row: &shitpost_core::types::PusherConfig) -> Result<Pusher> {
         "profile_tag": row.profile_tag,
         "lang": row.lang.clone().unwrap_or_default(),
     });
-    serde_json::from_value(value).map_err(db_err)
+    if msc3881 {
+        value["org.matrix.msc3881.enabled"] = json!(row.enabled);
+        value["org.matrix.msc3881.device_id"] = json!(row.device_id);
+    }
+    value
 }
 
 /// `POST /_matrix/client/v3/pushers/set` — postPusher
@@ -1014,12 +1022,27 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         if pushkey.len() > PUSHKEY_LENGTH_LIMIT {
             return Err(ApiError::invalid_param("pushkey is too long"));
         }
+        // Synapse's `PusherFactory` only knows `http` (and `email` when email
+        // notifs are on); anything else never gets a worker, so reject it at
+        // the edge where a 400 can still name the kind.
+        let kind = content
+            .get("kind")
+            .and_then(Value::as_str)
+            .expect("required above");
+        if !matches!(kind, "http" | "email") {
+            return Err(ApiError::invalid_param(format!(
+                "Unknown pusher kind: {kind}"
+            )));
+        }
         // Synapse validates the pusher config by constructing the pusher
         // before persisting it (PusherFactory -> HttpPusher).
-        if content.get("kind").and_then(Value::as_str) == Some("http") {
+        if kind == "http" {
             validate_http_pusher_data(content.get("data").expect("required above"))?;
         }
     }
+
+    let msc3881 =
+        crate::experimental_features::enabled(&ctx.database, &user_id, MSC3881, false).await?;
 
     let request = set_pusher::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
@@ -1131,9 +1154,25 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
                 repo::push::get_pusher_by_app_id_pushkey_user_id(&txn, &app_id, &pushkey, &user_id)
                     .await
                     .map_err(db_err)?;
+            // MSC3881: `enabled` defaults to true; an update keeps the
+            // existing device (one device can toggle another's pusher) and a
+            // body `device_id` wins over the session's.
+            let enabled = msc3881
+                && content
+                    .get("org.matrix.msc3881.enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+            let requested_device = msc3881
+                .then(|| {
+                    content
+                        .get("org.matrix.msc3881.device_id")
+                        .and_then(Value::as_str)
+                })
+                .flatten();
             let device_id = existing
                 .as_ref()
                 .and_then(|existing| existing.device_id.clone())
+                .or_else(|| requested_device.map(str::to_owned))
                 .or_else(|| session.device_id.as_ref().map(ToString::to_string));
 
             repo::push::add_pusher(
@@ -1152,7 +1191,7 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
                     .get("profile_tag")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
-                true,
+                enabled,
                 device_id.as_deref(),
             )
             .await
@@ -2208,10 +2247,98 @@ mod tests {
             pushers[0]["data"]["url"],
             json!("https://push.example.org/_matrix/push/v1/notify")
         );
-        // MSC3881 is off: no `enabled` / `device_id` keys (and ruma's `Pusher`
-        // cannot carry them).
+        // MSC3881 is off for this user: the ORG-prefixed keys are absent.
         assert!(pushers[0].get("enabled").is_none());
         assert!(pushers[0].get("device_id").is_none());
+        assert!(pushers[0].get("org.matrix.msc3881.enabled").is_none());
+        assert!(pushers[0].get("org.matrix.msc3881.device_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn post_pusher_rejects_an_unknown_kind() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        let mut body = http_pusher("a-pushkey");
+        body["kind"] = json!("carrier-pigeon");
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        let error = post_pusher(&ctx, request).await.unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_errcode(&error, "M_INVALID_PARAM");
+        assert!(error.0.to_string().contains("carrier-pigeon"));
+    }
+
+    #[tokio::test]
+    async fn msc3881_pushers_carry_enabled_and_device_id_when_enabled() {
+        let ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc3881', TRUE)",
+            )
+            .await
+            .unwrap();
+
+        let mut body = http_pusher("a-pushkey");
+        body["org.matrix.msc3881.enabled"] = json!(false);
+        body["org.matrix.msc3881.device_id"] = json!("OTHERDEVICE");
+        let request = authed(
+            &token,
+            http::Method::POST,
+            "/_matrix/client/v3/pushers/set",
+            body,
+        );
+        post_pusher(&ctx, request).await.unwrap();
+
+        let request = authed(
+            &token,
+            http::Method::GET,
+            "/_matrix/client/v3/pushers",
+            Value::Null,
+        );
+        let body = body_json(get_pushers(&ctx, request).await.unwrap()).await;
+        let pusher = &body["pushers"][0];
+        assert_eq!(pusher["org.matrix.msc3881.enabled"], json!(false));
+        assert_eq!(pusher["org.matrix.msc3881.device_id"], json!("OTHERDEVICE"));
+        assert!(pusher.get("enabled").is_none());
+        assert!(pusher.get("device_id").is_none());
+
+        // The disabled pusher is not picked up by the delivery loop.
+        let enabled = repo::push::get_enabled_pushers(&ctx.database)
+            .await
+            .unwrap();
+        assert!(enabled.is_empty());
+
+        // With the feature off again the keys vanish from the response.
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = FALSE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc3881'",
+            )
+            .await
+            .unwrap();
+        let request = authed(
+            &token,
+            http::Method::GET,
+            "/_matrix/client/v3/pushers",
+            Value::Null,
+        );
+        let body = body_json(get_pushers(&ctx, request).await.unwrap()).await;
+        assert!(
+            body["pushers"][0]
+                .get("org.matrix.msc3881.enabled")
+                .is_none()
+        );
+        assert!(
+            body["pushers"][0]
+                .get("org.matrix.msc3881.device_id")
+                .is_none()
+        );
     }
 
     /// A valid HTTP pusher body; tests override one field at a time.
