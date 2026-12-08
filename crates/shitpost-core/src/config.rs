@@ -43,9 +43,9 @@ pub struct Config {
     pub media: MediaConfig,
     pub registration: RegistrationConfig,
     /// Login method switches (Synapse `config/auth.py`).
-    pub auth: AuthConfig,
+    pub auth: Box<AuthConfig>,
     /// Terms-of-service policy shown by the `m.login.terms` UIAA stage.
-    pub terms: TermsConfig,
+    pub terms: Box<TermsConfig>,
     /// MSC3814 dehydrated devices. The unstable feature is only advertised
     /// while this is on, because the endpoints are only useful with key
     /// backup.
@@ -60,7 +60,7 @@ pub struct Config {
     /// `postcontent` push rules, the `thread_subscription` condition and the
     /// `org.matrix.msc4306` unstable feature advertisement.
     pub msc4306_enabled: bool,
-    pub turn: TurnConfig,
+    pub turn: Box<TurnConfig>,
     pub ephemeral: EphemeralConfig,
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
@@ -79,8 +79,8 @@ impl Default for Config {
             memcached_url: None,
             media: MediaConfig::default(),
             registration: RegistrationConfig::default(),
-            auth: AuthConfig::default(),
-            terms: TermsConfig::default(),
+            auth: Box::new(AuthConfig::default()),
+            terms: Box::new(TermsConfig::default()),
             dehydrated_devices_enabled: true,
             guest: GuestConfig::default(),
             support: SupportConfig::default(),
@@ -89,7 +89,7 @@ impl Default for Config {
             delayed_events: DelayedEventsConfig::default(),
             sliding_sync: SlidingSyncConfig::default(),
             msc4306_enabled: false,
-            turn: TurnConfig::default(),
+            turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig::default(),
             threepid: ThreepidConfig::default(),
             idp: IdpConfig::default(),
@@ -125,8 +125,8 @@ impl Config {
             memcached_url: optional("SHITPOST_MEMCACHED_URL")?,
             media: MediaConfig::from_env()?,
             registration: RegistrationConfig::from_env()?,
-            auth: AuthConfig::from_env()?,
-            terms: TermsConfig::from_env()?,
+            auth: Box::new(AuthConfig::from_env()?),
+            terms: Box::new(TermsConfig::from_env()?),
             dehydrated_devices_enabled: optional_t("SHITPOST_DEHYDRATED_DEVICES_ENABLED")?
                 .unwrap_or(true),
             guest: GuestConfig::from_env()?,
@@ -136,7 +136,7 @@ impl Config {
             delayed_events: DelayedEventsConfig::from_env()?,
             sliding_sync: SlidingSyncConfig::from_env()?,
             msc4306_enabled: optional_t("SHITPOST_MSC4306_ENABLED")?.unwrap_or(false),
-            turn: TurnConfig::from_env()?,
+            turn: Box::new(TurnConfig::from_env()?),
             ephemeral: EphemeralConfig::from_env()?,
             threepid: ThreepidConfig::from_env()?,
             idp: IdpConfig::from_env()?,

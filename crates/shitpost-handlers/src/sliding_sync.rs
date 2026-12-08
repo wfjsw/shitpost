@@ -1542,7 +1542,7 @@ mod tests {
             database_url: "sqlite::memory:".to_owned(),
             media: MediaConfig::default(),
             registration: RegistrationConfig::default(),
-            turn: TurnConfig::default(),
+            turn: Box::new(TurnConfig::default()),
             ephemeral: shitpost_core::config::EphemeralConfig::default(),
             threepid: ThreepidConfig::default(),
             idp: IdpConfig::default(),

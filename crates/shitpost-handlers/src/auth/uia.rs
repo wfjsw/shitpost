@@ -548,7 +548,7 @@ mod tests {
             idp: IdpConfig::default(),
             threepid: ThreepidConfig::default(),
             media: MediaConfig::default(),
-            turn: TurnConfig::default(),
+            turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig::default(),
             server_name: "example.org".try_into().unwrap(),
             listen_addr: ([127, 0, 0, 1], 0).into(),

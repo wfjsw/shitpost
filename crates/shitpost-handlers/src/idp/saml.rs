@@ -1641,7 +1641,7 @@ mod tests {
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(3600),
             },
-            turn: TurnConfig::default(),
+            turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig {
                 typing_timeout: Duration::from_secs(120),
                 presence_timeout: Duration::from_secs(60),

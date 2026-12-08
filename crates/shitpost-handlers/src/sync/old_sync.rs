@@ -735,7 +735,7 @@ mod tests {
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
-            turn: shitpost_core::config::TurnConfig::default(),
+            turn: Box::new(shitpost_core::config::TurnConfig::default()),
             ephemeral: shitpost_core::config::EphemeralConfig {
                 typing_timeout: std::time::Duration::from_secs(2 * 60),
                 presence_timeout: std::time::Duration::from_secs(60),

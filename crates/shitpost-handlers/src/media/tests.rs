@@ -87,7 +87,7 @@ fn test_config(root: PathBuf) -> Config {
             registration_shared_secret: None,
             registration_token_validity: Duration::from_secs(24 * 60 * 60),
         },
-        turn: TurnConfig::default(),
+        turn: Box::new(TurnConfig::default()),
         ephemeral: EphemeralConfig {
             typing_timeout: Duration::from_secs(2 * 60),
             presence_timeout: Duration::from_secs(60),

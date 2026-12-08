@@ -41,7 +41,12 @@ use crate::auth::login;
 pub async fn get_turn_server(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     // Synapse authenticates before it looks at the config at all, so an
     // unauthenticated caller never learns whether TURN is configured.
-    let session = require_user(ctx, &request, ctx.config.turn.turn_allow_guests).await?;
+    let session = Box::pin(require_user(
+        ctx,
+        &request,
+        ctx.config.turn.turn_allow_guests,
+    ))
+    .await?;
 
     let (parts, body) = request.into_parts();
     let _request = turn_server::Request::try_from_http_request(
@@ -133,15 +138,23 @@ async fn require_user(
 ) -> Result<Session> {
     let token = access_token_from_request(request)?;
 
-    let (session, authenticated_entity) = match appservice_session(ctx, request, &token).await? {
+    let appservice = Box::pin(appservice_session(ctx, request, &token)).await?;
+    let (session, authenticated_entity) = match appservice {
         Some(resolved) => resolved,
-        None => user_token_session(ctx, &token).await?,
+        None => Box::pin(user_token_session(ctx, &token)).await?,
     };
 
     // Synapse `_record_request` runs after both auth branches and before the
     // guest gate, so last-seen metadata is written even for a request about to
     // be refused as guest.
-    record_request(ctx, request, &token, &session, &authenticated_entity).await?;
+    Box::pin(record_request(
+        ctx,
+        request,
+        &token,
+        &session,
+        &authenticated_entity,
+    ))
+    .await?;
 
     if session.is_guest && !allow_guests {
         return Err(ApiError::new(
@@ -166,7 +179,7 @@ async fn appservice_session(
     request: &HttpRequest<Bytes>,
     token: &str,
 ) -> Result<Option<(Session, String)>> {
-    let Some(service) = appservice::get_app_service_by_token(&ctx.database, token)
+    let Some(service) = Box::pin(appservice::get_app_service_by_token(&ctx.database, token))
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?
     else {
@@ -186,7 +199,10 @@ async fn appservice_session(
     let effective_user_id = match login::query_param(request, "user_id") {
         Some(user_id) => {
             // Synapse `validate_appservice_can_control_user_id`.
-            login::validate_appservice_can_control_user_id(ctx, &service, &user_id).await?;
+            Box::pin(login::validate_appservice_can_control_user_id(
+                ctx, &service, &user_id,
+            ))
+            .await?;
             user_id
         }
         None => service.sender.clone(),
@@ -200,9 +216,13 @@ async fn appservice_session(
                 .parse()
                 .map_err(|error| ApiError::internal_error(format!("as_token user_id: {error}")))?;
             let device = OwnedDeviceId::from(device_id.as_str());
-            let existing = devices::get_device(&ctx.database, user.as_ref(), device.as_ref())
-                .await
-                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+            let existing = Box::pin(devices::get_device(
+                &ctx.database,
+                user.as_ref(),
+                device.as_ref(),
+            ))
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
             if existing.is_none() {
                 return Err(ApiError(RumaError::new(
                     StatusCode::BAD_REQUEST,
@@ -691,7 +711,7 @@ mod tests {
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
-            turn,
+            turn: Box::new(turn),
             ephemeral: EphemeralConfig {
                 typing_timeout: Duration::from_secs(2 * 60),
                 presence_timeout: Duration::from_secs(60),
@@ -797,7 +817,7 @@ mod tests {
 
     /// Through `dispatch`, so the operationId routing is covered with the JSON.
     async fn call(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-        dispatch(
+        Box::pin(dispatch(
             ctx,
             GeneratedEndpoint::new(
                 &["voip"],
@@ -808,7 +828,7 @@ mod tests {
                 true,
             ),
             request,
-        )
+        ))
         .await
     }
 
