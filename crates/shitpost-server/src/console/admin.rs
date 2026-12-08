@@ -1736,6 +1736,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },

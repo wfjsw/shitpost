@@ -195,7 +195,7 @@ async fn notification_power_levels(
     else {
         return Ok(out);
     };
-    let wire = crate::message::wire_json(&event.event, &Default::default()).map_err(db_err)?;
+    let wire = crate::message::wire_stored(&event, &Default::default()).map_err(db_err)?;
     if let Some(map) = wire
         .get("content")
         .and_then(|content| content.get("notifications"))
@@ -558,6 +558,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },

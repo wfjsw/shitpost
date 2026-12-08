@@ -65,6 +65,12 @@ else
     exit 1
 fi
 
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/versions.json -w '%{http_code}' \
+    "$BASE/_matrix/client/versions")
+[ "$status" = "200" ] && json /tmp/versions.json '.versions | index("v1.19")' >/dev/null \
+    && ! json /tmp/versions.json '.versions | index("v1.20")' >/dev/null \
+    && ok "versions claim v1.19 only" || no "versions claim ($status)"
+
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/wksupport.json -w '%{http_code}' "$BASE/.well-known/matrix/support")
 [ "$status" = "200" ] && [ "$(json /tmp/wksupport.json '.contacts[0].matrix_id')" = "@alice:example.org" ] \
     && ok "support well-known" || no "support well-known ($status)"
@@ -313,6 +319,16 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/fed-room.json -w '%{http_code}' 
 ROOM=$(json /tmp/fed-room.json .room_id)
 [ "$status" = "200" ] && [ -n "$ROOM" ] && ok "federation room" || no "federation room ($status)"
 
+TOPIC1=$(curl -sS --max-time "$TIMEOUT" -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/state/m.room.topic" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"topic":"first"}' | jq -r .event_id)
+TOPIC2=$(curl -sS --max-time "$TIMEOUT" -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/state/m.room.topic" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"topic":"second"}' | jq -r .event_id)
+TOPIC_ENC=$(printf %s "$TOPIC2" | jq -sRr @uri)
+curl -sS --max-time "$TIMEOUT" -o /tmp/replaced.json \
+    "$BASE/_matrix/client/v3/rooms/$ROOM/event/$TOPIC_ENC" -H "Authorization: Bearer $ALICE"
+[ "$(json /tmp/replaced.json .unsigned.replaces_state 2>/dev/null)" = "$TOPIC1" ] \
+    && ok "unsigned.replaces_state" || no "unsigned.replaces_state"
+
 ROOM_ENC=$(printf %s "$ROOM" | jq -sRr @uri)
 status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
     -X PUT "$BASE/_matrix/client/v3/directory/list/room/$ROOM_ENC" -H "Authorization: Bearer $ALICE" \
@@ -322,6 +338,29 @@ REMOTE_USER="@remote:remote:8448"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-profile.json -w '%{http_code}' "$BASE/_matrix/client/v3/profile/$REMOTE_USER")
 [ "$status" = "200" ] && [ "$(json /tmp/remote-profile.json .displayname)" = "Remote Dave" ] \
     && ok "remote profile" || no "remote profile ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-tz.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/profile/$REMOTE_USER/m.tz")
+[ "$status" = "200" ] && [ "$(json /tmp/remote-tz.json '."m.tz"')" = "Europe/London" ] \
+    && ok "remote profile m.tz" || no "remote profile m.tz ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/profile/@alice:$SERVER/com.example.color" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"com.example.color":"blue"}')
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/local-color.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/profile/@alice:$SERVER/com.example.color")
+[ "$status" = "200" ] && [ "$(json /tmp/local-color.json '."com.example.color"')" = "blue" ] \
+    && ok "custom profile field" || no "custom profile field ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-keys.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/keys/query" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' \
+    -d '{"device_keys":{"@remote:remote:8448":[]}}')
+[ "$status" = "200" ] && json /tmp/remote-keys.json '.device_keys["@remote:remote:8448"].RDEVICE.keys' >/dev/null \
+    && ok "remote device keys" || no "remote device keys ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-claim.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/keys/claim" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' \
+    -d '{"one_time_keys":{"@remote:remote:8448":{"RDEVICE":"signed_curve25519"}}}')
+[ "$status" = "200" ] && json /tmp/remote-claim.json '.one_time_keys["@remote:remote:8448"].RDEVICE' >/dev/null \
+    && ok "remote one-time key" || no "remote one-time key ($status)"
 REMOTE_ALIAS='#remote:remote:8448'
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/remote-alias.json -w '%{http_code}' \
     "$BASE/_matrix/client/v3/directory/room/$(printf %s "$REMOTE_ALIAS" | jq -sRr @uri)")
@@ -365,6 +404,28 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-get.json -w '%{http_code}'
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-send.json -w '%{http_code}' \
     -X POST "$BASE/_matrix/client/v1/delayed_events/$DELAY_ID/send" -H "Authorization: Bearer $ALICE")
 [ "$status" = "200" ] && ok "delayed event send" || no "delayed event send ($status)"
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-room.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
+    -H 'Content-Type: application/json' -d '{"name":"delayed membership","preset":"public_chat"}')
+DROOM=$(json /tmp/delay-room.json .room_id)
+curl -sS --max-time "$TIMEOUT" -o /dev/null -X POST "$BASE/_matrix/client/v3/join/$DROOM" \
+    -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{}'
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-member.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$DROOM/delayed_event/m.room.member/delay-member" \
+    -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' \
+    -d "{\"delay_ms\":60000,\"state_key\":\"@bob:$SERVER\",\"content\":{\"membership\":\"leave\"}}")
+DMEMBER=$(json /tmp/delay-member.json .delay_id)
+[ "$status" = "200" ] && [ -n "$DMEMBER" ] && ok "delayed membership schedule" \
+    || no "delayed membership schedule ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v1/delayed_events/$DMEMBER/send" -H "Authorization: Bearer $BOB")
+[ "$status" = "200" ] && ok "delayed membership send" || no "delayed membership send ($status)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-member-state.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/rooms/$DROOM/state/m.room.member/$(printf %s "@bob:$SERVER" | jq -sRr @uri)" \
+    -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && [ "$(json /tmp/delay-member-state.json .membership)" = "leave" ] \
+    && ok "delayed membership applied" || no "delayed membership applied ($status)"
 
 # Thread subscription lifecycle on a fresh root event.
 THREAD_STATUS=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-root.json -w '%{http_code}' \

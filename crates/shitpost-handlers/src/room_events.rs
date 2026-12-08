@@ -242,7 +242,7 @@ fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
 
 /// Client-format JSON for one persisted event, with no unsigned extras.
 fn event_json(event: &StoredEvent) -> Result<Value> {
-    message::wire_json(&event.event, &Default::default())
+    message::wire_stored(event, &Default::default())
 }
 
 /// The `unsigned` additions the read side contributes (Synapse's
@@ -409,7 +409,7 @@ async fn bundled_aggregations(
                     "age".to_owned(),
                     json!(shitpost_data::repo::auth::now_ms().saturating_sub(ts)),
                 );
-                thread["latest_event"] = message::wire_json(&latest.event, &extra)?;
+                thread["latest_event"] = message::wire_stored(&latest, &extra)?;
             }
             bundles.push(("m.thread".to_owned(), thread));
         }
@@ -487,7 +487,7 @@ async fn serialize_events<T>(
                 .get(event.event.event_id().as_str())
                 .cloned()
                 .unwrap_or_default();
-            let mut value = message::wire_json(&event.event, &extra)?;
+            let mut value = message::wire_stored(event, &extra)?;
             // MSC4140: a delayed event SHOULD NOT carry
             // `unsigned.transaction_id`; its txn id is the delay id's twin.
             if extra.contains_key("delay_id")
@@ -1295,6 +1295,7 @@ pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             event: event.event.clone(),
             stream_ordering: event.stream_ordering,
             topological_ordering: event.topological_ordering,
+            replaces_state: event.replaces_state.clone(),
         }],
         visibility::is_peeking(member_event_id.as_deref()),
         &always,
@@ -2300,6 +2301,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
@@ -3763,8 +3766,9 @@ mod tests {
             ),
             stream_ordering: 7,
             topological_ordering: 7,
+            replaces_state: None,
         };
-        let json = message::wire_json(&stored.event, &Default::default()).unwrap();
+        let json = message::wire_stored(&stored, &Default::default()).unwrap();
         assert_eq!(json["event_id"], json!("$a"));
         assert_eq!(json["type"], json!("m.room.message"));
         assert_eq!(json["content"]["body"], json!("hi"));

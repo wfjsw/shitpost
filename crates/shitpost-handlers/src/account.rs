@@ -434,25 +434,33 @@ async fn validate_user_via_ui_auth(
     } else {
         Vec::new()
     };
-    let outcome =
-        match crate::auth::uia::check_ui_auth(ctx, request, &flows, body, description).await {
-            Ok(crate::auth::uia::Checked::Done(outcome)) => outcome,
-            Ok(crate::auth::uia::Checked::More { error, .. }) => {
-                // A stage was presented and refused: the `UiaaInfo` carries
-                // the merged `errcode` (Synapse's `errordict`). Charge the
-                // bucket for it — that is the brute-force this limiter exists
-                // to stop. A plain incomplete round (no `auth` yet) is not a
-                // failure and does not charge.
-                if uiaa_error_present(&error) {
-                    uia_rate_limit_record(ctx, &lookup.user_id).await;
-                }
-                return Err(error);
-            }
-            Err(error) => {
+    let outcome = match crate::auth::uia::check_ui_auth(
+        ctx,
+        request,
+        &flows,
+        body,
+        description,
+        None,
+    )
+    .await
+    {
+        Ok(crate::auth::uia::Checked::Done(outcome)) => outcome,
+        Ok(crate::auth::uia::Checked::More { error, .. }) => {
+            // A stage was presented and refused: the `UiaaInfo` carries
+            // the merged `errcode` (Synapse's `errordict`). Charge the
+            // bucket for it — that is the brute-force this limiter exists
+            // to stop. A plain incomplete round (no `auth` yet) is not a
+            // failure and does not charge.
+            if uiaa_error_present(&error) {
                 uia_rate_limit_record(ctx, &lookup.user_id).await;
-                return Err(error);
             }
-        };
+            return Err(error);
+        }
+        Err(error) => {
+            uia_rate_limit_record(ctx, &lookup.user_id).await;
+            return Err(error);
+        }
+    };
     // Synapse's tail of `validate_user_via_ui_auth`: the stage result is the
     // user the stage authenticated, and it must be the token's own user.
     let mut matched = false;
@@ -1584,6 +1592,13 @@ pub async fn deactivate_account(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
 /// whose required `new_password` rejects the documented UIAA continuation
 /// round that omits it because the hash was stashed on an earlier round.
 pub async fn change_password(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    if !ctx.config.auth.can_change_password() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Password change is disabled on this server",
+        ));
+    }
     let has_token = ruma::api::auth_scheme::extract_bearer_or_query_token(&request)
         .map_err(|_| ApiError::missing_token())?
         .is_some();
@@ -2047,6 +2062,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -2128,6 +2145,13 @@ mod tests {
 
     fn errcode(error: &ApiError) -> String {
         error.errcode().as_str().to_owned()
+    }
+
+    fn message(error: &ApiError) -> String {
+        match &error.0.body {
+            ErrorBody::Standard(standard) => standard.message.clone(),
+            ErrorBody::Json(_) | ErrorBody::NotJson { .. } => "json".to_owned(),
+        }
     }
 
     /// The 401 every UIAA-wrapped op answers with before a stage completes:
@@ -3088,6 +3112,49 @@ mod tests {
         .await
         .unwrap();
         txn.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn change_password_follows_the_capability_switch() {
+        let ctx = test_ctx(test_db().await, true).await;
+        let hash = crate::auth::login::hash_password(&ctx.database, "old")
+            .await
+            .unwrap();
+        accounts::register_user(
+            &ctx.database,
+            USER,
+            Some(&hash),
+            true,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        seed_device(&ctx, USER, "D1", Some("tok1")).await;
+
+        let mut ctx = ctx;
+        for (login, localdb) in [(false, true), (true, false), (false, false)] {
+            ctx.config.auth.password_enabled_for_login = login;
+            ctx.config.auth.password_localdb_enabled = localdb;
+            let error = change_password(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/account/password",
+                    Some("tok1"),
+                    Some(json!({ "new_password": "new" })),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                message(&error),
+                "Password change is disabled on this server"
+            );
+        }
     }
 
     #[tokio::test]

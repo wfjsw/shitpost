@@ -42,6 +42,14 @@ pub struct Config {
     pub memcached_url: Option<String>,
     pub media: MediaConfig,
     pub registration: RegistrationConfig,
+    /// Login method switches (Synapse `config/auth.py`).
+    pub auth: AuthConfig,
+    /// Terms-of-service policy shown by the `m.login.terms` UIAA stage.
+    pub terms: TermsConfig,
+    /// MSC3814 dehydrated devices. The unstable feature is only advertised
+    /// while this is on, because the endpoints are only useful with key
+    /// backup.
+    pub dehydrated_devices_enabled: bool,
     pub guest: GuestConfig,
     pub support: SupportConfig,
     pub well_known: WellKnownConfig,
@@ -71,6 +79,9 @@ impl Default for Config {
             memcached_url: None,
             media: MediaConfig::default(),
             registration: RegistrationConfig::default(),
+            auth: AuthConfig::default(),
+            terms: TermsConfig::default(),
+            dehydrated_devices_enabled: true,
             guest: GuestConfig::default(),
             support: SupportConfig::default(),
             well_known: WellKnownConfig::default(),
@@ -114,6 +125,10 @@ impl Config {
             memcached_url: optional("SHITPOST_MEMCACHED_URL")?,
             media: MediaConfig::from_env()?,
             registration: RegistrationConfig::from_env()?,
+            auth: AuthConfig::from_env()?,
+            terms: TermsConfig::from_env()?,
+            dehydrated_devices_enabled: optional_t("SHITPOST_DEHYDRATED_DEVICES_ENABLED")?
+                .unwrap_or(true),
             guest: GuestConfig::from_env()?,
             support: SupportConfig::from_env()?,
             well_known: WellKnownConfig::from_env()?,
@@ -636,6 +651,12 @@ pub struct RegistrationConfig {
     pub enable_registration: bool,
     pub enable_registration_without_verification: bool,
     pub enable_3pid_changes: bool,
+    /// Synapse `config.registration.enable_set_displayname` (default true):
+    /// whether users may write their `displayname`.
+    pub enable_set_displayname: bool,
+    /// Synapse `config.registration.enable_set_avatar_url` (default true):
+    /// whether users may write their `avatar_url`.
+    pub enable_set_avatar_url: bool,
     pub registration_shared_secret: Option<String>,
     pub registration_token_validity: Duration,
 }
@@ -646,6 +667,8 @@ impl Default for RegistrationConfig {
             enable_registration: true,
             enable_registration_without_verification: false,
             enable_3pid_changes: true,
+            enable_set_displayname: true,
+            enable_set_avatar_url: true,
             registration_shared_secret: None,
             registration_token_validity: Duration::from_secs(24 * 60 * 60),
         }
@@ -661,10 +684,115 @@ impl RegistrationConfig {
             )?
             .unwrap_or(false),
             enable_3pid_changes: optional_t("SHITPOST_ENABLE_3PID_CHANGES")?.unwrap_or(true),
+            enable_set_displayname: optional_t("SHITPOST_ENABLE_SET_DISPLAYNAME")?.unwrap_or(true),
+            enable_set_avatar_url: optional_t("SHITPOST_ENABLE_SET_AVATAR_URL")?.unwrap_or(true),
             registration_shared_secret: optional("SHITPOST_REGISTRATION_SHARED_SECRET")?,
             registration_token_validity: Duration::from_secs(
                 optional_t("SHITPOST_REGISTRATION_TOKEN_VALIDITY_SECS")?.unwrap_or(24 * 60 * 60),
             ),
+        })
+    }
+}
+
+/// Login method switches (Synapse `config/auth.py:AuthConfig`).
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    /// `password_enabled_for_login` (default true): the `m.login.password`
+    /// flow is offered.
+    pub password_enabled_for_login: bool,
+    /// `password_localdb_enabled` (default true): the password stage can
+    /// verify against the local `users.password_hash`. Together with
+    /// `password_enabled_for_login` this is Synapse's `can_change_password`.
+    pub password_localdb_enabled: bool,
+    /// `login_via_existing_enabled` (default true): `m.login.token` plus the
+    /// `generateLoginToken` endpoint.
+    pub login_via_existing_enabled: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            password_enabled_for_login: true,
+            password_localdb_enabled: true,
+            login_via_existing_enabled: true,
+        }
+    }
+}
+
+impl AuthConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            password_enabled_for_login: optional_t("SHITPOST_PASSWORD_ENABLED")?.unwrap_or(true),
+            password_localdb_enabled: optional_t("SHITPOST_PASSWORD_LOCALDB_ENABLED")?
+                .unwrap_or(true),
+            login_via_existing_enabled: optional_t("SHITPOST_LOGIN_VIA_EXISTING_ENABLED")?
+                .unwrap_or(true),
+        })
+    }
+
+    /// Synapse `AuthHandler.can_change_password`.
+    pub fn can_change_password(&self) -> bool {
+        self.password_enabled_for_login && self.password_localdb_enabled
+    }
+}
+
+/// The terms-of-service policy the `m.login.terms` UIAA stage presents.
+///
+/// Everything is off unless `SHITPOST_TERMS_URL` is set; a configured policy
+/// is advertised in every registration flow and its acceptance is required.
+#[derive(Clone, Debug)]
+pub struct TermsConfig {
+    /// `SHITPOST_TERMS_URL`, the human-readable policy document.
+    pub url: Option<String>,
+    /// `SHITPOST_TERMS_VERSION`, the policy version clients echo back.
+    pub version: String,
+    /// `SHITPOST_TERMS_NAME`, the document title shown to the user.
+    pub name: String,
+}
+
+impl Default for TermsConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            version: "1.0".to_owned(),
+            name: "Terms of Service".to_owned(),
+        }
+    }
+}
+
+impl TermsConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let url = optional("SHITPOST_TERMS_URL")?;
+        if let Some(url) = &url
+            && !is_http_url(url)
+        {
+            anyhow::bail!("SHITPOST_TERMS_URL is not an http(s) URL: {url}");
+        }
+        Ok(Self {
+            url,
+            version: optional_with("SHITPOST_TERMS_VERSION", "1.0")?,
+            name: optional_with("SHITPOST_TERMS_NAME", "Terms of Service")?,
+        })
+    }
+
+    /// Whether a policy is configured at all.
+    pub fn is_configured(&self) -> bool {
+        self.url.is_some()
+    }
+
+    /// The `m.login.terms` stage params (`m.login.terms_params`): one
+    /// `terms_of_service` policy, English translation only.
+    pub fn params(&self) -> serde_json::Value {
+        let Some(url) = &self.url else {
+            return serde_json::json!({ "policies": {} });
+        };
+        serde_json::json!({
+            "policies": {
+                "terms_of_service": {
+                    "version": self.version,
+                    "en": { "name": self.name, "url": url },
+                }
+            }
         })
     }
 }

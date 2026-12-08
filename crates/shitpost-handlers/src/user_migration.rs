@@ -809,6 +809,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: true,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(86400),
             },

@@ -420,8 +420,43 @@ async fn persist_one(
     ))
     .await?;
 
-    // event_json row: the exact PDU body the hash covered.
-    let json = serde_json::to_string(&item.pdu_json).map_err(|e| {
+    // event_json row: the exact PDU body the hash covered. A state event
+    // that replaces an existing `(type, state_key)` entry names the previous
+    // event under `unsigned.replaces_state`. `unsigned` is not part of the
+    // signed PDU (signatures ignore it), and the read side exposes the field
+    // to clients.
+    let replaces_state = match &event.state_key {
+        Some(state_key) => {
+            crate::repo::state::get_current_state_event_id(
+                txn,
+                &event.room_id,
+                &event.event_type,
+                state_key,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let json = match replaces_state {
+        Some(previous) => {
+            let mut body = item.pdu_json.clone();
+            let object = body.as_object_mut().ok_or_else(|| {
+                DbErr::Custom(format!("pdu_json for {} is not an object", event.event_id))
+            })?;
+            let unsigned = object
+                .entry("unsigned")
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            if let Some(unsigned) = unsigned.as_object_mut() {
+                unsigned.insert(
+                    "replaces_state".to_owned(),
+                    serde_json::Value::String(previous.to_string()),
+                );
+            }
+            serde_json::to_string(&body)
+        }
+        None => serde_json::to_string(&item.pdu_json),
+    }
+    .map_err(|e| {
         DbErr::Custom(format!(
             "pdu_json for {} does not encode: {e}",
             event.event_id
@@ -669,7 +704,67 @@ async fn persist_one(
     Ok(())
 }
 
-/// `(relates_to_id, relation_type, aggregation_key)` from `m.relates_to`.
+/// Store one rejected event as an outlier and record why (Synapse
+/// `_store_rejected_events_txn` + `mark_event_rejected_txn`). The row keeps
+/// the event reachable for `/event` and auth-chain walks, but it contributes
+/// neither current state nor forward extremities; the caller still surfaces
+/// the original auth/signature failure and status.
+pub async fn persist_rejected_event_txn(
+    txn: &DatabaseTransaction,
+    item: &EventToPersist,
+    reason: &str,
+) -> Result<(), DbErr> {
+    let event = &item.event;
+    let received_ts = crate::repo::auth::now_ms();
+    let stream_ordering = crate::repo::events::allocate_stream_ids_txn(txn, EVENTS_STREAM_SEQ, 1)
+        .await?
+        .first()
+        .copied()
+        .unwrap_or(0);
+
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO events \
+         (topological_ordering, event_id, type, room_id, outlier, depth, \
+          origin_server_ts, received_ts, sender, contains_url, instance_name, \
+          stream_ordering, state_key, rejection_reason, soft_failed) \
+         VALUES (?, ?, ?, ?, true, ?, ?, ?, ?, ?, ?, ?, ?, NULL, false)",
+        vec![
+            Value::from(item.depth),
+            Value::from(event.event_id.as_str()),
+            Value::from(event.event_type.as_str()),
+            Value::from(event.room_id.as_str()),
+            Value::from(item.depth),
+            Value::from(event.origin_server_ts),
+            Value::from(received_ts),
+            Value::from(event.sender.as_str()),
+            Value::from(event.content.get("url").is_some()),
+            Value::from(crate::repo::devices::DEFAULT_WRITER_INSTANCE),
+            Value::from(stream_ordering),
+            event
+                .state_key
+                .as_deref()
+                .map_or_else(|| Value::from(None::<String>), Value::from),
+        ],
+    ))
+    .await?;
+
+    let json = serde_json::to_string(&item.pdu_json)
+        .map_err(|error| DbErr::Custom(format!("pdu_json: {error}")))?;
+    event_json::Entity::insert(event_json::ActiveModel {
+        event_id: Set(event.event_id.clone()),
+        room_id: Set(event.room_id.clone()),
+        internal_metadata: Set("{}".to_owned()),
+        json: Set(json),
+        format_version: Set(Some(2)),
+    })
+    .exec(txn)
+    .await?;
+
+    crate::repo::events::mark_event_rejected_txn(txn, &event.event_id, Some(reason)).await?;
+    Ok(())
+}
+
 fn relation_fields(content: &serde_json::Value) -> Option<(String, String, Option<String>)> {
     let relates = content.get("m.relates_to")?;
     let relates_to = relates.get("event_id")?.as_str()?.to_owned();
@@ -770,6 +865,21 @@ pub fn redact_event_json(
         && let Ok(keep) = serde_json::from_value::<ruma::canonical_json::CanonicalJsonValue>(keep)
     {
         censored.insert("prev_state_events".to_owned(), keep);
+    }
+    // MSC2716 historical events keep `content.historical` on every room
+    // version: ruma's redaction rules strip it like any other content key.
+    if let Some(historical) = pdu
+        .get("content")
+        .and_then(|content| content.get("historical"))
+        && let Ok(historical) =
+            serde_json::from_value::<ruma::canonical_json::CanonicalJsonValue>(historical.clone())
+    {
+        let content = censored.entry("content".to_owned()).or_insert_with(|| {
+            ruma::canonical_json::CanonicalJsonValue::Object(Default::default())
+        });
+        if let ruma::canonical_json::CanonicalJsonValue::Object(content) = content {
+            content.insert("historical".to_owned(), historical);
+        }
     }
     serde_json::to_string(&censored).ok()
 }
@@ -1591,6 +1701,135 @@ mod tests {
             one_i64(&db, "SELECT COUNT(*) FROM local_current_membership").await,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn state_replacement_records_the_replaced_event_in_unsigned() {
+        // `unsigned.replaces_state` names the state entry a replacing state
+        // event superseded. It is unsigned (not part of the PDU hash) and
+        // lives in `event_json.unsigned`, which the read side exposes.
+        let db = test_db().await;
+        rooms_repo::store_room(&db, "!r:test", "@alice:test", false, "10")
+            .await
+            .unwrap();
+
+        let first = to_persist(
+            event_base(
+                "$topic1",
+                "!r:test",
+                "m.room.topic",
+                Some(""),
+                json!({"topic": "one"}),
+            ),
+            1,
+        );
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(&txn, std::slice::from_ref(&first))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let second = to_persist(
+            event_base(
+                "$topic2",
+                "!r:test",
+                "m.room.topic",
+                Some(""),
+                json!({"topic": "two"}),
+            ),
+            2,
+        );
+        let txn = db.begin().await.unwrap();
+        persist_events_txn(&txn, std::slice::from_ref(&second))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let stored = events_repo::get_event_json(&db, "$topic2")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["unsigned"]["replaces_state"], "$topic1");
+
+        // The first state event replaced nothing, so it carries no field.
+        let first_body = events_repo::get_event_json(&db, "$topic1")
+            .await
+            .unwrap()
+            .unwrap();
+        let first_body: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert!(first_body.get("unsigned").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_outlier_keeps_its_reason() {
+        // Synapse `_store_rejected_events_txn`: a refused event is still
+        // stored as an outlier, with the auth/signature reason recorded.
+        let db = test_db().await;
+        let item = to_persist(
+            event_base(
+                "$bad",
+                "!r:test",
+                "m.room.message",
+                None,
+                json!({"body": "x"}),
+            ),
+            3,
+        );
+        let txn = db.begin().await.unwrap();
+        persist_rejected_event_txn(&txn, &item, "auth rules failed")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        assert_eq!(
+            one_str(
+                &db,
+                "SELECT rejection_reason FROM events WHERE event_id = '$bad'"
+            )
+            .await,
+            "auth rules failed"
+        );
+        assert_eq!(
+            one_i64(&db, "SELECT outlier FROM events WHERE event_id = '$bad'").await,
+            1
+        );
+        assert!(
+            events_repo::get_event_json(&db, "$bad")
+                .await
+                .unwrap()
+                .is_some(),
+            "the rejected body is kept"
+        );
+    }
+
+    #[test]
+    fn redaction_keeps_content_historical_on_every_room_version() {
+        // MSC2716: `content.historical` survives redaction regardless of the
+        // room version, unlike ordinary message content.
+        let stub = json!({"event_id": "$red", "sender": "@a:test", "origin_server_ts": 1});
+        for version in [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        ] {
+            let pdu = json!({
+                "event_id": "$hist",
+                "room_id": "!r:test",
+                "sender": "@a:test",
+                "type": "m.room.message",
+                "origin_server_ts": 1,
+                "content": {"msgtype": "m.text", "body": "old", "historical": true},
+            });
+            let censored = redact_event_json(&pdu, &stub, version).expect("redact");
+            let censored: serde_json::Value = serde_json::from_str(&censored).unwrap();
+            assert_eq!(
+                censored["content"]["historical"], true,
+                "version {version} must keep content.historical"
+            );
+            assert!(
+                censored["content"].get("body").is_none(),
+                "version {version} still prunes ordinary content"
+            );
+        }
     }
 
     #[tokio::test]

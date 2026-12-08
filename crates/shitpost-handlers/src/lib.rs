@@ -176,7 +176,7 @@ impl Ctx {
             let notify = Notify::connect(config.redis_url.as_deref()).await?;
             let cluster = shitpost_cluster::connect_optional(&config.cluster).await?;
             let internal = internal_client(&config.cluster)?;
-            let signer = if cluster.is_some() {
+            let signer = if cluster.is_some() || config.cluster.signer.kind.is_some() {
                 Some(
                     shitpost_cluster::signer::build_signer(
                         &config.cluster.signer,

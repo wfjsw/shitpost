@@ -34,7 +34,7 @@ use shitpost_data::sea_orm::{DbErr, TransactionTrait};
 
 use crate::Ctx;
 use crate::auth::login as credentials;
-use crate::message::wire_json;
+use crate::message::wire_stored;
 
 /// How often the loop wakes up and re-reads the pushers. The timer is a wake
 /// hint only — the cursor and `failing_since` are the correctness-bearing
@@ -349,7 +349,7 @@ pub async fn dispatch_push_event(
     tweaks: &Value,
     badge: i64,
 ) -> Result<Vec<String>, String> {
-    let wire = wire_json(&event.event, &Default::default())
+    let wire = wire_stored(event, &Default::default())
         .map_err(|error| format!("event does not serialise: {error}"))?;
     let event_id = wire["event_id"].as_str().unwrap_or_default().to_owned();
     let room_id = wire["room_id"].as_str().unwrap_or_default().to_owned();
@@ -458,7 +458,7 @@ async fn state_event_content(ctx: &Ctx, room_id: &str, event_type: &str) -> Opti
     let event = repo::events::get_event(&ctx.database, event_id.as_str())
         .await
         .ok()??;
-    let wire = wire_json(&event.event, &Default::default()).ok()?;
+    let wire = wire_stored(&event, &Default::default()).ok()?;
     Some(wire.get("content")?.clone())
 }
 

@@ -75,10 +75,30 @@ mod tests {
 
     #[test]
     fn versions_one_to_twelve_keep_their_rules() {
+        // `RoomVersionRules` has no `PartialEq`: compare the distinctive
+        // fields instead.
         assert_eq!(
             rules("1").unwrap().event_id_format,
-            rules("2").unwrap().event_id_format
+            ruma::room_version_rules::EventIdFormatVersion::V1
         );
+        assert_eq!(
+            rules("2").unwrap().event_id_format,
+            rules("1").unwrap().event_id_format
+        );
+        assert_eq!(
+            rules("3").unwrap().event_id_format,
+            ruma::room_version_rules::EventIdFormatVersion::V2
+        );
+        assert_eq!(
+            rules("4").unwrap().event_id_format,
+            ruma::room_version_rules::EventIdFormatVersion::V3
+        );
+        assert_eq!(
+            rules("5").unwrap().event_id_format,
+            ruma::room_version_rules::EventIdFormatVersion::V3
+        );
+        assert!(!rules("4").unwrap().enforce_key_validity);
+        assert!(rules("5").unwrap().enforce_key_validity);
         assert!(
             rules("11")
                 .unwrap()
@@ -102,5 +122,24 @@ mod tests {
             rules("12").unwrap().state_res
         );
         assert!(rules("13").is_err());
+    }
+
+    /// Versions 1 and 2 predate state resolution v2, which ruma cannot
+    /// express (`v2_rules()` is `None`): conflict resolution falls back to
+    /// version 6's v2 rules.
+    #[test]
+    fn v2_state_resolution_rules_start_at_version_three() {
+        assert!(rules("1").unwrap().state_res.v2_rules().is_none());
+        assert!(rules("2").unwrap().state_res.v2_rules().is_none());
+        for version in ["3", "4", "5", "6"] {
+            assert!(
+                rules(version).unwrap().state_res.v2_rules().is_some(),
+                "version {version} uses state resolution v2"
+            );
+        }
+        assert_eq!(
+            rules("6").unwrap().state_res.v2_rules(),
+            RoomVersionRules::V6.state_res.v2_rules()
+        );
     }
 }

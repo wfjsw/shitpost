@@ -382,7 +382,7 @@ async fn world_readable(ctx: &Ctx, room_id: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let json = crate::message::wire_json(&event.event, &Default::default())?;
+    let json = crate::message::wire_stored(&event, &Default::default())?;
     Ok(json
         .get("content")
         .and_then(|content| content.get("history_visibility"))
@@ -541,7 +541,7 @@ impl AuthPdu {
     /// the CS read path does not use), so the view is folded out of the event's
     /// own JSON — the same JSON `event_json.json` stores.
     fn from_stored(stored: &shitpost_core::types::StoredEvent) -> Result<Self> {
-        let json = crate::message::wire_json(&stored.event, &Default::default())?;
+        let json = crate::message::wire_stored(stored, &Default::default())?;
         let get = |field: &str| json.get(field);
         let id_list = |field: &str| -> Result<Vec<OwnedEventId>> {
             let Some(list) = get(field).and_then(|value| value.as_array()) else {

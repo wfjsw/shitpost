@@ -90,6 +90,9 @@ pub fn content_allows(content: &Value, server: &str) -> bool {
     {
         return false;
     }
+    // Server names and patterns compare case-insensitively; normalise both
+    // (the IP-literal test above runs on the original spelling).
+    let server = server.to_ascii_lowercase();
     let list = |name: &str| {
         content
             .get(name)
@@ -98,18 +101,23 @@ pub fn content_allows(content: &Value, server: &str) -> bool {
                 entries
                     .iter()
                     .filter_map(Value::as_str)
-                    .collect::<Vec<&str>>()
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<String>>()
             })
             .unwrap_or_default()
     };
     let deny = list("deny");
     let allow = list("allow");
-    let denied = deny.iter().any(|pattern| glob_matches(pattern, server));
+    let denied = deny.iter().any(|pattern| glob_matches(pattern, &server));
     if denied {
         return false;
     }
-    let allowed = if allow.is_empty() { vec!["*"] } else { allow };
-    allowed.iter().any(|pattern| glob_matches(pattern, server))
+    let allowed = if allow.is_empty() {
+        vec!["*".to_owned()]
+    } else {
+        allow
+    };
+    allowed.iter().any(|pattern| glob_matches(pattern, &server))
 }
 
 /// Reject `origin` when the room ACL denies it. No ACL event allows everyone.
@@ -188,6 +196,34 @@ mod tests {
         assert!(content_allows(
             &json!({"allow_ip_literals": false}),
             "example.org"
+        ));
+    }
+
+    #[test]
+    fn mixed_case_servers_and_patterns_match_case_insensitively() {
+        use super::content_allows;
+        // Deny patterns and server names in any casing deny.
+        assert!(!content_allows(
+            &json!({"deny": ["EXAMPLE.ORG"]}),
+            "Example.Org"
+        ));
+        assert!(!content_allows(
+            &json!({"allow": ["*.example.org"], "deny": ["EVIL.Example.ORG"]}),
+            "Evil.example.org"
+        ));
+        // Allow patterns in any casing allow.
+        assert!(content_allows(
+            &json!({"allow": ["EXAMPLE.*"]}),
+            "Example.Org"
+        ));
+        assert!(content_allows(
+            &json!({"allow": ["other.org", "*.EXAMPLE.ORG"]}),
+            "a.example.org"
+        ));
+        // The IP-literal test still runs before the case fold.
+        assert!(!content_allows(
+            &json!({"allow_ip_literals": false, "allow": ["*"]}),
+            "127.0.0.1"
         ));
     }
 }

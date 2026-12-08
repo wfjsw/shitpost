@@ -88,7 +88,7 @@ pub async fn authenticate(ctx: &Ctx, request: &http::Request<bytes::Bytes>) -> R
         .map_err(verify)
 }
 
-fn verifier(ctx: &Ctx) -> Result<FederationVerifier> {
+pub(crate) fn verifier(ctx: &Ctx) -> Result<FederationVerifier> {
     let cluster = ctx
         .cluster
         .as_ref()
@@ -431,14 +431,44 @@ async fn process_pdu(
     };
     if !skip_auth {
         let auth_state = event_auth::filter_auth_state(&rules, &event, &state_before)?;
-        event_auth::check_auth_rules_for_event(
+        if let Err(error) = event_auth::check_auth_rules_for_event(
             ctx,
             &event,
             &auth_state,
             &prev_events,
             redacts.as_deref(),
         )
-        .await?;
+        .await
+        {
+            // Store the refused PDU as a rejected outlier with the reason
+            // (Synapse `_auth_and_persist_outliers`), then keep the original
+            // auth failure as the caller's answer.
+            let item = shitpost_data::repo::persist::EventToPersist {
+                event: event.clone(),
+                context: UnpersistedEventContext {
+                    state_group,
+                    state_before: state_before.clone(),
+                    app_service_requests: Vec::new(),
+                },
+                prev_events: prev_events.clone(),
+                auth_events: auth_events.clone(),
+                prev_state_events: prev_state_events.clone(),
+                depth: pdu["depth"].as_i64().unwrap_or(0),
+                redacts,
+                pdu_json: pdu.clone(),
+                soft_failed: false,
+            };
+            if let Ok(txn) = ctx.database.begin().await {
+                let _ = shitpost_data::repo::persist::persist_rejected_event_txn(
+                    &txn,
+                    &item,
+                    &error.to_string(),
+                )
+                .await;
+                let _ = txn.commit().await;
+            }
+            return Err(error);
+        }
     }
     // MSC4242: only message events soft-fail; a state event stays a state tip.
     let soft_failed = !state_dag_only_state_event(state_dag, event.state_key.as_deref())
@@ -1441,22 +1471,43 @@ pub async fn query_profile(ctx: &Ctx, user_id: &str, field: Option<&str>) -> Res
     {
         return Err(ApiError::not_found("User not found"));
     }
-    let profile = repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
-    let Some(field) = field else {
-        return Ok(json!({
-            "displayname": profile.display_name,
-            "avatar_url": profile.avatar_url,
-        }));
-    };
-    let value = match field {
-        "displayname" => profile.display_name.map(Value::String),
-        "avatar_url" => profile.avatar_url.map(Value::String),
-        _ => return Err(ApiError::not_found("Unknown profile field")),
-    };
-    match value {
-        Some(value) => Ok(json!({field: value})),
-        None => Ok(json!({})),
+    // Synapse `on_profile_query`: with no `field` the whole public profile
+    // (displayname, avatar_url and every custom field, `m.tz` included) is
+    // answered; a single field 404s when it is unset.
+    let mut response = Map::new();
+    match field {
+        None => {
+            let profile = repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
+            if let Some(display_name) = profile.display_name {
+                response.insert("displayname".to_owned(), Value::String(display_name));
+            }
+            if let Some(avatar_url) = profile.avatar_url {
+                response.insert("avatar_url".to_owned(), Value::String(avatar_url));
+            }
+            response.extend(repo::accounts::get_profile_fields(&ctx.database, user_id).await?);
+        }
+        Some("displayname") => {
+            let profile = repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
+            if let Some(display_name) = profile.display_name {
+                response.insert("displayname".to_owned(), Value::String(display_name));
+            }
+        }
+        Some("avatar_url") => {
+            let profile = repo::accounts::get_profileinfo(&ctx.database, user_id).await?;
+            if let Some(avatar_url) = profile.avatar_url {
+                response.insert("avatar_url".to_owned(), Value::String(avatar_url));
+            }
+        }
+        Some(field) => {
+            let value = repo::accounts::get_profile_fields(&ctx.database, user_id)
+                .await?
+                .get(field)
+                .cloned()
+                .ok_or_else(|| ApiError::not_found("Profile field not found"))?;
+            response.insert(field.to_owned(), value);
+        }
     }
+    Ok(Value::Object(response))
 }
 
 fn nest_device_keys(
@@ -2678,6 +2729,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
@@ -3318,6 +3371,62 @@ mod tests {
                 .is_err()
         );
         assert!(query_profile(&ctx, "@v:example.org", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn query_profile_serves_m_tz_and_custom_fields() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        repo::accounts::register_user(
+            &ctx.database,
+            "@u:example.org",
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        repo::accounts::set_profile_displayname(&ctx.database, "@u:example.org", Some("U"))
+            .await
+            .unwrap();
+        repo::accounts::set_profile_field(
+            &ctx.database,
+            "@u:example.org",
+            "m.tz",
+            &json!("Europe/Paris"),
+        )
+        .await
+        .unwrap();
+        repo::accounts::set_profile_field(
+            &ctx.database,
+            "@u:example.org",
+            "org.example.color",
+            &json!("red"),
+        )
+        .await
+        .unwrap();
+
+        let response = query_profile(&ctx, "@u:example.org", Some("m.tz"))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"m.tz": "Europe/Paris"}));
+        let response = query_profile(&ctx, "@u:example.org", Some("org.example.color"))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"org.example.color": "red"}));
+
+        // The full profile carries the public fields and every custom field.
+        let response = query_profile(&ctx, "@u:example.org", None).await.unwrap();
+        assert_eq!(response["displayname"], "U");
+        assert_eq!(response["m.tz"], "Europe/Paris");
+        assert_eq!(response["org.example.color"], "red");
+
+        let error = query_profile(&ctx, "@u:example.org", Some("org.example.missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, axum::http::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

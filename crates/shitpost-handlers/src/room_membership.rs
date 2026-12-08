@@ -15,6 +15,7 @@
 //! request.
 
 use axum::response::Response;
+use base64::Engine as _;
 use bytes::Bytes;
 use http::{Request as HttpRequest, StatusCode};
 use ruma::api::client::knock::knock_room;
@@ -24,10 +25,11 @@ use ruma::api::client::membership::{
 };
 use ruma::api::error::ErrorKind;
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
-use ruma::{OwnedRoomId, RoomAliasId, RoomId};
+use ruma::{OwnedRoomId, OwnedServerName, RoomAliasId, RoomId};
 use serde_json::{Value, json};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
+use shitpost_data::sea_orm::TransactionTrait;
 use shitpost_ephemeral::RateLimit;
 
 use crate::Ctx;
@@ -223,6 +225,9 @@ pub struct MembershipRequest {
     /// The user whose membership changes (`state_key`).
     pub target: String,
     pub room_id: String,
+    /// Servers to reach a remote room through (a remote alias's directory
+    /// answer plus the client's `via`); empty for a local room.
+    pub remote_room_hosts: Vec<OwnedServerName>,
     /// `join|invite|leave|ban|unban|kick|knock` (`kick`/`unban` become `leave`).
     pub action: String,
     pub txn_id: Option<String>,
@@ -518,7 +523,7 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
             {
                 let same_sender = stored.event.sender().as_str() == request.requester;
                 let same_membership = old_membership == membership;
-                let same_content = message::wire_json(&stored.event, &Default::default())
+                let same_content = message::wire_stored(&stored, &Default::default())
                     .map(|json| json.get("content").cloned())
                     .ok()
                     .flatten()
@@ -536,9 +541,13 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
             return Err(ApiError::forbidden("The target user is not in the room"));
         }
     } else if request.action != "join" || request.prev_event_ids.is_none() {
-        // No room row: the only legitimate caller is the room-creation path
-        // (explicit prev events for the creator join). Anything else on an
-        // unknown room is a federation lookup in Synapse — a seam here.
+        // No room row. A join or knock with servers to reach is the remote
+        // path (`/make_join` -> `/send_join`, `/make_knock` ->
+        // `/send_knock`); the creator join passes explicit prev events; a
+        // leave needs a room this server already knows.
+        if matches!(membership, "join" | "knock") && !request.remote_room_hosts.is_empty() {
+            return remote_membership(ctx, request, membership).await;
+        }
         if request.action == "leave" {
             return Err(ApiError::not_found("Not a known room"));
         }
@@ -576,6 +585,346 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
         .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?;
     let stream_ordering = result.stream_orderings.first().copied().unwrap_or(0);
     Ok((event_id, stream_ordering))
+}
+
+// ---------------------------------------------------------------------------
+// remote join / knock
+// ---------------------------------------------------------------------------
+
+/// Hosts tried for one remote membership handshake (Synapse
+/// `federation_client.make_join`'s bounded host walk).
+const MAX_REMOTE_ATTEMPTS: usize = 3;
+
+/// Room versions advertised to the resident server, newest first.
+const SUPPORTED_ROOM_VERSIONS: [&str; 12] = [
+    "12", "11", "10", "9", "8", "7", "6", "5", "4", "3", "2", "1",
+];
+
+/// Percent-encode one path segment (Synapse `urllib.parse.quote(safe="")`).
+fn encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Synapse `update_membership`'s remote branch: ask a server that is in the
+/// room for a template, sign it, send it, and persist the state the resident
+/// returns plus the signed local membership event. Tries each host in turn.
+async fn remote_membership(
+    ctx: &Ctx,
+    request: &MembershipRequest,
+    membership: &'static str,
+) -> Result<(String, i64)> {
+    let mut last_error = None;
+    for host in request.remote_room_hosts.iter().take(MAX_REMOTE_ATTEMPTS) {
+        match remote_membership_on(ctx, request, membership, host).await {
+            Ok(result) => return Ok(result),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| bad_request("No remote room hosts to try")))
+}
+
+async fn remote_membership_on(
+    ctx: &Ctx,
+    request: &MembershipRequest,
+    membership: &str,
+    host: &OwnedServerName,
+) -> Result<(String, i64)> {
+    let room = encode_component(&request.room_id);
+    let user = encode_component(&request.target);
+    let query = SUPPORTED_ROOM_VERSIONS
+        .iter()
+        .map(|version| format!("ver={version}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let make_uri = format!("/_matrix/federation/v1/make_{membership}/{room}/{user}?{query}");
+    let (status, bytes) = crate::directory::federation_get(ctx, host.as_str(), &make_uri).await?;
+    if status != 200 {
+        return Err(ApiError::internal_error(format!(
+            "make_{membership} on {host} returned {status}"
+        )));
+    }
+    let make: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::internal_error(format!("make_{membership} reply: {error}")))?;
+    let version = make["room_version"].as_str().ok_or_else(|| {
+        ApiError::internal_error(format!("make_{membership} reply has no version"))
+    })?;
+    let rules = event_auth::room_version_rules(version)?;
+
+    let mut pdu = make["event"].clone();
+    let mut content = pdu["content"].clone();
+    if !content.is_object() {
+        content = json!({});
+    }
+    let object = content.as_object_mut().expect("just made an object");
+    for (key, value) in request.content.as_object().into_iter().flatten() {
+        object.insert(key.clone(), value.clone());
+    }
+    object.insert("membership".to_owned(), json!(membership));
+    pdu["content"] = content;
+    pdu["origin_server_ts"] = json!(shitpost_data::repo::auth::now_ms());
+
+    // The template's content hash covers the pre-filled content; refresh it
+    // over what we are about to sign.
+    let canonical: ruma::canonical_json::CanonicalJsonObject = serde_json::from_value(pdu.clone())
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let hash = ruma::signatures::content_hash(&canonical)
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    pdu["hashes"] = json!({
+        "sha256": base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash.as_bytes()),
+    });
+    let event_id = format!("${}", message::reference_hash_for_pdu(&pdu, &rules)?);
+    crate::federation::sign_pdu(ctx, &mut pdu, &rules).await?;
+
+    let (send_uri, body) = if membership == "join" {
+        (
+            format!("/_matrix/federation/v2/send_join/{room}/{event_id}"),
+            pdu.clone(),
+        )
+    } else {
+        let mut body = json!({"event": pdu.clone()});
+        if let Some(reason) = request.content.get("reason") {
+            body["reason"] = reason.clone();
+        }
+        (
+            format!("/_matrix/federation/v1/send_knock/{room}/{event_id}"),
+            body,
+        )
+    };
+    let (status, bytes) =
+        crate::directory::federation_put(ctx, host.as_str(), &send_uri, &body).await?;
+    if status != 200 {
+        return Err(ApiError::internal_error(format!(
+            "send_{membership} on {host} returned {status}"
+        )));
+    }
+    let answer: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::internal_error(format!("send_{membership} reply: {error}")))?;
+    if let Some(event) = answer.get("event") {
+        pdu = event.clone();
+    }
+    let (state, chain) = match membership {
+        "join" => (
+            answer["state"].as_array().cloned().unwrap_or_default(),
+            answer["auth_chain"].as_array().cloned().unwrap_or_default(),
+        ),
+        _ => (
+            answer["knock_room_state"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            Vec::new(),
+        ),
+    };
+    // Every returned PDU must be signed by its sender's server before it can
+    // become local room state; a bad one fails this host and the next is
+    // tried.
+    let verifier = crate::federation::verifier(ctx)?;
+    for event in state.iter().chain(&chain) {
+        let sender: ruma::OwnedUserId = event["sender"]
+            .as_str()
+            .ok_or_else(|| ApiError::internal_error("remote PDU has no sender"))?
+            .parse()
+            .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
+        verifier
+            .verify_event(event, sender.server_name().as_str(), &rules)
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("remote event signature: {error}"))
+            })?;
+    }
+    // A stripped reply has no event id of its own; the computed one must be
+    // in the stored body.
+    pdu["event_id"] = json!(event_id);
+    persist_remote_membership(
+        ctx,
+        &request.room_id,
+        version,
+        &rules,
+        &pdu,
+        &event_id,
+        &state,
+        &chain,
+    )
+    .await
+}
+
+/// Persist the resident's state/auth chain as outliers, then the local
+/// membership event itself (Synapse `_persist_auth_tree`).
+#[allow(clippy::too_many_arguments)]
+async fn persist_remote_membership(
+    ctx: &Ctx,
+    room_id: &str,
+    version: &str,
+    rules: &ruma::room_version_rules::RoomVersionRules,
+    pdu: &Value,
+    event_id: &str,
+    state: &[Value],
+    chain: &[Value],
+) -> Result<(String, i64)> {
+    let txn = ctx.database.begin().await.map_err(db)?;
+    let sender = pdu["sender"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal_error("membership PDU has no sender"))?;
+    if shitpost_data::repo::rooms::get_room(&txn, room_id)
+        .await
+        .map_err(db)?
+        .is_none()
+    {
+        shitpost_data::repo::rooms::store_room(&txn, room_id, sender, false, version)
+            .await
+            .map_err(db)?;
+    }
+
+    let mut outliers = Vec::new();
+    for event in chain.iter().chain(state) {
+        let Some(stored) = remote_outlier(event, room_id, rules).await? else {
+            continue;
+        };
+        if shitpost_data::repo::events::get_event_json(&txn, &stored.event.event_id)
+            .await
+            .map_err(db)?
+            .is_none()
+        {
+            outliers.push(historical_outlier(&stored));
+        }
+    }
+    shitpost_data::repo::room_batch::persist_historical_events(&txn, &outliers)
+        .await
+        .map_err(db)?;
+
+    let state_before: shitpost_core::types::StateMap<String> = state
+        .iter()
+        .filter_map(|event| {
+            let state_key = event["state_key"].as_str()?;
+            let event_type = event["type"].as_str()?;
+            let id = remote_event_id(event, rules).ok()?;
+            Some(((event_type.to_owned(), state_key.to_owned()), id))
+        })
+        .collect();
+
+    let current: shitpost_core::types::StateMap<ruma::OwnedEventId> = state_before
+        .iter()
+        .filter_map(|((event_type, state_key), id)| {
+            Some(((event_type.clone(), state_key.clone()), id.parse().ok()?))
+        })
+        .collect();
+    shitpost_data::repo::state::update_current_state(&txn, room_id, current, Default::default())
+        .await
+        .map_err(db)?;
+
+    let stored = remote_outlier(pdu, room_id, rules)
+        .await?
+        .ok_or_else(|| ApiError::internal_error("membership PDU is incomplete"))?;
+    let mut item = stored;
+    item.event.event_id = event_id.to_owned();
+    item.context = shitpost_core::types::UnpersistedEventContext {
+        state_group: None,
+        state_before,
+        app_service_requests: Vec::new(),
+    };
+    let region = ctx.cluster.as_ref().map(|cluster| cluster.self_region());
+    let stream = shitpost_data::repo::persist::persist_events_txn_region(&txn, &[item], region)
+        .await
+        .map_err(db)?;
+    txn.commit().await.map_err(db)?;
+    Ok((event_id.to_owned(), stream.first().copied().unwrap_or(0)))
+}
+
+/// One remote PDU as an outlier to persist, or `None` for a room this is not
+/// part of (a stray state event for another room).
+async fn remote_outlier(
+    pdu: &Value,
+    room_id: &str,
+    rules: &ruma::room_version_rules::RoomVersionRules,
+) -> Result<Option<shitpost_data::repo::persist::EventToPersist>> {
+    if pdu["room_id"].as_str() != Some(room_id) {
+        return Ok(None);
+    }
+    let sender = pdu["sender"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal_error("remote PDU has no sender"))?
+        .to_owned();
+    let event_type = pdu["type"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal_error("remote PDU has no type"))?
+        .to_owned();
+    let state_key = pdu["state_key"].as_str().map(str::to_owned);
+    let event_id = remote_event_id(pdu, rules)?;
+    let event = shitpost_core::types::EventBase {
+        event_id: event_id.clone(),
+        room_id: room_id.to_owned(),
+        sender,
+        event_type,
+        state_key,
+        content: pdu["content"].clone(),
+        origin_server_ts: pdu["origin_server_ts"].as_i64().unwrap_or(0),
+    };
+    Ok(Some(shitpost_data::repo::persist::EventToPersist {
+        event,
+        context: shitpost_core::types::UnpersistedEventContext {
+            state_group: None,
+            state_before: Default::default(),
+            app_service_requests: Vec::new(),
+        },
+        prev_events: strings(pdu, "prev_events"),
+        auth_events: strings(pdu, "auth_events"),
+        prev_state_events: pdu
+            .get("prev_state_events")
+            .map(|_| strings(pdu, "prev_state_events")),
+        depth: pdu["depth"].as_i64().unwrap_or(0),
+        redacts: pdu["redacts"].as_str().map(str::to_owned),
+        pdu_json: pdu.clone(),
+        soft_failed: false,
+    }))
+}
+
+/// The history-batch shape of a remote PDU: an outlier with no post-state.
+fn historical_outlier(
+    item: &shitpost_data::repo::persist::EventToPersist,
+) -> shitpost_data::repo::room_batch::HistoricalEvent {
+    shitpost_data::repo::room_batch::HistoricalEvent {
+        event: item.event.clone(),
+        prev_events: item.prev_events.clone(),
+        auth_events: item.auth_events.clone(),
+        depth: item.depth,
+        pdu_json: item.pdu_json.clone(),
+        state_after: Default::default(),
+        outlier: true,
+        insertion_event_id: None,
+        batch_event_id: None,
+        batch_id: None,
+    }
+}
+
+fn strings(pdu: &Value, field: &str) -> Vec<String> {
+    pdu[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The PDU's event id, recomputed from its reference hash (a stripped state
+/// event carries no id).
+fn remote_event_id(
+    pdu: &Value,
+    rules: &ruma::room_version_rules::RoomVersionRules,
+) -> Result<String> {
+    let computed = format!("${}", message::reference_hash_for_pdu(pdu, rules)?);
+    Ok(match pdu["event_id"].as_str() {
+        Some(id) if id == computed => computed,
+        Some(_) | None => computed,
+    })
 }
 
 /// Synapse `RoomMemberHandler.forget` (room_member.py:318-352), minus the
@@ -744,7 +1093,9 @@ pub async fn join_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respons
         "/_matrix/client/v3/join/{roomIdOrAlias}",
     )?;
 
-    let room_id = resolve_room_identifier(ctx, request.room_id_or_alias.as_str()).await?;
+    let (room_id, servers) =
+        resolve_room_identifier(ctx, request.room_id_or_alias.as_str()).await?;
+    let remote_room_hosts = merge_remote_hosts(request.via.clone(), servers);
     if session.is_guest && !guest_can_join(ctx, room_id.as_str()).await? {
         // Guests are a local concept (Synapse `_can_guest_join`).
         return Err(ApiError::forbidden("Guest access not allowed"));
@@ -769,6 +1120,7 @@ pub async fn join_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respons
             requester: session.user_id.to_string(),
             target: session.user_id.to_string(),
             room_id: room_id.to_string(),
+            remote_room_hosts,
             action: "join".to_owned(),
             txn_id: None,
             content: event_content,
@@ -795,7 +1147,9 @@ pub async fn knock_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     if session.is_guest {
         return Err(ApiError::forbidden("Guest access not allowed"));
     }
-    let room_id = resolve_room_identifier(ctx, request.room_id_or_alias.as_str()).await?;
+    let (room_id, servers) =
+        resolve_room_identifier(ctx, request.room_id_or_alias.as_str()).await?;
+    let remote_room_hosts = merge_remote_hosts(request.via.clone(), servers);
 
     let event_content = request_body_content(&request.reason, None);
     let (_, _) = update_membership(
@@ -804,6 +1158,7 @@ pub async fn knock_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             requester: session.user_id.to_string(),
             target: session.user_id.to_string(),
             room_id: room_id.to_string(),
+            remote_room_hosts,
             action: "knock".to_owned(),
             txn_id: None,
             content: event_content,
@@ -851,6 +1206,7 @@ pub async fn join_room_by_id(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
             requester: session.user_id.to_string(),
             target: session.user_id.to_string(),
             room_id: room_id.to_string(),
+            remote_room_hosts: Vec::new(),
             action: "join".to_owned(),
             txn_id: None,
             content: event_content,
@@ -881,6 +1237,7 @@ pub async fn leave_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             requester: session.user_id.to_string(),
             target: session.user_id.to_string(),
             room_id: request.room_id.to_string(),
+            remote_room_hosts: Vec::new(),
             action: "leave".to_owned(),
             txn_id: None,
             content: event_content,
@@ -927,6 +1284,7 @@ pub async fn invite_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             requester: session.user_id.to_string(),
             target,
             room_id: request.room_id.to_string(),
+            remote_room_hosts: Vec::new(),
             action: "invite".to_owned(),
             txn_id: None,
             content: event_content,
@@ -1176,6 +1534,7 @@ async fn target_action(
             requester: session.user_id.to_string(),
             target: request.user_id.to_string(),
             room_id: request.room_id.to_string(),
+            remote_room_hosts: Vec::new(),
             action: action.to_owned(),
             txn_id: None,
             content: event_content,
@@ -1221,18 +1580,20 @@ fn request_body_content(reason: &Option<String>, displayname: Option<String>) ->
     Value::Object(content)
 }
 
-/// Resolve `{roomIdOrAlias}` to a local room id (Synapse
-/// `ResolveRoomIdMixin.resolve_room_id`, the local-only cut).
-async fn resolve_room_identifier(ctx: &Ctx, identifier: &str) -> Result<OwnedRoomId> {
+/// Resolve `{roomIdOrAlias}` to a room id and the servers it can be reached
+/// through (Synapse `ResolveRoomIdMixin.resolve_room_id`): a room id needs
+/// none, a local alias resolves from the store, a remote alias is looked up
+/// on its own server over federation.
+async fn resolve_room_identifier(
+    ctx: &Ctx,
+    identifier: &str,
+) -> Result<(OwnedRoomId, Vec<OwnedServerName>)> {
     if let Ok(room_id) = RoomId::parse(identifier) {
-        return Ok(room_id);
+        return Ok((room_id, Vec::new()));
     }
     if let Ok(room_alias) = RoomAliasId::parse(identifier) {
         if room_alias.server_name().as_str() != ctx.config.server_name.as_str() {
-            // Synapse would ask the alias's server over federation.
-            return Err(bad_request(
-                "Resolving room aliases on remote servers is not supported",
-            ));
+            return crate::directory::query_remote_alias(ctx, &room_alias).await;
         }
         let mapping = shitpost_data::repo::rooms::get_association_from_room_alias(
             &ctx.database,
@@ -1241,10 +1602,13 @@ async fn resolve_room_identifier(ctx: &Ctx, identifier: &str) -> Result<OwnedRoo
         .await
         .map_err(db)?;
         return match mapping {
-            Some(mapping) => mapping
-                .room_id
-                .parse()
-                .map_err(|error| ApiError::internal_error(format!("room_id: {error}"))),
+            Some(mapping) => Ok((
+                mapping
+                    .room_id
+                    .parse()
+                    .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?,
+                Vec::new(),
+            )),
             None => Err(ApiError::not_found(format!(
                 "Room alias {room_alias} not found"
             ))),
@@ -1253,6 +1617,20 @@ async fn resolve_room_identifier(ctx: &Ctx, identifier: &str) -> Result<OwnedRoo
     Err(ApiError::invalid_param(format!(
         "{identifier} was not legal room ID or room room alias"
     )))
+}
+
+/// The client's `via` servers followed by the directory's, without
+/// duplicates and in that order.
+fn merge_remote_hosts(
+    mut via: Vec<OwnedServerName>,
+    servers: Vec<OwnedServerName>,
+) -> Vec<OwnedServerName> {
+    for server in servers {
+        if !via.contains(&server) {
+            via.push(server);
+        }
+    }
+    via
 }
 
 /// URL-safe unpadded base64 (Synapse `unpaddedbase64.encode_base64(urlsafe=True)`).
@@ -1315,7 +1693,7 @@ async fn guest_can_join(ctx: &Ctx, room_id: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let json = message::wire_json(&event.event, &Default::default())?;
+    let json = message::wire_stored(&event, &Default::default())?;
     Ok(json
         .get("content")
         .and_then(|content| content.get("guest_access"))
@@ -1329,7 +1707,368 @@ mod tests {
     //! action mapping (Synapse `update_membership_locked`'s
     //! `effective_membership_state`).
 
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ruma::canonical_json::{CanonicalJsonObject, RedactingSerializer};
+    use ruma::room_version_rules::RoomVersionRules;
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
+    use shitpost_core::config::{
+        EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+    };
+    use shitpost_data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+
     use super::*;
+
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            let signature = self.0.sign(bytes);
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    fn config() -> shitpost_core::Config {
+        shitpost_core::Config {
+            public_base_url: None,
+            ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
+            idp: IdpConfig::default(),
+            threepid: ThreepidConfig::default(),
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            database_url: "sqlite::memory:".to_owned(),
+            redis_url: None,
+            memcached_url: None,
+            media: MediaConfig::default(),
+            registration: RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: false,
+                enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
+                registration_shared_secret: None,
+                registration_token_validity: Duration::from_secs(24 * 60 * 60),
+            },
+            turn: TurnConfig::default(),
+            ephemeral: EphemeralConfig {
+                typing_timeout: Duration::from_secs(2 * 60),
+                presence_timeout: Duration::from_secs(60),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn split_sql(sql: &str) -> Vec<String> {
+        let mut stripped = String::new();
+        for line in sql.lines() {
+            match line.find("--") {
+                Some(idx) => stripped.push_str(&line[..idx]),
+                None => stripped.push_str(line),
+            }
+            stripped.push('\n');
+        }
+        stripped
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn test_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.expect("connect sqlite");
+        for file in [
+            include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
+            include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
+            include_str!("../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
+            include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
+            include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
+            include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
+            include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
+            include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
+            include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
+            include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
+            include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
+            include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
+            include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
+            include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
+            include_str!("../../shitpost-data/src/migrations/2100_federation.sql"),
+            include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
+        }
+        db
+    }
+
+    /// A context with `http://` federation transport and a signer.
+    async fn test_ctx(db: DatabaseConnection) -> (Ctx, Arc<TestSigner>) {
+        let signer = Arc::new(TestSigner::new());
+        let mut ctx = Ctx::new(config(), db).await.unwrap();
+        ctx.config.cluster.federation_insecure = true;
+        ctx.cluster = Some(Cluster::from_directory(
+            shitpost_core::config::ClusterConfig {
+                federation_insecure: true,
+                ..Default::default()
+            },
+            Arc::new(MemoryDirectory::default()),
+        ));
+        ctx.signer = Some(signer.clone());
+        (ctx, signer)
+    }
+
+    async fn seed_user(db: &DatabaseConnection, user_id: &str, token: &str) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (name, is_guest, deactivated, locked, suspended) \
+             VALUES ('{user_id}', 0, 0, FALSE, FALSE)"
+        ))
+        .await
+        .expect("user");
+        db.execute_unprepared(&format!(
+            "INSERT INTO access_tokens (id, user_id, device_id, token) \
+             VALUES (1, '{user_id}', 'DEVICE', '{token}')"
+        ))
+        .await
+        .expect("token");
+    }
+
+    /// Sign `event` as `server` with `signer` (the PDU half of
+    /// [`crate::federation::sign_pdu`]).
+    async fn sign_event(
+        server: &str,
+        signer: &TestSigner,
+        event: &mut Value,
+        rules: &RoomVersionRules,
+    ) {
+        use ed25519_dalek::Signer as _;
+        let mut unsigned = event.clone();
+        let object = unsigned.as_object_mut().unwrap();
+        object.remove("signatures");
+        object.remove("unsigned");
+        let canonical: CanonicalJsonObject = serde_json::from_value(unsigned).unwrap();
+        let payload = RedactingSerializer::new()
+            .rules(&rules.redaction)
+            .serialize(&canonical)
+            .unwrap();
+        let signature = signer.0.sign(payload.as_bytes());
+        event["signatures"] = json!({
+            server: {
+                "ed25519:test": base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            },
+        });
+    }
+
+    /// The resident's public room state, signed as `server`.
+    async fn stub_state(server: &str, signer: &TestSigner, kind: &str) -> Vec<Value> {
+        let rules = crate::event_auth::room_version_rules("10").unwrap();
+        let room_id = "!remote:example.net";
+        let creator = format!("@creator:{server}");
+        let join_rule = if kind == "knock" { "knock" } else { "public" };
+        let mut events = Vec::new();
+        for (event_type, content) in [
+            (
+                "m.room.create",
+                json!({"room_version": "10", "creator": creator}),
+            ),
+            ("m.room.join_rules", json!({"join_rule": join_rule})),
+            (
+                "m.room.power_levels",
+                json!({"users_default": 0, "invite": 0}),
+            ),
+        ] {
+            let mut event = json!({
+                "room_id": room_id,
+                "sender": creator,
+                "type": event_type,
+                "state_key": "",
+                "origin_server_ts": 1_000,
+                "depth": 1,
+                "prev_events": [],
+                "auth_events": [],
+                "content": content,
+            });
+            let id = format!(
+                "${}",
+                message::reference_hash_for_pdu(&event, &rules).unwrap()
+            );
+            event["event_id"] = json!(id);
+            sign_event(server, signer, &mut event, &rules).await;
+            events.push(event);
+        }
+        events
+    }
+
+    /// A resident server: answers the directory query and the `make_*` /
+    /// `send_*` handshake for `kind` (`join` or `knock`), recording paths.
+    async fn spawn_federation_stub(
+        kind: &str,
+        signer: &TestSigner,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let name = format!("127.0.0.1:{port}");
+        let state = stub_state(&name, signer, kind).await;
+        let auth: Vec<String> = state
+            .iter()
+            .filter_map(|event| event["event_id"].as_str().map(str::to_owned))
+            .collect();
+        let template = json!({
+            "room_id": "!remote:example.net",
+            "sender": "@u:example.org",
+            "type": "m.room.member",
+            "state_key": "@u:example.org",
+            "origin_server_ts": 2_000,
+            "depth": 2,
+            "prev_events": [],
+            "auth_events": auth,
+            "content": {"membership": kind},
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let stub_name = name.clone();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let recorded = recorded.clone();
+            let name = stub_name.clone();
+            let state = state.clone();
+            let template = template.clone();
+            async move {
+                let uri = request.uri().to_string();
+                recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(uri.clone());
+                let body = if uri.starts_with("/_matrix/federation/v1/query/directory") {
+                    json!({
+                        "room_id": "!remote:example.net",
+                        "servers": [name],
+                    })
+                } else if uri.contains("/make_join/") || uri.contains("/make_knock/") {
+                    json!({"room_version": "10", "event": template})
+                } else if uri.contains("/send_join/") {
+                    json!({"state": state, "auth_chain": []})
+                } else {
+                    json!({"knock_room_state": state})
+                };
+                http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::yield_now().await;
+        (name, seen)
+    }
+
+    async fn seed_remote_key(ctx: &Ctx, server: &str, signer: &TestSigner) {
+        let doc = json!({
+            "server_name": server,
+            "valid_until_ts": shitpost_data::repo::auth::now_ms() + 3_600_000,
+            "verify_keys": {
+                "ed25519:test": {
+                    "key": base64::engine::general_purpose::STANDARD_NO_PAD.encode(signer.public()),
+                },
+            },
+        });
+        ctx.cluster
+            .as_ref()
+            .unwrap()
+            .directory()
+            .put_remote_key(server, doc, Duration::from_secs(3600))
+            .await
+            .unwrap();
+    }
+
+    fn post_request(uri: &str, token: &str) -> HttpRequest<Bytes> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn assert_handshake(seen: &Arc<Mutex<Vec<String>>>, kind: &str) {
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(
+            seen[0].starts_with("/_matrix/federation/v1/query/directory?room_alias="),
+            "unexpected request {}",
+            seen[0]
+        );
+        assert!(seen[0].contains("%23room"));
+        assert!(
+            seen[1].starts_with(&format!("/_matrix/federation/v1/make_{kind}/")),
+            "unexpected request {}",
+            seen[1]
+        );
+        assert!(
+            seen[2].starts_with(&format!("/_matrix/federation/v1/send_{kind}/"))
+                || seen[2].starts_with(&format!("/_matrix/federation/v2/send_{kind}/")),
+            "unexpected request {}",
+            seen[2]
+        );
+    }
 
     #[test]
     fn base64url_round_trips_room_ids() {
@@ -1357,6 +2096,7 @@ mod tests {
             requester: "@a:hs".to_owned(),
             target: "@b:hs".to_owned(),
             room_id: "!r:hs".to_owned(),
+            remote_room_hosts: Vec::new(),
             action: action.to_owned(),
             txn_id: None,
             content: json!({}),
@@ -1374,5 +2114,87 @@ mod tests {
         assert_eq!(base("kick").effective_membership().unwrap(), "leave");
         assert_eq!(base("unban").effective_membership().unwrap(), "leave");
         assert!(base("explode").effective_membership().is_err());
+    }
+
+    #[tokio::test]
+    async fn join_by_remote_alias_completes_a_remote_join() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@u:example.org", "syt_u").await;
+        let remote = TestSigner::new();
+        let (server, seen) = spawn_federation_stub("join", &remote).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+
+        let path = format!("/_matrix/client/v3/join/%23room%3A{server}");
+        let (status, body) =
+            response_json(join_room(&ctx, post_request(&path, "syt_u")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["room_id"], "!remote:example.net");
+        assert_handshake(&seen, "join");
+
+        let room = "!remote:example.net";
+        for event_type in ["m.room.create", "m.room.join_rules"] {
+            assert!(
+                shitpost_data::repo::state::get_current_state_event_id(
+                    &ctx.database,
+                    room,
+                    event_type,
+                    "",
+                )
+                .await
+                .unwrap()
+                .is_some(),
+                "{event_type} is current state"
+            );
+        }
+        let member = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            room,
+            "m.room.member",
+            "@u:example.org",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stored = shitpost_data::repo::events::get_event_json(&ctx.database, member.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["event_id"], member.as_str());
+        assert_eq!(stored["content"]["membership"], "join");
+    }
+
+    #[tokio::test]
+    async fn knock_by_remote_alias_completes_a_remote_knock() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@u:example.org", "syt_u").await;
+        let remote = TestSigner::new();
+        let (server, seen) = spawn_federation_stub("knock", &remote).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+
+        let path = format!("/_matrix/client/v3/knock/%23room%3A{server}");
+        let (status, body) = response_json(
+            knock_room(&ctx, post_request(&path, "syt_u"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["room_id"], "!remote:example.net");
+        assert_handshake(&seen, "knock");
+        assert_eq!(
+            shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
+                &ctx.database,
+                "@u:example.org",
+                "!remote:example.net",
+            )
+            .await
+            .unwrap()
+            .map(|(_, membership)| membership)
+            .as_deref(),
+            Some("knock")
+        );
     }
 }

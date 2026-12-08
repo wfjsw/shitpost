@@ -47,7 +47,7 @@ async fn current_state_contents(ctx: &Ctx, room_id: &str) -> Result<StateContent
         let Some(stored) = event else {
             continue;
         };
-        let Ok(json) = crate::message::wire_json(stored.event.as_ref(), &Default::default()) else {
+        let Ok(json) = crate::message::wire_stored(&stored, &Default::default()) else {
             continue;
         };
         out.insert(
@@ -272,7 +272,7 @@ async fn child_events(
 
     let mut children = Vec::new();
     for stored in events.into_iter().flatten() {
-        let json = crate::message::wire_json(stored.event.as_ref(), &Default::default())?;
+        let json = crate::message::wire_stored(&stored, &Default::default())?;
         if !has_valid_via(&json) {
             continue;
         }
@@ -514,6 +514,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(60),
             },

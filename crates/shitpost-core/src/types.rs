@@ -164,6 +164,10 @@ pub struct StoredEvent {
     pub event: std::sync::Arc<TimelineEvent>,
     pub stream_ordering: i64,
     pub topological_ordering: i64,
+    /// `unsigned.replaces_state`: the state entry this event replaced. Kept
+    /// beside the parsed event because ruma's unsigned types drop it for
+    /// member events.
+    pub replaces_state: Option<String>,
 }
 
 /// What a persist batch produced: ids and the stream ids it consumed.

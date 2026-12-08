@@ -30,7 +30,7 @@ use shitpost_core::types::{StateFilter, StoredEvent};
 use shitpost_core::{ApiError, Result, RoomStreamToken, StreamToken};
 
 use crate::Ctx;
-use crate::message::{UnsignedExtras, wire_json};
+use crate::message::{UnsignedExtras, wire_stored};
 use crate::visibility;
 
 /// MSC4186 caps lists and subscriptions at 100 each.
@@ -1278,7 +1278,7 @@ async fn shape_state_event(ctx: &Ctx, event_id: &str) -> Result<Option<Value>> {
     else {
         return Ok(None);
     };
-    let mut json = wire_json(&event.event, &UnsignedExtras::new())?;
+    let mut json = wire_stored(&event, &UnsignedExtras::new())?;
     if let Some(object) = json.as_object_mut() {
         object.remove("room_id");
     }
@@ -1310,7 +1310,7 @@ async fn shape_timeline_event(
     let Some(event) = kept.into_iter().next() else {
         return Ok(None);
     };
-    let mut json = wire_json(&event.event, &extras)?;
+    let mut json = wire_stored(&event, &extras)?;
     if let Some(object) = json.as_object_mut() {
         object.remove("room_id");
     }
@@ -1446,7 +1446,7 @@ async fn stripped_state(
             .map_err(crate::sync::db)?
         {
             Some(event) => {
-                let json = wire_json(&event.event, &UnsignedExtras::new())?;
+                let json = wire_stored(&event, &UnsignedExtras::new())?;
                 stripped_view(&json)
             }
             None => json!({

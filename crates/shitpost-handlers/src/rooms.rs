@@ -257,7 +257,7 @@ pub async fn get_one_room_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
     };
     let _ = (membership, member_event_id);
 
-    let json = crate::message::wire_json(&event.event, &Default::default())?;
+    let json = crate::message::wire_stored(&event, &Default::default())?;
     let raw = serde_json::value::to_raw_value(&json)
         .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
     respond(ruma::api::client::room::get_room_event::v3::Response::new(
@@ -1752,6 +1752,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },

@@ -52,7 +52,18 @@ pub(crate) fn parse_stored_event(row: &events::Model, json: &str) -> Result<Stor
         event: Arc::new(event),
         stream_ordering: row.stream_ordering.unwrap_or_default(),
         topological_ordering: row.topological_ordering,
+        replaces_state: stored_replaces_state(json),
     })
+}
+
+/// `unsigned.replaces_state` from a stored `event_json.json` body.
+fn stored_replaces_state(json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .get("unsigned")?
+        .get("replaces_state")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Parse one stored `event_json.json` body as a wire-format timeline event.
@@ -155,6 +166,7 @@ pub async fn get_event(
         event: Arc::new(event),
         stream_ordering,
         topological_ordering,
+        replaces_state: stored_replaces_state(&json),
     }))
 }
 

@@ -62,6 +62,10 @@ const RC_LOGIN_FAILED: RateLimit = RateLimit {
 /// Synapse `login_via_existing_token_timeout` default (`config/auth.py`).
 const LOGIN_TOKEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// Query key that carries a UIAA session through the SSO redirect so the
+/// callback can mark the matching stage complete.
+const UIA_SESSION_QUERY: &str = "org.shitpost.uia_session";
+
 /// Synapse `IdTokenServlet.EXPIRES_MS`.
 const OPEN_ID_TOKEN_EXPIRES: Duration = Duration::from_secs(3600);
 
@@ -512,6 +516,11 @@ pub async fn registration_token_validity(
 /// lives five minutes. The token is a `login_tokens` row: consuming it is a
 /// conditional UPDATE, so two processes cannot both spend it.
 pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    if !ctx.config.auth.login_via_existing_enabled {
+        return Err(bad_request(
+            "Logging in with login tokens is disabled on this server",
+        ));
+    }
     let body = body_json(&request)?;
     let _request = parse::<get_login_token::v1::Request>(request.clone(), &[])?;
     // Synapse `LoginTokenRequestServlet.on_POST` calls `get_user_by_req` with
@@ -540,6 +549,7 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
         &flows,
         &body,
         "issue a new access token for your account",
+        None,
     )
     .await?;
     match checked {
@@ -602,6 +612,12 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_login_types::v3::Request>(request, &[])?;
     let mut flows = credentials::login_flows();
+    // The flow list only offers what the server will actually accept.
+    flows.retain(|flow| match flow.get("type").and_then(JsonValue::as_str) {
+        Some("m.login.password") => ctx.config.auth.password_enabled_for_login,
+        Some("m.login.token") => ctx.config.auth.login_via_existing_enabled,
+        _ => true,
+    });
     let providers = sso_providers(ctx);
     if !providers.is_empty() {
         flows.insert(
@@ -697,12 +713,18 @@ pub async fn redirect_to_sso(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         let _request = parse::<sso_login::v3::Request>(request, &[])?;
         return Err(bad_request("No SSO provider configured"));
     }
+    let session = query_value(request.uri().query().unwrap_or_default(), "session");
     let request = parse::<sso_login::v3::Request>(request, &[])?;
     let providers = sso_providers(ctx);
     if providers.len() > 1 {
         return Ok(chooser_page(ctx, &request.redirect_url));
     }
-    let location = begin_sso(ctx, &providers[0].0, &request.redirect_url).await?;
+    let location = begin_sso(
+        ctx,
+        &providers[0].0,
+        &sso_redirect_url(&request.redirect_url, session.as_deref()),
+    )
+    .await?;
     crate::idp::found(&location)
 }
 
@@ -716,8 +738,14 @@ pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         let _request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
         return Err(bad_request("No SSO provider configured"));
     }
+    let session = query_value(request.uri().query().unwrap_or_default(), "session");
     let request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
-    let location = begin_sso(ctx, &idp_id, &request.redirect_url).await?;
+    let location = begin_sso(
+        ctx,
+        &idp_id,
+        &sso_redirect_url(&request.redirect_url, session.as_deref()),
+    )
+    .await?;
     crate::idp::found(&location)
 }
 
@@ -748,7 +776,96 @@ pub async fn sso_callback(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         }
         _ => return Err(ApiError::not_found("Unknown SSO provider")),
     };
+    // The redirect carried the UIAA session; the callback is what completes
+    // the `m.login.sso` stage for it, so the checker can require that.
+    let (location, uia_session) = take_uia_session(&location);
+    if let Some(session_id) = uia_session
+        && crate::auth::session_store::get(ctx, &session_id)
+            .await?
+            .is_some()
+    {
+        crate::auth::session_store::mark_complete(
+            ctx,
+            &session_id,
+            uia::SESSION_KEY_SSO,
+            &JsonValue::Bool(true),
+        )
+        .await?;
+    }
     crate::idp::found(&location)
+}
+
+/// One query parameter of a raw URI query.
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Append the UIAA session (from the redirect request's `session` query) to
+/// the client return URL, before any fragment.
+fn sso_redirect_url(redirect_url: &str, session: Option<&str>) -> String {
+    match session {
+        None => redirect_url.to_owned(),
+        Some(session) => with_uia_session(redirect_url, session),
+    }
+}
+
+/// Append or replace the UIAA session marker on a URL.
+fn with_uia_session(url: &str, session: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (base, ""),
+    };
+    let mut pairs: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with(&format!("{UIA_SESSION_QUERY}=")))
+        .collect();
+    let marker = format!("{UIA_SESSION_QUERY}={session}");
+    pairs.push(&marker);
+    let marked = format!("{path}?{}", pairs.join("&"));
+    match fragment {
+        Some(fragment) => format!("{marked}#{fragment}"),
+        None => marked,
+    }
+}
+
+/// Remove the UIAA session marker from a callback return URL and hand it back.
+fn take_uia_session(location: &str) -> (String, Option<String>) {
+    let Some((base, rest)) = location.split_once('?') else {
+        return (location.to_owned(), None);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let mut found = None;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| match pair.split_once('=') {
+            Some((key, value)) if key == UIA_SESSION_QUERY => {
+                found = Some(value.to_owned());
+                false
+            }
+            _ => true,
+        })
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    let mut out = base.to_owned();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    (out, found)
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +915,18 @@ pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         .get("type")
         .and_then(JsonValue::as_str)
         .unwrap_or_default();
+    if login_type != "m.login.application_service" {
+        if !ctx.config.auth.password_enabled_for_login
+            && matches!(login_type, "m.login.password" | "")
+        {
+            return Err(bad_request("Password login has been disabled"));
+        }
+        if !ctx.config.auth.login_via_existing_enabled && login_type == "m.login.token" {
+            return Err(bad_request(
+                "Logging in with login tokens is disabled on this server",
+            ));
+        }
+    }
     match login_type {
         "m.login.password" | "m.login.token" | "" => {}
         "m.login.application_service" => {
@@ -1299,17 +1428,15 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
         .await?;
     }
 
-    let flows = uia::registration_flows(
-        ctx.config
-            .registration
-            .enable_registration_without_verification,
-    );
+    let flows = uia::registration_flows(ctx);
+    let stage_params = uia::registration_stage_params(ctx);
     let outcome = match uia::check_ui_auth(
         ctx,
         &raw,
         &flows,
         &client_body,
         "register a new account",
+        Some(&stage_params),
     )
     .await?
     {
@@ -1458,6 +1585,10 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
 
     ctx.place_user(&registered_user_id).await?;
 
+    // A validated email/msisdn stage binds its address to the new account and
+    // consumes the validation session (Synapse's post-registration 3pid add).
+    bind_registration_threepids(ctx, &registered_user_id, &outcome.creds).await?;
+
     // A registration token, if one was presented, converts its `pending`
     // claim into `completed` exactly once (Synapse's post-registration step).
     let registration_token = outcome
@@ -1551,6 +1682,49 @@ pub async fn register(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response
     respond(response)
 }
 
+/// Bind every email/msisdn stage this UIAA session validated to the freshly
+/// created account, in one transaction with the session deletes so a retry
+/// cannot bind twice. A session the client stopped using stays unconsumed.
+async fn bind_registration_threepids(
+    ctx: &Ctx,
+    user_id: &str,
+    creds: &std::collections::HashMap<String, JsonValue>,
+) -> Result<()> {
+    let mut stages = Vec::new();
+    for (stage, medium) in [
+        (uia::SESSION_KEY_THREEPID_EMAIL, "email"),
+        (uia::SESSION_KEY_THREEPID_MSISDN, "msisdn"),
+    ] {
+        let Some(value) = creds.get(stage) else {
+            continue;
+        };
+        let Some(address) = value.get("address").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let Some(sid) = value.get("sid").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        stages.push((medium, address.to_owned(), sid.to_owned()));
+    }
+    if stages.is_empty() {
+        return Ok(());
+    }
+    let now = credentials::now_ms();
+    let txn = ctx
+        .database
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    for (medium, address, sid) in stages {
+        repo::accounts::user_add_threepid(&txn, user_id, medium, &address, now, now).await?;
+        repo::accounts::delete_threepid_session(&txn, &sid).await?;
+    }
+    txn.commit()
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(())
+}
+
 /// Synapse `registration.allow_guest_access` (config/registration.py:93).
 fn allow_guest_access(ctx: &Ctx) -> bool {
     ctx.config.guest.allow_guest_access
@@ -1642,6 +1816,7 @@ async fn register_guest(ctx: &Ctx, request: &register::v3::Request) -> Result<Re
                         requester: user_id.clone(),
                         target: user_id.clone(),
                         room_id: room_id.to_string(),
+                        remote_room_hosts: Vec::new(),
                         action: "join".to_owned(),
                         txn_id: None,
                         content: serde_json::json!({}),
@@ -2201,6 +2376,8 @@ mod tests {
                 // flow is covered in `register_can_require_a_registration_token`.
                 enable_registration_without_verification: true,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -2410,6 +2587,114 @@ mod tests {
         assert_eq!(json["flows"][0]["get_login_token"], true);
         assert_eq!(json["flows"][1]["type"], "m.login.password");
         assert_eq!(json["flows"][2]["type"], "m.login.application_service");
+    }
+
+    #[tokio::test]
+    async fn get_login_flows_honours_the_login_switches() {
+        let mut ctx = test_ctx().await;
+        ctx.config.auth.login_via_existing_enabled = false;
+        let json = ok_json(
+            get_login_flows(&ctx, get("/_matrix/client/v3/login"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(json["flows"][0]["type"], "m.login.password");
+        assert!(
+            json["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|flow| flow["type"] != "m.login.token")
+        );
+
+        ctx.config.auth.password_enabled_for_login = false;
+        let json = ok_json(
+            get_login_flows(&ctx, get("/_matrix/client/v3/login"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(json["flows"][0]["type"], "m.login.application_service");
+        assert_eq!(json["flows"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn generate_login_token_and_password_login_follow_their_switches() {
+        let mut ctx = test_ctx().await;
+        let user = register_user(&ctx, "alice", "s3cret!").await;
+        ctx.config.auth.login_via_existing_enabled = false;
+        let error = generate_login_token(
+            &ctx,
+            authorized(
+                post("/_matrix/client/v1/login/get_token", &json!({})),
+                &user.0,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message(&error),
+            "Logging in with login tokens is disabled on this server"
+        );
+
+        ctx.config.auth.password_enabled_for_login = false;
+        let error = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({
+                    "type": "m.login.password",
+                    "identifier": { "type": "m.id.user", "user": "alice" },
+                    "password": "s3cret!",
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(message(&error), "Password login has been disabled");
+
+        // SSO-style token login still works with the password switch off.
+        let token = credentials::create_login_token_for_user_id(
+            &ctx,
+            &user.1,
+            Duration::from_secs(60),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        ctx.config.auth.login_via_existing_enabled = true;
+        let response = login(
+            &ctx,
+            post(
+                "/_matrix/client/v3/login",
+                &json!({ "type": "m.login.token", "token": token }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn sso_session_marker_round_trips_and_keeps_client_params() {
+        let marked = with_uia_session("https://client.example/app?a=1#frag", "sess");
+        assert_eq!(
+            marked,
+            "https://client.example/app?a=1&org.shitpost.uia_session=sess#frag"
+        );
+        let (stripped, session) = take_uia_session(
+            "https://client.example/app?a=1&org.shitpost.uia_session=sess&loginToken=t#frag",
+        );
+        assert_eq!(session.as_deref(), Some("sess"));
+        assert_eq!(stripped, "https://client.example/app?a=1&loginToken=t#frag");
+        assert_eq!(
+            query_value("a=1&session=s2", "session").as_deref(),
+            Some("s2")
+        );
     }
 
     // -- redirectToSSO / redirectToIdP -------------------------------------

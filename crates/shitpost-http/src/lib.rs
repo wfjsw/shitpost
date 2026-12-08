@@ -588,6 +588,7 @@ async fn request_head(
         }
     };
     let mut stream = if target.tls {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for root in &options.extra_roots {
@@ -1286,6 +1287,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec());
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(

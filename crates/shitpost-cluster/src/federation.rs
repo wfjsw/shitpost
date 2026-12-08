@@ -818,6 +818,40 @@ impl FederationVerifier {
         Ok((status, bytes))
     }
 
+    /// Signed federation PUT with a JSON body (`send_join`, `send_knock`).
+    pub async fn signed_put(
+        &self,
+        signer: &dyn FederationSigner,
+        destination: &str,
+        uri: &str,
+        body: &Value,
+    ) -> Result<(u16, Vec<u8>), VerifyError> {
+        let header = sign_request(signer, &self.server_name, destination, "PUT", uri, body)
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let route = self.route(destination).await?;
+        let scheme = if self.insecure { "http" } else { "https" };
+        let client = match (&self.discovery_client, route.remote()) {
+            (Some(client), true) => client,
+            _ => &self.client,
+        };
+        let response = client
+            .put(route.url(scheme, uri))
+            .header(http::header::HOST, &route.host_header)
+            .header(http::header::AUTHORIZATION, header)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(body)
+                    .map_err(|error| VerifyError::Upstream(error.to_string()))?,
+            )
+            .send()
+            .await
+            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = read_bounded(response).await?;
+        Ok((status, bytes))
+    }
+
     async fn keys(&self, origin: &str, minimum: Option<i64>) -> Result<Value, VerifyError> {
         self.keys_with(origin, minimum, false).await
     }

@@ -131,10 +131,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"edus": RECEIVED_EDUS})
         elif parsed.path == "/_matrix/federation/v1/query/profile":
             user = query.get("user_id", [""])[0]
-            if user == "@remote:remote:8448":
-                self.send_json(200, {"displayname": "Remote Dave", "avatar_url": "mxc://remote:8448/avatar"})
-            else:
+            field = query.get("field", [None])[0]
+            if user != "@remote:remote:8448":
                 self.send_json(404, {"errcode": "M_NOT_FOUND"})
+            elif field == "m.tz":
+                self.send_json(200, {"m.tz": "Europe/London"})
+            elif field == "com.example.color":
+                self.send_json(200, {"com.example.color": "blue"})
+            elif field:
+                self.send_json(404, {"errcode": "M_NOT_FOUND"})
+            else:
+                self.send_json(200, {"displayname": "Remote Dave", "avatar_url": "mxc://remote:8448/avatar", "m.tz": "Europe/London", "com.example.color": "blue"})
         elif parsed.path == "/_matrix/federation/v1/query/directory":
             alias = query.get("room_alias", [""])[0]
             if alias == "#remote:remote:8448":
@@ -163,6 +170,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"errcode": "M_NOT_JSON"})
         if self.path == "/_matrix/federation/v1/publicRooms":
             return self.send_json(200, {"chunk": [{"room_id": "!remote:remote:8448", "name": "Remote room", "num_joined_members": 1, "world_readable": True, "guest_can_join": False}], "total_room_count_estimate": 1})
+        if self.path == "/_matrix/federation/v1/user/keys/query":
+            return self.send_json(200, {
+                "device_keys": {"@remote:remote:8448": {"RDEVICE": {
+                    "user_id": "@remote:remote:8448", "device_id": "RDEVICE",
+                    "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+                    "keys": {"ed25519:RDEVICE": PUBLIC},
+                    "signatures": {"@remote:remote:8448": {"ed25519:RDEVICE": sign({"k": "v"})}},
+                }}},
+                "failures": {},
+            })
+        if self.path == "/_matrix/federation/v1/user/keys/claim":
+            return self.send_json(200, {
+                "one_time_keys": {"@remote:remote:8448": {"RDEVICE": {
+                    "signed_curve25519:AAAA": {
+                        "key": PUBLIC,
+                        "signatures": {"@remote:remote:8448": {"ed25519:RDEVICE": sign({"k": "v"})}},
+                    },
+                }}},
+                "failures": {},
+            })
+
         if self.path.startswith("/_matrix/federation/v1/send/"):
             header = self.headers.get("Authorization", "")
             match = re.fullmatch(r'X-Matrix origin="([^"]+)",destination="([^"]+)",key="([^"]+)",sig="([^"]+)"', header)

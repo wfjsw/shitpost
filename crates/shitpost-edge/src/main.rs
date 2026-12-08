@@ -27,6 +27,7 @@ use ruma::signatures::to_canonical_json_string_for_signing;
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use serde_json::{Value, json};
+use shitpost_cluster::directory::MemoryDirectory;
 use shitpost_cluster::federation::{FederationVerifier, VerifyError, request_uri};
 use shitpost_cluster::health::HealthMap;
 use shitpost_cluster::placement_cache::{PlacementCache, PlacementSource};
@@ -59,20 +60,24 @@ struct Edge {
 
 impl Edge {
     async fn build(config: Config) -> Result<Option<Arc<Self>>> {
-        if !config.cluster.is_enabled() {
-            return Ok(None);
-        }
         let server_name = config.server_name.clone();
         let public_base_url = config.public_base_url.clone();
         let admin_token = config.cluster.edge_admin_token.clone();
         let cluster_config = config.cluster;
-        let cluster = Cluster::connect(cluster_config.clone()).await?;
+        // The signer backs the key server, the notary and federation
+        // signatures; it is built before any cluster decision so a
+        // single-region deployment is still a functional edge.
         let signer = build_signer(
             &cluster_config.signer,
             cluster_config.node_cert.as_deref(),
             cluster_config.node_key.as_deref(),
         )
         .await?;
+        let cluster = if cluster_config.is_enabled() {
+            Cluster::connect(cluster_config.clone()).await?
+        } else {
+            Cluster::from_directory(cluster_config.clone(), Arc::new(MemoryDirectory::default()))
+        };
 
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -1628,8 +1633,9 @@ async fn main() -> Result<()> {
     let cert = config.cluster.edge_cert.clone();
     let key = config.cluster.edge_key.clone();
     let peer_ca = config.cluster.peer_ca.clone();
+    let clustered = config.cluster.is_enabled();
     let state = Edge::build(config).await?;
-    tracing::info!(%listen_addr, tls, clustered = state.is_some(), "edge listening");
+    tracing::info!(%listen_addr, tls, clustered, "edge listening");
     if tls {
         serve_tls(
             listen_addr,
@@ -1741,6 +1747,70 @@ mod tests {
 
     fn request(uri: &str) -> AxRequest<Body> {
         AxRequest::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    /// A config with clustering disabled and a working file signer.
+    async fn unclustered_config() -> Config {
+        Config {
+            server_name: "example.org".try_into().unwrap(),
+            cluster: ClusterConfig {
+                signer: SignerConfig {
+                    kind: Some(SignerKind::File),
+                    file: Some(write_key().await),
+                    key_id: "1".into(),
+                    ..Default::default()
+                },
+                edge_admin_token: Some("admin".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn builds_without_cluster_and_serves_keys_and_version() {
+        let edge = Edge::build(unclustered_config().await)
+            .await
+            .unwrap()
+            .expect("an edge without clustering");
+
+        let response = app(Some(edge.clone()))
+            .oneshot(request(SERVER_KEY))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["server_name"], "example.org");
+        assert!(json["verify_keys"].is_object());
+
+        let response = app(Some(edge.clone()))
+            .oneshot(request("/_matrix/federation/v1/version"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app(Some(edge.clone()))
+            .oneshot(request("/_matrix/key/v2/query/example.org"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes: AxBody = body_collect(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["server_keys"][0]["server_name"], "example.org");
+
+        let response = app(Some(edge))
+            .oneshot(
+                AxRequest::builder()
+                    .method("POST")
+                    .uri("/_shitpost/keys/rotate")
+                    .header("x-shitpost-admin", "admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

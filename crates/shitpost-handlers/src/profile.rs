@@ -362,6 +362,25 @@ fn authorize_target(
     }
 }
 
+/// Synapse `set_displayname` / `set_avatar_url` start with the config gate and
+/// raise `400 M_FORBIDDEN` when the static field is disabled. Custom keys are
+/// not covered (Synapse's `enable_set_displayname` is theirs alone).
+fn ensure_profile_write_enabled(ctx: &Ctx, field: &str) -> Result<()> {
+    if field == "displayname" && !ctx.config.registration.enable_set_displayname {
+        return Err(auth_error(
+            StatusCode::BAD_REQUEST,
+            "Changing display names is disabled",
+        ));
+    }
+    if field == "avatar_url" && !ctx.config.registration.enable_set_avatar_url {
+        return Err(auth_error(
+            StatusCode::BAD_REQUEST,
+            "Changing avatar URLs is disabled",
+        ));
+    }
+    Ok(())
+}
+
 fn is_local(ctx: &Ctx, user_id: &ruma::OwnedUserId) -> bool {
     user_id.server_name() == ctx.config.server_name
 }
@@ -993,6 +1012,7 @@ pub async fn set_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let session = requester(ctx, &token, field == "displayname").await?;
     let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
     check_field_name(&field)?;
+    ensure_profile_write_enabled(ctx, &field)?;
 
     let content = parse_json_object(&body)?;
     let value = content
@@ -1046,6 +1066,7 @@ pub async fn delete_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
     let session = requester(ctx, &token, field == "displayname").await?;
     let is_admin = accounts::is_server_admin(&ctx.database, session.user_id.as_str()).await?;
     check_field_name(&field)?;
+    ensure_profile_write_enabled(ctx, &field)?;
     let _ = request;
 
     if accounts::get_user_suspended_status(&ctx.database, session.user_id.as_str()).await? {
@@ -1274,6 +1295,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -1974,6 +1997,61 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
         assert_eq!(error_json(&error)["errcode"], "M_USER_SUSPENDED");
+    }
+
+    #[tokio::test]
+    async fn static_profile_setters_follow_their_switches() {
+        let mut ctx = test_ctx().await;
+        ctx.config.registration.enable_set_displayname = false;
+        ctx.config.registration.enable_set_avatar_url = false;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+
+        let error = set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/profile/@alice:example.org/displayname",
+                Some("tok"),
+                Some(json!({ "displayname": "test" })),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error_json(&error)["error"],
+            "Changing display names is disabled"
+        );
+
+        let error = set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/profile/@alice:example.org/avatar_url",
+                Some("tok"),
+                Some(json!({ "avatar_url": "mxc://example.org/a" })),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error_json(&error)["error"],
+            "Changing avatar URLs is disabled"
+        );
+
+        // Custom keys are not covered by the switches.
+        set_profile_field(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/profile/@alice:example.org/custom_field",
+                Some("tok"),
+                Some(json!({ "custom_field": "v" })),
+            ),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

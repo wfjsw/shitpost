@@ -69,7 +69,7 @@ pub async fn filter_and_transform_events_for_client(
 
     let mut out = Vec::with_capacity(events.len());
     for event in events {
-        let json = match crate::message::wire_json(&event.event, &Default::default()) {
+        let json = match crate::message::wire_stored(&event, &Default::default()) {
             Ok(json) => json,
             // A malformed stored event cannot be shown to a client.
             Err(_) => continue,
@@ -311,7 +311,7 @@ async fn state_at_event(
         .into_iter()
         .flatten()
     {
-        let json = crate::message::wire_json(&stored.event, &Default::default())?;
+        let json = crate::message::wire_stored(&stored, &Default::default())?;
         let event_type = json
             .get("type")
             .and_then(|v| v.as_str())
@@ -335,7 +335,7 @@ async fn state_at_event(
 /// in `unsigned.prev_content` at persist time; the local-only cut recomputes
 /// it from the timeline (equivalent without federation backfill).
 async fn prev_content_field(ctx: &Ctx, event: &StoredEvent, field: &str) -> Result<Option<String>> {
-    let json = crate::message::wire_json(&event.event, &Default::default())?;
+    let json = crate::message::wire_stored(event, &Default::default())?;
     let Some(state_key) = json.get("state_key").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
@@ -358,7 +358,7 @@ async fn prev_content_field(ctx: &Ctx, event: &StoredEvent, field: &str) -> Resu
     else {
         return Ok(None);
     };
-    let prev_json = crate::message::wire_json(&prev.event, &Default::default())?;
+    let prev_json = crate::message::wire_stored(&prev, &Default::default())?;
     Ok(prev_json
         .get("content")
         .and_then(|c| c.get(field))

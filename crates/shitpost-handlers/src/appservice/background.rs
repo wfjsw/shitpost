@@ -495,7 +495,7 @@ async fn send_txn(
             .map_err(db)?;
         match stored {
             Some(stored) => {
-                let json = crate::message::wire_json(&stored.event, &Default::default())
+                let json = crate::message::wire_stored(&stored, &Default::default())
                     .map_err(|error| ApiError::internal_error(error.to_string()))?;
                 events.push(json);
             }

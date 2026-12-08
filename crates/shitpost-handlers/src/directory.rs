@@ -19,6 +19,7 @@
 //! no linearizer, no ambient "current user".
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -146,28 +147,43 @@ fn encode_component(input: &str) -> String {
 }
 
 /// The signed federation transport, built around the cluster's placement
-/// directory exactly as the outbox and room migration do.
+/// directory exactly as the outbox and room migration do. A standalone
+/// process has no placement directory; discovery then falls back to the
+/// server name itself, so an empty in-memory directory is enough.
 fn federation_client(ctx: &Ctx) -> Result<(FederationVerifier, &dyn FederationSigner)> {
-    let cluster = ctx
-        .cluster
-        .as_ref()
-        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
     let signer = ctx
         .signer
         .as_deref()
         .ok_or_else(|| ApiError::internal_error("no federation signer"))?;
+    let (directory, allowlist, insecure): (Arc<dyn shitpost_cluster::Directory>, _, _) =
+        match ctx.cluster.as_ref() {
+            Some(cluster) => (
+                cluster.directory().clone(),
+                cluster.config().federation_allowlist.clone(),
+                cluster.config().federation_insecure,
+            ),
+            None => (
+                Arc::new(shitpost_cluster::MemoryDirectory::default()),
+                ctx.config.cluster.federation_allowlist.clone(),
+                ctx.config.cluster.federation_insecure,
+            ),
+        };
     let verifier = FederationVerifier::new(
         ctx.http.clone(),
-        cluster.directory().clone(),
+        directory,
         ctx.config.server_name.to_string(),
-        cluster.config().federation_allowlist.clone(),
-        cluster.config().federation_insecure,
+        allowlist,
+        insecure,
     );
     Ok((verifier, signer))
 }
 
 /// One signed federation GET. `uri` is the full path plus query.
-async fn federation_get(ctx: &Ctx, destination: &str, uri: &str) -> Result<(u16, Vec<u8>)> {
+pub(crate) async fn federation_get(
+    ctx: &Ctx,
+    destination: &str,
+    uri: &str,
+) -> Result<(u16, Vec<u8>)> {
     let (verifier, signer) = federation_client(ctx)?;
     verifier
         .signed_get(signer, destination, uri, None)
@@ -176,7 +192,7 @@ async fn federation_get(ctx: &Ctx, destination: &str, uri: &str) -> Result<(u16,
 }
 
 /// One signed federation POST with a JSON body.
-async fn federation_post(
+pub(crate) async fn federation_post(
     ctx: &Ctx,
     destination: &str,
     uri: &str,
@@ -185,6 +201,20 @@ async fn federation_post(
     let (verifier, signer) = federation_client(ctx)?;
     verifier
         .signed_post(signer, destination, uri, body)
+        .await
+        .map_err(verify_error)
+}
+
+/// One signed federation PUT with a JSON body (spec `send_join`/`send_knock`).
+pub(crate) async fn federation_put(
+    ctx: &Ctx,
+    destination: &str,
+    uri: &str,
+    body: &JsonValue,
+) -> Result<(u16, Vec<u8>)> {
+    let (verifier, signer) = federation_client(ctx)?;
+    verifier
+        .signed_put(signer, destination, uri, body)
         .await
         .map_err(verify_error)
 }
@@ -214,7 +244,7 @@ fn validate_public_rooms(bytes: &[u8]) -> Result<()> {
 /// Synapse `FederationHandler.query_room_alias_exists`: ask the alias's own
 /// server over `GET /_matrix/federation/v1/query/directory`. A `404` stays a
 /// miss, a `400` a bad alias, and anything else is a gateway failure.
-async fn query_remote_alias(
+pub(crate) async fn query_remote_alias(
     ctx: &Ctx,
     room_alias: &RoomAliasId,
 ) -> Result<(OwnedRoomId, Vec<OwnedServerName>)> {
@@ -614,7 +644,7 @@ async fn current_state_contents(ctx: &Ctx, room_id: &str) -> Result<StateContent
         };
         // The shared client-event fold (`message::wire_json`); a custom event
         // type whose content ruma cannot round-trip is skipped, not faked.
-        let Ok(json) = crate::message::wire_json(stored.event.as_ref(), &Default::default()) else {
+        let Ok(json) = crate::message::wire_stored(&stored, &Default::default()) else {
             continue;
         };
         let content = json.get("content").cloned().unwrap_or(JsonValue::Null);
@@ -1767,7 +1797,7 @@ async fn child_events(
 
     let mut children = Vec::new();
     for stored in events.into_iter().flatten() {
-        let json = crate::message::wire_json(stored.event.as_ref(), &Default::default())?;
+        let json = crate::message::wire_stored(&stored, &Default::default())?;
         if !has_valid_via(&json) {
             continue;
         }
@@ -3103,7 +3133,7 @@ fn apply_room_event_filter(
     events
         .into_iter()
         .filter(|event| {
-            let json = match crate::message::wire_json(&event.event, &Default::default()) {
+            let json = match crate::message::wire_stored(event, &Default::default()) {
                 Ok(json) => json,
                 Err(_) => return false,
             };
@@ -3161,7 +3191,7 @@ fn build_search_results(
     let mut results = Vec::with_capacity(allowed.len());
     let mut tokens = Vec::with_capacity(allowed.len());
     for (event, rank) in allowed {
-        let json = crate::message::wire_json(&event.event, &Default::default())?;
+        let json = crate::message::wire_stored(&event, &Default::default())?;
         let origin_server_ts = json
             .get("origin_server_ts")
             .and_then(JsonValue::as_i64)
@@ -3358,7 +3388,7 @@ fn serialize_timeline_events(
 ) -> Result<Vec<ruma::serde::Raw<ruma::events::AnyTimelineEvent>>> {
     let mut out = Vec::with_capacity(events.len());
     for event in events {
-        let json = crate::message::wire_json(&event.event, &Default::default())?;
+        let json = crate::message::wire_stored(&event, &Default::default())?;
         out.push(ruma::serde::Raw::from_json(
             serde_json::value::to_raw_value(&json)
                 .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?,
@@ -3844,6 +3874,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },

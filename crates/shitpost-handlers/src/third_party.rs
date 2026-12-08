@@ -37,15 +37,10 @@
 //!   protocol-less `/_matrix/app/v1/thirdparty/{user,location}` endpoints, but
 //!   Synapse's client never calls them; "Synapse wins" pins this port to the
 //!   same degenerate answer.
-//! * HTTPS AS URLS. Synapse's `SimpleHttpClient` speaks TLS. This seam has no
-//!   async HTTP client (`tokio` is a dev-dependency and the workspace carries
-//!   no `reqwest`) and speaks `http://` on a blocking `TcpStream`, so an
-//!   `https://` AS URL is the network-seams seam
-//!   (`docs/design/RESOLVED.md`: "real or an explicit seam with Synapse-shaped
-//!   errors - never faked"): the operation fails loudly instead of counting
-//!   the AS as down and answering as if it declared no protocols — the
-//!   catalog would be silently dropped. Schemes Synapse's client cannot fetch
-//!   either (`ftp://`, junk) stay silent per-AS, exactly as Synapse's
+//! * HTTPS AS URLS. Synapse's `SimpleHttpClient` speaks TLS and plain
+//!   `http://`. Calls go through `ctx.http` (reqwest with rustls), so both
+//!   schemes are spoken. Schemes Synapse's client cannot fetch either
+//!   (`ftp://`, junk) stay silent per-AS, exactly as Synapse's
 //!   `except Exception` does.
 //!
 //! Two smaller divergences in paths where Synapse is degenerate:
@@ -61,16 +56,7 @@
 //! is `shitpost-ephemeral::Cache` (Synapse's `ResponseCache` on
 //! `ApplicationServiceApi`). Nothing is remembered in the handler.
 
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -247,8 +233,8 @@ pub async fn query_user_by_protocol(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
 /// matches none of them, so the answer is `[]` before any network — see the
 /// module doc. Otherwise the failures are per-AS and silent
 /// (`appservice/api.py`'s `except Exception`) and the results concatenate in
-/// registry order. The one loud failure is an AS URL this seam cannot speak
-/// but Synapse's would ([`ensure_as_scheme_spoken`]).
+/// registry order. An AS URL this seam cannot attempt (`ftp://`, junk) is a
+/// silent per-AS miss, like any other failed fetch.
 async fn query_3pe(
     ctx: &Ctx,
     kind: &str,
@@ -265,24 +251,22 @@ async fn query_3pe(
         .iter()
         .filter(|service| appservice_repo::is_interested_in_protocol(service, protocol))
         .collect();
-    for service in &interested {
-        ensure_as_scheme_spoken(service)?;
-    }
 
     // Start every request before awaiting any: Synapse's `DeferredList`
-    // fan-out. Each handoff owns its OS thread and runs in parallel.
-    let mut calls = Vec::with_capacity(interested.len());
-    for service in interested {
+    // fan-out.
+    let responses = futures_util::future::join_all(interested.iter().map(|service| {
         let path = format!(
             "{APP_SERVICE_PREFIX}/thirdparty/{kind}/{}",
             encode_path_segment(protocol)
         );
-        calls.push((service, as_get_json(service, &path, encode_query(fields))));
-    }
+        let query = encode_query(fields);
+        async move { as_get_json(ctx, service, &path, query).await }
+    }))
+    .await;
 
     let mut results = Vec::new();
-    for (service, call) in calls {
-        let Some(response) = call.await else {
+    for (service, response) in interested.into_iter().zip(responses) {
+        let Some(response) = response else {
             continue;
         };
         // Synapse `_is_valid_3pe_result` on every entry of the returned list.
@@ -306,9 +290,6 @@ async fn query_3pe(
 ///
 /// Protocol names come from the AS registry (config-defined); metadata comes
 /// from the ASes themselves and is merged per protocol (`_merge_instances`).
-/// Every `(AS, protocol)` pair whose metadata would be fetched must be
-/// fetchable here: an `https://` AS URL fails the operation rather than
-/// silently dropping the AS's protocols from the catalog.
 async fn get_3pe_protocols(
     ctx: &Ctx,
     only_protocol: Option<&str>,
@@ -333,10 +314,7 @@ async fn get_3pe_protocols(
             if only_protocol.is_some_and(|only| only != name) {
                 continue;
             }
-            // This pair's metadata would be fetched from the AS (a URL-less
-            // AS contributes nothing, module doc), so the seam must be able
-            // to speak to it.
-            ensure_as_scheme_spoken(service)?;
+            // A URL-less AS contributes nothing (module doc).
             if let Some(info) = as_get_3pe_protocol(ctx, service, name).await {
                 by_protocol.entry(name.to_owned()).or_default().push(info);
             }
@@ -365,24 +343,6 @@ fn merge_protocol_infos(infos: Vec<Protocol>) -> Option<Protocol> {
 // AS API — Synapse appservice/api.py
 // ---------------------------------------------------------------------------
 
-/// Synapse `ApplicationServiceApi.query_3pe` / `get_3pe_protocol` transport:
-/// one GET on the AS, its `fields` as the query string, the HS token in the
-/// `Authorization` header. Returns `None` on every failure — Synapse's
-/// `except Exception` -> empty result.
-fn as_get_json(
-    service: &ApplicationService,
-    path: &str,
-    query: String,
-) -> ThreadHandoff<Option<serde_json::Value>> {
-    let base = service.url.clone();
-    let hs_token = service.hs_token.clone();
-    let path = path.to_owned();
-    on_blocking_thread(move || {
-        let base = base?;
-        fetch_json(&base, hs_token.as_deref(), &path, &query)
-    })
-}
-
 /// Synapse `ApplicationServiceApi.get_3pe_protocol`: metadata for one
 /// protocol from one AS, memoised for an hour per `(as_id, protocol)`
 /// (`protocol_meta_cache`), with each instance stamped with the
@@ -407,7 +367,7 @@ async fn as_get_3pe_protocol(
         "{APP_SERVICE_PREFIX}/thirdparty/protocol/{}",
         encode_path_segment(protocol)
     );
-    let info = as_get_json(service, &path, String::new()).await?;
+    let info = as_get_json(ctx, service, &path, String::new()).await?;
     if !is_valid_3pe_metadata(&info) {
         warn!(as_id = %service.id, protocol, "application service returned invalid 3PE metadata");
         return None;
@@ -521,25 +481,17 @@ fn parse_user(result: serde_json::Value) -> Option<User> {
 // ---------------------------------------------------------------------------
 // HTTP seam — Synapse SimpleHttpClient (appservice/api.py)
 //
-// This crate has no async HTTP client (`tokio` is a dev-dependency and the
-// workspace carries no `reqwest`), so the request is a blocking
-// `std::net::TcpStream` on a short-lived OS thread. Only `http://` AS URLs
-// are spoken. Synapse's `SimpleHttpClient` speaks TLS as well, so an
-// `https://` AS URL is a network-seams error (`docs/design/RESOLVED.md`:
-// "real or an explicit seam with Synapse-shaped errors - never faked") rather
-// than a silent miss that fakes an empty answer. When `shitpost-http` grows a
-// client this seam collapses into one call and the `ThreadHandoff` goes with
-// it.
+// Calls go through `ctx.http` (reqwest, rustls), so `http://` and `https://`
+// AS URLs are both spoken, like Synapse's `SimpleHttpClient`. A scheme the
+// client cannot fetch at all (`ftp://`, junk) stays a silent per-AS miss,
+// exactly as Synapse's `except Exception` swallows it.
 // ---------------------------------------------------------------------------
 
 /// How this seam treats an application-service URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AsUrlKind {
-    /// `http://` — the seam can attempt the call.
+    /// `http://` or `https://` — the client can attempt the call.
     Speakable,
-    /// `https://` — Synapse's `SimpleHttpClient` speaks TLS and would answer;
-    /// this seam cannot. Loud, never silent.
-    UnsupportedScheme,
     /// Anything else (`ftp://`, junk). Synapse's client fails those fetches
     /// too and `except Exception` swallows them, so they stay a silent per-AS
     /// miss.
@@ -551,247 +503,63 @@ enum AsUrlKind {
 fn classify_as_url(url: &str) -> AsUrlKind {
     let scheme = url.split_once("://").map(|(scheme, _)| scheme);
     match scheme {
-        Some(scheme) if scheme.eq_ignore_ascii_case("http") => AsUrlKind::Speakable,
-        Some(scheme) if scheme.eq_ignore_ascii_case("https") => AsUrlKind::UnsupportedScheme,
+        Some(scheme)
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            AsUrlKind::Speakable
+        }
         _ => AsUrlKind::Unreachable,
     }
 }
 
-/// `400 M_UNKNOWN` — the network-seams seam (see the HTTP seam block), in the
-/// shape of Synapse's plain `SynapseError(400, message)`: this operation is
-/// implemented, but the one transport it needs for this AS is not spoken
-/// here. Returning an empty catalog instead would fake an answer.
-fn unsupported_as_scheme(url: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        ErrorKind::Unknown,
-        format!("https application service URLs are not supported ({url})"),
-    )
-}
-
-/// Refuse an AS this operation is about to consult when only its scheme stops
-/// the call: an `https://` URL would have been fetched by Synapse and must
-/// not be counted as "the AS is down". A URL-less AS is fine here — it
-/// contributes nothing, and Synapse's `get_3pe_protocol` answers `{}` for it
-/// (module doc).
-fn ensure_as_scheme_spoken(service: &ApplicationService) -> Result<()> {
-    let Some(url) = service.url.as_deref() else {
-        return Ok(());
-    };
-    if classify_as_url(url) == AsUrlKind::UnsupportedScheme {
-        return Err(unsupported_as_scheme(url));
-    }
-    Ok(())
-}
-
-/// Run blocking AS I/O off the executor and hand the result back through a
-/// waker. One thread per in-flight request; `query_3pe` starts them all
-/// before awaiting, so the fan-out still overlaps.
-fn on_blocking_thread<F, T>(work: F) -> ThreadHandoff<T>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let slot = Arc::new(Mutex::new(Slot {
-        value: None,
-        waker: None,
-    }));
-    let worker_slot = Arc::clone(&slot);
-    std::thread::spawn(move || {
-        let value = work();
-        let waker = {
-            let mut guard = worker_slot.lock().unwrap_or_else(|e| e.into_inner());
-            guard.value = Some(value);
-            guard.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    });
-    ThreadHandoff { slot }
-}
-
-struct Slot<T> {
-    value: Option<T>,
-    waker: Option<Waker>,
-}
-
-struct ThreadHandoff<T> {
-    slot: Arc<Mutex<Slot<T>>>,
-}
-
-impl<T> Future for ThreadHandoff<T> {
-    type Output = T;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = guard.value.take() {
-            return Poll::Ready(value);
-        }
-        guard.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-/// One GET of JSON from an application service, with Synapse's
-/// `Authorization: Bearer <hs_token>` header. Any failure is `None`.
-fn fetch_json(
-    base: &str,
-    hs_token: Option<&str>,
-    path: &str,
-    query: &str,
-) -> Option<serde_json::Value> {
-    let target = parse_as_target(base)?;
-    let mut stream = TcpStream::connect_timeout(&target.addr, Duration::from_secs(5)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
-
-    let target_path = format!("{}{}", target.base_path, path);
-    let request_line = if query.is_empty() {
-        format!("GET {target_path} HTTP/1.1")
-    } else {
-        format!("GET {target_path}?{query} HTTP/1.1")
-    };
-    let authorization = match hs_token {
-        Some(token) => format!("Authorization: Bearer {token}\r\n"),
-        None => String::new(),
-    };
-    let request = format!(
-        "{request_line}\r\nHost: {}\r\n{authorization}Accept: application/json\r\nConnection: close\r\n\r\n",
-        target.host_header
-    );
-    stream.write_all(request.as_bytes()).ok()?;
-    stream.flush().ok()?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
-    let (status, body) = parse_http_response(&raw)?;
-    if !(200..300).contains(&status) {
-        debug!(status, %base, "application service returned a non-2xx 3PE response");
+/// The absolute URL of one AS API call: the registry URL (a trailing slash on
+/// its base path trimmed) plus the API path and the already-encoded query.
+fn as_url(base: &str, path: &str, query: &str) -> Option<String> {
+    if classify_as_url(base) == AsUrlKind::Unreachable {
         return None;
     }
-    match serde_json::from_slice(&body) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            debug!(%error, %base, "application service returned unparseable JSON");
-            None
-        }
-    }
-}
-
-struct AsTarget {
-    addr: std::net::SocketAddr,
-    host_header: String,
-    base_path: String,
-}
-
-/// `http://host[:port][/base]` (including bracketed IPv6 literals) -> connect
-/// address. Anything that is not `http://` or that does not resolve is `None`
-/// — the AS counts as unreachable (`https://` never reaches here in an
-/// operation answer; [`ensure_as_scheme_spoken`] refuses it first).
-fn parse_as_target(url: &str) -> Option<AsTarget> {
-    let rest = match classify_as_url(url) {
-        AsUrlKind::Speakable => url.split_once("://")?.1,
-        AsUrlKind::UnsupportedScheme | AsUrlKind::Unreachable => return None,
-    };
-    let rest = (!rest.is_empty()).then_some(rest)?;
-    let (authority, base_path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, String::new()),
-    };
-    let (host, port) = split_authority(authority)?;
-    let mut addrs = (host, port).to_socket_addrs().ok()?;
-    let addr = addrs.next()?;
-    Some(AsTarget {
-        addr,
-        host_header: authority.to_owned(),
-        base_path: base_path.trim_end_matches('/').to_owned(),
+    let base = base.trim_end_matches('/');
+    Some(if query.is_empty() {
+        format!("{base}{path}")
+    } else {
+        format!("{base}{path}?{query}")
     })
 }
 
-/// `host[:port]` or a bracketed IPv6 literal (`[::1]`, `[::1]:8080`) ->
-/// `(host, port)`, with the brackets stripped so `to_socket_addrs` sees a
-/// plain address. The `Host` header keeps the authoriy's own spelling (the
-/// caller passes `authority` through unchanged).
-fn split_authority(authority: &str) -> Option<(&str, u16)> {
-    if let Some(inner) = authority.strip_prefix('[') {
-        // RFC 3986 IPv6 literal: `[v6]` or `[v6]:port`.
-        let (host, rest) = inner.split_once(']')?;
-        let port = match rest {
-            "" => 80,
-            _ => rest.strip_prefix(':')?.parse().ok()?,
-        };
-        return (!host.is_empty()).then_some((host, port));
+/// Synapse `ApplicationServiceApi.query_3pe` / `get_3pe_protocol` transport:
+/// one GET on the AS, its `fields` as the query string, the HS token in the
+/// `Authorization` header. Returns `None` on every failure — Synapse's
+/// `except Exception` -> empty result.
+async fn as_get_json(
+    ctx: &Ctx,
+    service: &ApplicationService,
+    path: &str,
+    query: String,
+) -> Option<serde_json::Value> {
+    let base = service.url.as_deref()?;
+    let url = as_url(base, path, &query)?;
+    let mut request = ctx.http.get(url.as_str());
+    if let Some(token) = service.hs_token.as_deref() {
+        request = request.bearer_auth(token);
     }
-    match authority.rsplit_once(':') {
-        Some((host, port))
-            if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            Some((host, port.parse().ok()?))
-        }
-        // A bare `host:nonport` or a colon outside brackets (unbracketed IPv6)
-        // is not an authority this seam can resolve.
-        Some(_) => None,
-        None => (!authority.is_empty()).then_some((authority, 80u16)),
-    }
-}
-
-/// Status code and body of a `Connection: close` HTTP/1.1 response, with
-/// chunked bodies decoded. Anything unparseable is a failed call.
-fn parse_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&raw[..head_end]);
-    let mut lines = head.split("\r\n");
-    let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    let body = &raw[head_end + 4..];
-    let body = if chunked {
-        dechunk(body)?
-    } else {
-        body.to_vec()
-    };
-    Some((status, body))
-}
-
-/// Minimal chunked-transfer decoder: `hex-size CRLF data CRLF` repeated,
-/// terminated by a zero chunk.
-fn dechunk(body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = body;
-    loop {
-        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
-        let size = usize::from_str_radix(
-            std::str::from_utf8(&rest[..line_end])
-                .ok()?
-                .split(';')
-                .next()?
-                .trim(),
-            16,
-        )
-        .ok()?;
-        rest = &rest[line_end + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        if rest.len() < size {
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            debug!(%error, %url, "application service lookup failed");
             return None;
         }
-        out.extend_from_slice(&rest[..size]);
-        rest = rest.get(size + 2..)?;
+    };
+    let status = response.status();
+    if !status.is_success() {
+        debug!(%status, %url, "application service returned a non-2xx 3PE response");
+        return None;
+    }
+    match response.json().await {
+        Ok(value) => Some(value),
+        Err(error) => {
+            debug!(%error, %url, "application service returned unparseable JSON");
+            None
+        }
     }
 }
 
@@ -963,6 +731,9 @@ fn decode_query_component(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
     use shitpost_data::entity::application_services;
     use shitpost_data::sea_orm::{
         ActiveValue::Set, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
@@ -1024,6 +795,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -1343,7 +1116,12 @@ mod tests {
         );
         // Synapse pops `access_token` before forwarding the fields.
         assert!(!requests[0].contains("access_token"));
-        assert!(requests[0].contains("Authorization: Bearer as-one-hs-token"));
+        // reqwest emits lowercase header names.
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer as-one-hs-token")
+        );
     }
 
     #[tokio::test]
@@ -1705,49 +1483,46 @@ mod tests {
     // -- the https network seam -------------------------------------------
 
     #[tokio::test]
-    async fn an_https_application_service_url_is_a_loud_seam() {
-        // Synapse's SimpleHttpClient fetches https AS URLs. This seam speaks
-        // http only, so the operation fails loudly: answering 200 {} would
-        // silently drop the AS's protocols from the catalog.
+    async fn an_https_application_service_url_is_attempted_not_refused() {
+        // Synapse's SimpleHttpClient fetches https AS URLs. Calls now go
+        // through the async client, so an unreachable https AS is an ordinary
+        // per-AS miss rather than a loud 400: the catalog answers, empty.
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(
             &db,
             "mautrix-telegram",
-            Some("https://bridge.internal:29328"),
+            Some("https://127.0.0.1:1"),
             r#"["telegram"]"#,
         )
         .await;
         let ctx = test_ctx(db).await;
 
-        let error = get_protocols(
+        let response = get_protocols(
             &ctx,
             get_request("/_matrix/client/v3/thirdparty/protocols", Some(TOKEN)),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
-        assert!(
-            error.to_string().contains("https"),
-            "the seam error names the scheme: {error}"
-        );
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(json_body(response).await, serde_json::json!({}));
     }
 
     #[tokio::test]
-    async fn get_protocol_metadata_over_https_is_the_seam_not_unknown_protocol() {
+    async fn get_protocol_metadata_over_https_misses_like_any_dead_as() {
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(
             &db,
             "mautrix-telegram",
-            Some("https://bridge.internal:29328"),
+            Some("https://127.0.0.1:1"),
             r#"["telegram"]"#,
         )
         .await;
         let ctx = test_ctx(db).await;
 
-        // A protocol only the https AS declares: Synapse would answer from
-        // the bridge, so this is the seam — not 404 "Unknown protocol".
+        // Only the https AS declares the protocol, and the fetch fails, so
+        // the protocol is dropped and the servlet 404s.
         let error = get_protocol_metadata(
             &ctx,
             get_request(
@@ -1757,34 +1532,24 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
-
-        // A protocol no AS declares is still Synapse's 404: the https AS is
-        // never consulted for it.
-        let error = get_protocol_metadata(
-            &ctx,
-            get_request("/_matrix/client/v3/thirdparty/protocol/xmpp", Some(TOKEN)),
-        )
-        .await
-        .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
         assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
     }
 
     #[tokio::test]
-    async fn query_location_by_protocol_over_https_is_the_seam_not_empty() {
+    async fn query_location_by_protocol_over_https_answers_an_empty_list() {
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(
             &db,
             "mautrix-telegram",
-            Some("https://bridge.internal:29328"),
+            Some("https://127.0.0.1:1"),
             r#"["telegram"]"#,
         )
         .await;
         let ctx = test_ctx(db).await;
 
-        let error = query_location_by_protocol(
+        let response = query_location_by_protocol(
             &ctx,
             get_request(
                 "/_matrix/client/v3/thirdparty/location/telegram?network=telegram",
@@ -1792,20 +1557,21 @@ mod tests {
             ),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(json_body(response).await, serde_json::json!([]));
     }
 
     #[test]
-    fn url_scheme_classification_matches_the_seam() {
+    fn url_scheme_classification_speaks_https() {
         assert_eq!(classify_as_url("http://127.0.0.1:1"), AsUrlKind::Speakable);
         assert_eq!(
             classify_as_url("https://as.example.org"),
-            AsUrlKind::UnsupportedScheme
+            AsUrlKind::Speakable
         );
         assert_eq!(
             classify_as_url("HTTPS://as.example.org"),
-            AsUrlKind::UnsupportedScheme
+            AsUrlKind::Speakable
         );
         // Synapse's client cannot fetch these either -> silent per-AS miss.
         assert_eq!(
@@ -1816,15 +1582,25 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_literals_resolve_without_the_bracket_splitting_hack() {
-        let target = parse_as_target("http://[::1]:8080/base").expect("parse");
-        assert_eq!(target.addr, "[::1]:8080".parse().expect("addr"));
-        assert_eq!(target.host_header, "[::1]:8080");
-        assert_eq!(target.base_path, "/base");
-
-        let target = parse_as_target("http://[::1]").expect("parse");
-        assert_eq!(target.addr, "[::1]:80".parse().expect("addr"));
-        assert_eq!(target.host_header, "[::1]");
-        assert_eq!(target.base_path, "");
+    fn as_urls_keep_the_base_path_and_encode_the_query() {
+        assert_eq!(
+            as_url(
+                "https://as.example.org/base/",
+                "/_matrix/app/v1/thirdparty/protocol/irc",
+                ""
+            )
+            .as_deref(),
+            Some("https://as.example.org/base/_matrix/app/v1/thirdparty/protocol/irc")
+        );
+        assert_eq!(
+            as_url(
+                "http://[::1]:8080",
+                "/_matrix/app/v1/thirdparty/location/irc",
+                "network=freenode"
+            )
+            .as_deref(),
+            Some("http://[::1]:8080/_matrix/app/v1/thirdparty/location/irc?network=freenode")
+        );
+        assert_eq!(as_url("ftp://as.example.org", "/x", ""), None);
     }
 }

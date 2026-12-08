@@ -22,7 +22,9 @@ use ruma::canonical_json::{CanonicalJsonObject, CanonicalJsonValue, to_canonical
 use ruma::events::TimelineEventType;
 use ruma::room_version_rules::RoomVersionRules;
 use serde_json::{Value, json};
-use shitpost_core::types::{EventBase, PersistResult, StateMap, UnpersistedEventContext};
+use shitpost_core::types::{
+    EventBase, PersistResult, StateMap, StoredEvent, UnpersistedEventContext,
+};
 use shitpost_core::{ApiError, Result};
 use shitpost_data::sea_orm::TransactionTrait;
 
@@ -1123,14 +1125,41 @@ async fn prepare_client_event(
         .ok_or_else(|| not_in_room(&event.sender, &event.room_id))?;
     let rules = event_auth::room_version_rules(&room_version)?;
     let auth_events = event_auth::filter_auth_state(&rules, event, &context.state_before)?;
-    event_auth::check_auth_rules_for_event(
+    if let Err(error) = event_auth::check_auth_rules_for_event(
         ctx,
         event,
         &auth_events,
         &built.prev_events,
         request.redacts.as_deref(),
     )
-    .await?;
+    .await
+    {
+        // Keep the refusal's status/message, but leave the rejected event
+        // behind as an outlier with the auth reason (Synapse
+        // `_store_rejected_events_txn`). A failed store never masks the auth
+        // error.
+        let item = shitpost_data::repo::persist::EventToPersist {
+            event: event.clone(),
+            context: context.clone(),
+            prev_events: built.prev_events.clone(),
+            auth_events: built.auth_events.clone(),
+            prev_state_events: built.prev_state_events.clone(),
+            depth: built.depth,
+            redacts: request.redacts.clone(),
+            pdu_json: built.pdu_json.clone(),
+            soft_failed: false,
+        };
+        if let Ok(txn) = ctx.database.begin().await {
+            let _ = shitpost_data::repo::persist::persist_rejected_event_txn(
+                &txn,
+                &item,
+                &error.to_string(),
+            )
+            .await;
+            let _ = txn.commit().await;
+        }
+        return Err(error);
+    }
 
     if event.event_type == "m.room.redaction" {
         check_redaction_permissions(ctx, event, request.redacts.as_deref(), &rules).await?;
@@ -1647,6 +1676,22 @@ pub(crate) fn wire_json(
     Ok(serde_json::Value::Object(out))
 }
 
+/// Client-format JSON for one stored event: the caller's extras plus the
+/// stored `unsigned.replaces_state`. The field lives beside the parsed event
+/// because ruma's unsigned types drop it for `m.room.member`.
+pub(crate) fn wire_stored(
+    event: &StoredEvent,
+    extras: &UnsignedExtras,
+) -> Result<serde_json::Value> {
+    let mut extras = extras.clone();
+    if let Some(replaces_state) = &event.replaces_state {
+        extras
+            .entry("replaces_state".to_owned())
+            .or_insert_with(|| json!(replaces_state));
+    }
+    wire_json(&event.event, &extras)
+}
+
 /// The `redacts` target of a redaction event: the top-level field first (the
 /// pre-v11 wire shape), falling back to `content.redacts` (v11+).
 fn redaction_redacts(event: &ruma::events::room::redaction::RoomRedactionEvent) -> Option<String> {
@@ -2055,10 +2100,17 @@ pub(crate) async fn state_before_at_tips(
         pdus.insert(id.clone(), stored_pdu_from_json(id, body)?);
     }
 
-    let v2_rules = *rules
-        .state_res
-        .v2_rules()
-        .ok_or_else(|| ApiError::internal_error("state resolution v2 rules unavailable"))?;
+    // Ruma models state resolution v1 without any v2 rules, while real room
+    // versions 1 and 2 predate v2. Versions 1, 2 therefore run v2's algorithm
+    // here with v6's rules — a documented divergence from the spec's v1
+    // algorithm, which this server does not implement.
+    let v2_rules = match rules.state_res.v2_rules() {
+        Some(v2_rules) => *v2_rules,
+        None => *RoomVersionRules::V6
+            .state_res
+            .v2_rules()
+            .expect("room version 6 uses state resolution v2"),
+    };
     let chain_sets: Vec<ruma::state_res::utils::event_id_set::EventIdSet<ruma::OwnedEventId>> =
         auth_chains
             .into_iter()
@@ -2215,6 +2267,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
@@ -2929,5 +2983,211 @@ mod tests {
         let rules = event_auth::room_version_rules(shitpost_core::room_version::MSC4242).unwrap();
         assert!(!rules.event_format.require_room_create_room_id);
         assert!(event_auth::room_version_rules("13").is_err());
+    }
+
+    /// The client form exposes the stored `unsigned.replaces_state`. It never
+    /// rides the signed PDU itself, and ruma's member unsigned drops it, so
+    /// the member case is the one `wire_stored` exists for.
+    #[test]
+    fn wire_stored_exposes_unsigned_replaces_state() {
+        let stored = |event: Value| StoredEvent {
+            event: std::sync::Arc::new(serde_json::from_value(event).unwrap()),
+            stream_ordering: 1,
+            topological_ordering: 1,
+            replaces_state: Some("$old".to_owned()),
+        };
+        let topic = stored(json!({
+            "event_id": "$new",
+            "room_id": "!room:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1000,
+            "type": "m.room.topic",
+            "state_key": "",
+            "content": {"topic": "new"},
+        }));
+        let wire = wire_stored(&topic, &Default::default()).unwrap();
+        assert_eq!(wire["unsigned"]["replaces_state"], "$old");
+
+        let member = stored(json!({
+            "event_id": "$join",
+            "room_id": "!room:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1000,
+            "type": "m.room.member",
+            "state_key": "@alice:example.org",
+            "content": {"membership": "join"},
+        }));
+        let wire = wire_stored(&member, &Default::default()).unwrap();
+        assert_eq!(wire["unsigned"]["replaces_state"], "$old");
+        assert_eq!(wire["content"]["membership"], "join");
+    }
+
+    /// A conflicting state path on a room version below 6: ruma has no
+    /// state-resolution v1, so `state_before_at_tips` falls back to version
+    /// 6's v2 rules instead of erroring.
+    #[tokio::test]
+    async fn conflicting_state_below_v6_resolves() {
+        let ctx = test_ctx(test_db().await).await;
+        shitpost_data::repo::rooms::store_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            false,
+            "1",
+        )
+        .await
+        .unwrap();
+        // Minimal room: create, power, and a join, so the conflicting topics
+        // pass the resolver's auth checks.
+        seed_event(
+            &ctx.database,
+            "$create",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "1"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$power",
+            "@alice:example.org",
+            "m.room.power_levels",
+            Some(""),
+            json!({"users": {"@alice:example.org": 100}}),
+            2,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$join",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            3,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$topicA",
+            "@alice:example.org",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "a"}),
+            4,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$topicB",
+            "@alice:example.org",
+            "m.room.topic",
+            Some(""),
+            json!({"topic": "b"}),
+            5,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$tipA",
+            "@alice:example.org",
+            "m.room.message",
+            None,
+            json!({"body": "a"}),
+            6,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$tipB",
+            "@alice:example.org",
+            "m.room.message",
+            None,
+            json!({"body": "b"}),
+            7,
+        )
+        .await;
+        // The resolver folds auth from the stored PDU body.
+        for (id, auths) in [
+            ("$power", vec!["$create"]),
+            ("$join", vec!["$create"]),
+            ("$topicA", vec!["$create", "$power", "$join"]),
+            ("$topicB", vec!["$create", "$power", "$join"]),
+        ] {
+            let body = shitpost_data::repo::events::get_event_json(&ctx.database, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut value: Value = serde_json::from_str(&body).unwrap();
+            value["auth_events"] = json!(auths);
+            ctx.database
+                .execute_unprepared(&format!(
+                    "UPDATE event_json SET json = '{}' WHERE event_id = '{id}'",
+                    value.to_string().replace('\'', "''")
+                ))
+                .await
+                .unwrap();
+        }
+        // Two conflicting forks: the tips' state groups disagree on the
+        // topic.
+        for (group, topic) in [(1_i64, "$topicA"), (2_i64, "$topicB")] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO state_groups (id, room_id, event_id) VALUES ({group}, \
+                     '!room:example.org', '{topic}')"
+                ))
+                .await
+                .unwrap();
+            for (event_type, state_key, event_id) in [
+                ("m.room.create", "", "$create"),
+                ("m.room.power_levels", "", "$power"),
+                ("m.room.member", "@alice:example.org", "$join"),
+                ("m.room.topic", "", topic),
+            ] {
+                ctx.database
+                    .execute_unprepared(&format!(
+                        "INSERT INTO state_groups_state (state_group, room_id, type, state_key, \
+                         event_id) VALUES ({group}, '!room:example.org', '{event_type}', \
+                         '{state_key}', '{event_id}')"
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }
+        for (event_id, group) in [("$tipA", 1_i64), ("$tipB", 2_i64)] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_to_state_groups (event_id, state_group) VALUES \
+                     ('{event_id}', {group})"
+                ))
+                .await
+                .unwrap();
+        }
+
+        let rules = event_auth::room_version_rules("1").unwrap();
+        let (state, group) =
+            state_before_at_tips(&ctx, &rules, &["$tipA".to_owned(), "$tipB".to_owned()])
+                .await
+                .expect("version 1 conflict must resolve through the v2 fallback");
+        assert!(group.is_none());
+        assert_eq!(
+            state.get(&("m.room.create".to_owned(), String::new())),
+            Some(&"$create".to_owned())
+        );
+        assert_eq!(
+            state.get(&("m.room.member".to_owned(), "@alice:example.org".to_owned())),
+            Some(&"$join".to_owned())
+        );
+        assert!(
+            matches!(
+                state
+                    .get(&("m.room.topic".to_owned(), String::new()))
+                    .map(String::as_str),
+                Some("$topicA" | "$topicB")
+            ),
+            "one fork's topic must win"
+        );
     }
 }

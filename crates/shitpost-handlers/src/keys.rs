@@ -694,24 +694,188 @@ fn counts_response(counts: HashMap<String, i32>) -> Result<Response> {
 // POST /keys/query — queryKeys
 // ---------------------------------------------------------------------------
 
+/// The federation endpoint that serves remote device and cross-signing keys.
+const FEDERATION_QUERY_KEYS: &str = "/_matrix/federation/v1/user/keys/query";
+
+/// The federation endpoint that serves remote one-time keys.
+const FEDERATION_CLAIM_KEYS: &str = "/_matrix/federation/v1/user/keys/claim";
+
+/// One signed federation key request. A `200` yields the reply body; a
+/// non-200, a transport failure (reported as `502`), or a body that is not a
+/// JSON object yields `(status, reason)` for the per-domain failure entry.
+async fn federated_keys_post(
+    ctx: &Ctx,
+    domain: &str,
+    uri: &str,
+    body: &JsonValue,
+) -> std::result::Result<JsonDict, (u16, String)> {
+    let (status, bytes) = crate::directory::federation_post(ctx, domain, uri, body)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY.as_u16(), error.to_string()))?;
+    if status != StatusCode::OK.as_u16() {
+        return Err((status, format!("Remote server answered {status}")));
+    }
+    let value: JsonValue = serde_json::from_slice(&bytes).map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY.as_u16(),
+            format!("Bad remote JSON: {error}"),
+        )
+    })?;
+    match value {
+        JsonValue::Object(object) => Ok(object),
+        _ => Err((
+            StatusCode::BAD_GATEWAY.as_u16(),
+            "Remote key reply is not an object".to_owned(),
+        )),
+    }
+}
+
+/// Record a per-destination failure in the response's `failures` map.
+fn per_domain_failure(
+    failures: &mut BTreeMap<String, JsonValue>,
+    domain: &str,
+    (status, message): (u16, String),
+) {
+    failures.insert(
+        domain.to_owned(),
+        json!({"status": status, "message": message}),
+    );
+}
+
+/// Fold a remote server's own `failures` map into ours.
+fn merge_remote_failures(failures: &mut BTreeMap<String, JsonValue>, remote: Option<&JsonValue>) {
+    let Some(remote) = remote.and_then(JsonValue::as_object) else {
+        return;
+    };
+    for (server, failure) in remote {
+        failures.insert(server.clone(), failure.clone());
+    }
+}
+
+/// A remote key-query reply, before conversion into ruma's raw-key maps.
+#[derive(Default, serde::Deserialize)]
+struct RemoteKeyReply {
+    #[serde(default)]
+    device_keys: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, JsonDict>>,
+    #[serde(default)]
+    master_keys: BTreeMap<OwnedUserId, JsonDict>,
+    #[serde(default)]
+    self_signing_keys: BTreeMap<OwnedUserId, JsonDict>,
+    #[serde(default)]
+    user_signing_keys: BTreeMap<OwnedUserId, JsonDict>,
+    #[serde(default)]
+    failures: BTreeMap<String, JsonValue>,
+}
+
+/// Fold one remote key-query reply into the response maps.
+fn merge_remote_keys(
+    reply: JsonDict,
+    device_keys: &mut BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Raw<DeviceKeys>>>,
+    master_keys: &mut BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
+    self_signing_keys: &mut BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
+    user_signing_keys: &mut BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
+    failures: &mut BTreeMap<String, JsonValue>,
+) -> std::result::Result<(), String> {
+    let reply: RemoteKeyReply =
+        serde_json::from_value(JsonValue::Object(reply)).map_err(|error| error.to_string())?;
+    for (user_id, devices) in &reply.device_keys {
+        for (device_id, device) in devices {
+            let keys = raw_device_keys(device).map_err(|error| error.to_string())?;
+            device_keys
+                .entry(user_id.clone())
+                .or_default()
+                .insert(device_id.clone(), keys);
+        }
+    }
+    for (user_id, key) in &reply.master_keys {
+        master_keys.insert(
+            user_id.clone(),
+            raw_cross_signing_key(key).map_err(|error| error.to_string())?,
+        );
+    }
+    for (user_id, key) in &reply.self_signing_keys {
+        self_signing_keys.insert(
+            user_id.clone(),
+            raw_cross_signing_key(key).map_err(|error| error.to_string())?,
+        );
+    }
+    for (user_id, key) in &reply.user_signing_keys {
+        user_signing_keys.insert(
+            user_id.clone(),
+            raw_cross_signing_key(key).map_err(|error| error.to_string())?,
+        );
+    }
+    merge_remote_failures(
+        failures,
+        Some(&JsonValue::Object(
+            reply
+                .failures
+                .into_iter()
+                .collect::<serde_json::Map<_, _>>(),
+        )),
+    );
+    Ok(())
+}
+
+/// A remote key-claim reply, before conversion into ruma's raw-key maps.
+#[derive(Default, serde::Deserialize)]
+struct RemoteClaimReply {
+    #[serde(default)]
+    one_time_keys:
+        BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, BTreeMap<OwnedOneTimeKeyId, JsonValue>>>,
+    #[serde(default)]
+    failures: BTreeMap<String, JsonValue>,
+}
+
+/// Fold one remote key-claim reply into the response map.
+fn merge_remote_claims(
+    reply: JsonDict,
+    one_time_keys: &mut BTreeMap<
+        OwnedUserId,
+        BTreeMap<OwnedDeviceId, BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>>,
+    >,
+    failures: &mut BTreeMap<String, JsonValue>,
+) -> std::result::Result<(), String> {
+    let reply: RemoteClaimReply =
+        serde_json::from_value(JsonValue::Object(reply)).map_err(|error| error.to_string())?;
+    for (user_id, devices) in &reply.one_time_keys {
+        for (device_id, keys) in devices {
+            for (key_id, key) in keys {
+                let key = raw_one_time_key(key).map_err(|error| error.to_string())?;
+                one_time_keys
+                    .entry(user_id.clone())
+                    .or_default()
+                    .entry(device_id.clone())
+                    .or_default()
+                    .insert(key_id.clone(), key);
+            }
+        }
+    }
+    failures.extend(reply.failures);
+    Ok(())
+}
+
 /// `POST /_matrix/client/v3/keys/query` — queryKeys
 ///
 /// Synapse: `rest/client/keys.py:KeyQueryServlet` +
 /// `handlers/e2e_keys.py:query_devices` + `query_local_devices` +
-/// `get_cross_signing_keys_from_cache`. Local users only: remote users are a
-/// federation seam and are reported under `failures` instead of keys.
+/// `get_cross_signing_keys_from_cache`. Local users are served from the
+/// repository; remote users are split per destination server and queried over
+/// signed federation, one concurrent request per server, with a failure for a
+/// server recorded under `failures` while the others still answer.
 pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authed_session(ctx, &request, true).await?;
     let request = parse_request::<get_keys::v3::Request>(request, 0)?;
 
     let mut local_query: Vec<(String, Option<String>)> = Vec::new();
-    let mut remote_domains: Vec<String> = Vec::new();
+    let mut remote_users: BTreeMap<String, BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>> =
+        BTreeMap::new();
     for (user_id, device_ids) in &request.device_keys {
         if !is_local(ctx, user_id) {
-            let domain = user_id.server_name().as_str().to_owned();
-            if !remote_domains.contains(&domain) {
-                remote_domains.push(domain);
-            }
+            remote_users
+                .entry(user_id.server_name().as_str().to_owned())
+                .or_default()
+                .insert(user_id.clone(), device_ids.clone());
             continue;
         }
         if device_ids.is_empty() {
@@ -784,12 +948,31 @@ pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         }
     }
 
+    // One signed request per destination, each carrying only that server's
+    // users (Synapse `query_remote_devices`).
+    let remote_requests = remote_users.iter().map(|(domain, users)| async move {
+        let body = json!({"device_keys": users});
+        let result = federated_keys_post(ctx, domain, FEDERATION_QUERY_KEYS, &body).await;
+        (domain.as_str(), result)
+    });
+    let remote_results = futures_util::future::join_all(remote_requests).await;
+
     let mut failures = BTreeMap::new();
-    for domain in remote_domains {
-        failures.insert(
-            domain,
-            json!({"status": 503, "message": "Federation is not supported"}),
-        );
+    for (domain, result) in remote_results {
+        let result = result.and_then(|reply| {
+            merge_remote_keys(
+                reply,
+                &mut device_keys,
+                &mut master_keys,
+                &mut self_signing_keys,
+                &mut user_signing_keys,
+                &mut failures,
+            )
+            .map_err(|message| (StatusCode::BAD_GATEWAY.as_u16(), message))
+        });
+        if let Err(failure) = result {
+            per_domain_failure(&mut failures, domain, failure);
+        }
     }
 
     let mut response = get_keys::v3::Response::new();
@@ -812,21 +995,26 @@ pub async fn query_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 /// Synapse: `rest/client/keys.py:OneTimeKeyServlet` +
 /// `handlers/e2e_keys.py:claim_one_time_keys` + `claim_local_one_time_keys`.
 /// Claims one one-time key per (user, device, algorithm), oldest first,
-/// falling back to the fallback key when none remain. Remote users are a
-/// federation seam and land in `failures`.
+/// falling back to the fallback key when none remain. Remote users are split
+/// per destination server and claimed over signed federation, one concurrent
+/// request per server, with a failure for a server recorded under `failures`
+/// while the others still answer.
 pub async fn claim_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _session = authed_session(ctx, &request, true).await?;
     let request = parse_request::<claim_keys::v3::Request>(request, 0)?;
 
     // Synapse hard-codes a count of 1 for the stable endpoint.
     let mut local_query: Vec<(String, String, String, u32)> = Vec::new();
-    let mut remote_domains: Vec<String> = Vec::new();
+    let mut remote_users: BTreeMap<
+        String,
+        BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, OneTimeKeyAlgorithm>>,
+    > = BTreeMap::new();
     for (user_id, devices) in &request.one_time_keys {
         if !is_local(ctx, user_id) {
-            let domain = user_id.server_name().as_str().to_owned();
-            if !remote_domains.contains(&domain) {
-                remote_domains.push(domain);
-            }
+            remote_users
+                .entry(user_id.server_name().as_str().to_owned())
+                .or_default()
+                .insert(user_id.clone(), devices.clone());
             continue;
         }
         for (device_id, algorithm) in devices {
@@ -881,12 +1069,24 @@ pub async fn claim_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         }
     }
 
+    // One signed request per destination, each carrying only that server's
+    // users (Synapse `claim_remote_one_time_keys`).
+    let remote_requests = remote_users.iter().map(|(domain, users)| async move {
+        let body = json!({"one_time_keys": users});
+        let result = federated_keys_post(ctx, domain, FEDERATION_CLAIM_KEYS, &body).await;
+        (domain.as_str(), result)
+    });
+    let remote_results = futures_util::future::join_all(remote_requests).await;
+
     let mut failures = BTreeMap::new();
-    for domain in remote_domains {
-        failures.insert(
-            domain,
-            json!({"status": 503, "message": "Federation is not supported"}),
-        );
+    for (domain, result) in remote_results {
+        let result = result.and_then(|reply| {
+            merge_remote_claims(reply, &mut merged, &mut failures)
+                .map_err(|message| (StatusCode::BAD_GATEWAY.as_u16(), message))
+        });
+        if let Err(failure) = result {
+            per_domain_failure(&mut failures, domain, failure);
+        }
     }
 
     let mut response = claim_keys::v3::Response::new(merged);
@@ -1186,6 +1386,7 @@ pub async fn upload_cross_signing_keys(ctx: &Ctx, request: HttpRequest<Bytes>) -
             &flows,
             &client_body,
             "reset the device signing key on your account",
+            None,
         )
         .await?
         {
@@ -2304,9 +2505,13 @@ mod tests {
     //! layer. They assert the wire shape and the error codes, including the
     //! auth failures, the way the integration tests will.
 
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use ruma::signatures::{Ed25519KeyPair, sign_json};
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
     use shitpost_core::config::{
         EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
@@ -2425,6 +2630,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -2461,6 +2668,119 @@ mod tests {
             user_id,
             device_id,
         }
+    }
+
+    /// A deterministic federation signer for signed remote requests.
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: b64(&self.0.sign(bytes).to_bytes()),
+            })
+        }
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    /// The seeded server, wired for `http://` federation over an empty
+    /// directory.
+    async fn federated_server() -> TestServer {
+        let mut server = test_server().await;
+        server.ctx.config.cluster = shitpost_core::config::ClusterConfig {
+            federation_insecure: true,
+            ..Default::default()
+        };
+        server.ctx.cluster = Some(Cluster::from_directory(
+            server.ctx.config.cluster.clone(),
+            Arc::new(MemoryDirectory::default()),
+        ));
+        server.ctx.signer = Some(Arc::new(TestSigner::new()));
+        server
+    }
+
+    /// The seeded server as a single-region process: no placement directory,
+    /// but a signer and plain-HTTP federation.
+    async fn standalone_server() -> TestServer {
+        let mut server = test_server().await;
+        server.ctx.config.cluster = shitpost_core::config::ClusterConfig {
+            federation_insecure: true,
+            ..Default::default()
+        };
+        server.ctx.signer = Some(Arc::new(TestSigner::new()));
+        server
+    }
+
+    type SeenRequests = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// An ephemeral federation stub whose server name is its address. The
+    /// responder gets `(server_name, method, path, body)`.
+    async fn spawn_federation_stub(
+        responder: impl Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + Clone + 'static,
+    ) -> (String, SeenRequests) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen: SeenRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let name = server_name.clone();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let responder = responder.clone();
+            let seen = seen_server.clone();
+            let name = name.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (status, response) = responder(&name, &method, &path, &body);
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(response))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        (server_name, seen)
     }
 
     async fn response_json(response: Response) -> JsonValue {
@@ -2838,6 +3158,249 @@ mod tests {
             json["one_time_keys"]["@alice:example.org"]["DEVICE"]
                 .get("signed_curve25519:AAAAHg")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn query_and_claim_reach_local_and_remote_servers() {
+        let server = federated_server().await;
+        let (remote, seen) = spawn_federation_stub(|name, _method, path, _body| match path {
+            FEDERATION_QUERY_KEYS => {
+                let bob = format!("@bob:{name}");
+                (
+                    200,
+                    json!({
+                        "device_keys": {
+                            (bob.clone()): {
+                                "BOBDEVICE": {
+                                    "user_id": bob.clone(),
+                                    "device_id": "BOBDEVICE",
+                                    "algorithms": [],
+                                    "keys": {},
+                                    "signatures": {},
+                                },
+                            },
+                        },
+                        "master_keys": {
+                            (bob.clone()): {
+                                "user_id": bob.clone(),
+                                "usage": ["master"],
+                                "keys": {"ed25519:bobkey": "bobkey"},
+                            },
+                        },
+                    })
+                    .to_string(),
+                )
+            }
+            FEDERATION_CLAIM_KEYS => {
+                let bob = format!("@bob:{name}");
+                (
+                    200,
+                    json!({
+                        "one_time_keys": {
+                            (bob): {
+                                "BOBDEVICE": {
+                                    "signed_curve25519:REMOTE": {
+                                        "key": "remote", "signatures": {},
+                                    },
+                                },
+                            },
+                        },
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, "{}".to_owned()),
+        })
+        .await;
+
+        // One local device key and one local one-time key.
+        let upload = json!({
+            "device_keys": device_keys_json(&server),
+            "one_time_keys": {"signed_curve25519:AAAAHQ": {"key": "local"}},
+        });
+        upload_keys(
+            &server.ctx,
+            server.request("POST", "/_matrix/client/v3/keys/upload", upload),
+        )
+        .await
+        .unwrap();
+        let bob: OwnedUserId = format!("@bob:{remote}").try_into().unwrap();
+        let bob = bob.to_string();
+
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {"@alice:example.org": [], (bob.clone()): []}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(json["device_keys"]["@alice:example.org"]["DEVICE"].is_object());
+        assert_eq!(
+            json["device_keys"][&bob]["BOBDEVICE"]["device_id"],
+            "BOBDEVICE"
+        );
+        assert!(json["master_keys"][&bob].is_object());
+        assert!(
+            json.get("failures")
+                .is_none_or(|failures| failures.as_object().is_some_and(|map| map.is_empty()))
+        );
+
+        // Each remote request carried only that server's users.
+        let query_body: JsonValue = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, path, _)| path == FEDERATION_QUERY_KEYS)
+            .map(|(_, _, body)| serde_json::from_str(body).unwrap())
+            .expect("a remote query");
+        assert_eq!(query_body["device_keys"].as_object().unwrap().len(), 1);
+        assert!(query_body["device_keys"].get(&bob).is_some());
+        assert!(
+            query_body["device_keys"]
+                .get("@alice:example.org")
+                .is_none()
+        );
+
+        let response = claim_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/claim",
+                json!({"one_time_keys": {
+                    "@alice:example.org": {"DEVICE": "signed_curve25519"},
+                    (bob.clone()): {"BOBDEVICE": "signed_curve25519"},
+                }}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(
+            json["one_time_keys"]["@alice:example.org"]["DEVICE"]
+                .get("signed_curve25519:AAAAHQ")
+                .is_some()
+        );
+        assert!(
+            json["one_time_keys"][&bob]["BOBDEVICE"]
+                .get("signed_curve25519:REMOTE")
+                .is_some()
+        );
+        assert!(
+            json.get("failures")
+                .is_none_or(|failures| failures.as_object().is_some_and(|map| map.is_empty()))
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_failure_lands_in_failures_while_local_keys_return() {
+        let server = federated_server().await;
+        let (remote, _seen) =
+            spawn_federation_stub(|_name, _method, _path, _body| (500, "{}".to_owned())).await;
+
+        let upload = json!({
+            "device_keys": device_keys_json(&server),
+            "one_time_keys": {"signed_curve25519:AAAAHQ": {"key": "local"}},
+        });
+        upload_keys(
+            &server.ctx,
+            server.request("POST", "/_matrix/client/v3/keys/upload", upload),
+        )
+        .await
+        .unwrap();
+        let bob = format!("@bob:{remote}");
+
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {"@alice:example.org": [], (bob.clone()): []}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(json["device_keys"]["@alice:example.org"]["DEVICE"].is_object());
+        assert_eq!(json["failures"][&remote]["status"], json!(500));
+        assert!(json["failures"][&remote]["message"].is_string());
+
+        let response = claim_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/claim",
+                json!({"one_time_keys": {
+                    "@alice:example.org": {"DEVICE": "signed_curve25519"},
+                    (bob): {"BOBDEVICE": "signed_curve25519"},
+                }}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert!(
+            json["one_time_keys"]["@alice:example.org"]["DEVICE"]
+                .get("signed_curve25519:AAAAHQ")
+                .is_some()
+        );
+        assert_eq!(json["failures"][&remote]["status"], json!(500));
+    }
+
+    #[tokio::test]
+    async fn standalone_query_reaches_a_remote_server_without_a_cluster() {
+        let server = standalone_server().await;
+        let (remote, seen) = spawn_federation_stub(|name, _method, _path, _body| {
+            let bob = format!("@bob:{name}");
+            (
+                200,
+                json!({
+                    "device_keys": {
+                        (bob.clone()): {
+                            "BOBDEVICE": {
+                                "user_id": bob,
+                                "device_id": "BOBDEVICE",
+                                "algorithms": [],
+                                "keys": {},
+                                "signatures": {},
+                            },
+                        },
+                    },
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let bob = format!("@bob:{remote}");
+
+        let response = query_keys(
+            &server.ctx,
+            server.request(
+                "POST",
+                "/_matrix/client/v3/keys/query",
+                json!({"device_keys": {(bob.clone()): []}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let json = response_json(response).await;
+        assert_eq!(
+            json["device_keys"][&bob]["BOBDEVICE"]["device_id"],
+            "BOBDEVICE"
+        );
+        assert!(
+            json.get("failures")
+                .is_none_or(|failures| failures.as_object().is_some_and(|map| map.is_empty()))
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(method, path, _)| method == "POST" && path == FEDERATION_QUERY_KEYS)
         );
     }
 

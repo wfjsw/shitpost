@@ -6,10 +6,11 @@
 //! the bare `UiaaInfo` 401 body (Synapse's `InteractiveAuthIncompleteError`
 //! wire shape); there is no second error type.
 //!
-//! The stages we implement are exactly the ones `docs/design/RESOLVED.md`
-//! pins: `m.login.dummy`, `m.login.password` (reauth), and
-//! `m.login.registration_token`. Recaptcha / terms / email / msisdn / SSO
-//! stages need providers this server does not have and are never advertised.
+//! Registration flows are built from what the deployment can actually
+//! complete: the registration token when verification is required, the terms
+//! stage when a policy is configured, email / msisdn when that medium has a
+//! delivery channel, and SSO when an IdP is configured. Reauth uses the
+//! password stage. `m.login.dummy` is always the no-work choice.
 
 use std::collections::HashMap;
 
@@ -29,6 +30,12 @@ pub const SESSION_KEY_PASSWORD_HASH: &str = "password_hash";
 pub const SESSION_KEY_REGISTERED_USER_ID: &str = "registered_user_id";
 pub const SESSION_KEY_REQUEST_USER_ID: &str = "request_user_id";
 pub const SESSION_KEY_REGISTRATION_TOKEN: &str = "m.login.registration_token";
+/// Validated `threepidCreds` of a completed email stage.
+pub const SESSION_KEY_THREEPID_EMAIL: &str = "m.login.email.identity";
+/// Validated `threepidCreds` of a completed msisdn stage.
+pub const SESSION_KEY_THREEPID_MSISDN: &str = "m.login.msisdn";
+/// Marker the SSO callback writes once the IdP returned for this session.
+pub const SESSION_KEY_SSO: &str = "m.login.sso";
 
 /// Synapse `SESSION_EXPIRE_MS` (48h): sessions older than this are invisible
 /// and the reaper deletes them. Expiry is a row's `creation_time`, never a
@@ -81,6 +88,7 @@ pub fn uiaa_info(
     session_id: &str,
     completed: &[String],
     auth_error: Option<StandardErrorBody>,
+    params: Option<&JsonValue>,
 ) -> UiaaInfo {
     let flows: Vec<AuthFlow> = flows
         .iter()
@@ -98,24 +106,63 @@ pub fn uiaa_info(
         .map(|stage| AuthType::from(stage.as_str()))
         .collect();
     info.auth_error = auth_error.map(Box::new);
+    if let Some(params) = params
+        && params.as_object().is_some_and(|object| !object.is_empty())
+    {
+        info.params = serde_json::value::to_raw_value(params).ok();
+    }
     info
 }
 
-/// The registration UIAA flows (Synapse `_calculate_registration_flows`
-/// reduced to the stages this server offers).
+/// The registration UIAA flows (Synapse `_calculate_registration_flows`).
 ///
-/// `m.login.dummy` alone when registration needs no verification. Otherwise
-/// the registration-token stage is required as well (Synapse
-/// `registration_requires_token` prepends the stage to every flow).
-pub fn registration_flows(enable_registration_without_verification: bool) -> Vec<Vec<String>> {
-    if enable_registration_without_verification {
-        vec![vec!["m.login.dummy".to_owned()]]
-    } else {
-        vec![vec![
-            "m.login.registration_token".to_owned(),
-            "m.login.dummy".to_owned(),
-        ]]
+/// The required preamble is the registration token (when verification is
+/// required) plus terms (when configured); the last stage is a choice between
+/// `m.login.dummy` and whichever real verification channels exist. A stage is
+/// only registered when it can complete: email and msisdn need a delivery
+/// channel, SSO needs an IdP.
+pub fn registration_flows(ctx: &Ctx) -> Vec<Vec<String>> {
+    let mut required: Vec<String> = Vec::new();
+    if !ctx
+        .config
+        .registration
+        .enable_registration_without_verification
+    {
+        required.push("m.login.registration_token".to_owned());
     }
+    if ctx.config.terms.is_configured() {
+        required.push("m.login.terms".to_owned());
+    }
+
+    let mut choices: Vec<&str> = vec!["m.login.dummy"];
+    if crate::threepid::medium_available(ctx, "email") {
+        choices.push(SESSION_KEY_THREEPID_EMAIL);
+    }
+    if crate::threepid::medium_available(ctx, "msisdn") {
+        choices.push(SESSION_KEY_THREEPID_MSISDN);
+    }
+    if ctx.config.idp.is_enabled() {
+        choices.push(SESSION_KEY_SSO);
+    }
+
+    choices
+        .into_iter()
+        .map(|choice| {
+            let mut flow = required.clone();
+            flow.push(choice.to_owned());
+            flow
+        })
+        .collect()
+}
+
+/// The per-stage `UiaaInfo.params` for a registration: the terms policy when
+/// one is configured.
+pub fn registration_stage_params(ctx: &Ctx) -> JsonValue {
+    let mut params = serde_json::Map::new();
+    if ctx.config.terms.is_configured() {
+        params.insert("m.login.terms".to_owned(), ctx.config.terms.params());
+    }
+    JsonValue::Object(params)
 }
 
 /// Verify the UIAA stages a request has satisfied so far, extending the
@@ -134,6 +181,7 @@ pub async fn check_ui_auth(
     flows: &[Vec<String>],
     client_body: &JsonValue,
     description: &str,
+    params: Option<&JsonValue>,
 ) -> Result<Checked> {
     let authdict = client_body
         .get("auth")
@@ -210,7 +258,7 @@ pub async fn check_ui_auth(
 
     if authdict.is_empty() {
         return Ok(Checked::More {
-            error: uiaa_error(&uiaa_info(flows, &session_id, &[], None)),
+            error: uiaa_error(&uiaa_info(flows, &session_id, &[], None, params)),
             session_id,
         });
     }
@@ -245,7 +293,13 @@ pub async fn check_ui_auth(
     let mut completed: Vec<String> = creds.keys().cloned().collect();
     completed.sort();
     Ok(Checked::More {
-        error: uiaa_error(&uiaa_info(flows, &session_id, &completed, auth_error)),
+        error: uiaa_error(&uiaa_info(
+            flows,
+            &session_id,
+            &completed,
+            auth_error,
+            params,
+        )),
         session_id,
     })
 }
@@ -276,11 +330,13 @@ async fn check_stage(
 ) -> Result<JsonValue> {
     let submission = JsonValue::Object(authdict.clone());
     match stage {
-        // Synapse `DummyAuthChecker` / `TermsAuthChecker`: always accept. We
-        // only advertise dummy; terms is accepted if presented because its
-        // checker is the same trivially-true stage.
-        "m.login.dummy" | "m.login.terms" => Ok(JsonValue::Bool(true)),
+        // Synapse `DummyAuthChecker`.
+        "m.login.dummy" => Ok(JsonValue::Bool(true)),
+        "m.login.terms" => check_terms(ctx, authdict),
         "m.login.registration_token" => check_registration_token(ctx, session_id, authdict).await,
+        SESSION_KEY_THREEPID_EMAIL => check_threepid(ctx, session_id, "email", authdict).await,
+        SESSION_KEY_THREEPID_MSISDN => check_threepid(ctx, session_id, "msisdn", authdict).await,
+        SESSION_KEY_SSO => check_sso(ctx, session_id).await,
         // Password reauth: the auth dict is itself a login submission
         // (Synapse's `_check_auth_dict` fallback to `validate_login`).
         _ => {
@@ -289,6 +345,101 @@ async fn check_stage(
             Ok(JsonValue::String(validated.user_id.to_string()))
         }
     }
+}
+
+/// Synapse `TermsAuthChecker.check_auth` / `TermsHandler.check_terms`: every
+/// configured policy must be present at the configured version. A server with
+/// no policy accepts the stage trivially.
+fn check_terms(ctx: &Ctx, authdict: &serde_json::Map<String, JsonValue>) -> Result<JsonValue> {
+    if !ctx.config.terms.is_configured() {
+        return Ok(JsonValue::Bool(true));
+    }
+    let policies = authdict
+        .get("policies")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| ApiError::missing_param("Missing 'policies' argument"))?;
+    let accepted = policies
+        .get("terms_of_service")
+        .and_then(|policy| policy.get("version"))
+        .and_then(JsonValue::as_str);
+    if accepted != Some(ctx.config.terms.version.as_str()) {
+        return Err(ApiError::invalid_param(
+            "Policy 'terms_of_service' version mismatch",
+        ));
+    }
+    Ok(JsonValue::Bool(true))
+}
+
+/// Synapse `EmailIdentityAuthChecker` / `MsisdnAuthChecker`: the presented
+/// `threepidCreds` must name an unconsumed validation session of this medium.
+/// The validated address is stored on the session so registration can bind it
+/// after the account exists.
+async fn check_threepid(
+    ctx: &Ctx,
+    session_id: &str,
+    medium: &str,
+    authdict: &serde_json::Map<String, JsonValue>,
+) -> Result<JsonValue> {
+    let creds = authdict
+        .get("threepid_creds")
+        .or_else(|| authdict.get("threepidCreds"))
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| ApiError::missing_param("Missing 'threepid_creds' argument"))?;
+    let sid = creds
+        .get("sid")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing 'sid'"))?;
+    let client_secret = creds
+        .get("client_secret")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing 'client_secret'"))?;
+
+    let validation =
+        repo::accounts::get_threepid_validation_session(&ctx.database, Some(sid), client_secret)
+            .await?;
+    let Some(validation) = validation.filter(|row| {
+        row.medium == medium && !row.address.is_empty() && row.validated_at.is_some()
+    }) else {
+        return Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidAuthFailed,
+            "Validation session not complete",
+        ));
+    };
+
+    let stored = json!({
+        "medium": validation.medium,
+        "address": validation.address,
+        "sid": validation.session_id,
+        "client_secret": validation.client_secret,
+    });
+    crate::auth::session_store::set_data_key(
+        ctx,
+        session_id,
+        if medium == "email" {
+            SESSION_KEY_THREEPID_EMAIL
+        } else {
+            SESSION_KEY_THREEPID_MSISDN
+        },
+        &stored,
+    )
+    .await?;
+    Ok(stored)
+}
+
+/// Synapse `SSOAuthChecker`: the IdP callback must already have marked this
+/// very UIAA session complete. A client cannot satisfy the stage by merely
+/// naming it.
+async fn check_sso(ctx: &Ctx, session_id: &str) -> Result<JsonValue> {
+    let creds = crate::auth::session_store::completed(ctx, session_id).await?;
+    if !creds.contains_key(SESSION_KEY_SSO) {
+        return Err(ApiError::new(
+            http::StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "SSO authorisation not completed",
+        ));
+    }
+    Ok(JsonValue::Bool(true))
 }
 
 /// Synapse `RegistrationTokenAuthChecker`.
@@ -376,15 +527,64 @@ pub async fn set_session_data_in_txn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shitpost_data::sea_orm::ConnectionTrait;
+
+    fn test_config() -> shitpost_core::Config {
+        use shitpost_core::config::{
+            EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
+        };
+        shitpost_core::Config {
+            registration: RegistrationConfig {
+                enable_registration: true,
+                enable_registration_without_verification: true,
+                enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
+                registration_shared_secret: None,
+                registration_token_validity: std::time::Duration::from_secs(60),
+            },
+            ldap: shitpost_core::config::LdapConfig::default(),
+            cluster: shitpost_core::config::ClusterConfig::default(),
+            idp: IdpConfig::default(),
+            threepid: ThreepidConfig::default(),
+            media: MediaConfig::default(),
+            turn: TurnConfig::default(),
+            ephemeral: EphemeralConfig::default(),
+            server_name: "example.org".try_into().unwrap(),
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            ..Default::default()
+        }
+    }
+
+    fn test_ctx() -> Ctx {
+        test_ctx_block_on(Ctx::new(
+            test_config(),
+            shitpost_data::DatabaseConnection::default(),
+        ))
+        .unwrap()
+    }
+
+    fn test_ctx_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
 
     #[test]
     fn registration_flows_follow_the_verification_config() {
+        let ctx = test_ctx();
         assert_eq!(
-            registration_flows(true),
+            registration_flows(&ctx),
             vec![vec!["m.login.dummy".to_owned()]]
         );
+        let mut ctx = test_ctx();
+        ctx.config
+            .registration
+            .enable_registration_without_verification = false;
         assert_eq!(
-            registration_flows(false),
+            registration_flows(&ctx),
             vec![vec![
                 "m.login.registration_token".to_owned(),
                 "m.login.dummy".to_owned()
@@ -393,8 +593,31 @@ mod tests {
     }
 
     #[test]
+    fn registration_flows_add_only_completable_stages() {
+        let mut ctx = test_ctx();
+        ctx.config.terms.url = Some("https://example.org/terms".to_owned());
+        ctx.config.smtp.url = Some("smtp://localhost:25".to_owned());
+        let flows = registration_flows(&ctx);
+        assert_eq!(
+            flows,
+            vec![
+                vec!["m.login.terms".to_owned(), "m.login.dummy".to_owned()],
+                vec![
+                    "m.login.terms".to_owned(),
+                    "m.login.email.identity".to_owned()
+                ],
+            ]
+        );
+        let params = registration_stage_params(&ctx);
+        assert_eq!(
+            params["m.login.terms"]["policies"]["terms_of_service"]["version"],
+            json!("1.0")
+        );
+    }
+
+    #[test]
     fn uiaa_info_serialises_the_bare_incomplete_shape() {
-        let info = uiaa_info(&[vec!["m.login.dummy".to_owned()]], "sess", &[], None);
+        let info = uiaa_info(&[vec!["m.login.dummy".to_owned()]], "sess", &[], None, None);
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["session"], "sess");
         assert_eq!(json["flows"], json!([{ "stages": ["m.login.dummy"] }]));
@@ -402,6 +625,158 @@ mod tests {
         assert!(json.get("completed").is_none());
         // Incomplete auth carries no errcode.
         assert!(json.get("errcode").is_none());
+    }
+
+    fn error_message(error: &ApiError) -> String {
+        match &error.0.body {
+            ErrorBody::Standard(standard) => standard.message.clone(),
+            ErrorBody::Json(_) | ErrorBody::NotJson { .. } => "json".to_owned(),
+        }
+    }
+
+    #[test]
+    fn terms_checker_requires_the_configured_policy_version() {
+        let mut ctx = test_ctx();
+        ctx.config.terms.url = Some("https://example.org/terms".to_owned());
+        ctx.config.terms.version = "1.2".to_owned();
+
+        let missing = json!({});
+        assert_eq!(
+            error_message(&check_terms(&ctx, missing.as_object().unwrap()).unwrap_err()),
+            "Missing 'policies' argument"
+        );
+        let wrong = json!({ "policies": { "terms_of_service": { "version": "1.0" } } });
+        assert_eq!(
+            error_message(&check_terms(&ctx, wrong.as_object().unwrap()).unwrap_err()),
+            "Policy 'terms_of_service' version mismatch"
+        );
+        let accepted = json!({ "policies": { "terms_of_service": { "version": "1.2" } } });
+        assert_eq!(
+            check_terms(&ctx, accepted.as_object().unwrap()).unwrap(),
+            JsonValue::Bool(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn email_checker_accepts_only_a_validated_matching_session_once() {
+        let ctx = db_ctx().await;
+        let session_id = start_session(&ctx).await;
+        let now = login::now_ms();
+        repo::accounts::start_or_continue_validation_session(
+            &ctx.database,
+            "email",
+            "a@example.org",
+            "sid",
+            "sec",
+            1,
+            None,
+            "tok",
+            now + 60_000,
+        )
+        .await
+        .unwrap();
+
+        let auth = json!({ "threepid_creds": { "sid": "sid", "client_secret": "sec" } });
+        let auth = auth.as_object().unwrap();
+        // Not validated yet.
+        assert_eq!(
+            error_message(
+                &check_threepid(&ctx, &session_id, "email", auth)
+                    .await
+                    .unwrap_err()
+            ),
+            "Validation session not complete"
+        );
+        repo::accounts::validate_threepid_session(&ctx.database, "sid", "sec", "tok", now)
+            .await
+            .unwrap();
+        // Wrong medium and wrong secret both refuse.
+        assert!(
+            check_threepid(&ctx, &session_id, "msisdn", auth)
+                .await
+                .is_err()
+        );
+        let wrong_secret = json!({ "threepid_creds": { "sid": "sid", "client_secret": "nope" } });
+        assert!(
+            check_threepid(
+                &ctx,
+                &session_id,
+                "email",
+                wrong_secret.as_object().unwrap()
+            )
+            .await
+            .is_err()
+        );
+        // The validated address is stored against the session.
+        let stored = check_threepid(&ctx, &session_id, "email", auth)
+            .await
+            .unwrap();
+        assert_eq!(stored["address"], json!("a@example.org"));
+        let data =
+            crate::auth::session_store::data_key(&ctx, &session_id, SESSION_KEY_THREEPID_EMAIL)
+                .await
+                .unwrap()
+                .expect("stored creds");
+        assert_eq!(data["sid"], json!("sid"));
+    }
+
+    #[tokio::test]
+    async fn sso_checker_requires_the_callback_to_complete_the_session() {
+        let ctx = db_ctx().await;
+        let session_id = start_session(&ctx).await;
+        assert_eq!(
+            error_message(&check_sso(&ctx, &session_id).await.unwrap_err()),
+            "SSO authorisation not completed"
+        );
+        crate::auth::session_store::mark_complete(
+            &ctx,
+            &session_id,
+            SESSION_KEY_SSO,
+            &JsonValue::Bool(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            check_sso(&ctx, &session_id).await.unwrap(),
+            JsonValue::Bool(true)
+        );
+    }
+
+    async fn start_session(ctx: &Ctx) -> String {
+        crate::auth::session_store::create(
+            ctx,
+            &json!({}),
+            "/_matrix/client/v3/register",
+            "POST",
+            "register a new account",
+        )
+        .await
+        .unwrap()
+        .session_id
+    }
+
+    async fn db_ctx() -> Ctx {
+        use shitpost_data::sea_orm::{ConnectOptions, Database};
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opt).await.unwrap();
+        for file in [
+            include_str!("../../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../../shitpost-data/src/migrations/0200_auth.sql"),
+        ] {
+            let body: String = file
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for chunk in body.split(';') {
+                let chunk = chunk.trim();
+                if !chunk.is_empty() {
+                    db.execute_unprepared(chunk).await.expect("migration");
+                }
+            }
+        }
+        Ctx::new(test_config(), db).await.unwrap()
     }
 
     #[test]
@@ -416,6 +791,7 @@ mod tests {
             "sess",
             &["m.login.dummy".to_owned()],
             Some(failure),
+            None,
         );
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["errcode"], "M_UNAUTHORIZED");

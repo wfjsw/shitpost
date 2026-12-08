@@ -62,7 +62,7 @@ use shitpost_data::sea_orm::TransactionTrait;
 
 use crate::Ctx;
 use crate::event_auth;
-use crate::message::{UnsignedExtras, wire_json};
+use crate::message::{UnsignedExtras, wire_stored};
 use crate::visibility;
 use shitpost_ephemeral::Temp;
 
@@ -1262,7 +1262,7 @@ async fn stripped_state(
         else {
             continue;
         };
-        let json = crate::message::wire_json(&stored.event, &UnsignedExtras::new())?;
+        let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
         out.push(raw_of(&stripped_view(&json))?);
     }
     // Synapse `encode_invited` / `encode_knocked` always append the invite /
@@ -1289,7 +1289,7 @@ async fn stripped_state(
                 .map_err(db)?
             {
                 Some(stored) => {
-                    let json = crate::message::wire_json(&stored.event, &UnsignedExtras::new())?;
+                    let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
                     stripped_view(&json)
                 }
                 // The membership row outlived its event body: still emit the
@@ -3021,7 +3021,7 @@ async fn to_sync_timeline_raw(
     if let Some((_, delay_id)) = delayed.get(&event_id).filter(|_| is_delayed) {
         extras.insert("delay_id".to_owned(), json!(delay_id));
     }
-    let mut json = wire_json(&event.event, &extras)?;
+    let mut json = wire_stored(event, &extras)?;
     if let Some(object) = json.as_object_mut() {
         object.remove("room_id");
         if is_delayed
@@ -3036,7 +3036,7 @@ async fn to_sync_timeline_raw(
 
 fn to_sync_state_raw(event: &StoredEvent) -> Result<Raw<ruma::events::AnySyncStateEvent>> {
     let extras = UnsignedExtras::new();
-    let mut json = wire_json(&event.event, &extras)?;
+    let mut json = wire_stored(event, &extras)?;
     if let Some(object) = json.as_object_mut() {
         object.remove("room_id");
     }
@@ -3433,7 +3433,7 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             .await
             .map_err(db)?;
         let Some(stored) = stored else { continue };
-        let json = crate::message::wire_json(&stored.event, &UnsignedExtras::new())?;
+        let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
         let mut sync_json = json;
         if let Some(object) = sync_json.as_object_mut() {
             object.remove("room_id");
@@ -3643,6 +3643,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },
@@ -5648,6 +5650,7 @@ mod tests {
                 event: std::sync::Arc::new(serde_json::from_value(json).expect("timeline event")),
                 stream_ordering: stream,
                 topological_ordering: stream,
+                replaces_state: None,
             }
         };
         db.execute_unprepared(
@@ -5824,6 +5827,7 @@ mod tests {
                 event: std::sync::Arc::new(serde_json::from_value(json).expect("timeline event")),
                 stream_ordering: stream,
                 topological_ordering: stream,
+                replaces_state: None,
             }
         };
         db.execute_unprepared(
@@ -7903,6 +7907,7 @@ mod tests {
                 event: std::sync::Arc::new(serde_json::from_value(json).expect("timeline event")),
                 stream_ordering: 1,
                 topological_ordering: 1,
+                replaces_state: None,
             }
         };
         let msg = event("$msg", "m.room.message", "@alice:example.org");

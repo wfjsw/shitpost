@@ -27,7 +27,7 @@ use shitpost_core::types::{Session, StoredEvent};
 use shitpost_core::{ApiError, Result, RoomStreamToken, StreamToken};
 
 use crate::Ctx;
-use crate::message::{UnsignedExtras, wire_json};
+use crate::message::{UnsignedExtras, wire_stored};
 use crate::sync::{db, percent_decode, stream_instances, token_error};
 use crate::visibility;
 
@@ -625,7 +625,7 @@ fn client_event_json(_ctx: &Ctx, event: &StoredEvent) -> Result<Value> {
                 - crate::event_auth::millis_as_i64(event.event.origin_server_ts())
         ),
     );
-    wire_json(&event.event, &extras)
+    wire_stored(event, &extras)
 }
 
 pub(crate) fn json_response(body: &Value) -> Result<Response> {
@@ -730,6 +730,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: std::time::Duration::from_secs(24 * 60 * 60),
             },

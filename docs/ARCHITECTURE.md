@@ -9,9 +9,12 @@ This document is the contract between layers. Anything not derivable from the co
 ## Scope
 
 In scope: the 166 client-server operations, the server-server API, and these MSC surfaces:
-simplified sliding sync (MSC4186), delayed events (MSC4140), dehydrated devices (MSC3814), thread
-subscriptions (MSC4306), historical batch import (MSC2716), and state DAGs (MSC4242). One homeserver,
-many processes.
+simplified sliding sync (MSC4186), delayed events including membership (MSC4140), dehydrated devices
+(MSC3814), thread subscriptions (MSC4306), historical batch import (MSC2716), and state DAGs
+(MSC4242). Federation includes remote device keys and remote-alias membership resolution. Room
+versions 1–12 are accepted; conflict resolution below v6 uses the v2 algorithm with v6 rules because
+ruma has no state-resolution v1. Application-service URLs may be `http` or `https`. UIAA offers
+terms, email, msisdn and SSO stages when their provider/config exists. One homeserver, many processes.
 
 Out of scope: unlisted MSCs, Matrix 2.0 identity-model work, and future extensions with no implemented
 surface. A missing key in `/versions` is the capability signal.

@@ -64,7 +64,7 @@ fn supported_versions() -> Vec<String> {
     [
         "r0.0.1", "r0.1.0", "r0.2.0", "r0.3.0", "r0.4.0", "r0.5.0", "r0.6.0", "r0.6.1", "v1.1",
         "v1.2", "v1.3", "v1.4", "v1.5", "v1.6", "v1.7", "v1.8", "v1.9", "v1.10", "v1.11", "v1.12",
-        "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19", "v1.20",
+        "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19",
     ]
     .iter()
     .map(|version| (*version).to_owned())
@@ -109,8 +109,6 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
         // MSC4133 arbitrary profile fields (stable name): `getProfileField` /
         // `setProfileField` / `deleteProfileField`.
         ("uk.tcpip.msc4133.stable", true),
-        // MSC3814 dehydrated devices.
-        ("org.matrix.msc3814", true),
         // MSC2716 historical batch import.
         ("org.matrix.msc2716", true),
         // MSC4242 state DAG room version support.
@@ -129,6 +127,11 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
     }
     if ctx.config.msc4306_enabled {
         features.insert("org.matrix.msc4306".to_owned(), true);
+    }
+    // MSC3814 dehydrated devices are only useful with key backup, so the
+    // advertisement follows the switch that serves them.
+    if ctx.config.dehydrated_devices_enabled {
+        features.insert("org.matrix.msc3814".to_owned(), true);
     }
 
     // Per-user overrides (Synapse: the `per_user_experimental_features` table,
@@ -316,15 +319,19 @@ async fn policy_server_document(ctx: &Ctx) -> Option<JsonValue> {
 
 /// The room versions this server creates and accepts, with their stability.
 ///
-/// The impl-plan allowlist is 6+ only — `ruma-state-res` implements no state
-/// resolution v1, so room versions 1-5 are not offered even though
-/// [`crate::event_auth::room_version_rules`] can still describe their rules for
-/// reading older events. `stable` is the disposition Synapse reports for these
-/// identifiers (`rust/src/room_versions.rs:KNOWN_ROOM_VERSIONS`).
+/// All versions 1-12 are offered. Versions 1-5 are served through
+/// [`crate::event_auth::room_version_rules`], which describes their rules for
+/// both reading and writing; `stable` is the disposition Synapse reports for
+/// these identifiers (`rust/src/room_versions.rs:KNOWN_ROOM_VERSIONS`).
 ///
 /// Shared with [`crate::rooms`] (`createRoom`'s version validation) so the
 /// capabilities document and the versions a create accepts cannot drift.
 pub(crate) const AVAILABLE_ROOM_VERSIONS: &[(&str, &str)] = &[
+    ("1", "stable"),
+    ("2", "stable"),
+    ("3", "stable"),
+    ("4", "stable"),
+    ("5", "stable"),
     ("6", "stable"),
     ("7", "stable"),
     ("8", "stable"),
@@ -391,7 +398,7 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     );
     capabilities.insert(
         "m.change_password".to_owned(),
-        json!({ "enabled": can_change_password() }),
+        json!({ "enabled": ctx.config.auth.can_change_password() }),
     );
     capabilities.insert(
         "m.set_displayname".to_owned(),
@@ -407,7 +414,7 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     );
     capabilities.insert(
         "m.get_login_token".to_owned(),
-        json!({ "enabled": get_login_token_enabled() }),
+        json!({ "enabled": get_login_token_enabled(&ctx.config) }),
     );
     // Synapse `m.profile_fields` (`capabilities.py:95-104`): enabled, with the
     // fields the older capabilities disable listed as `disallowed`.
@@ -448,36 +455,24 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     json_ok(json!({ "capabilities": capabilities }))
 }
 
-/// Synapse `AuthHandler.can_change_password` (`handlers/auth.py:1092`):
-/// `password_enabled_for_login && password_localdb_enabled`, both default
-/// `True` (`config/auth.py:43-57`). `Config` carries neither knob yet.
-fn can_change_password() -> bool {
-    true
-}
-
 /// Synapse `config.registration.enable_set_displayname`
-/// (`config/registration.py:148`, default `True`). `Config` does not carry the
-/// knob yet (cross-file seam in `shitpost-core`); `RegistrationConfig` is its
-/// home, alongside the `enable_3pid_changes` it already has.
-fn enable_set_displayname(_config: &shitpost_core::Config) -> bool {
-    true
+/// (`config/registration.py:148`, default `True`).
+fn enable_set_displayname(config: &shitpost_core::Config) -> bool {
+    config.registration.enable_set_displayname
 }
 
 /// Synapse `config.registration.enable_set_avatar_url`
 /// (`config/registration.py:149`, default `True`). Kept apart from
-/// [`enable_set_displayname`] so the two knobs stay independently replaceable
-/// at the seam.
-fn enable_set_avatar_url(_config: &shitpost_core::Config) -> bool {
-    true
+/// [`enable_set_displayname`] so the two knobs stay independently replaceable.
+fn enable_set_avatar_url(config: &shitpost_core::Config) -> bool {
+    config.registration.enable_set_avatar_url
 }
 
-/// Synapse `config.auth.login_via_existing_enabled` (`config/auth.py:72`) is
-/// `False` by default, but this tree advertises `m.login.token` (with
-/// `get_login_token: true`) from `login_flows()` unconditionally and serves
-/// `generateLoginToken`; the capability must agree with the flow list or a
-/// client that reads one and not the other lands on the wrong UI.
-fn get_login_token_enabled() -> bool {
-    true
+/// Synapse `config.auth.login_via_existing_enabled` (`config/auth.py:72`).
+/// The capability must agree with `login_flows()` and `generateLoginToken`, or
+/// a client that reads one and not the other lands on the wrong UI.
+fn get_login_token_enabled(config: &shitpost_core::Config) -> bool {
+    config.auth.login_via_existing_enabled
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +521,8 @@ mod tests {
                 enable_registration: true,
                 enable_registration_without_verification: false,
                 enable_3pid_changes: true,
+                enable_set_displayname: true,
+                enable_set_avatar_url: true,
                 registration_shared_secret: None,
                 registration_token_validity: Duration::from_secs(24 * 60 * 60),
             },
@@ -636,7 +633,6 @@ mod tests {
                 "r0.0.1", "r0.1.0", "r0.2.0", "r0.3.0", "r0.4.0", "r0.5.0", "r0.6.0", "r0.6.1",
                 "v1.1", "v1.2", "v1.3", "v1.4", "v1.5", "v1.6", "v1.7", "v1.8", "v1.9", "v1.10",
                 "v1.11", "v1.12", "v1.13", "v1.14", "v1.15", "v1.16", "v1.17", "v1.18", "v1.19",
-                "v1.20",
             ])
         );
     }
@@ -780,22 +776,83 @@ mod tests {
             room_versions["available"]["org.matrix.msc4242"],
             json!("unstable")
         );
-        assert!(room_versions["available"].get("5").is_none());
-        assert!(room_versions["available"].get("1").is_none());
+        assert_eq!(room_versions["available"]["5"], json!("stable"));
+        assert_eq!(room_versions["available"]["1"], json!("stable"));
         // Not an admin: `m.account_moderation` is omitted (spec: the property
         // is dropped when both flags would be false).
         assert!(capabilities.get("m.account_moderation").is_none());
     }
 
     #[tokio::test]
+    async fn get_capabilities_follows_the_switches() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        ctx.config.auth.password_enabled_for_login = false;
+        ctx.config.auth.login_via_existing_enabled = false;
+        ctx.config.registration.enable_set_displayname = false;
+        ctx.config.registration.enable_set_avatar_url = false;
+        let body = json_body(
+            get_capabilities(
+                &ctx,
+                request("/_matrix/client/v3/capabilities", Some("tok-a")),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let capabilities = &body["capabilities"];
+        assert_eq!(capabilities["m.change_password"]["enabled"], json!(false));
+        assert_eq!(capabilities["m.get_login_token"]["enabled"], json!(false));
+        assert_eq!(capabilities["m.set_displayname"]["enabled"], json!(false));
+        assert_eq!(capabilities["m.set_avatar_url"]["enabled"], json!(false));
+        assert_eq!(
+            capabilities["m.profile_fields"]["disallowed"],
+            json!(["displayname", "avatar_url"])
+        );
+
+        // Local passwords off alone also disables the change-password answer.
+        ctx.config.auth.password_enabled_for_login = true;
+        ctx.config.auth.password_localdb_enabled = false;
+        let body = json_body(
+            get_capabilities(
+                &ctx,
+                request("/_matrix/client/v3/capabilities", Some("tok-a")),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["capabilities"]["m.change_password"]["enabled"],
+            json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn msc3814_follows_the_dehydrated_devices_switch() {
+        let ctx = anonymous_ctx().await;
+        let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap()).await;
+        assert_eq!(
+            features["unstable_features"]["org.matrix.msc3814"],
+            json!(true)
+        );
+
+        let mut ctx = ctx;
+        ctx.config.dehydrated_devices_enabled = false;
+        let features = json_body(get_versions(&ctx, HttpRequest::default()).await.unwrap()).await;
+        assert!(
+            features["unstable_features"]
+                .get("org.matrix.msc3814")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn get_capabilities_names_the_room_versions_we_allow() {
         let versions: Vec<&str> = AVAILABLE_ROOM_VERSIONS.iter().map(|(v, _)| *v).collect();
-        // The impl-plan allowlist is 6+ (state-res v1 is absent).
-        assert!(
-            versions.iter().all(|v| {
-                shitpost_core::room_version::numeric_version(v).is_some_and(|n| n >= 6)
-            })
-        );
+        for expected in 1..=12 {
+            assert!(versions.contains(&expected.to_string().as_str()));
+        }
         assert!(versions.contains(&DEFAULT_ROOM_VERSION));
     }
 
@@ -811,11 +868,11 @@ mod tests {
         }
         let capabilities = json!({
             "m.room_versions": { "default": DEFAULT_ROOM_VERSION, "available": available },
-            "m.change_password": { "enabled": can_change_password() },
+            "m.change_password": { "enabled": config.auth.can_change_password() },
             "m.set_displayname": { "enabled": enable_set_displayname(&config) },
             "m.set_avatar_url": { "enabled": enable_set_avatar_url(&config) },
             "m.3pid_changes": { "enabled": true },
-            "m.get_login_token": { "enabled": get_login_token_enabled() },
+            "m.get_login_token": { "enabled": get_login_token_enabled(&config) },
             "m.profile_fields": { "enabled": true },
         });
         for key in [

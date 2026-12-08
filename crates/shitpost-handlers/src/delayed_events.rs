@@ -195,11 +195,6 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         .parse()
         .map_err(|error| ApiError::invalid_param(format!("roomId: {error}")))?;
     let event_type: ruma::events::TimelineEventType = event_type.as_str().to_owned().into();
-    if event_type == ruma::events::TimelineEventType::RoomMember {
-        return Err(ApiError::invalid_param(
-            "Delayed membership events are not supported on this endpoint",
-        ));
-    }
 
     let body: Value = serde_json::from_slice(request.body())?;
     let object = body
@@ -222,6 +217,15 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         Some(Value::String(key)) => Some(key.clone()),
         Some(_) => return Err(ApiError::bad_json("state_key must be a string")),
     };
+    // A member event is dispatched through the membership pipeline at
+    // delivery, which requires the shape a member event must have.
+    if event_type == ruma::events::TimelineEventType::RoomMember
+        && (state_key.is_none() || content.get("membership").and_then(Value::as_str).is_none())
+    {
+        return Err(ApiError::bad_json(
+            "m.room.member requires a state_key and an object content.membership",
+        ));
+    }
 
     // Scheduling-time membership check (MSC4140 SHOULD); the authoritative
     // auth check runs at send time against the then-current state.
@@ -599,21 +603,22 @@ async fn deliver(ctx: &Ctx, job: &SendJob) -> Result<String> {
 
 /// Build and persist on this process's room placement.
 async fn deliver_local(ctx: &Ctx, job: &SendJob) -> Result<String> {
-    let result = message::create_and_send_nonmember_event(
-        ctx,
-        &ClientEventRequest {
-            room_id: job.room_id.clone(),
-            sender: job.user_id.clone(),
-            device_id: job.device_id.clone(),
-            event_type: job.event_type.clone(),
-            state_key: job.state_key.clone(),
-            content: job.content.clone(),
-            txn_id: Some(job.delay_id.clone()),
-            origin_server_ts: job.origin_server_ts,
-            redacts: None,
-        },
-    )
-    .await?;
+    let request = ClientEventRequest {
+        room_id: job.room_id.clone(),
+        sender: job.user_id.clone(),
+        device_id: job.device_id.clone(),
+        event_type: job.event_type.clone(),
+        state_key: job.state_key.clone(),
+        content: job.content.clone(),
+        txn_id: Some(job.delay_id.clone()),
+        origin_server_ts: job.origin_server_ts,
+        redacts: None,
+    };
+    let result = if job.event_type == "m.room.member" {
+        message::create_and_send_member_event(ctx, &request).await?
+    } else {
+        message::create_and_send_nonmember_event(ctx, &request).await?
+    };
     result
         .event_ids
         .first()
@@ -980,6 +985,13 @@ mod tests {
         )
         .await
         .unwrap();
+        // The seeded state group above consumed id 1; the allocator must
+        // continue past it.
+        db.execute_unprepared(
+            "INSERT INTO stream_sequences (stream_name, last_id) VALUES ('state_group_id_seq', 1)",
+        )
+        .await
+        .unwrap();
         for (id, event_type, state_key) in [
             ("$create", "m.room.create", ""),
             ("$power", "m.room.power_levels", ""),
@@ -1095,6 +1107,102 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(no_content.0.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn delayed_membership_requires_state_key_and_membership() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        let uri = "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/m.room.member/txn-m";
+
+        let no_key = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                uri,
+                "alice-token",
+                Some(json!({"delay_ms": 10, "content": {"membership": "leave"}})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_key.0.status_code, StatusCode::BAD_REQUEST);
+
+        let no_membership = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                uri,
+                "alice-token",
+                Some(json!({"delay_ms": 10, "state_key": "@alice:example.org", "content": {}})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_membership.0.status_code, StatusCode::BAD_REQUEST);
+
+        let ok = send_delayed_event(
+            &ctx,
+            request(
+                Method::PUT,
+                uri,
+                "alice-token",
+                Some(json!({
+                    "delay_ms": 10,
+                    "state_key": "@alice:example.org",
+                    "content": {"membership": "leave"},
+                })),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn delayed_membership_delivers_through_the_member_path() {
+        // The member pipeline, not the message one: without the dispatch a
+        // `m.room.member` send would 500 ("Tried to send member event
+        // through non-member codepath").
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        let id = delay_id(
+            send_delayed_event(
+                &ctx,
+                request(
+                    Method::PUT,
+                    "/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:example.org/delayed_event/m.room.member/txn-leave",
+                    "alice-token",
+                    Some(json!({
+                        "delay_ms": 10,
+                        "state_key": "@alice:example.org",
+                        "content": {"membership": "leave"},
+                    })),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+
+        let result = act(&ctx, &id, "send").await;
+        if let Err(error) = &result {
+            eprintln!("send error: {error:?}");
+        }
+        assert_eq!(status_of(result).await, StatusCode::OK);
+        let row = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "sent");
+        let event_id = row.event_id.expect("event id recorded");
+        let body = shitpost_data::repo::events::get_event_json(&ctx.database, &event_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["type"], "m.room.member");
+        assert_eq!(body["content"]["membership"], "leave");
     }
 
     #[tokio::test]
