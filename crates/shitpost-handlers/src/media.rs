@@ -90,6 +90,7 @@ pub async fn get_config_authed(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
 pub async fn get_content_authed(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _session = authed_session(ctx, &request).await?;
     let raw = request.uri().clone();
+    let accept = accept_header(&request);
     let redirect = allow_redirect(raw.query().unwrap_or_default());
     let request = parse_request::<get_content_authed_api::v1::Request>(request, 2)?;
     if redirect {
@@ -100,6 +101,7 @@ pub async fn get_content_authed(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         &request.server_name,
         &request.media_id,
         None,
+        accept.as_deref(),
         request.timeout_ms,
         true,
     )
@@ -115,6 +117,7 @@ pub async fn get_content_override_name_authed(
 ) -> Result<Response> {
     let _session = authed_session(ctx, &request).await?;
     let raw = request.uri().clone();
+    let accept = accept_header(&request);
     let redirect = allow_redirect(raw.query().unwrap_or_default());
     let request = parse_request::<get_content_as_filename_authed_api::v1::Request>(request, 3)?;
     if redirect {
@@ -125,6 +128,7 @@ pub async fn get_content_override_name_authed(
         &request.server_name,
         &request.media_id,
         Some(request.filename.as_str()),
+        accept.as_deref(),
         request.timeout_ms,
         true,
     )
@@ -259,6 +263,7 @@ pub async fn get_config(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 #[allow(deprecated)]
 pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let raw = request.uri().clone();
+    let accept = accept_header(&request);
     let request = parse_request::<get_content::v3::Request>(request, 2)?;
     if !request.allow_remote && request.server_name != ctx.config.server_name {
         return Err(media_missing());
@@ -271,6 +276,7 @@ pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         &request.server_name,
         &request.media_id,
         None,
+        accept.as_deref(),
         request.timeout_ms,
         false,
     )
@@ -283,6 +289,7 @@ pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 #[allow(deprecated)]
 pub async fn get_content_override_name(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let raw = request.uri().clone();
+    let accept = accept_header(&request);
     let request = parse_request::<get_content_as_filename::v3::Request>(request, 3)?;
     if !request.allow_remote && request.server_name != ctx.config.server_name {
         return Err(media_missing());
@@ -295,6 +302,7 @@ pub async fn get_content_override_name(ctx: &Ctx, request: HttpRequest<Bytes>) -
         &request.server_name,
         &request.media_id,
         Some(request.filename.as_str()),
+        accept.as_deref(),
         request.timeout_ms,
         false,
     )
@@ -450,6 +458,7 @@ async fn serve_local_media(
     server_name: &ruma::ServerName,
     media_id: &str,
     name_override: Option<&str>,
+    accept: Option<&str>,
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
@@ -481,6 +490,8 @@ async fn serve_local_media(
         .media_type
         .clone()
         .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let served_type =
+        negotiated_type(accept, &media_type).ok_or_else(|| not_acceptable(&media_type))?;
     let upload_name = name_override
         .map(str::to_owned)
         .or_else(|| media_info.upload_name.clone());
@@ -500,8 +511,13 @@ async fn serve_local_media(
             )
         }
     };
-    let inline = inline_safe(&media_type);
-    respond_with_media(file.to_vec(), &media_type, upload_name.as_deref(), inline)
+    let inline = inline_safe(&served_type);
+    let mut response =
+        respond_with_media(file.to_vec(), &served_type, upload_name.as_deref(), inline)?;
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    Ok(response)
 }
 
 /// Serve a stored or on-demand thumbnail (`getContentThumbnail*`).
@@ -1047,6 +1063,37 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// The `Accept` header of a download request, if it is valid text.
+fn accept_header(request: &HttpRequest<Bytes>) -> Option<String> {
+    request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// The one representation a local download may be served as. There is no
+/// transcoding: the stored type wins when `accept` allows it, raw bytes can
+/// always be labelled `application/octet-stream`, and anything else is a
+/// `None` (a `406`). No `Accept` header serves the stored type.
+fn negotiated_type(accept: Option<&str>, media_type: &str) -> Option<String> {
+    let ranges = crate::federation_media::accept_ranges(accept);
+    if ranges.is_empty() || crate::federation_media::acceptable(&ranges, media_type) {
+        return Some(media_type.to_owned());
+    }
+    crate::federation_media::acceptable(&ranges, "application/octet-stream")
+        .then(|| "application/octet-stream".to_owned())
+}
+
+/// `406` — the client's `Accept` covers neither the stored type nor raw bytes.
+fn not_acceptable(media_type: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_ACCEPTABLE,
+        ErrorKind::Unknown,
+        format!("Cannot serve {media_type}"),
+    )
 }
 
 /// Synapse `INLINE_CONTENT_TYPES` (`media/_base.py`): the media types a browser

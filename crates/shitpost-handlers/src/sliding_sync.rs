@@ -67,16 +67,16 @@ struct Request {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 struct ListConfig {
     timeline_limit: u32,
     required_state: RequiredStateRequest,
+    #[serde(default)]
     range: Option<[i64; 2]>,
+    #[serde(default)]
     filters: RoomFilter,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
 struct RoomSubscription {
     timeline_limit: u32,
     required_state: RequiredStateRequest,
@@ -594,11 +594,20 @@ fn expires_at(ctx: &Ctx, now: i64) -> i64 {
 
 /// `POST /_matrix/client/v4/sync` and the unstable alias.
 pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
-    if !ctx.config.sliding_sync.enabled {
-        return Err(ApiError::not_found("sliding sync is disabled"));
-    }
     let session = crate::sync::authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
+    // MSC3575's simplified endpoint is per-user gated: a row beats the
+    // server-wide default in both directions.
+    if !crate::experimental_features::enabled(
+        &ctx.database,
+        &user_id,
+        "org.matrix.simplified_msc3575",
+        ctx.config.sliding_sync.enabled,
+    )
+    .await?
+    {
+        return Err(ApiError::not_found("sliding sync is disabled"));
+    }
     // A missing device has no connection key of its own; appservice-only
     // callers use the empty device, which is still distinct from any real one.
     let device_id = session
@@ -1769,6 +1778,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -2108,6 +2118,76 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(errcode(error), "M_INVALID_PARAM");
+    }
+
+    #[tokio::test]
+    async fn endpoint_follows_the_per_user_simplified_msc3575_switch() {
+        let mut ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+
+        // Global on, per-user FALSE row: 404.
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('{USER}', 'org.matrix.simplified_msc3575', FALSE)"
+            ))
+            .await
+            .unwrap();
+        let error = call(&ctx, TOKEN, body(None)).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+
+        // Global off, per-user TRUE row: served.
+        ctx.config.sliding_sync.enabled = false;
+        ctx.database
+            .execute_unprepared(&format!(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '{USER}' AND feature = 'org.matrix.simplified_msc3575'"
+            ))
+            .await
+            .unwrap();
+        let response = call(&ctx, TOKEN, body(None)).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        // No row follows the global switch.
+        ctx.database
+            .execute_unprepared("DELETE FROM per_user_experimental_features")
+            .await
+            .unwrap();
+        let error = call(&ctx, TOKEN, body(None)).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        ctx.config.sliding_sync.enabled = true;
+        call(&ctx, TOKEN, body(None)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_and_subscription_config_fields_are_required() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+
+        for missing in [
+            json!({ "lists": { "a": { "required_state": {} } } }),
+            json!({ "lists": { "a": { "timeline_limit": 1 } } }),
+            json!({ "room_subscriptions": { "!a:example.org": { "required_state": {} } } }),
+            json!({ "room_subscriptions": { "!a:example.org": { "timeline_limit": 1 } } }),
+        ] {
+            let error = call(&ctx, TOKEN, missing.clone()).await.unwrap_err();
+            assert_eq!(
+                error.0.status_code,
+                http::StatusCode::BAD_REQUEST,
+                "{missing}"
+            );
+        }
+
+        call(
+            &ctx,
+            TOKEN,
+            json!({
+                "lists": { "a": { "timeline_limit": 1, "required_state": {} } },
+                "room_subscriptions": { "!a:example.org": { "timeline_limit": 1, "required_state": {} } },
+            }),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2558,7 +2638,8 @@ mod tests {
 
         let mut request = body(None);
         request["lists"] = json!({});
-        request["room_subscriptions"] = json!({ "!gone:example.org": {} });
+        request["room_subscriptions"] =
+            json!({ "!gone:example.org": { "timeline_limit": 10, "required_state": {} } });
         let value = read(call(&ctx, TOKEN, request).await.unwrap()).await;
         assert_eq!(
             value["rooms"]["!gone:example.org"]["membership"],

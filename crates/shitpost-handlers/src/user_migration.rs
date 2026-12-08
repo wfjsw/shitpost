@@ -859,7 +859,7 @@ mod tests {
         (
             Ctx {
                 objects,
-                config,
+                config: Box::new(config),
                 database,
                 temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
                 notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),

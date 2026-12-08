@@ -626,6 +626,32 @@ pub async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Ses
     .await
 }
 
+/// Route-level authority: an internal-hop session first (`internal::session`,
+/// already asserted and signed), then a client token through
+/// [`authenticate_with`] with guests allowed and locked / expired accounts
+/// refused.
+///
+/// Every room-service route goes through here. Internal forwarding replaces
+/// the caller's token with the assertion header, so the internal branch must
+/// come first; the client branch keeps [`authenticate`]'s flags, and each
+/// servlet's own `allow_guest=False` cut stays its explicit `deny_guest`
+/// check rather than moving into this authority.
+pub async fn authenticate_route(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
+    if let Some(session) = crate::internal::session(ctx, request).await? {
+        return Ok(session);
+    }
+    authenticate_with(
+        ctx,
+        request,
+        AuthOptions {
+            allow_guest: true,
+            allow_expired: false,
+            allow_locked: false,
+        },
+    )
+    .await
+}
+
 /// [`authenticate`] for endpoints Synapse runs with
 /// `allow_expired=True, allow_locked=True` — `logout` and `logout/all`
 /// (`rest/client/logout.py:45,75`). The one call whose purpose is recovering

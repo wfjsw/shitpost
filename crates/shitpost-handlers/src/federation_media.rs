@@ -230,14 +230,14 @@ pub async fn thumbnail_part(
 // ---------------------------------------------------------------------------
 
 /// One negotiated `Accept` range. `q == 0` excludes the type.
-struct AcceptRange {
+pub(crate) struct AcceptRange {
     media_type: String,
     q: f32,
 }
 
 /// Parse an `Accept` header into ranges. Only the type and `q` parameter
 /// matter; other parameters are ignored.
-fn accept_ranges(accept: Option<&str>) -> Vec<AcceptRange> {
+pub(crate) fn accept_ranges(accept: Option<&str>) -> Vec<AcceptRange> {
     let Some(accept) = accept else {
         return Vec::new();
     };
@@ -267,7 +267,7 @@ fn accept_ranges(accept: Option<&str>) -> Vec<AcceptRange> {
 }
 
 /// Does `media_type` match a live range? `type/*` and `*/*` are wildcards.
-fn acceptable(ranges: &[AcceptRange], media_type: &str) -> bool {
+pub(crate) fn acceptable(ranges: &[AcceptRange], media_type: &str) -> bool {
     let media_type = media_type
         .split(';')
         .next()

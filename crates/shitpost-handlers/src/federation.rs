@@ -1073,6 +1073,9 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
             Ok(())
         }
         "m.presence" => {
+            if !ctx.config.presence.enabled {
+                return Ok(());
+            }
             let Some(push) = content["push"].as_array() else {
                 return Ok(());
             };

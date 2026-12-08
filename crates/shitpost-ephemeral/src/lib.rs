@@ -28,4 +28,6 @@ pub use notify::Notify;
 pub use presence::PresenceLive;
 pub use rate_limit::{RateLimit, RateLimitOutcome};
 pub use temp::{Error, Result, Temp};
-pub use typing::TypingUpdate;
+pub use typing::{
+    DEFAULT_TYPING_TIMEOUT_MS, MAX_TYPING_TIMEOUT_MS, TypingUpdate, normalize_typing_timeout,
+};

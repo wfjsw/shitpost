@@ -100,7 +100,7 @@ fn empty_action_response() -> Result<Response> {
 }
 
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
-    crate::auth::login::authenticate(ctx, request).await
+    crate::auth::login::authenticate_route(ctx, request).await
 }
 
 /// Delayed events are hidden from users whose switch (global or per-user)

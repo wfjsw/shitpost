@@ -1045,7 +1045,7 @@ mod tests {
         (
             Ctx {
                 objects: Arc::new(crate::media::store::LocalStore::new(std::env::temp_dir())),
-                config,
+                config: Box::new(config),
                 database,
                 temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
                 notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),

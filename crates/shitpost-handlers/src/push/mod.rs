@@ -255,7 +255,14 @@ async fn global_ruleset(ctx: &Ctx, session: &Session) -> Result<Value> {
     let enabled = repo::push::get_push_rules_enabled_for_user(&ctx.database, &user_id)
         .await
         .map_err(db_err)?;
-    let merged = base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled);
+    let msc4306 = crate::experimental_features::enabled(
+        &ctx.database,
+        &user_id,
+        "org.matrix.msc4306",
+        ctx.config.msc4306_enabled,
+    )
+    .await?;
+    let merged = base_rules::merged_rules(&rows, &enabled, msc4306);
     let formatted =
         clientformat::format_push_rules_for_user(&user_id, session.user_id.localpart(), &merged);
     Ok(formatted["global"].clone())
@@ -1200,6 +1207,7 @@ mod tests {
         for sql in [
             include_str!("../../../shitpost-data/src/migrations/0000-reserved.sql"),
             include_str!("../../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -1489,6 +1497,47 @@ mod tests {
             global["postcontent"][1]["actions"],
             json!(["notify", { "set_tweak": "sound", "value": "default" }])
         );
+    }
+
+    #[tokio::test]
+    async fn get_push_rules_follow_the_per_user_msc4306_switch() {
+        let mut ctx = test_ctx().await;
+        let token = alice_token(&ctx).await;
+        async fn postcontent(ctx: &Ctx, token: &str) -> Value {
+            let request = authed(
+                token,
+                http::Method::GET,
+                "/_matrix/client/v3/pushrules/",
+                Value::Null,
+            );
+            let body = body_json(get_push_rules(ctx, request).await.unwrap()).await;
+            body["global"]["postcontent"].clone()
+        }
+
+        // Global off, per-user TRUE row: the rules are served.
+        ctx.config.msc4306_enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4306', TRUE)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            postcontent(&ctx, &token).await[0]["rule_id"],
+            json!(".io.element.msc4306.rule.unsubscribed_thread")
+        );
+
+        // Global on, per-user FALSE row: the rules disappear.
+        ctx.config.msc4306_enabled = true;
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = FALSE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4306'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(postcontent(&ctx, &token).await, json!([]));
     }
 
     #[tokio::test]

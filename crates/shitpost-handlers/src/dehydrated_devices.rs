@@ -33,6 +33,16 @@ use crate::Ctx;
 /// further batch exists.
 const EVENTS_BATCH: u64 = 100;
 
+/// `limit` query parameter: default [`EVENTS_BATCH`], integer-shaped.
+fn limit_param(raw: Option<String>) -> Result<u64> {
+    match raw {
+        None => Ok(EVENTS_BATCH),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ApiError::invalid_param("limit must be an integer")),
+    }
+}
+
 /// Percent-decode one path segment (ruma's path arguments must be decoded).
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -396,12 +406,34 @@ pub async fn get_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         .and_then(|index| segments.get(index))
         .ok_or_else(|| ApiError::unrecognized("missing device id"))?;
     let path_device = OwnedDeviceId::from(percent_decode(arg).as_str());
-    let (device_id, from) = if request.method() == http::Method::POST {
+    // Synapse `parse_integer(request, "limit", default=100)` then
+    // `min(limit, 100)`. POST callers may carry it in the body.
+    let query_uri = request.uri().to_owned();
+    let (device_id, from, limit) = if request.method() == http::Method::POST {
+        let body_limit = serde_json::from_slice::<JsonValue>(request.body())
+            .ok()
+            .and_then(|body| body.get("limit").and_then(JsonValue::as_u64));
+        let query_limit = query_param(query_uri.query(), "limit");
         let request = parse_request::<get_events::unstable::Request>(request, 1)?;
-        (path_device, request.next_batch)
+        (
+            path_device,
+            request.next_batch,
+            match (body_limit, query_limit) {
+                (Some(limit), _) => limit,
+                (None, Some(raw)) => raw
+                    .parse::<u64>()
+                    .map_err(|_| ApiError::invalid_param("limit must be an integer"))?,
+                (None, None) => EVENTS_BATCH,
+            },
+        )
     } else {
-        (path_device, query_param(request.uri().query(), "from"))
+        (
+            path_device,
+            query_param(query_uri.query(), "from"),
+            limit_param(query_param(query_uri.query(), "limit"))?,
+        )
     };
+    let limit = limit.min(EVENTS_BATCH);
 
     let row = dehydrated_repo::get_dehydrated_device(&ctx.database, &session.user_id)
         .await
@@ -429,7 +461,7 @@ pub async fn get_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         &device_id,
         from_stream_id,
         to_stream_id,
-        EVENTS_BATCH,
+        limit,
     )
     .await
     .map_err(db_error)?;
@@ -642,11 +674,15 @@ mod tests {
         encoded.to_string()
     }
 
-    fn device_id() -> String {
+    pub(super) fn device_id() -> String {
         b64(&[7u8; 32])
     }
 
-    fn request(method: http::Method, uri: &str, body: Option<JsonValue>) -> HttpRequest<Bytes> {
+    pub(super) fn request(
+        method: http::Method,
+        uri: &str,
+        body: Option<JsonValue>,
+    ) -> HttpRequest<Bytes> {
         let mut builder = HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -1013,6 +1049,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_limit_defaults_to_and_caps_at_100() {
+        let ctx = test_ctx().await;
+        let (key, key_id) = seed_self_signing(&ctx).await;
+        let device = device_id();
+        put_dehydrated_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                Some(put_body(&device, &key, &key_id)),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let user: ruma::OwnedUserId = USER.try_into().unwrap();
+        let mut sql = String::new();
+        for index in 0..105 {
+            let message = json!({"type": "m.test", "sender": USER, "content": {"n": index}});
+            sql.push_str(&format!(
+                "INSERT INTO device_inbox (user_id, device_id, stream_id, message_json) \
+                 VALUES ('{user}', '{device}', {index}, '{}');",
+                serde_json::to_string(&message).unwrap().replace('\'', "''")
+            ));
+        }
+        ctx.database.execute_unprepared(&sql).await.unwrap();
+        ctx.database
+            .execute_unprepared(
+                "UPDATE stream_sequences SET last_id = 105 WHERE stream_name = 'to_device'",
+            )
+            .await
+            .unwrap();
+
+        let encoded =
+            percent_encoding::utf8_percent_encode(&device, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
+        let path = format!("/_matrix/client/v3/dehydrated_device/{encoded}/events");
+
+        // Default 100.
+        let default = body_json(
+            get_events(&ctx, request(http::Method::GET, &path, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(default["events"].as_array().unwrap().len(), 100);
+        assert!(default.get("next_batch").is_some());
+
+        // An explicit smaller limit is honoured.
+        let small = body_json(
+            get_events(
+                &ctx,
+                request(http::Method::GET, &format!("{path}?limit=5"), None),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(small["events"].as_array().unwrap().len(), 5);
+        assert!(small.get("next_batch").is_some());
+
+        // Larger values are capped at 100.
+        let capped = body_json(
+            get_events(
+                &ctx,
+                request(http::Method::GET, &format!("{path}?limit=1000"), None),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(capped["events"].as_array().unwrap().len(), 100);
+
+        // POST reads it off the body.
+        let post = body_json(
+            get_events(
+                &ctx,
+                request(http::Method::POST, &path, Some(json!({"limit": 3}))),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(post["events"].as_array().unwrap().len(), 3);
+
+        let err = get_events(
+            &ctx,
+            request(http::Method::GET, &format!("{path}?limit=abc"), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(errcode(&err), "M_INVALID_PARAM");
+    }
+
+    #[tokio::test]
     async fn delete_removes_row_device_keys_and_backlog() {
         let ctx = test_ctx().await;
         let (key, key_id) = seed_self_signing(&ctx).await;
@@ -1104,7 +1235,7 @@ mod tests {
 
 #[cfg(test)]
 mod feature_gate_tests {
-    use super::tests::{USER, test_ctx};
+    use super::tests::{USER, device_id, test_ctx};
     use super::*;
     use shitpost_data::sea_orm::ConnectionTrait;
 
@@ -1133,5 +1264,60 @@ mod feature_gate_tests {
         ensure_enabled(&ctx, USER)
             .await
             .expect("enabled by override");
+    }
+
+    #[tokio::test]
+    async fn disabled_feature_makes_every_handler_404() {
+        let ctx = test_ctx().await;
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('{USER}', 'org.matrix.msc3814', FALSE)"
+            ))
+            .await
+            .unwrap();
+        let device = device_id();
+        let events = format!("/_matrix/client/v3/dehydrated_device/{device}/events");
+
+        let put = put_dehydrated_device(
+            &ctx,
+            super::tests::request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(put.0.status_code, http::StatusCode::NOT_FOUND);
+        let get = get_dehydrated_device(
+            &ctx,
+            super::tests::request(
+                http::Method::GET,
+                "/_matrix/client/v3/dehydrated_device",
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(get.0.status_code, http::StatusCode::NOT_FOUND);
+        let page = get_events(
+            &ctx,
+            super::tests::request(http::Method::GET, &events, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(page.0.status_code, http::StatusCode::NOT_FOUND);
+        let delete = delete_dehydrated_device(
+            &ctx,
+            super::tests::request(
+                http::Method::DELETE,
+                "/_matrix/client/v3/dehydrated_device",
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(delete.0.status_code, http::StatusCode::NOT_FOUND);
     }
 }

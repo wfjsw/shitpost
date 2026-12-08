@@ -3538,16 +3538,24 @@ pub async fn search_user_directory(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
         &[],
     )?;
 
-    // Synapse clamps to [0, 50] around the default of 10.
-    let limit = u64::from(request.limit).min(50) as u32;
-    let result = directory_repo::search_user_dir(
+    // Synapse clamps to [0, 50] around the default of 10; the configured
+    // `user_directory.limit` is the deployment's own ceiling.
+    let limit = u64::from(request.limit)
+        .min(50)
+        .min(u64::from(ctx.config.user_directory.limit)) as u32;
+    let opts = directory_repo::SearchUserDirOpts {
+        search_all_users: ctx.config.user_directory.search_all_users,
+        prefer_local_users: ctx.config.user_directory.prefer_local_users,
+        server_name: ctx.config.server_name.to_string(),
+        ..Default::default()
+    };
+    let result = directory_repo::search_user_dir_with_opts(
         &ctx.database,
         session.user_id.as_str(),
         &request.search_term,
         limit,
-        // Synapse `show_locked_users` defaults to false: locked accounts stay
-        // hidden from search.
-        false,
+        ctx.config.user_directory.show_locked_users,
+        &opts,
     )
     .await
     .map_err(db)?;
@@ -4630,6 +4638,67 @@ mod tests {
         assert_eq!(json["limited"], json!(false));
         assert_eq!(json["results"][0]["user_id"], json!("@alice:example.org"));
         assert_eq!(json["results"][0]["display_name"], json!("Alice"));
+    }
+
+    /// The configured `user_directory` opts reach the search: `search_all_users`
+    /// bypasses the share tables and `show_locked_users` / `limit` shape the
+    /// page.
+    #[tokio::test]
+    async fn user_directory_honours_configured_opts() {
+        let mut ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+        for (id, name) in [("@bob:example.org", "Bob"), ("@carol:example.org", "Carol")] {
+            // `login` also creates the `users` row the locked filter joins on.
+            let user: ruma::OwnedUserId = id.parse().unwrap();
+            login(&ctx, &user).await;
+            directory_repo::update_profile_in_user_dir(&ctx.database, id, Some(name), None)
+                .await
+                .unwrap();
+        }
+        // Bob is locked, and nobody shares a room with Alice.
+        ctx.database
+            .execute_unprepared("UPDATE users SET locked = 1 WHERE name = '@bob:example.org'")
+            .await
+            .unwrap();
+        async fn search(ctx: &Ctx, token: &str) -> (http::StatusCode, JsonValue) {
+            response_json(
+                search_user_directory(
+                    ctx,
+                    request(
+                        http::Method::POST,
+                        "/_matrix/client/v3/user_directory/search",
+                        Some(token),
+                        Some(json!({"search_term": "example"})),
+                    ),
+                )
+                .await
+                .unwrap(),
+            )
+            .await
+        }
+
+        // Default: the share filter hides both strangers.
+        let (_, json) = search(&ctx, &token).await;
+        assert_eq!(json["results"], json!([]));
+
+        // `search_all_users` finds them and the configured limit caps the page
+        // at one; with locked users shown, Bob sorts first and the extra row
+        // marks the page limited.
+        ctx.config.user_directory.search_all_users = true;
+        ctx.config.user_directory.show_locked_users = true;
+        ctx.config.user_directory.limit = 1;
+        let (status, json) = search(&ctx, &token).await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(json["results"].as_array().unwrap().len(), 1);
+        assert_eq!(json["results"][0]["user_id"], json!("@bob:example.org"));
+        assert_eq!(json["limited"], json!(true));
+
+        // Hiding locked users leaves Carol as the only candidate.
+        ctx.config.user_directory.show_locked_users = false;
+        let (_, json) = search(&ctx, &token).await;
+        assert_eq!(json["results"][0]["user_id"], json!("@carol:example.org"));
+        assert_eq!(json["limited"], json!(false));
     }
 
     /// The share tables follow membership and state-derived publicness

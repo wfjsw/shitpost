@@ -161,7 +161,7 @@ impl OperationServer {
         state: ServiceState,
         routes: axum::Router<ServiceState>,
     ) -> anyhow::Result<()> {
-        let config = state.ctx().config.clone();
+        let config = (*state.ctx().config).clone();
         let ctx = state.shared();
         let routes = routes.layer(axum::middleware::from_fn_with_state(
             ctx,

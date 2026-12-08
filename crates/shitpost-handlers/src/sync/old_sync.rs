@@ -624,7 +624,7 @@ fn snapshot_presence_content(state: &shitpost_core::types::UserPresenceState, no
 // ---------------------------------------------------------------------------
 
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
-    crate::sync::authenticate(ctx, request).await
+    crate::auth::login::authenticate_route(ctx, request).await
 }
 
 async fn current_token(ctx: &Ctx) -> Result<StreamToken> {

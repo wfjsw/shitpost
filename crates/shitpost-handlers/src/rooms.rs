@@ -34,28 +34,7 @@ pub mod space;
 // ---------------------------------------------------------------------------
 
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
-    if let Some(session) = crate::internal::session(ctx, request).await? {
-        return Ok(session);
-    }
-    let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
-    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::unknown_token(false))?;
-    if let Some(valid_until) = lookup.valid_until_ms
-        && valid_until <= shitpost_data::repo::auth::now_ms()
-    {
-        return Err(ApiError::unknown_token(true));
-    }
-    Ok(Session {
-        user_id: lookup
-            .user_id
-            .parse()
-            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
-        device_id: lookup.device_id.map(Into::into),
-        appservice_id: lookup.appservice_id,
-        is_guest: lookup.is_guest,
-    })
+    crate::auth::login::authenticate_route(ctx, request).await
 }
 
 /// Like [`authenticate`], but a token is optional: `None` for an anonymous
@@ -64,27 +43,12 @@ async fn authenticate_optional(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Resul
     if let Some(session) = crate::internal::session(ctx, request).await? {
         return Ok(Some(session));
     }
-    let Some(token) = bearer_token(request) else {
+    let Some(_token) = bearer_token(request) else {
         return Ok(None);
     };
-    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
+    crate::auth::login::authenticate_route(ctx, request)
         .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::unknown_token(false))?;
-    if let Some(valid_until) = lookup.valid_until_ms
-        && valid_until <= shitpost_data::repo::auth::now_ms()
-    {
-        return Err(ApiError::unknown_token(true));
-    }
-    Ok(Some(Session {
-        user_id: lookup
-            .user_id
-            .parse()
-            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
-        device_id: lookup.device_id.map(Into::into),
-        appservice_id: lookup.appservice_id,
-        is_guest: lookup.is_guest,
-    }))
+        .map(Some)
 }
 
 fn bearer_token(request: &HttpRequest<Bytes>) -> Option<String> {
@@ -488,14 +452,18 @@ pub async fn get_members_by_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
     for event in member_events {
         let content = event.get("content").cloned().unwrap_or(Value::Null);
         let membership = content.get("membership").and_then(|v| v.as_str());
-        if let Some(wanted) = &request.membership
-            && membership != Some(wanted.as_str())
-        {
-            continue;
-        }
-        if let Some(excluded) = &request.not_membership
-            && membership == Some(excluded.as_str())
-        {
+        // Synapse's `RoomMemberListRestServlet` passes both cuts to
+        // `get_state_events`, which keeps an event when the positive
+        // `membership` matches *or* the `not_membership` negative holds. With
+        // neither present the whole member set is served.
+        let keep = match (request.membership.as_ref(), request.not_membership.as_ref()) {
+            (None, None) => true,
+            (included, not_excluded) => {
+                included.is_some_and(|wanted| membership == Some(wanted.as_str()))
+                    || not_excluded.is_some_and(|excluded| membership != Some(excluded.as_str()))
+            }
+        };
+        if !keep {
             continue;
         }
         chunk.push(event);
@@ -2819,6 +2787,181 @@ mod tests {
             vec!["@alice:example.org", "@bob:example.org"],
             "Carol joined after Alice left and must not appear in Alice's member set"
         );
+    }
+
+    /// Member `state_key`s for one `/members` query, sorted.
+    async fn member_state_keys(ctx: &Ctx, token: &str, query: &str) -> Vec<String> {
+        let response = get_members_by_room(
+            ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v3/rooms/!room:example.org/members{query}"),
+                Some(token),
+                None,
+            ),
+        )
+        .await
+        .expect("member list");
+        let body = body_json(response).await;
+        let mut keys: Vec<String> = body["chunk"]
+            .as_array()
+            .expect("chunk")
+            .iter()
+            .filter_map(|event| event["state_key"].as_str().map(str::to_owned))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// `membership` and `not_membership` are ORed, not ANDed: each cut works
+    /// alone, and together the served set is the union — `membership=join`
+    /// keeps the joined member while `not_membership=leave` keeps everyone who
+    /// is not left (Synapse `RoomMemberListRestServlet` -> `get_state_events`).
+    #[tokio::test]
+    async fn get_members_by_room_membership_filters_are_or() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        for (stream, user, membership) in [
+            (2, "@alice:example.org", "join"),
+            (3, "@bob:example.org", "leave"),
+            (4, "@carol:example.org", "invite"),
+            (5, "@dave:example.org", "ban"),
+        ] {
+            seed_event(
+                &ctx.database,
+                &format!("${stream}"),
+                "!room:example.org",
+                "@alice:example.org",
+                "m.room.member",
+                Some(user),
+                json!({ "membership": membership }),
+                stream,
+            )
+            .await;
+        }
+        seed_membership(
+            &ctx.database,
+            "!room:example.org",
+            "@alice:example.org",
+            "$2",
+            "join",
+            2,
+        )
+        .await;
+
+        // The positive cut alone.
+        assert_eq!(
+            member_state_keys(&ctx, "alice-token", "?membership=join").await,
+            vec!["@alice:example.org"]
+        );
+        assert_eq!(
+            member_state_keys(&ctx, "alice-token", "?membership=invite").await,
+            vec!["@carol:example.org"]
+        );
+
+        // The negative cut alone.
+        assert_eq!(
+            member_state_keys(&ctx, "alice-token", "?not_membership=leave").await,
+            vec![
+                "@alice:example.org",
+                "@carol:example.org",
+                "@dave:example.org"
+            ]
+        );
+
+        // Combined: the union of the two cuts, not their intersection.
+        assert_eq!(
+            member_state_keys(&ctx, "alice-token", "?membership=join&not_membership=leave").await,
+            vec![
+                "@alice:example.org",
+                "@carol:example.org",
+                "@dave:example.org"
+            ]
+        );
+    }
+
+    /// A locked account is refused at the shared route authority with
+    /// `401 M_USER_LOCKED` + `soft_logout`, not only on token minting.
+    #[tokio::test]
+    async fn locked_account_is_refused_on_room_routes() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        ctx.database
+            .execute_unprepared("UPDATE users SET locked = TRUE WHERE name = '@alice:example.org'")
+            .await
+            .expect("lock");
+
+        let error = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/members",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect_err("locked account");
+        assert_eq!(error.0.status_code, http::StatusCode::UNAUTHORIZED);
+        let ruma::api::error::ErrorBody::Json(body) = &error.0.body else {
+            panic!("UserLockedError is a raw JSON body: {:?}", error.0.body);
+        };
+        assert_eq!(body["errcode"], json!("M_USER_LOCKED"));
+        assert_eq!(body["soft_logout"], json!(true));
+    }
+
+    /// The CS-visible account expiry predicate (`ORG_MATRIX_EXPIRED_ACCOUNT`)
+    /// applies on the same routes. Synapse defines it as `403`, unlike the
+    /// locked account's `401`.
+    #[tokio::test]
+    async fn expired_account_is_refused_on_room_routes() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO account_validity (user_id, expiration_ts_ms, email_sent) \
+                 VALUES ('@alice:example.org', 1, FALSE)",
+            )
+            .await
+            .expect("account_validity");
+
+        let error = get_room_state(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/state",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect_err("expired account");
+        assert_eq!(error.0.status_code, http::StatusCode::FORBIDDEN);
+        let ruma::api::error::ErrorBody::Json(body) = &error.0.body else {
+            panic!("expired account is a raw JSON body: {:?}", error.0.body);
+        };
+        assert_eq!(body["errcode"], json!("ORG_MATRIX_EXPIRED_ACCOUNT"));
     }
 
     /// A `createRoom` body without `room_version` must land on the version

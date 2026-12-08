@@ -25,6 +25,7 @@ use crate::auth::login as credentials;
 pub mod background;
 pub mod ephemeral;
 pub mod outbound;
+pub(crate) mod users;
 
 /// `POST /_matrix/client/v1/appservice/{appserviceId}/ping` — pingAppservice
 ///
@@ -278,6 +279,7 @@ mod tests {
     //! caller gates, error codes, and the `appservice_room_list` write.
 
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use serde_json::{Value as JsonValue, json};
@@ -623,5 +625,102 @@ mod tests {
             ruma::api::error::ErrorBody::Standard(standard) => standard.message.clone(),
             other => panic!("expected a standard error body, got {other:?}"),
         }
+    }
+
+    // -- user query (`GET /_matrix/app/v1/users/{userId}`) -----------------
+
+    /// A mock AS answering every user query with `status`, recording
+    /// `"<path> <authorization>"` per hit.
+    async fn spawn_user_query(status: http::StatusCode) -> (String, Arc<Mutex<Vec<String>>>) {
+        use axum::routing::get;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route(
+            "/_matrix/app/v1/users/{userId}",
+            get({
+                let seen = seen.clone();
+                move |request: axum::extract::Request| {
+                    let seen = seen.clone();
+                    async move {
+                        let authorization = request
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        seen.lock()
+                            .unwrap()
+                            .push(format!("{} {authorization}", request.uri().path()));
+                        axum::response::Response::builder()
+                            .status(status)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    async fn query_user(ctx: &Ctx, user_id: &str) -> Option<bool> {
+        let user_id: ruma::OwnedUserId = user_id.try_into().unwrap();
+        users::user_exists(ctx, &user_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn user_query_asks_the_interested_service_with_the_hs_token() {
+        let ctx = test_ctx().await;
+        let (url, seen) = spawn_user_query(http::StatusCode::OK).await;
+        register_as(&ctx, "irc", "as-tok", Some(url.as_str())).await;
+
+        assert_eq!(query_user(&ctx, "@irc_alice:other.org").await, Some(true));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0],
+            "/_matrix/app/v1/users/%40irc_alice%3Aother.org Bearer hs-tok"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_query_404_is_a_no() {
+        let ctx = test_ctx().await;
+        let (url, _seen) = spawn_user_query(http::StatusCode::NOT_FOUND).await;
+        register_as(&ctx, "irc", "as-tok", Some(url.as_str())).await;
+
+        assert_eq!(
+            query_user(&ctx, "@irc_alice:example.org").await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn user_query_ignores_uninterested_services_and_senders() {
+        let ctx = test_ctx().await;
+        let (url, seen) = spawn_user_query(http::StatusCode::OK).await;
+        register_as(&ctx, "irc", "as-tok", Some(url.as_str())).await;
+
+        // Outside the `@irc_.*` namespace.
+        assert_eq!(query_user(&ctx, "@alice:example.org").await, None);
+        // The service's own sender.
+        assert_eq!(query_user(&ctx, "@ircas:example.org").await, None);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_query_server_error_is_a_no() {
+        let ctx = test_ctx().await;
+        let (url, _seen) = spawn_user_query(http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        register_as(&ctx, "irc", "as-tok", Some(url.as_str())).await;
+
+        assert_eq!(
+            query_user(&ctx, "@irc_alice:example.org").await,
+            Some(false)
+        );
     }
 }

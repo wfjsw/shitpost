@@ -74,7 +74,7 @@ pub mod voip;
 /// process-local map is wrong half the time — see `docs/ARCHITECTURE.md`,
 /// "Storage tiers".
 pub struct Ctx {
-    pub config: Config,
+    pub config: Box<Config>,
     pub database: DatabaseConnection,
     pub temp: Temp,
     /// Stream wake-up hints (Redis pub/sub → process-local broadcast). A hint
@@ -191,7 +191,7 @@ impl Ctx {
             };
             Ok(Self {
                 objects,
-                config,
+                config: Box::new(config),
                 database,
                 temp,
                 notify,

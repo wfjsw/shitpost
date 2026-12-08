@@ -76,6 +76,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Hard ceiling on a long-poll so a runaway `timeout=` cannot pin a worker.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
+/// Synapse's `status_msg` ceiling (`PresenceStatusRestServlet`): longer
+/// messages are a `400 M_INVALID_PARAM`.
+const MAX_STATUS_MSG_LENGTH: usize = 5000;
+
 // ---------------------------------------------------------------------------
 // request plumbing: auth, path args, tokens
 // ---------------------------------------------------------------------------
@@ -392,6 +396,7 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     // `offline` leaves the stored presence alone, and `unavailable` marks it
     // idle.
     match parsed.set_presence {
+        _ if !ctx.config.presence.enabled => {}
         PresenceState::Offline => {}
         PresenceState::Unavailable => apply_presence(ctx, &user_id, "unavailable", None).await?,
         _ => apply_presence(ctx, &user_id, "online", None).await?,
@@ -625,7 +630,8 @@ async fn generate_rooms(
     // `knocked` are never extended (sync.py:2347-2348 is inside it). The
     // `since.is_some()` clause means this only ever bites an initial sync —
     // exactly the reachable divergence.
-    let include_presence_data = !presence_blocks_all(filter.presence_filter());
+    let include_presence_data =
+        ctx.config.presence.enabled && !presence_blocks_all(filter.presence_filter());
     if filter.blocks_all_rooms() && !include_presence_data && since.is_none() {
         return Ok((Rooms::new(), false));
     }
@@ -2309,7 +2315,14 @@ async fn push_rules_document(ctx: &Ctx, user_id: &str) -> Result<Value> {
         shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
             .await
             .map_err(db)?;
-    let merged = crate::push::base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled);
+    let msc4306 = crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc4306",
+        ctx.config.msc4306_enabled,
+    )
+    .await?;
+    let merged = crate::push::base_rules::merged_rules(&rows, &enabled, msc4306);
     Ok(crate::push::clientformat::format_push_rules_for_user(
         user_id,
         user.localpart(),
@@ -2358,7 +2371,7 @@ async fn generate_presence(
     // sync.py:1767-1775: `include_presence_data = presence_enabled and not
     // filter_collection.blocks_all_presence()` — without it the presence
     // block stays empty.
-    if presence_blocks_all(filter.presence_filter()) {
+    if !ctx.config.presence.enabled || presence_blocks_all(filter.presence_filter()) {
         return Ok(out);
     }
     // sync.py:2158-2170: `presence_key = None; include_offline = False` unless
@@ -2525,10 +2538,13 @@ async fn generate_presence(
         .filter(|(other, _)| presence_matches(filter.presence_filter(), other))
     {
         let profile = shitpost_data::repo::accounts::get_profileinfo(&ctx.database, other).await?;
+        let (last_active_ts, currently_active) = liveness(ctx, other, state).await;
         rendered.push(raw_of(&presence_edu(
             other,
             state,
             now_ms(),
+            last_active_ts,
+            currently_active,
             profile.display_name.as_deref(),
             profile.avatar_url.as_deref(),
         ))?);
@@ -2839,18 +2855,20 @@ fn presence_edu(
     user_id: &str,
     state: &shitpost_core::types::UserPresenceState,
     now: i64,
+    last_active_ts: i64,
+    currently_active: bool,
     display_name: Option<&str>,
     avatar_url: Option<&str>,
 ) -> Value {
     let mut content = json!({ "presence": state.state });
-    if state.last_active_ts > 0 {
-        content["last_active_ago"] = json!(now.saturating_sub(state.last_active_ts));
+    if last_active_ts > 0 {
+        content["last_active_ago"] = json!(now.saturating_sub(last_active_ts));
     }
     if let Some(status_msg) = &state.status_msg {
         content["status_msg"] = json!(status_msg);
     }
     if state.state == "online" {
-        content["currently_active"] = json!(state.currently_active);
+        content["currently_active"] = json!(currently_active);
     }
     if let Some(display_name) = display_name {
         content["displayname"] = json!(display_name);
@@ -3095,8 +3113,35 @@ fn raw_of<T>(value: &Value) -> Result<Raw<T>> {
 pub async fn set_typing(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
-    let parsed: create_typing_event::v3::Request =
-        parse_request(request, "/_matrix/client/v3/rooms/{roomId}/typing/{userId}")?;
+    // The spec leaves `timeout` optional (default 30 s) while ruma's decoder
+    // requires it whenever `typing` is true, and Synapse caps it at 120 s
+    // (`MAX_TYPING_TIMEOUT_MS`). Normalise the body before the ruma decode.
+    let (parts, body) = request.into_parts();
+    let mut value: Value = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_json(format!("typing: {error}")))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| ApiError::bad_json("typing: body must be an object"))?;
+    let typing = object
+        .get("typing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout = if typing {
+        let requested = object.get("timeout").and_then(Value::as_u64);
+        let timeout = shitpost_ephemeral::normalize_typing_timeout(requested);
+        object.insert("timeout".to_owned(), json!(timeout.as_millis() as u64));
+        Some(timeout)
+    } else {
+        None
+    };
+    let body = Bytes::from(
+        serde_json::to_vec(&value)
+            .map_err(|error| ApiError::bad_json(format!("typing: {error}")))?,
+    );
+    let parsed: create_typing_event::v3::Request = parse_request(
+        HttpRequest::from_parts(parts, body),
+        "/_matrix/client/v3/rooms/{roomId}/typing/{userId}",
+    )?;
     if parsed.user_id.as_str() != user_id {
         return Err(ApiError::forbidden("Cannot set typing for another user"));
     }
@@ -3109,25 +3154,71 @@ pub async fn set_typing(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             "User {user_id} not in room {room_id}"
         )));
     }
-    match &parsed.state {
-        create_typing_event::v3::Typing::Yes(info) => {
-            ctx.temp
-                .set_typing(room_id, &user_id, info.timeout)
-                .await
-                .map_err(|error| ApiError::internal_error(format!("typing: {error}")))?;
-        }
-        create_typing_event::v3::Typing::No => {
-            ctx.temp
-                .clear_typing(room_id, &user_id)
-                .await
-                .map_err(|error| ApiError::internal_error(format!("typing: {error}")))?;
-        }
-    }
+    let serial = if let Some(timeout) = timeout {
+        ctx.temp
+            .set_typing(room_id, &user_id, timeout)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("typing: {error}")))?
+    } else {
+        ctx.temp
+            .clear_typing(room_id, &user_id)
+            .await
+            .map_err(|error| ApiError::internal_error(format!("typing: {error}")))?
+    };
     // One hint per request, after the write landed: typing is part of the
     // /sync token, so a waiter may now have something new to show.
     ctx.notify.publish("typing");
     crate::appservice::ephemeral::notify_typing(ctx, room_id).await;
+    send_typing_edu(ctx, room_id, &user_id, typing, serial).await;
     respond(create_typing_event::v3::Response::new())
+}
+
+/// Outbound `m.typing` EDU to every remote server with a member in the room
+/// (Synapse `TypingWriterHandler._push_remote_typing`). No destination means
+/// no row; the reactor-local write above already happened.
+async fn send_typing_edu(ctx: &Ctx, room_id: &str, user_id: &str, typing: bool, serial: i64) {
+    let destinations = match shitpost_data::repo::federation_outbox::remote_destinations_in_room(
+        &ctx.database,
+        room_id,
+        ctx.config.server_name.as_str(),
+    )
+    .await
+    {
+        Ok(destinations) => destinations,
+        Err(error) => {
+            tracing::debug!(%error, "typing EDU destinations");
+            return;
+        }
+    };
+    if destinations.is_empty() {
+        return;
+    }
+    let content = json!({
+        "room_id": room_id,
+        "user_id": user_id,
+        "typing": typing,
+        "user_ids": [user_id],
+    });
+    let id = format!("edu-typing-{room_id}-{user_id}-{serial}");
+    let region = ctx
+        .cluster
+        .as_ref()
+        .map(|cluster| cluster.self_region().to_owned())
+        .unwrap_or_default();
+    for destination in destinations {
+        let result = shitpost_data::repo::federation_outbox::enqueue_edu(
+            &ctx.database,
+            &region,
+            &destination,
+            &id,
+            "m.typing",
+            &content,
+        )
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, %destination, "typing EDU enqueue");
+        }
+    }
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/receipt/{receiptType}/{eventId}` —
@@ -3425,37 +3516,116 @@ pub async fn send_to_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
 pub async fn set_presence(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let user_id = session.user_id.to_string();
+    // The raw body is needed for the unknown-key check and the `status_msg`
+    // type/length validation; ruma would only report a generic decode error.
+    let raw_body = request.body().clone();
     let parsed: SetPresenceRequest =
         parse_request(request, "/_matrix/client/v3/presence/{userId}/status")?;
     if parsed.user_id.as_str() != user_id {
         return Err(ApiError::forbidden("Cannot set presence for another user"));
     }
+    let body: Value = serde_json::from_slice(&raw_body)
+        .map_err(|error| ApiError::bad_json(format!("presence: {error}")))?;
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_json("presence: body must be an object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "presence" | "status_msg") {
+            return Err(ApiError::invalid_param(format!(
+                "Unexpected presence key: {key}"
+            )));
+        }
+    }
+    // `Some(None)` clears (`null`), `Some(Some(...))` sets, and an absent key
+    // keeps the stored message.
+    let status_msg = match object.get("status_msg") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(message)) => {
+            if message.chars().count() > MAX_STATUS_MSG_LENGTH {
+                return Err(ApiError::invalid_param(format!(
+                    "status_msg is longer than {MAX_STATUS_MSG_LENGTH} characters"
+                )));
+            }
+            Some(Some(message.clone()))
+        }
+        Some(_) => {
+            return Err(ApiError::invalid_param("status_msg must be a string"));
+        }
+    };
+    // Presence off: the PUT is a local no-op (nothing is tracked or fanned out).
+    if !ctx.config.presence.enabled {
+        return respond(SetPresenceResponse::new());
+    }
+    presence_rate_limit(ctx, &user_id).await?;
     let state = match parsed.presence {
         PresenceState::Online => "online",
         PresenceState::Offline => "offline",
         PresenceState::Unavailable => "unavailable",
         _ => "online",
     };
-    apply_presence(ctx, &user_id, state, parsed.status_msg.clone()).await?;
+    apply_presence(ctx, &user_id, state, status_msg).await?;
     respond(SetPresenceResponse::new())
 }
 
-/// Write one presence transition: the durable `presence` row and the live
-/// Redis TTL (status setPresence and the `/sync` `set_presence` half share
-/// this).
+/// Synapse `rc_presence` (`request_ratelimiter` keyed on the requester):
+/// `429 M_LIMIT_EXCEEDED` with the delay to honour.
+async fn presence_rate_limit(ctx: &Ctx, user_id: &str) -> Result<()> {
+    if !ctx.temp.is_available() {
+        return Ok(());
+    }
+    let outcome = ctx
+        .temp
+        .rate_limit(
+            &format!("presence:{user_id}"),
+            shitpost_ephemeral::RateLimit {
+                burst_count: 100,
+                rate_hz: 0.1,
+            },
+            1,
+            true,
+        )
+        .await
+        .map_err(|error| ApiError::internal_error(format!("presence rate limit: {error}")))?;
+    if !outcome.allowed {
+        return Err(ApiError::limit_exceeded(
+            outcome.retry_after.map(ruma::api::error::RetryAfter::Delay),
+        ));
+    }
+    Ok(())
+}
+
+/// Write one presence transition: the durable `presence` row, the live Redis
+/// TTL (status setPresence and the `/sync` `set_presence` half share this) and
+/// the outbound `m.presence` EDU to the remote servers sharing a room with the
+/// user.
+///
+/// `status_msg`: `None` keeps the stored message, `Some(None)` clears it and
+/// `Some(Some(..))` sets it — Synapse's `set_state` only replaces the field
+/// when it is supplied.
 async fn apply_presence(
     ctx: &Ctx,
     user_id: &str,
     state: &str,
-    status_msg: Option<String>,
+    status_msg: Option<Option<String>>,
 ) -> Result<()> {
+    let user: OwnedUserId = user_id
+        .parse()
+        .map_err(|error| ApiError::internal_error(format!("user_id {user_id}: {error}")))?;
+    let status_msg = match status_msg {
+        Some(message) => message,
+        None => shitpost_data::repo::ephemeral::get_presence_for_user(&ctx.database, &user)
+            .await
+            .map_err(db)?
+            .and_then(|current| current.status_msg),
+    };
     let now = shitpost_data::repo::auth::now_ms();
     let update = shitpost_core::types::UserPresenceState {
         user_id: user_id.to_owned(),
         state: state.to_owned(),
         last_active_ts: now,
         last_user_sync_ts: now,
-        status_msg,
+        status_msg: status_msg.clone(),
         currently_active: state == "online",
     };
     let (_, token) = shitpost_data::repo::ephemeral::update_presence(
@@ -3485,7 +3655,108 @@ async fn apply_presence(
             .await
             .map_err(|error| ApiError::internal_error(format!("presence: {error}")))?;
     }
+    if ctx.config.presence.enabled {
+        send_presence_edu(ctx, user_id, state, status_msg.as_deref(), token).await;
+    }
     Ok(())
+}
+
+/// Outbound `m.presence` EDU to every remote server sharing a room with the
+/// user (Synapse `PresenceHandler._push_to_remotes`). No destination means no
+/// row.
+async fn send_presence_edu(
+    ctx: &Ctx,
+    user_id: &str,
+    state: &str,
+    status_msg: Option<&str>,
+    token: i64,
+) {
+    let destinations = match shitpost_data::repo::federation_outbox::remote_destinations_for_user(
+        &ctx.database,
+        user_id,
+        ctx.config.server_name.as_str(),
+    )
+    .await
+    {
+        Ok(destinations) => destinations,
+        Err(error) => {
+            tracing::debug!(%error, "presence EDU destinations");
+            return;
+        }
+    };
+    if destinations.is_empty() {
+        return;
+    }
+    let mut entry = json!({
+        "user_id": user_id,
+        "presence": state,
+        "last_active_ago": 0,
+        "currently_active": state == "online",
+    });
+    if let Some(status_msg) = status_msg {
+        entry["status_msg"] = json!(status_msg);
+    }
+    let content = json!({ "push": [entry] });
+    let id = format!("edu-presence-{user_id}-{token}");
+    let region = ctx
+        .cluster
+        .as_ref()
+        .map(|cluster| cluster.self_region().to_owned())
+        .unwrap_or_default();
+    for destination in destinations {
+        let result = shitpost_data::repo::federation_outbox::enqueue_edu(
+            &ctx.database,
+            &region,
+            &destination,
+            &id,
+            "m.presence",
+            &content,
+        )
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, %destination, "presence EDU enqueue");
+        }
+    }
+}
+
+/// The live liveness record for `user_id`, when presence is enabled and the
+/// temporary store still holds one. A missing record means the TTL lapsed:
+/// the user is no longer active and only the durable timestamp remains.
+async fn live_presence(ctx: &Ctx, user_id: &str) -> Option<shitpost_ephemeral::PresenceLive> {
+    if !ctx.config.presence.enabled || !ctx.temp.is_available() {
+        return None;
+    }
+    match ctx.temp.presence_live(user_id).await {
+        Ok(live) => live,
+        Err(error) => {
+            tracing::debug!(%error, "presence live");
+            None
+        }
+    }
+}
+
+/// Synapse `format_user_presence_state`'s `(last_active_ago, currently_active)`
+/// half, decayed from the live TTL: an active bit only survives while the live
+/// record does, and its timestamp is the freshest one.
+async fn liveness(
+    ctx: &Ctx,
+    user_id: &str,
+    state: &shitpost_core::types::UserPresenceState,
+) -> (i64, bool) {
+    // No temporary store: the durable fields are the only liveness source.
+    if !ctx.temp.is_available() {
+        return (
+            state.last_active_ts,
+            state.state == "online" && state.currently_active,
+        );
+    }
+    match live_presence(ctx, user_id).await {
+        Some(live) => (
+            live.last_active_ts as i64,
+            state.state == "online" && live.currently_active,
+        ),
+        None => (state.last_active_ts, false),
+    }
 }
 
 /// `GET /_matrix/client/v3/presence/{userId}/status` — getPresence
@@ -3507,21 +3778,34 @@ pub async fn get_presence(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     {
         return Err(ApiError::forbidden("Presence is not visible to this user"));
     }
-    let state =
+    let mut response = GetPresenceResponse::new(PresenceState::Offline);
+    response.currently_active = Some(false);
+    response.last_active_ago = Some(Duration::ZERO);
+    // Presence off: every user reads back offline, with no liveness or message.
+    if !ctx.config.presence.enabled {
+        return respond(response);
+    }
+    // A user with no stored presence is not a 404: Synapse serves the default
+    // (offline) state, and the requester's own row may simply never have been
+    // written.
+    let Some(state) =
         shitpost_data::repo::ephemeral::get_presence_for_user(&ctx.database, &parsed.user_id)
             .await
             .map_err(db)?
-            .ok_or_else(|| ApiError::not_found("Presence not found"))?;
-    let mut response = GetPresenceResponse::new(match state.state.as_str() {
+    else {
+        return respond(response);
+    };
+    response.presence = match state.state.as_str() {
         "online" => PresenceState::Online,
         "unavailable" => PresenceState::Unavailable,
         _ => PresenceState::Offline,
-    });
-    response.currently_active = Some(state.currently_active);
+    };
+    let (last_active_ts, currently_active) = liveness(ctx, parsed.user_id.as_str(), &state).await;
+    response.currently_active = Some(currently_active);
     response.last_active_ago = Some(Duration::from_millis(
-        (shitpost_data::repo::auth::now_ms() - state.last_active_ts).max(0) as u64,
+        (shitpost_data::repo::auth::now_ms() - last_active_ts).max(0) as u64,
     ));
-    response.status_msg = state.status_msg.clone();
+    response.status_msg = state.status_msg;
     respond(response)
 }
 
@@ -3612,8 +3896,18 @@ pub async fn define_filter(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
         ));
     }
     let _ = &parsed.filter; // ruma's decode is the validity check
-    let filter_json: Value = serde_json::from_slice(&raw_body)
+    let mut filter_json: Value = serde_json::from_slice(&raw_body)
         .map_err(|error| ApiError::invalid_param(format!("filter: {error}")))?;
+    // Synapse `filter_timeline_limit`: clamp the stored `room.timeline.limit`
+    // (the read path clamps again, so an old row stays bounded too).
+    if let Some(limit) = filter_json
+        .pointer_mut("/room/timeline/limit")
+        .and_then(|limit| limit.as_u64())
+    {
+        *filter_json
+            .pointer_mut("/room/timeline/limit")
+            .expect("just located") = json!(limit.min(ctx.config.filter_timeline_limit as u64));
+    }
     let filter_id =
         shitpost_data::repo::account_data::add_user_filter(&ctx.database, &user_id, &filter_json)
             .await
@@ -3708,6 +4002,7 @@ mod tests {
         let db = Database::connect(opt).await.expect("connect sqlite");
         for file in [
             include_str!("../../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -8534,6 +8829,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn push_rules_document_follows_the_per_user_msc4306_switch() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+
+        // Global off, per-user TRUE row: the postcontent rules are emitted.
+        let mut ctx = ctx;
+        ctx.config.msc4306_enabled = false;
+        db.execute_unprepared(
+            "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+             VALUES ('@alice:example.org', 'org.matrix.msc4306', TRUE)",
+        )
+        .await
+        .unwrap();
+        let document = push_rules_document(&ctx, "@alice:example.org")
+            .await
+            .unwrap();
+        assert_eq!(
+            document["global"]["postcontent"][0]["rule_id"],
+            json!(".io.element.msc4306.rule.unsubscribed_thread")
+        );
+
+        // Global on, per-user FALSE row: they disappear.
+        ctx.config.msc4306_enabled = true;
+        db.execute_unprepared(
+            "UPDATE per_user_experimental_features SET enabled = FALSE \
+             WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4306'",
+        )
+        .await
+        .unwrap();
+        let document = push_rules_document(&ctx, "@alice:example.org")
+            .await
+            .unwrap();
+        assert_eq!(document["global"]["postcontent"], json!([]));
+    }
+
     /// Synapse `_generate_sync_entry_for_account_data` synthesises the
     /// `m.push_rules` blob at read time — `m.push_rules` is NOT stored
     /// account data (`PUT /account_data/m.push_rules` is a 400,
@@ -9941,5 +10273,229 @@ mod tests {
             .expect("presence row");
         assert_eq!(stored.state, "unavailable");
         assert!(!stored.currently_active);
+    }
+
+    fn presence_request(
+        method: http::Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> HttpRequest<Bytes> {
+        request(method, uri, Some("alice-token"), body)
+    }
+
+    /// setPresence without a `status_msg` must not clear the stored message;
+    /// an explicit `null` does.
+    #[tokio::test]
+    async fn set_presence_keeps_status_msg_unless_cleared() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let alice = ruma::user_id!("@alice:example.org");
+
+        set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                "/_matrix/client/v3/presence/@alice:example.org/status",
+                Some(json!({"presence": "online", "status_msg": "At work"})),
+            ),
+        )
+        .await
+        .expect("set presence");
+        // No status_msg in the body: the message stays.
+        set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                "/_matrix/client/v3/presence/@alice:example.org/status",
+                Some(json!({"presence": "unavailable"})),
+            ),
+        )
+        .await
+        .expect("set presence");
+        let stored = shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+            .await
+            .unwrap()
+            .expect("presence row");
+        assert_eq!(stored.state, "unavailable");
+        assert_eq!(stored.status_msg.as_deref(), Some("At work"));
+
+        // Explicit null clears it.
+        set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                "/_matrix/client/v3/presence/@alice:example.org/status",
+                Some(json!({"presence": "unavailable", "status_msg": null})),
+            ),
+        )
+        .await
+        .expect("set presence");
+        let stored = shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+            .await
+            .unwrap()
+            .expect("presence row");
+        assert_eq!(stored.status_msg, None);
+    }
+
+    #[tokio::test]
+    async fn set_presence_rejects_unknown_keys_and_bad_status_msg() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let uri = "/_matrix/client/v3/presence/@alice:example.org/status";
+
+        let error = set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                uri,
+                Some(json!({"presence": "online", "bogus": 1})),
+            ),
+        )
+        .await
+        .expect_err("unknown key");
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+
+        let error = set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                uri,
+                Some(json!({"presence": "online", "status_msg": 7})),
+            ),
+        )
+        .await
+        .expect_err("non-string status_msg");
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+
+        let long = "a".repeat(5001);
+        let error = set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                uri,
+                Some(json!({"presence": "online", "status_msg": long})),
+            ),
+        )
+        .await
+        .expect_err("oversized status_msg");
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+    }
+
+    /// A user whose presence row was never written reads back offline instead
+    /// of 404, and a lapsed live record drops the active bit.
+    #[tokio::test]
+    async fn get_presence_missing_row_is_offline_and_stale_online_is_inactive() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let alice = ruma::user_id!("@alice:example.org");
+        let uri = "/_matrix/client/v3/presence/@alice:example.org/status";
+
+        let response = get_presence(&ctx, presence_request(http::Method::GET, uri, None))
+            .await
+            .expect("get presence");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["presence"], json!("offline"));
+        assert_eq!(body["currently_active"], json!(false));
+        assert_eq!(body["last_active_ago"], json!(0));
+
+        // A durable `online` row reads back as online. With no temporary store
+        // (the test `Temp` is not configured) the durable active bit is the
+        // only liveness source, so it is preserved.
+        let now = shitpost_data::repo::auth::now_ms();
+        shitpost_data::repo::ephemeral::update_presence(
+            &db,
+            &[shitpost_core::types::UserPresenceState {
+                user_id: alice.to_string(),
+                state: "online".to_owned(),
+                last_active_ts: now,
+                last_user_sync_ts: now,
+                status_msg: None,
+                currently_active: true,
+            }],
+        )
+        .await
+        .unwrap();
+        let response = get_presence(&ctx, presence_request(http::Method::GET, uri, None))
+            .await
+            .expect("get presence");
+        let body = body_json(response).await;
+        assert_eq!(body["presence"], json!("online"));
+        assert_eq!(body["currently_active"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn disabled_presence_reads_offline_and_put_is_a_noop() {
+        let db = test_db().await;
+        let mut ctx = test_ctx(db.clone()).await;
+        ctx.config.presence.enabled = false;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let alice = ruma::user_id!("@alice:example.org");
+        let uri = "/_matrix/client/v3/presence/@alice:example.org/status";
+
+        set_presence(
+            &ctx,
+            presence_request(
+                http::Method::PUT,
+                uri,
+                Some(json!({"presence": "online", "status_msg": "Hi"})),
+            ),
+        )
+        .await
+        .expect("put is a no-op");
+        assert!(
+            shitpost_data::repo::ephemeral::get_presence_for_user(&db, alice)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let response = get_presence(&ctx, presence_request(http::Method::GET, uri, None))
+            .await
+            .expect("get presence");
+        let body = body_json(response).await;
+        assert_eq!(body["presence"], json!("offline"));
+        assert_eq!(body["currently_active"], json!(false));
+        assert!(body.get("status_msg").is_none());
+    }
+
+    /// `filter_timeline_limit` clamps the stored timeline limit.
+    #[tokio::test]
+    async fn define_filter_clamps_the_timeline_limit() {
+        let db = test_db().await;
+        let mut ctx = test_ctx(db.clone()).await;
+        ctx.config.filter_timeline_limit = 5;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+
+        let response = define_filter(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/user/@alice:example.org/filter",
+                Some("alice-token"),
+                Some(json!({"room": {"timeline": {"limit": 50}}})),
+            ),
+        )
+        .await
+        .expect("define filter");
+        let created = body_json(response).await;
+        let filter_id = created["filter_id"].as_str().expect("filter_id");
+        let stored = shitpost_data::repo::account_data::get_user_filter(
+            &db,
+            "@alice:example.org",
+            filter_id.parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("stored filter");
+        assert_eq!(stored["room"]["timeline"]["limit"], json!(5));
+
+        let collection = FilterCollection::resolve(&ctx, "@alice:example.org", Some(filter_id))
+            .await
+            .expect("resolve");
+        assert_eq!(collection.timeline_limit(), 5);
     }
 }

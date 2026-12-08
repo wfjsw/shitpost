@@ -428,7 +428,7 @@ mod tests {
                 objects: std::sync::Arc::new(crate::media::store::LocalStore::new(
                     config.media.media_store_path.clone(),
                 )),
-                config,
+                config: Box::new(config),
                 database,
                 temp: shitpost_ephemeral::Temp::connect(None).await.unwrap(),
                 notify: shitpost_ephemeral::Notify::connect(None).await.unwrap(),

@@ -16,7 +16,7 @@ includes remote device keys, remote-alias membership, remote leave/reject/rescin
 ephemeral fan-out. Room versions 1–12 are accepted;
 version 1 uses the implemented state-resolution v1 algorithm, 2+ use v2. Application-service URLs may
 be `http` or `https`. UIAA offers terms, email, msisdn and SSO stages when their provider/config exists.
-One homeserver, many processes.
+Auth authority applies account lock/expiry on every authenticated route. Presence, user-directory search and filter timeline limits are configurable; local media negotiates `Accept`; appservices answer user-existence queries. One homeserver, many processes.
 
 Out of scope: unlisted MSCs, Matrix 2.0 identity-model work, and future extensions with no implemented
 surface. A missing key in `/versions` is the capability signal.

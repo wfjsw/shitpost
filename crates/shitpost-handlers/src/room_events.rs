@@ -53,31 +53,10 @@ use shitpost_data::sea_orm::TransactionTrait;
 /// `Auth.get_user_by_req`).
 ///
 /// The route table has already required a token for these operations; this is
-/// the authority that says *whose*. The lookup is the `access_tokens` join in
-/// `repo::auth` — never process memory.
+/// the authority that says *whose* — the internal hop's assertion or the
+/// `access_tokens` join in `repo::auth`, never process memory.
 async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
-    if let Some(session) = crate::internal::session(ctx, request).await? {
-        return Ok(session);
-    }
-    let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
-    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::unknown_token(false))?;
-    if let Some(valid_until) = lookup.valid_until_ms
-        && valid_until <= shitpost_data::repo::auth::now_ms()
-    {
-        return Err(ApiError::unknown_token(true));
-    }
-    Ok(Session {
-        user_id: lookup
-            .user_id
-            .parse()
-            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
-        device_id: lookup.device_id.map(Into::into),
-        appservice_id: lookup.appservice_id,
-        is_guest: lookup.is_guest,
-    })
+    crate::auth::login::authenticate_route(ctx, request).await
 }
 
 /// Synapse `get_user_by_req(request)` with its default `allow_guest=False`:
@@ -93,22 +72,6 @@ fn deny_guest(session: &Session) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// `Authorization: Bearer …`, falling back to the `access_token` query
-/// parameter (Synapse accepts both).
-fn bearer_token(request: &HttpRequest<Bytes>) -> Option<String> {
-    if let Some(header) = request.headers().get(http::header::AUTHORIZATION)
-        && let Ok(value) = header.to_str()
-        && let Some(token) = value.strip_prefix("Bearer ")
-    {
-        return Some(token.to_owned());
-    }
-    let query = request.uri().query()?;
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "access_token").then(|| percent_decode(value))
-    })
 }
 
 /// Match a request path against a route pattern with `{placeholders}` and

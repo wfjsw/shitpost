@@ -354,6 +354,7 @@ async fn upload_stores_bytes_and_the_serve_path_returns_them() {
         &ctx.config.server_name.clone(),
         &media_id,
         None,
+        None,
         Duration::ZERO,
         true,
     )
@@ -384,6 +385,7 @@ async fn pending_media_is_504_and_unknown_is_404() {
         &ctx.config.server_name.clone(),
         "pendingid0000000000000",
         None,
+        None,
         Duration::ZERO,
         true,
     )
@@ -395,6 +397,7 @@ async fn pending_media_is_504_and_unknown_is_404() {
         &ctx,
         &ctx.config.server_name.clone(),
         "missingid0000000000000",
+        None,
         None,
         Duration::ZERO,
         true,
@@ -422,6 +425,7 @@ async fn quarantined_and_authenticated_media_are_404_on_the_legacy_endpoint() {
         &ctx.config.server_name.clone(),
         &media_id,
         None,
+        None,
         Duration::ZERO,
         false,
     )
@@ -432,6 +436,7 @@ async fn quarantined_and_authenticated_media_are_404_on_the_legacy_endpoint() {
         &ctx,
         &ctx.config.server_name.clone(),
         &media_id,
+        None,
         None,
         Duration::ZERO,
         true,
@@ -458,6 +463,7 @@ async fn quarantined_and_authenticated_media_are_404_on_the_legacy_endpoint() {
         &ctx.config.server_name.clone(),
         &media_id,
         None,
+        None,
         Duration::ZERO,
         true,
     )
@@ -476,9 +482,17 @@ async fn remote_media_is_fetched_and_cached() {
     let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
     let media_id = "aabbccddeeff0011223344";
 
-    let response = serve_local_media(&ctx, &server, media_id, None, Duration::from_secs(5), true)
-        .await
-        .unwrap();
+    let response = serve_local_media(
+        &ctx,
+        &server,
+        media_id,
+        None,
+        None,
+        Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response_body(response).await, b"hello");
     assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
@@ -503,9 +517,17 @@ async fn remote_media_is_fetched_and_cached() {
     assert_eq!(object.as_ref(), b"hello");
 
     // Second read is served from the cache; the origin is not contacted.
-    let response = serve_local_media(&ctx, &server, media_id, None, Duration::from_secs(5), true)
-        .await
-        .unwrap();
+    let response = serve_local_media(
+        &ctx,
+        &server,
+        media_id,
+        None,
+        None,
+        Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(response_body(response).await, b"hello");
     assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
 
@@ -527,7 +549,7 @@ async fn remote_media_maps_upstream_errors() {
     ] {
         let mock = spawn_media("download", status, Vec::new()).await;
         let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
-        let error = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+        let error = serve_local_media(&ctx, &server, media_id, None, None, Duration::ZERO, true)
             .await
             .unwrap_err();
         assert_eq!(error.0.status_code, expected, "status {status}");
@@ -547,6 +569,7 @@ async fn remote_media_rejects_oversized_content() {
         &ctx,
         &server,
         "aabbccddeeff0011223344",
+        None,
         None,
         Duration::ZERO,
         true,
@@ -601,7 +624,7 @@ async fn remote_media_follows_a_location_part_without_caching_the_url() {
     });
 
     let server: ruma::OwnedServerName = format!("127.0.0.1:{}", addr.port()).parse().unwrap();
-    let response = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+    let response = serve_local_media(&ctx, &server, media_id, None, None, Duration::ZERO, true)
         .await
         .unwrap();
     assert_eq!(response_body(response).await, b"redirected");
@@ -756,13 +779,13 @@ async fn cached_remote_media_still_honours_the_authenticated_gate() {
     let server: ruma::OwnedServerName = "other.example.org".try_into().unwrap();
 
     // Legacy endpoint: the authenticated row is invisible.
-    let error = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, false)
+    let error = serve_local_media(&ctx, &server, media_id, None, None, Duration::ZERO, false)
         .await
         .unwrap_err();
     assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
 
     // Authenticated endpoint: it is served from cache.
-    let response = serve_local_media(&ctx, &server, media_id, None, Duration::ZERO, true)
+    let response = serve_local_media(&ctx, &server, media_id, None, None, Duration::ZERO, true)
         .await
         .unwrap();
     assert_eq!(response_body(response).await, b"cached");
@@ -942,6 +965,7 @@ async fn downloads_inline_only_viewable_types_and_always_name_the_file() {
             &server,
             &media_id,
             Some("file.bin"),
+            None,
             Duration::ZERO,
             false,
         )
@@ -960,6 +984,138 @@ async fn downloads_inline_only_viewable_types_and_always_name_the_file() {
             "{content_type}: {disposition}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn local_downloads_negotiate_accept_against_the_one_representation() {
+    let root = temp_root();
+    let ctx = test_ctx(root.clone()).await;
+    let server = ctx.config.server_name.clone();
+    let media_id = store_content(&ctx, &session(), None, Some("image/png"), None, b"png")
+        .await
+        .unwrap();
+
+    // The stored type, a class wildcard, and raw octets are all acceptable;
+    // octets are relabelled and switched to an attachment.
+    for (accept, expected_type, expected_disposition) in [
+        (None, "image/png", "inline"),
+        (Some("image/*"), "image/png", "inline"),
+        (
+            Some("application/octet-stream"),
+            "application/octet-stream",
+            "attachment",
+        ),
+        (Some("*/*"), "image/png", "inline"),
+    ] {
+        let response = serve_local_media(
+            &ctx,
+            &server,
+            &media_id,
+            Some("a.png"),
+            accept,
+            Duration::ZERO,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+            expected_type,
+            "{accept:?}"
+        );
+        assert!(
+            response.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with(expected_disposition),
+            "{accept:?}"
+        );
+        assert_eq!(response.headers()[header::VARY].to_str().unwrap(), "Accept");
+    }
+
+    // Nothing the client accepts can represent the bytes.
+    for accept in ["text/*", "image/jpeg", "*/*;q=0"] {
+        let error = serve_local_media(
+            &ctx,
+            &server,
+            &media_id,
+            Some("a.png"),
+            Some(accept),
+            Duration::ZERO,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_ACCEPTABLE, "{accept}");
+        assert_eq!(error.errcode(), ErrorCode::Unknown, "{accept}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn download_handlers_forward_the_accept_header() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let media_id = store_content(&ctx, &session(), None, Some("image/png"), None, b"png")
+        .await
+        .unwrap();
+    let server = ctx.config.server_name.clone();
+    let uri = format!("/_matrix/media/v3/download/{server}/{media_id}");
+
+    let mut rejected = request(&uri);
+    rejected
+        .headers_mut()
+        .insert(header::ACCEPT, header::HeaderValue::from_static("text/*"));
+    let error = get_content(&ctx, rejected).await.unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::NOT_ACCEPTABLE);
+
+    let mut octets = request(&uri);
+    octets.headers_mut().insert(
+        header::ACCEPT,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    let response = get_content(&ctx, octets).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+        "application/octet-stream"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn thumbnails_ignore_the_accept_header() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let server = ctx.config.server_name.clone();
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([1, 2, 3])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let media_id = store_content(&ctx, &session(), None, Some("image/png"), None, &png)
+        .await
+        .unwrap();
+
+    let mut request = request(&format!(
+        "/_matrix/media/v3/thumbnail/{server}/{media_id}?width=8&height=8"
+    ));
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, header::HeaderValue::from_static("text/*"));
+    let response = get_content_thumbnail(&ctx, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+        "image/png"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

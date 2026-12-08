@@ -42,47 +42,10 @@ use crate::message::{self, ClientEventPlan, ClientEventRequest};
 
 /// Resolve the request's access token to its meaning (Synapse
 /// `Auth.get_user_by_req`). The route table has already required a token; this
-/// is the authority that says *whose* — the `access_tokens` join in
-/// `repo::auth`, never process memory.
+/// is the authority that says *whose* — the internal hop's assertion or the
+/// `access_tokens` join in `repo::auth`, never process memory.
 pub(crate) async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session> {
-    if let Some(session) = crate::internal::session(ctx, request).await? {
-        return Ok(session);
-    }
-    let token = bearer_token(request).ok_or_else(ApiError::missing_token)?;
-    let lookup = shitpost_data::repo::auth::get_user_by_access_token(&ctx.database, &token)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| ApiError::unknown_token(false))?;
-    if let Some(valid_until) = lookup.valid_until_ms
-        && valid_until <= shitpost_data::repo::auth::now_ms()
-    {
-        return Err(ApiError::unknown_token(true));
-    }
-    Ok(Session {
-        user_id: lookup
-            .user_id
-            .parse()
-            .map_err(|error| ApiError::internal_error(format!("users.name: {error}")))?,
-        device_id: lookup.device_id.map(Into::into),
-        appservice_id: lookup.appservice_id,
-        is_guest: lookup.is_guest,
-    })
-}
-
-/// `Authorization: Bearer …`, falling back to the `access_token` query
-/// parameter (Synapse accepts both).
-fn bearer_token(request: &HttpRequest<Bytes>) -> Option<String> {
-    if let Some(header) = request.headers().get(http::header::AUTHORIZATION)
-        && let Ok(value) = header.to_str()
-        && let Some(token) = value.strip_prefix("Bearer ")
-    {
-        return Some(token.to_owned());
-    }
-    let query = request.uri().query()?;
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "access_token").then(|| percent_decode(value))
-    })
+    crate::auth::login::authenticate_route(ctx, request).await
 }
 
 /// Match a request path against a route pattern with `{placeholders}` and
@@ -609,14 +572,31 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
     // persisted `m.room.create`), so the explicit `prev_event_ids` of
     // `MembershipRequest` only gate the "room unknown" seam above.
     //
-    // A remote invitee is invited over federation instead: the signed invite
-    // PDU goes to the invitee's server, and only its returned copy is
-    // persisted (Synapse `room_member.py:_remote_invite`).
+    // An invite first settles whether the invitee exists. A user ID that an
+    // application service claims through its user namespace is that service's
+    // to answer for (`GET /_matrix/app/v1/users/{userId}`, Matrix Application
+    // Service API): a service that says no is `M_NOT_FOUND`, checked before
+    // anything goes over federation. Registered local users are never asked;
+    // IDs outside every namespace keep the ordinary local/federation path.
     if membership == "invite"
         && let Ok(target) = request.target.parse::<ruma::OwnedUserId>()
-        && target.server_name().as_str() != ctx.config.server_name.as_str()
     {
-        return remote_invite(ctx, request, &content).await;
+        let remote = target.server_name().as_str() != ctx.config.server_name.as_str();
+        let local_unknown = !remote
+            && shitpost_data::repo::accounts::get_user_by_id(&ctx.database, target.as_str())
+                .await?
+                .is_none();
+        if (remote || local_unknown)
+            && crate::appservice::users::user_exists(ctx, &target).await? == Some(false)
+        {
+            return Err(ApiError::not_found("The user does not exist"));
+        }
+        // A remote invitee is invited over federation instead: the signed
+        // invite PDU goes to the invitee's server, and only its returned copy
+        // is persisted (Synapse `room_member.py:_remote_invite`).
+        if remote {
+            return remote_invite(ctx, request, &content).await;
+        }
     }
 
     let result = message::create_and_send_member_event(
@@ -2119,8 +2099,12 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
+            include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
+            include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/2100_federation.sql"),
+            include_str!("../../shitpost-data/src/migrations/2200_federation_outbox.sql"),
             include_str!("../../shitpost-data/src/migrations/3000_state_dags.sql"),
         ] {
             for statement in split_sql(file) {
@@ -2155,7 +2139,8 @@ mod tests {
         .expect("user");
         db.execute_unprepared(&format!(
             "INSERT INTO access_tokens (id, user_id, device_id, token) \
-             VALUES (1, '{user_id}', 'DEVICE', '{token}')"
+             VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM access_tokens), \
+             '{user_id}', 'DEVICE', '{token}')"
         ))
         .await
         .expect("token");
@@ -2779,5 +2764,187 @@ mod tests {
         assert!(seen[0].starts_with("/_matrix/federation/v1/make_leave/"));
         assert!(seen[1].starts_with("/_matrix/federation/v2/send_leave/"));
         assert_leave_event(&ctx, "!remote:example.net", "@u:example.org").await;
+    }
+
+    // -- appservice invitee ownership --------------------------------------
+
+    /// A mock AS owning `@irc_.*` that answers every user query with `status`.
+    async fn spawn_user_query_as(status: u16) -> String {
+        use axum::routing::get;
+
+        let router = axum::Router::new().route(
+            "/_matrix/app/v1/users/{userId}",
+            get(move || async move {
+                http::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// Register the `irc` AS (sender `@ircas:example.org`, `@irc_.*` users).
+    async fn register_irc_appservice(ctx: &Ctx, url: &str) {
+        use shitpost_data::entity::application_services;
+        use shitpost_data::sea_orm::ActiveValue::Set;
+
+        let model = application_services::ActiveModel {
+            id: Set("irc".to_owned()),
+            token: Set("as-tok".to_owned()),
+            sender: Set("@ircas:example.org".to_owned()),
+            url: Set(Some(url.to_owned())),
+            hs_token: Set(Some("hs-tok".to_owned())),
+            namespaces: Set(Some(
+                json!({ "users": [{ "regex": "@irc_.*", "exclusive": true }] }).to_string(),
+            )),
+            protocols: Set(None),
+            rate_limited: Set(false),
+            supports_ephemeral: Set(false),
+            ip_range_whitelist: Set(None),
+        };
+        shitpost_data::repo::appservice::upsert_app_service(&ctx.database, &model)
+            .await
+            .expect("upsert appservice");
+    }
+
+    async fn create_local_room(ctx: &Ctx, token: &str) -> String {
+        let response =
+            crate::rooms::create_room(ctx, post_request("/_matrix/client/v3/createRoom", token))
+                .await
+                .expect("create room");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["room_id"].as_str().expect("room_id").to_owned()
+    }
+
+    fn invite_http(room_id: &str, token: &str, target: &str) -> HttpRequest<Bytes> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(format!(
+                "/_matrix/client/v3/rooms/{}/invite",
+                encode_component(room_id)
+            ))
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Bytes::from(json!({ "user_id": target }).to_string()))
+            .unwrap()
+    }
+
+    async fn member_content(ctx: &Ctx, room: &str, user: &str) -> Option<Value> {
+        let id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            room,
+            "m.room.member",
+            user,
+        )
+        .await
+        .unwrap()?;
+        let body = shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
+            .await
+            .unwrap()?;
+        let event: Value = serde_json::from_str(&body).unwrap();
+        event.get("content").cloned()
+    }
+
+    /// A remote AS user that the service says does not exist fails the invite
+    /// with `M_NOT_FOUND` — no federation invite is attempted.
+    #[tokio::test]
+    async fn unknown_appservice_invitee_is_not_found_before_federation() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        register_irc_appservice(&ctx, &spawn_user_query_as(404).await).await;
+        let room = create_local_room(&ctx, "alice").await;
+
+        for target in ["@irc_bob:other.example", "@irc_bob:example.org"] {
+            let error = invite_user(&ctx, invite_http(&room, "alice", target))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::NOT_FOUND, "{target}");
+            assert_eq!(
+                error.errcode(),
+                ruma::api::error::ErrorCode::NotFound,
+                "{target}"
+            );
+        }
+        assert!(
+            member_content(&ctx, &room, "@irc_bob:other.example")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A known local user is not asked about, even inside the namespace.
+    #[tokio::test]
+    async fn known_local_appservice_user_skips_the_query() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        seed_user(&ctx.database, "@irc_zed:example.org", "zed").await;
+        register_irc_appservice(&ctx, &spawn_user_query_as(404).await).await;
+        let room = create_local_room(&ctx, "alice").await;
+
+        let response = invite_user(&ctx, invite_http(&room, "alice", "@irc_zed:example.org"))
+            .await
+            .expect("invite");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A service that vouches for a local user gets the ordinary local invite.
+    #[tokio::test]
+    async fn appservice_confirmed_local_user_is_invited_locally() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        register_irc_appservice(&ctx, &spawn_user_query_as(200).await).await;
+        let room = create_local_room(&ctx, "alice").await;
+
+        let response = invite_user(&ctx, invite_http(&room, "alice", "@irc_bob:example.org"))
+            .await
+            .expect("invite");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            member_content(&ctx, &room, "@irc_bob:example.org")
+                .await
+                .unwrap()["membership"],
+            "invite"
+        );
+    }
+
+    /// A service-vouched remote user still goes over federation.
+    #[tokio::test]
+    async fn appservice_confirmed_remote_user_is_invited_over_federation() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        let remote = TestSigner::new();
+        let (server, seen) = spawn_federation_stub("join", &remote).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+        register_irc_appservice(&ctx, &spawn_user_query_as(200).await).await;
+        let room = create_local_room(&ctx, "alice").await;
+        let target = format!("@irc_bob:{server}");
+
+        let response = invite_user(&ctx, invite_http(&room, "alice", &target))
+            .await
+            .expect("invite");
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.iter()
+                .any(|path| path.starts_with("/_matrix/federation/v2/invite/")),
+            "{seen:?}"
+        );
+        assert_eq!(
+            member_content(&ctx, &room, &target).await.unwrap()["membership"],
+            "invite"
+        );
     }
 }

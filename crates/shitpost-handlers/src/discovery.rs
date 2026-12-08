@@ -355,6 +355,15 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         true,
     )
     .await?;
+    // MSC4140 is per-user gated by `delayed_events`, so the advertised limits
+    // follow the same switch (zeroed when the user has it off).
+    let delayed_events_enabled = crate::experimental_features::enabled(
+        &ctx.database,
+        session.user_id.as_str(),
+        "org.matrix.msc4140",
+        ctx.config.delayed_events.enabled,
+    )
+    .await?;
     let mut available = serde_json::Map::new();
     for (version, disposition) in AVAILABLE_ROOM_VERSIONS {
         if *version == shitpost_core::room_version::MSC4242 && !msc4242_enabled {
@@ -413,7 +422,7 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     );
     capabilities.insert(
         "m.delayed_events".to_owned(),
-        if ctx.config.delayed_events.enabled {
+        if delayed_events_enabled {
             json!({
                 "max_delay_ms": ctx.config.delayed_events.max_delay_ms,
                 "max_scheduled": ctx.config.delayed_events.max_scheduled,
@@ -422,6 +431,19 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
             json!({ "max_delay_ms": 0, "max_scheduled": 0 })
         },
     );
+    // Synapse `m.forget_forced_upon_leave` (`capabilities.py`): a client may
+    // always rely on forgetting a room after leaving it.
+    capabilities.insert(
+        "m.forget_forced_upon_leave".to_owned(),
+        json!({ "enabled": false }),
+    );
+    // Synapse `m.preview_url` (`capabilities.py`): whether `preview_url`
+    // serves anything.
+    capabilities.insert(
+        "m.preview_url".to_owned(),
+        json!({ "enabled": ctx.config.media.url_preview_enabled }),
+    );
+
     if is_admin {
         capabilities.insert(
             "m.account_moderation".to_owned(),
@@ -817,6 +839,71 @@ mod tests {
             "the disabled version must be omitted: {available}"
         );
         assert_eq!(available["11"], json!("stable"));
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_follows_the_per_user_delayed_events_switch() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        async fn delayed_caps(ctx: &Ctx) -> JsonValue {
+            let request = request("/_matrix/client/v3/capabilities", Some("tok-a"));
+            let body = json_body(get_capabilities(ctx, request).await.unwrap()).await;
+            body["capabilities"]["m.delayed_events"].clone()
+        }
+
+        // Global off, per-user TRUE row: the limits are advertised.
+        ctx.config.delayed_events.enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4140', TRUE)",
+            )
+            .await
+            .unwrap();
+        let delayed = delayed_caps(&ctx).await;
+        assert_eq!(
+            delayed["max_delay_ms"],
+            json!(ctx.config.delayed_events.max_delay_ms)
+        );
+        assert_eq!(
+            delayed["max_scheduled"],
+            json!(ctx.config.delayed_events.max_scheduled)
+        );
+
+        // Global on, per-user FALSE row: zeroed.
+        ctx.config.delayed_events.enabled = true;
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = FALSE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4140'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            delayed_caps(&ctx).await,
+            json!({"max_delay_ms": 0, "max_scheduled": 0})
+        );
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_emits_forget_and_preview_url() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        async fn caps(ctx: &Ctx) -> JsonValue {
+            let request = request("/_matrix/client/v3/capabilities", Some("tok-a"));
+            let body = json_body(get_capabilities(ctx, request).await.unwrap()).await;
+            body["capabilities"].clone()
+        }
+        let capabilities = caps(&ctx).await;
+        assert_eq!(
+            capabilities["m.forget_forced_upon_leave"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(capabilities["m.preview_url"]["enabled"], json!(false));
+
+        ctx.config.media.url_preview_enabled = true;
+        let capabilities = caps(&ctx).await;
+        assert_eq!(capabilities["m.preview_url"]["enabled"], json!(true));
     }
 
     #[tokio::test]

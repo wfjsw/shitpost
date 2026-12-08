@@ -229,7 +229,14 @@ pub struct FilterCollection {
     /// equal in meaning to the stable field; keeping which one the client used
     /// lets the response carry both spellings only to unstable clients.
     unstable_unread_thread_notifications: bool,
+    /// Synapse `filter_timeline_limit`: the ceiling every decoded timeline
+    /// limit is clamped to. Carried per collection so
+    /// [`FilterCollection::new`] keeps working without a `Ctx`.
+    timeline_limit_cap: usize,
 }
+
+/// Synapse `DEFAULT_TIMELINE_LIMIT`.
+const DEFAULT_TIMELINE_LIMIT: usize = 10;
 
 impl FilterCollection {
     /// Wrap a filter definition the client sent inline or that was loaded
@@ -237,26 +244,15 @@ impl FilterCollection {
     /// ([`FilterCollection::resolve`]), so a programmatically built definition
     /// carries none.
     pub fn new(definition: FilterDefinition) -> Self {
-        Self {
-            definition,
-            room_sections: std::array::from_fn(|_| LabelRule::default()),
-            unstable_unread_thread_notifications: false,
-        }
+        Self::from_raw_with_cap(definition, &json!({}), 100)
     }
 
-    /// Wrap a definition plus the labels fields ruma drops from the raw JSON.
-    ///
-    /// Synapse `FilterCollection.__init__` (api/filtering.py:205-212) builds
-    /// one `Filter` per room section — `Filter(hs, room_filter_json.get(
-    /// "timeline", {}))`, then the same for `"state"`, `"ephemeral"` and
-    /// `"account_data"` — and `Filter.__init__` (api/filtering.py:349-350)
-    /// reads `org.matrix.labels` off *that* section JSON. For a `/sync` filter
-    /// definition the timeline labels therefore live at
-    /// `room.timeline.org.matrix.labels`, the state labels at
-    /// `room.state.org.matrix.labels`, and so on — not at the top level.
-    /// (`/messages` and `/context` pass a `RoomEventFilter` JSON straight to
-    /// [`labels_from_value`]; there the top level *is* the section.)
-    pub fn from_raw(definition: FilterDefinition, raw: &serde_json::Value) -> Self {
+    /// [`FilterCollection::from_raw`] with an explicit `filter_timeline_limit`.
+    pub fn from_raw_with_cap(
+        definition: FilterDefinition,
+        raw: &serde_json::Value,
+        timeline_limit_cap: usize,
+    ) -> Self {
         let room = raw.get("room");
         let mut room_sections = std::array::from_fn(|_| LabelRule::default());
         for section in FilterSection::ALL {
@@ -276,7 +272,24 @@ impl FilterCollection {
             definition,
             room_sections,
             unstable_unread_thread_notifications,
+            timeline_limit_cap,
         }
+    }
+
+    /// Wrap a definition plus the labels fields ruma drops from the raw JSON.
+    ///
+    /// Synapse `FilterCollection.__init__` (api/filtering.py:205-212) builds
+    /// one `Filter` per room section — `Filter(hs, room_filter_json.get(
+    /// "timeline", {}))`, then the same for `"state"`, `"ephemeral"` and
+    /// `"account_data"` — and `Filter.__init__` (api/filtering.py:349-350)
+    /// reads `org.matrix.labels` off *that* section JSON. For a `/sync` filter
+    /// definition the timeline labels therefore live at
+    /// `room.timeline.org.matrix.labels`, the state labels at
+    /// `room.state.org.matrix.labels`, and so on — not at the top level.
+    /// (`/messages` and `/context` pass a `RoomEventFilter` JSON straight to
+    /// [`labels_from_value`]; there the top level *is* the section.)
+    pub fn from_raw(definition: FilterDefinition, raw: &serde_json::Value) -> Self {
+        Self::from_raw_with_cap(definition, raw, 100)
     }
 
     /// Synapse `Filtering.get_filter` for a request's `filter=` parameter:
@@ -301,7 +314,9 @@ impl FilterCollection {
                 serde_json::from_value(value.clone()).map_err(|error| {
                     ApiError::invalid_param(format!("Invalid filter JSON: {error}"))
                 })?;
-            return Ok(Self::from_raw(definition, &value));
+            let filtered =
+                Self::from_raw_with_cap(definition, &value, ctx.config.filter_timeline_limit);
+            return Ok(filtered);
         }
         let filter_id: i64 = trimmed
             .parse()
@@ -317,14 +332,16 @@ impl FilterCollection {
         Ok(Self::from_raw(definition, &stored))
     }
 
-    /// Synapse `FilterCollection.timeline_limit`, capped at Synapse's
+    /// Synapse `FilterCollection.timeline_limit`: the decoded limit clamped to
+    /// `filter_timeline_limit`, defaulting to Synapse's
     /// `DEFAULT_TIMELINE_LIMIT` of 10 when the filter says nothing.
     pub fn timeline_limit(&self) -> usize {
         self.room_filter()
             .timeline
             .limit
-            .map(|limit| usize::try_from(limit).unwrap_or(10))
-            .unwrap_or(10)
+            .map(|limit| usize::try_from(limit).unwrap_or(DEFAULT_TIMELINE_LIMIT))
+            .unwrap_or(DEFAULT_TIMELINE_LIMIT)
+            .min(self.timeline_limit_cap)
     }
 
     /// Synapse `FilterCollection.state_filter`, `lazy_load_members`.
@@ -792,6 +809,23 @@ mod tests {
         assert!(!collection.lazy_load_members());
         assert!(!collection.include_redundant_members());
         assert!(!collection.unread_thread_notifications());
+    }
+
+    #[test]
+    fn timeline_limit_is_clamped_to_the_configured_cap() {
+        let mut definition = FilterDefinition::default();
+        definition.room.timeline.limit = Some(UInt::from(500u32));
+        let capped = FilterCollection::from_raw_with_cap(definition, &json!({}), 100);
+        assert_eq!(capped.timeline_limit(), 100);
+        // A limit below the cap is untouched.
+        let mut small = FilterDefinition::default();
+        small.room.timeline.limit = Some(UInt::from(7u32));
+        let capped = FilterCollection::from_raw_with_cap(small, &json!({}), 100);
+        assert_eq!(capped.timeline_limit(), 7);
+        // Without a filter limit the default is still capped.
+        let capped =
+            FilterCollection::from_raw_with_cap(FilterDefinition::default(), &json!({}), 4);
+        assert_eq!(capped.timeline_limit(), 4);
     }
 
     /// MSC3773's unstable filter spelling means the same as the stable field,

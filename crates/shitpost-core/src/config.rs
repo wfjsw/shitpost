@@ -62,6 +62,13 @@ pub struct Config {
     pub msc4306_enabled: bool,
     pub turn: Box<TurnConfig>,
     pub ephemeral: EphemeralConfig,
+    /// Presence switch (Synapse `presence.enabled`).
+    pub presence: PresenceConfig,
+    /// User-directory search knobs (Synapse `user_directory.*`).
+    pub user_directory: UserDirectoryConfig,
+    /// Synapse `filter_timeline_limit` (default 100): the cap every timeline
+    /// filter's `limit` is clamped to, at store time and at read time.
+    pub filter_timeline_limit: usize,
     pub threepid: ThreepidConfig,
     pub idp: IdpConfig,
     pub ldap: LdapConfig,
@@ -93,6 +100,9 @@ impl Default for Config {
             msc4306_enabled: false,
             turn: Box::new(TurnConfig::default()),
             ephemeral: EphemeralConfig::default(),
+            presence: PresenceConfig::default(),
+            user_directory: UserDirectoryConfig::default(),
+            filter_timeline_limit: 100,
             threepid: ThreepidConfig::default(),
             idp: IdpConfig::default(),
             ldap: LdapConfig::default(),
@@ -141,6 +151,9 @@ impl Config {
             msc4306_enabled: optional_t("SHITPOST_MSC4306_ENABLED")?.unwrap_or(false),
             turn: Box::new(TurnConfig::from_env()?),
             ephemeral: EphemeralConfig::from_env()?,
+            presence: PresenceConfig::from_env()?,
+            user_directory: UserDirectoryConfig::from_env()?,
+            filter_timeline_limit: optional_t("SHITPOST_FILTER_TIMELINE_LIMIT")?.unwrap_or(100),
             threepid: ThreepidConfig::from_env()?,
             idp: IdpConfig::from_env()?,
             ldap: LdapConfig::from_env()?,
@@ -932,6 +945,71 @@ impl EphemeralConfig {
     }
 }
 
+/// Presence switch (Synapse `presence.enabled`, default `true`).
+#[derive(Clone, Debug)]
+pub struct PresenceConfig {
+    /// Whether presence is tracked, advertised and federated. While off,
+    /// `GET /presence/{userId}/status` answers `offline`, `PUT` is a no-op and
+    /// `/sync` carries no presence block.
+    pub enabled: bool,
+}
+
+impl Default for PresenceConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl PresenceConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            enabled: optional_t("SHITPOST_PRESENCE_ENABLED")?.unwrap_or(true),
+        })
+    }
+}
+
+/// Synapse's `user_directory` search knobs.
+#[derive(Clone, Debug)]
+pub struct UserDirectoryConfig {
+    /// Synapse `user_directory.search_all_users`: skip the share-visibility
+    /// filter so every indexed user is searchable.
+    pub search_all_users: bool,
+    /// Synapse `user_directory.show_locked_users`: keep locked accounts in the
+    /// results.
+    pub show_locked_users: bool,
+    /// Synapse `user_directory.prefer_local_users`: rank local users first.
+    pub prefer_local_users: bool,
+    /// Result cap (`user_directory.search_limit`): the endpoint never returns
+    /// more than this many hits, even when the request asks for more.
+    pub limit: u32,
+}
+
+impl Default for UserDirectoryConfig {
+    fn default() -> Self {
+        Self {
+            search_all_users: false,
+            show_locked_users: false,
+            prefer_local_users: false,
+            limit: 50,
+        }
+    }
+}
+
+impl UserDirectoryConfig {
+    fn from_env() -> anyhow::Result<Self> {
+        let default = Self::default();
+        Ok(Self {
+            search_all_users: optional_t("SHITPOST_USER_DIRECTORY_SEARCH_ALL_USERS")?
+                .unwrap_or(default.search_all_users),
+            show_locked_users: optional_t("SHITPOST_USER_DIRECTORY_SHOW_LOCKED_USERS")?
+                .unwrap_or(default.show_locked_users),
+            prefer_local_users: optional_t("SHITPOST_USER_DIRECTORY_PREFER_LOCAL_USERS")?
+                .unwrap_or(default.prefer_local_users),
+            limit: optional_t("SHITPOST_USER_DIRECTORY_LIMIT")?.unwrap_or(default.limit),
+        })
+    }
+}
+
 /// Email / SMS validation gateways and identity-server binding.
 ///
 /// Synapse `config/registration.py`: `threepid_validation_token_lifetime`,
@@ -1417,6 +1495,16 @@ mod tests {
     #[test]
     fn optional_t_rejects_a_present_but_unparseable_value() {
         assert!(optional_t::<u64>("SHITPOST_DEFINITELY_NOT_SET").is_ok());
+    }
+
+    #[test]
+    fn presence_and_filter_defaults_match_synapse() {
+        let config = Config::default();
+        assert!(config.presence.enabled);
+        assert_eq!(config.filter_timeline_limit, 100);
+        assert!(!config.user_directory.search_all_users);
+        assert!(!config.user_directory.show_locked_users);
+        assert!(!config.user_directory.prefer_local_users);
     }
 
     #[test]

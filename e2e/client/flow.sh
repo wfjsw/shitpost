@@ -103,7 +103,7 @@ DAG_ROOM=$(json /tmp/dag-room.json .room_id)
 [ "$DAG_STATUS" = "200" ] && [ -n "$DAG_ROOM" ] && ok "MSC4242 room create" || no "MSC4242 room create ($DAG_STATUS)"
 status=$(curl -sS --max-time 20 -o /tmp/sliding.json -w '%{http_code}' \
     -X POST "$BASE/_matrix/client/v4/sync" -H "Authorization: Bearer $ALICE" \
-    -H 'Content-Type: application/json' -d '{"lists":{"main":{"ranges":[[0,5]],"timeline_limit":3}},"room_subscriptions":{}}')
+    -H 'Content-Type: application/json' -d '{"lists":{"main":{"ranges":[[0,5]],"timeline_limit":3,"required_state":{}}},"room_subscriptions":{}}')
 [ "$status" = "200" ] && json /tmp/sliding.json '.pos' >/dev/null \
     && ok "sliding sync" || no "sliding sync ($status)"
 

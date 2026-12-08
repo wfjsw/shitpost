@@ -1,0 +1,4 @@
+[env]
+# Deep async auth tests (voip/push) need more than the 2 MiB std test-thread
+# stack. Keep the suite green without an operator-set environment variable.
+RUST_MIN_STACK = "16777216"

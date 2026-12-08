@@ -161,7 +161,7 @@ fn is_local(ctx: &Ctx, user_id: &str) -> bool {
 async fn rules_by_user(
     ctx: &Ctx,
     user_ids: &[String],
-) -> Result<HashMap<String, Vec<(Rule, bool)>>> {
+) -> Result<HashMap<String, (Vec<(Rule, bool)>, bool)>> {
     let mut out = HashMap::with_capacity(user_ids.len());
     for user_id in user_ids {
         let rows = shitpost_data::repo::push::get_push_rules_rows_for_user(&ctx.database, user_id)
@@ -171,9 +171,16 @@ async fn rules_by_user(
             shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
                 .await
                 .map_err(db_err)?;
+        let msc4306 = crate::experimental_features::enabled(
+            &ctx.database,
+            user_id,
+            "org.matrix.msc4306",
+            ctx.config.msc4306_enabled,
+        )
+        .await?;
         out.insert(
             user_id.clone(),
-            base_rules::merged_rules(&rows, &enabled, ctx.config.msc4306_enabled),
+            (base_rules::merged_rules(&rows, &enabled, msc4306), msc4306),
         );
     }
     Ok(out)
@@ -302,10 +309,11 @@ pub async fn evaluate_for_event(
     let has_mentions = event.content.get("m.mentions").is_some();
 
     // Thread subscriptions (MSC4306): one query for every candidate, only for
-    // events inside a thread and with the flag on. No row is the default
-    // unsubscribed state.
+    // events inside a thread. The per-user feature switch decides below
+    // whether a user's rows are consulted; no row is the default unsubscribed
+    // state.
     let in_thread = thread_id != "main";
-    let subscribed_users = if in_thread && ctx.config.msc4306_enabled {
+    let subscribed_users = if in_thread {
         shitpost_data::repo::thread_subscriptions::subscribed_users(
             &ctx.database,
             &event.room_id,
@@ -347,7 +355,7 @@ pub async fn evaluate_for_event(
         if !visible_to(event, user_id, &context.state_before) {
             continue;
         }
-        let Some(rules) = rules.get(user_id) else {
+        let Some((rules, msc4306)) = rules.get(user_id) else {
             continue;
         };
 
@@ -372,11 +380,12 @@ pub async fn evaluate_for_event(
             });
 
         let mut evaluator = evaluator.clone();
+        evaluator.msc4306_enabled = *msc4306;
         evaluator.thread_subscription = subscribed_users.get(user_id).copied();
         let actions = evaluator.run(rules, Some(user_id), display_name.as_deref());
         // An unsubscribed thread produces no activity at all: mentions still
         // notify (their row exists), but they do not count as unread.
-        let thread_managed = in_thread && ctx.config.msc4306_enabled;
+        let thread_managed = in_thread && *msc4306;
         let count_as_unread =
             count_as_unread && (!thread_managed || subscribed_users.contains_key(user_id));
         if actions.iter().any(|action| action == &json_str("notify")) {
@@ -492,6 +501,7 @@ mod tests {
         for sql in [
             include_str!("../../../shitpost-data/src/migrations/0000-reserved.sql"),
             include_str!("../../../shitpost-data/src/migrations/0100_accounts.sql"),
+            include_str!("../../../shitpost-data/src/migrations/0150_accounts_experimental.sql"),
             include_str!("../../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
@@ -818,6 +828,85 @@ mod tests {
             .expect("mention still notifies in an unsubscribed thread");
         assert!(bob.1.iter().any(|action| action == &json!("notify")));
         assert!(!bob.2, "unsubscribed thread suppresses unread");
+    }
+
+    #[tokio::test]
+    async fn thread_subscription_suppression_follows_the_per_user_switch() {
+        let mut ctx = test_ctx().await;
+        let db = &ctx.database;
+        let room = "!r:example.org";
+        db.execute_unprepared(&format!(
+            "INSERT INTO rooms (room_id, creator, room_version) VALUES ('{room}', '@alice:example.org', '10')"
+        ))
+        .await
+        .unwrap();
+        for user in ["@alice:example.org", "@bob:example.org"] {
+            shitpost_data::repo::accounts::register_user(
+                db, user, None, false, false, None, None, false,
+            )
+            .await
+            .unwrap();
+        }
+        join(db, room, "@alice:example.org", "Alice").await;
+        join(db, room, "@bob:example.org", "Bob").await;
+
+        let mut state_before = std::collections::BTreeMap::new();
+        for user in ["@alice:example.org", "@bob:example.org"] {
+            state_before.insert(
+                ("m.room.member".to_owned(), user.to_owned()),
+                format!("$join-{user}"),
+            );
+        }
+        let context = UnpersistedEventContext {
+            state_group: None,
+            state_before,
+            app_service_requests: Vec::new(),
+        };
+        let reply = event(
+            "m.room.message",
+            None,
+            json!({
+                "msgtype": "m.text",
+                "body": "bob hi",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+            }),
+        );
+
+        // Global off, per-user TRUE row: MSC4306 applies for bob, so the
+        // default-unsubscribed thread notifies (mention) without unread.
+        ctx.config.msc4306_enabled = false;
+        db.execute_unprepared(
+            "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+             VALUES ('@bob:example.org', 'org.matrix.msc4306', TRUE)",
+        )
+        .await
+        .unwrap();
+        let evaluated = evaluate_for_event(&ctx, &reply, &context).await.unwrap();
+        let bob = evaluated
+            .user_actions
+            .iter()
+            .find(|(user, _, _)| user == "@bob:example.org")
+            .expect("mention still notifies under the per-user switch");
+        assert!(bob.1.iter().any(|action| action == &json!("notify")));
+        assert!(!bob.2, "unsubscribed thread suppresses unread");
+
+        // Global on, per-user FALSE row: the postcontent rules disappear, so
+        // the ordinary message rule notifies and counts unread.
+        ctx.config.msc4306_enabled = true;
+        db.execute_unprepared(
+            "UPDATE per_user_experimental_features SET enabled = FALSE \
+             WHERE user_id = '@bob:example.org' AND feature = 'org.matrix.msc4306'",
+        )
+        .await
+        .unwrap();
+        let evaluated = evaluate_for_event(&ctx, &reply, &context).await.unwrap();
+        let bob = evaluated
+            .user_actions
+            .iter()
+            .find(|(user, _, _)| user == "@bob:example.org")
+            .expect("the ordinary message rule notifies");
+        assert!(bob.1.iter().any(|action| action == &json!("notify")));
+        assert!(bob.2, "without MSC4306 the thread event counts unread");
     }
 
     #[tokio::test]

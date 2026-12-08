@@ -33,6 +33,24 @@ use crate::temp::{Result, Temp};
 /// must be able to distinguish "nobody typing" from "the key is gone".
 const FORGET_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
+/// Synapse `DEFAULT_TYPING_TIMEOUT_MS` (handlers/typing.py): the timeout a
+/// typing notification lives for when the client omits one.
+pub const DEFAULT_TYPING_TIMEOUT_MS: u64 = 30_000;
+
+/// Synapse `MAX_TYPING_TIMEOUT_MS` (handlers/typing.py): a client-supplied
+/// timeout is clamped here.
+pub const MAX_TYPING_TIMEOUT_MS: u64 = 120_000;
+
+/// The timeout a `m.typing` notification is written with: the request's
+/// (optional) value, defaulted and capped exactly as Synapse does.
+pub fn normalize_typing_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        timeout_ms
+            .unwrap_or(DEFAULT_TYPING_TIMEOUT_MS)
+            .min(MAX_TYPING_TIMEOUT_MS),
+    )
+}
+
 /// The set of users currently typing in one room, at one point in the stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypingUpdate {
@@ -290,5 +308,24 @@ mod tests {
         // whose serial never moved (CS-visible as "typing cleared").
         assert!(should_emit_typing(0, 5, true));
         assert!(should_emit_typing(3, 5, true));
+    }
+
+    #[test]
+    fn typing_timeout_defaults_and_caps() {
+        // Absent -> Synapse's 30 s default.
+        assert_eq!(normalize_typing_timeout(None), Duration::from_secs(30));
+        // A supplied timeout is honoured up to the 120 s ceiling.
+        assert_eq!(
+            normalize_typing_timeout(Some(5_000)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            normalize_typing_timeout(Some(120_000)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            normalize_typing_timeout(Some(999_000)),
+            Duration::from_secs(120)
+        );
     }
 }
