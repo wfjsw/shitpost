@@ -1085,6 +1085,9 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     if accounts::get_user_by_id(&ctx.database, target.as_str())
         .await?
         .is_none()
+        || (profile.display_name.is_none()
+            && profile.avatar_url.is_none()
+            && extra_fields.is_empty())
     {
         return Err(ApiError::not_found("Profile was not found"));
     }
@@ -1734,11 +1737,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_user_profile_is_an_empty_object_when_nothing_is_set() {
+    async fn get_user_profile_is_404_when_nothing_is_set() {
         let ctx = test_ctx().await;
         user_with_token(&ctx, "@alice:example.org", "tok").await;
 
-        let response = get_user_profile(
+        let error = get_user_profile(
             &ctx,
             request(
                 http::Method::GET,
@@ -1748,8 +1751,9 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
-        assert_eq!(json_body(response).await, json!({}));
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
     }
 
     #[tokio::test]
@@ -2291,6 +2295,9 @@ mod tests {
         ctx.config.limit_profile_requests_to_users_who_share_rooms = true;
         user_with_token(&ctx, "@alice:example.org", "alice-tok").await;
         user_with_token(&ctx, "@bob:example.org", "bob-tok").await;
+        accounts::set_profile_displayname(&ctx.database, "@alice:example.org", Some("Alice"))
+            .await
+            .unwrap();
         accounts::set_profile_displayname(&ctx.database, "@bob:example.org", Some("Bob"))
             .await
             .unwrap();
