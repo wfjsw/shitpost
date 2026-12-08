@@ -1028,6 +1028,7 @@ async fn create_notice_room(ctx: &Ctx, user_id: &str, mxid: &str) -> Result<Stri
         txn_id: None,
         origin_server_ts: None,
         redacts: None,
+        sticky_duration_ms: None,
     };
     message::create_and_send_new_client_events(ctx, &base, &events, false).await?;
     account_data::add_tag_to_room(
@@ -1072,6 +1073,7 @@ pub(super) async fn send_server_notice(ctx: &Ctx, user_id: &str, body: &str) -> 
             txn_id: None,
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         };
         message::create_and_send_member_event(ctx, &invite).await?;
     }
@@ -1086,6 +1088,7 @@ pub(super) async fn send_server_notice(ctx: &Ctx, user_id: &str, body: &str) -> 
             txn_id: None,
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         };
         message::create_and_send_member_event(ctx, &join).await?;
     }
@@ -1102,6 +1105,7 @@ pub(super) async fn send_server_notice(ctx: &Ctx, user_id: &str, body: &str) -> 
             txn_id: None,
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;

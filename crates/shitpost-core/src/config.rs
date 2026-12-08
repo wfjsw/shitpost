@@ -83,6 +83,9 @@ pub struct Config {
     /// MSC4277 reporting harmonization (default off): report success for an
     /// unknown subject and ignore the event-report `score`.
     pub msc4277_enabled: bool,
+    /// MSC4354 sticky events (default off): accept sticky durations and emit
+    /// the sticky sync section.
+    pub msc4354_enabled: bool,
     /// Synapse `registration.require_auth_for_profile_requests`: profile
     /// reads require a token.
     pub require_auth_for_profile_requests: bool,
@@ -138,6 +141,7 @@ impl Default for Config {
             msc3881_enabled: false,
             msc3848_enabled: false,
             msc4277_enabled: false,
+            msc4354_enabled: false,
             require_auth_for_profile_requests: false,
             limit_profile_requests_to_users_who_share_rooms: false,
             forget_forced_on_leave: false,
@@ -200,6 +204,7 @@ impl Config {
             msc3881_enabled: optional_t("SHITPOST_MSC3881_ENABLED")?.unwrap_or(false),
             msc3848_enabled: optional_t("SHITPOST_MSC3848_ENABLED")?.unwrap_or(false),
             msc4277_enabled: optional_t("SHITPOST_MSC4277_ENABLED")?.unwrap_or(false),
+            msc4354_enabled: optional_t("SHITPOST_MSC4354_ENABLED")?.unwrap_or(false),
             require_auth_for_profile_requests: optional_t(
                 "SHITPOST_REQUIRE_AUTH_FOR_PROFILE_REQUESTS",
             )?

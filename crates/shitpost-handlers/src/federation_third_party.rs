@@ -325,6 +325,7 @@ async fn exchange(ctx: &Ctx, room_id: &OwnedRoomId, body: &Value) -> Result<Stri
             txn_id: None,
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;

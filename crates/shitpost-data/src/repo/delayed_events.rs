@@ -42,6 +42,7 @@ pub struct DelayedEventRow {
     pub state_key: Option<String>,
     pub content_json: String,
     pub delay_ms: i64,
+    pub sticky_duration_ms: Option<i64>,
     pub running_since: i64,
     pub due_ts: i64,
     pub origin_server_ts: Option<i64>,
@@ -55,7 +56,7 @@ pub struct DelayedEventRow {
 }
 
 const COLUMNS: &str = "delay_id, user_id, device_id, token_hash, room_id, event_type, \
-                       state_key, content_json, delay_ms, running_since, due_ts, \
+                       state_key, content_json, delay_ms, sticky_duration_ms, running_since, due_ts, \
                        origin_server_ts, region, status, event_id, error_json, \
                        finalised_ts, lease_ts, created_ts";
 
@@ -70,23 +71,24 @@ fn row_from(row: &sea_orm::QueryResult) -> Result<DelayedEventRow, DbErr> {
         state_key: row.try_get_by_index(6)?,
         content_json: row.try_get_by_index(7)?,
         delay_ms: row.try_get_by_index(8)?,
-        running_since: row.try_get_by_index(9)?,
-        due_ts: row.try_get_by_index(10)?,
-        origin_server_ts: row.try_get_by_index(11)?,
-        region: row.try_get_by_index(12)?,
-        status: row.try_get_by_index(13)?,
-        event_id: row.try_get_by_index(14)?,
-        error_json: row.try_get_by_index(15)?,
-        finalised_ts: row.try_get_by_index(16)?,
-        lease_ts: row.try_get_by_index(17)?,
-        created_ts: row.try_get_by_index(18)?,
+        sticky_duration_ms: row.try_get_by_index(9)?,
+        running_since: row.try_get_by_index(10)?,
+        due_ts: row.try_get_by_index(11)?,
+        origin_server_ts: row.try_get_by_index(12)?,
+        region: row.try_get_by_index(13)?,
+        status: row.try_get_by_index(14)?,
+        event_id: row.try_get_by_index(15)?,
+        error_json: row.try_get_by_index(16)?,
+        finalised_ts: row.try_get_by_index(17)?,
+        lease_ts: row.try_get_by_index(18)?,
+        created_ts: row.try_get_by_index(19)?,
     })
 }
 
 pub async fn insert(db: &impl ConnectionTrait, row: &DelayedEventRow) -> Result<(), DbErr> {
     db.execute_raw(sql_stmt(
         db.get_database_backend(),
-        format!("INSERT INTO delayed_events ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        format!("INSERT INTO delayed_events ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
         vec![
             row.delay_id.clone().into(),
             row.user_id.clone().into(),
@@ -97,6 +99,7 @@ pub async fn insert(db: &impl ConnectionTrait, row: &DelayedEventRow) -> Result<
             row.state_key.clone().into(),
             row.content_json.clone().into(),
             row.delay_ms.into(),
+            row.sticky_duration_ms.into(),
             row.running_since.into(),
             row.due_ts.into(),
             row.origin_server_ts.into(),

@@ -10,6 +10,7 @@ CREATE TABLE delayed_events (
     state_key TEXT,
     content_json TEXT NOT NULL,
     delay_ms BIGINT NOT NULL,
+    sticky_duration_ms INTEGER,
     running_since BIGINT NOT NULL,
     due_ts BIGINT NOT NULL,
     origin_server_ts BIGINT,

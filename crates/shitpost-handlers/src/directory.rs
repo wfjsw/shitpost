@@ -2160,6 +2160,7 @@ async fn update_canonical_alias_after_delete(
                 txn_id: None,
                 origin_server_ts: None,
                 redacts: None,
+                sticky_duration_ms: None,
             },
         )
         .await?;

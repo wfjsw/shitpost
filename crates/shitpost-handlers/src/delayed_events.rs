@@ -241,6 +241,7 @@ struct Schedule {
     state_key: Option<String>,
     content_json: String,
     delay_ms: i64,
+    sticky_duration_ms: Option<u32>,
     origin_server_ts: Option<i64>,
     region: String,
     created_ts: i64,
@@ -290,6 +291,25 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         Some(Value::String(key)) => Some(key.clone()),
         Some(_) => return Err(ApiError::bad_json("state_key must be a string")),
     };
+    let sticky_duration_ms = object
+        .get("org.matrix.msc4354.sticky_duration_ms")
+        .or_else(|| object.get("sticky_duration_ms"))
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|value| *value > 0)
+                .map(|value| u32::try_from(value).unwrap_or(u32::MAX).min(3_600_000))
+                .ok_or_else(|| {
+                    ApiError::invalid_param("sticky_duration_ms must be a positive integer")
+                })
+        })
+        .transpose()?
+        .filter(|_| ctx.config.msc4354_enabled);
+    if sticky_duration_ms.is_some() && state_key.is_some() {
+        return Err(ApiError::invalid_param(
+            "sticky_duration_ms and state_key are mutually exclusive",
+        ));
+    }
     // The event type dictates part of the shape: a message needs its
     // `msgtype`, a redaction its `redacts`, and a state event its
     // `state_key` (the member rule below is the specialized case).
@@ -356,6 +376,7 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         state_key,
         content_json: content.to_string(),
         delay_ms: i64::try_from(delay_ms).unwrap_or(i64::MAX),
+        sticky_duration_ms,
         origin_server_ts,
         region: self_region(ctx),
         created_ts: now_ms(),
@@ -407,6 +428,7 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
                     state_key: schedule.state_key.clone(),
                     content_json: schedule.content_json.clone(),
                     delay_ms: schedule.delay_ms,
+                    sticky_duration_ms: schedule.sticky_duration_ms.map(i64::from),
                     running_since: schedule.created_ts,
                     due_ts: schedule.created_ts.saturating_add(schedule.delay_ms),
                     origin_server_ts: schedule.origin_server_ts,
@@ -597,6 +619,7 @@ struct SendJob {
     state_key: Option<String>,
     content: Value,
     origin_server_ts: Option<i64>,
+    sticky_duration_ms: Option<u32>,
 }
 
 impl SendJob {
@@ -610,6 +633,7 @@ impl SendJob {
             state_key: row.state_key.clone(),
             content: serde_json::from_str(&row.content_json).unwrap_or_else(|_| json!({})),
             origin_server_ts: row.origin_server_ts,
+            sticky_duration_ms: row.sticky_duration_ms.and_then(|v| u32::try_from(v).ok()),
         }
     }
 }
@@ -623,6 +647,7 @@ struct WireJob {
     state_key: Option<String>,
     content: Value,
     origin_server_ts: Option<i64>,
+    sticky_duration_ms: Option<u32>,
 }
 
 /// Deliver through the room placement: locally when this process is the
@@ -718,6 +743,7 @@ async fn deliver_local(ctx: &Ctx, job: &SendJob) -> Result<String> {
         txn_id: Some(job.delay_id.clone()),
         origin_server_ts: job.origin_server_ts,
         redacts: None,
+        sticky_duration_ms: job.sticky_duration_ms,
     };
     let result = if job.event_type == "m.room.member" {
         message::create_and_send_member_event(ctx, &request).await?
@@ -750,6 +776,7 @@ pub async fn internal_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
         state_key: job.state_key,
         content: job.content,
         origin_server_ts: job.origin_server_ts,
+        sticky_duration_ms: job.sticky_duration_ms,
     };
     let event_id = deliver_local(ctx, &job).await?;
     json_response(StatusCode::OK, &json!({ "event_id": event_id }))

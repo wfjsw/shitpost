@@ -56,6 +56,8 @@ pub struct EventToPersist {
     pub pdu_json: serde_json::Value,
     /// Stored but not relayed/visible until a valid successor arrives.
     pub soft_failed: bool,
+    /// MSC4354 sticky duration, already clamped by the builder.
+    pub sticky_duration_ms: Option<u32>,
 }
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
@@ -379,6 +381,37 @@ pub async fn persist_events_txn_region(
     Ok(stream_orderings)
 }
 
+/// Project one MSC4354 event into the sticky delivery index. The start is the
+/// earlier of receipt and origin (future origin timestamps cannot extend it).
+async fn store_sticky(
+    txn: &DatabaseTransaction,
+    item: &EventToPersist,
+    stream_ordering: i64,
+    received_ts: i64,
+) -> Result<(), DbErr> {
+    let Some(duration) = item.sticky_duration_ms else {
+        return Ok(());
+    };
+    let start = received_ts.min(item.event.origin_server_ts);
+    let expires = start.saturating_add(i64::from(duration.min(3_600_000)));
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO sticky_events (event_id, room_id, stream_ordering, start_ts, expires_ts) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (event_id) DO UPDATE SET stream_ordering = excluded.stream_ordering, \
+         start_ts = excluded.start_ts, expires_ts = excluded.expires_ts",
+        vec![
+            Value::from(item.event.event_id.as_str()),
+            Value::from(item.event.room_id.as_str()),
+            Value::from(stream_ordering),
+            Value::from(start),
+            Value::from(expires),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
 async fn persist_one(
     txn: &DatabaseTransaction,
     item: &EventToPersist,
@@ -419,6 +452,7 @@ async fn persist_one(
         ],
     ))
     .await?;
+    store_sticky(txn, item, stream_ordering, received_ts).await?;
 
     // event_json row: the exact PDU body the hash covered. A state event
     // that replaces an existing `(type, state_key)` entry names the previous
@@ -748,6 +782,7 @@ pub async fn persist_rejected_event_txn(
         ],
     ))
     .await?;
+    store_sticky(txn, item, stream_ordering, received_ts).await?;
 
     let json = serde_json::to_string(&item.pdu_json)
         .map_err(|error| DbErr::Custom(format!("pdu_json: {error}")))?;
@@ -1262,6 +1297,7 @@ mod tests {
             prev_state_events: None,
             depth,
             redacts: None,
+            sticky_duration_ms: None,
             pdu_json,
             soft_failed: false,
         }

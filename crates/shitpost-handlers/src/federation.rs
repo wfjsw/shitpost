@@ -420,6 +420,13 @@ async fn process_pdu(
         origin_server_ts,
     };
     let redacts = pdu["redacts"].as_str().map(str::to_owned);
+    let sticky_duration_ms = pdu
+        .get("msc4354_sticky")
+        .and_then(|sticky| sticky.get("duration_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|duration| u32::try_from(duration).ok())
+        .map(|duration| duration.min(3_600_000))
+        .filter(|duration| *duration > 0);
     // The calculated auth set. On the state-DAG path it comes from the
     // resolved state before the event, never from the PDU.
     let auth_events: Vec<String> = if state_dag {
@@ -463,6 +470,7 @@ async fn process_pdu(
                 redacts,
                 pdu_json: pdu.clone(),
                 soft_failed: false,
+                sticky_duration_ms,
             };
             if let Ok(txn) = ctx.database.begin().await {
                 let _ = shitpost_data::repo::persist::persist_rejected_event_txn(
@@ -507,6 +515,7 @@ async fn process_pdu(
         redacts,
         pdu_json: pdu,
         soft_failed,
+        sticky_duration_ms,
     };
     let region = ctx.cluster.as_ref().map(|cluster| cluster.self_region());
     repo::persist::persist_events_txn_region(&txn, &[item], region)

@@ -58,6 +58,8 @@ pub struct ClientEventRequest {
     /// top-level `redacts` PDU field; v11+ keeps it in `content.redacts`
     /// (MSC4169 dual location).
     pub redacts: Option<String>,
+    /// MSC4354 sticky duration; clamped to one hour by the builder.
+    pub sticky_duration_ms: Option<u32>,
 }
 
 /// The half-built PDU plus the DAG fields [`EventBase`] cannot carry. Handed
@@ -71,6 +73,7 @@ struct BuiltPdu {
     prev_state_events: Option<Vec<String>>,
     depth: i64,
     pdu_json: serde_json::Value,
+    sticky_duration_ms: Option<u32>,
 }
 
 /// Build, auth-check, and persist one client event (Synapse's
@@ -437,7 +440,15 @@ pub async fn handle_new_client_event(
     // The membership path builds its own PDU; rebuild the DAG fields from the
     // live tips so the persisted body is self-consistent.
     let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
-    let built = build_pdu_fields(ctx, &event, &rules, state_dag, request_redacts(&event)).await?;
+    let built = build_pdu_fields(
+        ctx,
+        &event,
+        &rules,
+        state_dag,
+        request_redacts(&event),
+        None,
+    )
+    .await?;
     let request = ClientEventRequest {
         room_id: event.room_id.clone(),
         sender: event.sender.clone(),
@@ -448,6 +459,7 @@ pub async fn handle_new_client_event(
         txn_id: None,
         origin_server_ts: Some(event.origin_server_ts),
         redacts: request_redacts(&event),
+        sticky_duration_ms: None,
     };
     persist_client_event(ctx, &event, &context, &built, None, &request).await
 }
@@ -743,6 +755,7 @@ async fn build_client_event(
             prev_state_events,
             depth,
             pdu_json,
+            sticky_duration_ms: None,
         },
     ))
 }
@@ -754,6 +767,7 @@ async fn build_pdu_fields(
     rules: &RoomVersionRules,
     state_dag: bool,
     redacts: Option<String>,
+    sticky_duration_ms: Option<u32>,
 ) -> Result<BuiltPdu> {
     let is_create = event.event_type == "m.room.create" && event.state_key.as_deref() == Some("");
     let mut prev_events: Vec<String> = Vec::new();
@@ -812,6 +826,7 @@ async fn build_pdu_fields(
         txn_id: None,
         origin_server_ts: Some(event.origin_server_ts),
         redacts,
+        sticky_duration_ms,
     };
     let pdu_json = build_pdu_json(
         &request,
@@ -828,6 +843,7 @@ async fn build_pdu_fields(
         prev_state_events,
         depth,
         pdu_json,
+        sticky_duration_ms,
     })
 }
 
@@ -902,6 +918,12 @@ fn build_pdu_json(
         "prev_events".to_owned(),
         json!(prev_events.iter().map(|id| json!(id)).collect::<Vec<_>>()),
     );
+    if let Some(duration) = request.sticky_duration_ms {
+        pdu.insert(
+            "msc4354_sticky".to_owned(),
+            json!({ "duration_ms": duration.min(3_600_000) }),
+        );
+    }
     if let Some(prev_state_events) = prev_state_events {
         // MSC4242: the calculated auth set is not on the wire; the state DAG
         // edges are.
@@ -1043,6 +1065,7 @@ pub fn create_room_id(
         txn_id: None,
         origin_server_ts: Some(origin_server_ts),
         redacts: None,
+        sticky_duration_ms: None,
     };
     let pdu = build_pdu_json(
         &request,
@@ -1254,6 +1277,7 @@ async fn prepare_client_event(
             prev_state_events: built.prev_state_events.clone(),
             depth: built.depth,
             redacts: request.redacts.clone(),
+            sticky_duration_ms: built.sticky_duration_ms,
             pdu_json: built.pdu_json.clone(),
             soft_failed: false,
         };
@@ -1295,6 +1319,7 @@ async fn prepare_client_event(
         prev_state_events: built.prev_state_events.clone(),
         depth: built.depth,
         redacts: request.redacts.clone(),
+        sticky_duration_ms: built.sticky_duration_ms,
         pdu_json,
         soft_failed: false,
     };
@@ -1709,6 +1734,24 @@ pub type UnsignedExtras = serde_json::Map<String, serde_json::Value>;
 /// `Raw` — so the JSON is folded back together from the event's accessors and
 /// its content enum. `unsigned` merges the accessors ruma exposes with the
 /// caller-supplied [`UnsignedExtras`] (age, prev_content, `m.relations`).
+fn sticky_of(
+    event: &ruma::events::AnyTimelineEvent,
+) -> Option<&ruma::events::sticky::StickyObject> {
+    use ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent};
+    match event {
+        AnyTimelineEvent::MessageLike(inner) => match inner {
+            AnyMessageLikeEvent::RoomMessage(ruma::events::MessageLikeEvent::Original(e)) => {
+                e.sticky.as_ref()
+            }
+            AnyMessageLikeEvent::RoomEncrypted(ruma::events::MessageLikeEvent::Original(e)) => {
+                e.sticky.as_ref()
+            }
+            _ => None,
+        },
+        AnyTimelineEvent::State(_) => None,
+    }
+}
+
 pub(crate) fn wire_json(
     event: &ruma::events::AnyTimelineEvent,
     extras: &UnsignedExtras,
@@ -1772,7 +1815,23 @@ pub(crate) fn wire_json(
         }
     }
 
-    let mut unsigned = extras.clone();
+    let mut extras = extras.clone();
+    if let Some(sticky) = sticky_of(event) {
+        out.insert(
+            "msc4354_sticky".to_owned(),
+            serde_json::to_value(sticky)
+                .map_err(|error| ApiError::internal_error(format!("sticky: {error}")))?,
+        );
+        let remaining = sticky.duration_ms.get().saturating_sub(
+            (now_ms() - event_auth::millis_as_i64(event.origin_server_ts())).max(0) as u32,
+        );
+        if remaining > 0 {
+            extras
+                .entry("msc4354_sticky_duration_ttl_ms".to_owned())
+                .or_insert_with(|| json!(remaining));
+        }
+    }
+    let mut unsigned = extras;
     if let Some(txn_id) = event.transaction_id() {
         unsigned
             .entry("transaction_id".to_owned())
@@ -2681,6 +2740,7 @@ mod tests {
             txn_id: Some("txn-1".to_owned()),
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         }
     }
 
@@ -3009,6 +3069,7 @@ mod tests {
             txn_id: Some("txn-1".to_owned()),
             origin_server_ts: None,
             redacts: redacts.map(str::to_owned),
+            sticky_duration_ms: None,
         };
 
         // Target ONLY in the top-level `redacts`: Synapse's gate never looks
@@ -3237,6 +3298,7 @@ mod tests {
             txn_id: None,
             origin_server_ts: Some(1000),
             redacts: redacts.map(str::to_owned),
+            sticky_duration_ms: None,
         };
         let prev = ["$prev".to_owned()];
         let auth = ["$auth".to_owned()];
@@ -3295,6 +3357,7 @@ mod tests {
             txn_id: None,
             origin_server_ts: Some(1000),
             redacts: None,
+            sticky_duration_ms: None,
         };
         let rules = event_auth::room_version_rules("12").unwrap();
         let pdu = build_pdu_json(&request, &[], None, &[], 1, 1000, &rules).unwrap();
@@ -3325,6 +3388,7 @@ mod tests {
             txn_id: None,
             origin_server_ts: Some(1000),
             redacts: None,
+            sticky_duration_ms: None,
         };
         let prev_state = ["$state".to_owned()];
 
@@ -3364,6 +3428,7 @@ mod tests {
             txn_id: None,
             origin_server_ts: Some(1000),
             redacts: None,
+            sticky_duration_ms: None,
         };
         let pdu = build_pdu_json(&create, &[], Some(&[]), &[], 1, 1000, &rules).unwrap();
         assert!(pdu.get("room_id").is_none());

@@ -646,6 +646,7 @@ pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
                 .map(event_auth::millis_as_i64)
                 .filter(|_| session.appservice_id.is_some()),
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;
@@ -1270,6 +1271,7 @@ fn room_creation_request(
         txn_id: None,
         origin_server_ts,
         redacts: None,
+        sticky_duration_ms: None,
     }
 }
 
@@ -1613,6 +1615,7 @@ async fn plan_tombstone(
         txn_id: None,
         origin_server_ts: None,
         redacts: None,
+        sticky_duration_ms: None,
     };
     let plan = message::plan_client_event(ctx, &request).await?;
     let event_id = match &plan {

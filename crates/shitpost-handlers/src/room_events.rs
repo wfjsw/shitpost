@@ -2297,6 +2297,7 @@ pub async fn redact_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
                 // `redacts` PDU field (checked in `message::build_pdu_json`
                 // against `rules.redaction.content_field_redacts`).
                 redacts: Some(event_id),
+                sticky_duration_ms: None,
             },
         )
         .await
@@ -2347,6 +2348,18 @@ pub async fn send_message(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     )?;
 
     let content: Value = serde_json::from_str(request.body.json().get())?;
+    let sticky_duration_ms = if ctx.config.msc4354_enabled {
+        match request.sticky_duration_ms.map(|duration| duration.get()) {
+            Some(0) => {
+                return Err(ApiError::invalid_param(
+                    "sticky_duration_ms must be positive",
+                ));
+            }
+            value => value.map(|value| value.min(3_600_000)),
+        }
+    } else {
+        None
+    };
 
     // MSC3970: the same (room, user, device, txn) replays the same event id.
     if let Some(device_id) = &session.device_id
@@ -2432,6 +2445,7 @@ pub async fn send_message(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
                 txn_id: Some(txn_id),
                 origin_server_ts,
                 redacts: None,
+                sticky_duration_ms,
             },
         )
         .await

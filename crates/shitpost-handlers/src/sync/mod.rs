@@ -39,7 +39,7 @@ use ruma::api::client::sync::sync_events::v3::LeftRoom;
 use ruma::api::client::sync::sync_events::v3::{
     Ephemeral, GlobalAccountData, InviteState, InvitedRoom, JoinedRoom, KnockState, KnockedRoom,
     Presence, Request as SyncRequest, Response as SyncResponse, RoomAccountData, Rooms, State,
-    StateEvents, Timeline, ToDevice,
+    StateEvents, Sticky, Timeline, ToDevice,
 };
 use ruma::api::client::to_device::send_event_to_device;
 use ruma::api::client::typing::create_typing_event;
@@ -59,6 +59,7 @@ use shitpost_core::{
     ApiError, MultiWriterStreamToken, Result, RoomStreamToken, StreamInstances, StreamToken,
     TokenError,
 };
+use shitpost_data::sea_orm::ConnectionTrait;
 use shitpost_data::sea_orm::TransactionTrait;
 
 use crate::Ctx;
@@ -1265,6 +1266,8 @@ async fn generate_joined_room(
         generate_room_ephemeral(ctx, user_id, room_id, filter, since, now, typing_reset).await?;
     entry.account_data =
         generate_room_account_data(ctx, user_id, room_id, filter, since, now).await?;
+    entry.sticky =
+        generate_room_sticky(ctx, user_id, room_id, &entry.timeline.events, since).await?;
 
     // Synapse `_generate_room_entry` (handlers/sync.py:2953-2979): the full
     // `RoomNotifCounts`. When the MSC3773 `unread_thread_notifications` filter
@@ -1358,6 +1361,7 @@ fn room_entry_has_updates(
 fn joined_room_has_updates(entry: &JoinedRoom) -> bool {
     room_entry_has_updates(&entry.timeline, &entry.state, &entry.account_data)
         || !entry.ephemeral.is_empty()
+        || !entry.sticky.events.is_empty()
 }
 
 /// Synapse `ArchivedSyncResult.__bool__` (handlers/sync.py:170-180) on top of
@@ -2357,6 +2361,75 @@ async fn generate_room_ephemeral(
     let mut ephemeral = Ephemeral::new();
     ephemeral.events = events;
     Ok(ephemeral)
+}
+
+/// MSC4354 unexpired sticky events outside the current timeline page.
+/// The stream floor prevents re-sending events already acknowledged by the
+/// client's room token; timeline IDs are only deduplication, not filtering.
+async fn generate_room_sticky(
+    ctx: &Ctx,
+    user_id: &str,
+    room_id: &str,
+    timeline: &[Raw<ruma::events::AnySyncTimelineEvent>],
+    since: Option<&StreamToken>,
+) -> Result<Sticky> {
+    if !ctx.config.msc4354_enabled {
+        return Ok(Sticky::new());
+    }
+    let now = now_ms();
+    let floor = since.map(|token| token.room_key.stream).unwrap_or(0);
+    let rows = ctx
+        .database
+        .query_all_raw(shitpost_data::repo::sql_stmt(
+            ctx.database.get_database_backend(),
+            "SELECT event_id, expires_ts FROM sticky_events \
+             WHERE room_id = ? AND expires_ts > ? AND stream_ordering > ? \
+             ORDER BY stream_ordering LIMIT 100",
+            [room_id.into(), now.into(), floor.into()],
+        ))
+        .await
+        .map_err(db)?;
+    let ignored: HashSet<String> =
+        shitpost_data::repo::relations::get_ignored_users(&ctx.database, user_id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .collect();
+    let timeline_ids: HashSet<String> = timeline
+        .iter()
+        .filter_map(|event| timeline_event_id(event).ok())
+        .collect();
+    let mut events = Vec::new();
+    for row in rows {
+        let event_id: String = row.try_get_by_index(0).map_err(db)?;
+        if timeline_ids.contains(&event_id) {
+            continue;
+        }
+        let expires: i64 = row.try_get_by_index(1).map_err(db)?;
+        let Some(event) = shitpost_data::repo::events::get_event(&ctx.database, &event_id)
+            .await
+            .map_err(db)?
+        else {
+            continue;
+        };
+        if ignored.contains(event.event.sender().as_str()) {
+            continue;
+        }
+        let mut extras = UnsignedExtras::new();
+        let remaining = (expires - now).max(1);
+        extras.insert(
+            "msc4354_sticky_duration_ttl_ms".to_owned(),
+            json!(remaining),
+        );
+        let mut json = wire_stored(&event, &extras)?;
+        if let Some(object) = json.as_object_mut() {
+            object.remove("room_id");
+        }
+        events.push(raw_of(&json)?);
+    }
+    let mut sticky = Sticky::new();
+    sticky.events = events;
+    Ok(sticky)
 }
 
 /// Synapse `AccountDataEventSource.get_new_events` per room: room account data
@@ -4555,6 +4628,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/0400_rooms.sql"),
             include_str!("../../../shitpost-data/src/migrations/0500_events.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1800_sticky.sql"),
             include_str!("../../../shitpost-data/src/migrations/2500_delayed_events.sql"),
             include_str!("../../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
             include_str!("../../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
@@ -9065,6 +9139,59 @@ mod tests {
     /// matchers (filtering.py:205-208, 349-350, 422, 446-456). A labels rule
     /// on the ephemeral section must drop an unlabelled `m.receipt`, not be
     /// silently ignored.
+    /// MSC4354 sticky events are delivered outside the timeline page with a
+    /// positive remaining TTL, deduped against timeline IDs.
+    #[tokio::test]
+    async fn sticky_events_are_emitted_outside_the_timeline_with_remaining_ttl() {
+        let db = test_db().await;
+        let mut ctx = test_ctx(db.clone()).await;
+        ctx.config.msc4354_enabled = true;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_event_row(
+            &db,
+            "$sticky",
+            "m.room.message",
+            None,
+            5,
+            json!({"body": "hello", "msgtype": "m.text"}),
+        )
+        .await;
+        let now = shitpost_data::repo::auth::now_ms();
+        db.execute_unprepared(&format!(
+            "INSERT INTO sticky_events (event_id, room_id, stream_ordering, start_ts, expires_ts) \
+             VALUES ('$sticky', '!room:example.org', 5, 1000, {})",
+            now + 60_000,
+        ))
+        .await
+        .unwrap();
+
+        let sticky =
+            generate_room_sticky(&ctx, "@alice:example.org", "!room:example.org", &[], None)
+                .await
+                .unwrap();
+        assert_eq!(sticky.events.len(), 1);
+        let json: Value = serde_json::from_str(sticky.events[0].json().get()).unwrap();
+        assert!(
+            json["unsigned"]["msc4354_sticky_duration_ttl_ms"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        let timeline = vec![raw_of(&json!({"event_id": "$sticky"})).unwrap()];
+        let deduped = generate_room_sticky(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &timeline,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(deduped.events.is_empty());
+    }
+
     #[tokio::test]
     async fn ephemeral_section_labels_filter_drops_unlabelled_edus() {
         let db = test_db().await;

@@ -611,6 +611,7 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
             txn_id: request.txn_id.clone(),
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;
@@ -706,6 +707,7 @@ async fn remote_invite(
             txn_id: request.txn_id.clone(),
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;
@@ -1079,6 +1081,7 @@ async fn remote_outlier(
             .map(|_| strings(pdu, "prev_state_events")),
         depth: pdu["depth"].as_i64().unwrap_or(0),
         redacts: pdu["redacts"].as_str().map(str::to_owned),
+        sticky_duration_ms: None,
         pdu_json: pdu.clone(),
         soft_failed: false,
     }))
@@ -1739,6 +1742,7 @@ pub(crate) async fn invite_3pid_core(
             txn_id: None,
             origin_server_ts: None,
             redacts: None,
+            sticky_duration_ms: None,
         },
     )
     .await?;
