@@ -1404,10 +1404,26 @@ async fn require_event_in_room(ctx: &Ctx, room_id: &str, event_id: &str) -> Resu
     };
     let value: Value =
         serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
-    if value["room_id"].as_str() != Some(room_id) {
+    let actual = event_room_id(&value, event_id);
+    if actual.as_deref() != Some(room_id) {
         return Err(ApiError::not_found("Event is not in the room"));
     }
     Ok(())
+}
+
+/// The room an event belongs to. A v12 create PDU omits `room_id`; its id is
+/// the room id with the other sigil.
+fn event_room_id(value: &Value, event_id: &str) -> Option<String> {
+    if let Some(room_id) = value["room_id"].as_str() {
+        return Some(room_id.to_owned());
+    }
+    if value["type"].as_str() == Some("m.room.create")
+        && value["state_key"].as_str() == Some("")
+        && let Some(hash) = event_id.strip_prefix('$')
+    {
+        return Some(format!("!{hash}"));
+    }
+    None
 }
 
 pub async fn state_ids(
@@ -1451,8 +1467,8 @@ pub async fn event(ctx: &Ctx, event_id: &str, origin: &str) -> Result<Value> {
     };
     let value: Value =
         serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
-    if let Some(room) = value["room_id"].as_str() {
-        room_read_gate(ctx, origin, room).await?;
+    if let Some(room) = event_room_id(&value, event_id) {
+        room_read_gate(ctx, origin, &room).await?;
     }
     Ok(json!({
         "origin": ctx.config.server_name.as_str(),
@@ -3410,6 +3426,41 @@ mod tests {
             .await
             .unwrap();
         assert!(auth["auth_chain"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn v12_create_room_is_derived_for_state_gates() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        seed_room(&ctx, "!abc:example.org", "12").await;
+        seed_state(
+            &ctx,
+            "!abc:example.org",
+            "$abc:example.org",
+            "@creator:example.org",
+            "m.room.create",
+            "",
+            json!({"room_version": "12"}),
+        )
+        .await;
+        ctx.database
+            .execute_unprepared(
+                "UPDATE event_json SET json = \
+                 '{\"event_id\":\"$abc:example.org\",\"sender\":\"@creator:example.org\",\
+                 \"type\":\"m.room.create\",\"state_key\":\"\",\
+                 \"origin_server_ts\":1000,\"content\":{\"room_version\":\"12\"}}' \
+                 WHERE event_id = '$abc:example.org'",
+            )
+            .await
+            .unwrap();
+
+        require_event_in_room(&ctx, "!abc:example.org", "$abc:example.org")
+            .await
+            .expect("derived room matches");
+        assert!(
+            require_event_in_room(&ctx, "!other:example.org", "$abc:example.org")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
