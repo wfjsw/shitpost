@@ -982,6 +982,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             for statement in split_sql(file) {
                 db.execute_unprepared(&statement).await.expect("migration");

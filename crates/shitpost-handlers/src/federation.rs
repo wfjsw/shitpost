@@ -1013,7 +1013,7 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                             }
                             let thread = data["thread_id"].as_str();
                             let txn = ctx.database.begin().await.map_err(db)?;
-                            repo::ephemeral::insert_receipt_txn(
+                            let position = repo::ephemeral::insert_receipt_txn(
                                 &txn,
                                 &room,
                                 receipt_type,
@@ -1025,6 +1025,13 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                             .await
                             .map_err(db)?;
                             txn.commit().await.map_err(db)?;
+                            if let Some(position) = position {
+                                crate::appservice::ephemeral::notify_receipt(
+                                    ctx,
+                                    position.stream_id,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -1062,6 +1069,7 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                 }
             }
             ctx.notify.publish("typing");
+            crate::appservice::ephemeral::notify_typing(ctx, room_id).await;
             Ok(())
         }
         "m.presence" => {
@@ -1097,9 +1105,11 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
             if states.is_empty() {
                 return Ok(());
             }
-            repo::ephemeral::update_presence(&ctx.database, &states)
+            let (_, token) = repo::ephemeral::update_presence(&ctx.database, &states)
                 .await
                 .map_err(db)?;
+            let users: Vec<String> = states.iter().map(|state| state.user_id.clone()).collect();
+            crate::appservice::ephemeral::notify_presence(ctx, &users, token).await;
             ctx.notify.publish("presence");
             Ok(())
         }

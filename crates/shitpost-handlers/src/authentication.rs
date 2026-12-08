@@ -715,16 +715,20 @@ pub async fn redirect_to_sso(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     }
     let session = query_value(request.uri().query().unwrap_or_default(), "session");
     let request = parse::<sso_login::v3::Request>(request, &[])?;
+    let action = request
+        .action
+        .as_ref()
+        .map(|action| action.as_str().to_owned());
+    let target = sso_redirect_url(
+        &crate::idp::resolve_redirect(ctx, &request.redirect_url),
+        session.as_deref(),
+        action.as_deref(),
+    );
     let providers = sso_providers(ctx);
     if providers.len() > 1 {
-        return Ok(chooser_page(ctx, &request.redirect_url));
+        return Ok(chooser_page(ctx, &target));
     }
-    let location = begin_sso(
-        ctx,
-        &providers[0].0,
-        &sso_redirect_url(&request.redirect_url, session.as_deref()),
-    )
-    .await?;
+    let location = begin_sso(ctx, &providers[0].0, &target).await?;
     crate::idp::found(&location)
 }
 
@@ -740,10 +744,18 @@ pub async fn redirect_to_id_p(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     }
     let session = query_value(request.uri().query().unwrap_or_default(), "session");
     let request = parse::<sso_login_with_provider::v3::Request>(request, &[&idp_id])?;
+    let action = request
+        .action
+        .as_ref()
+        .map(|action| action.as_str().to_owned());
     let location = begin_sso(
         ctx,
         &idp_id,
-        &sso_redirect_url(&request.redirect_url, session.as_deref()),
+        &sso_redirect_url(
+            &crate::idp::resolve_redirect(ctx, &request.redirect_url),
+            session.as_deref(),
+            action.as_deref(),
+        ),
     )
     .await?;
     crate::idp::found(&location)
@@ -803,17 +815,28 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Append the UIAA session (from the redirect request's `session` query) to
-/// the client return URL, before any fragment.
-fn sso_redirect_url(redirect_url: &str, session: Option<&str>) -> String {
-    match session {
+/// Append the SSO `action` and the UIAA session (from the redirect request's
+/// `session` query) to the already-resolved client return URL, before any
+/// fragment. Both travel through the provider's state and come back on the
+/// callback's return URL.
+fn sso_redirect_url(redirect_url: &str, session: Option<&str>, action: Option<&str>) -> String {
+    let mut url = match action {
         None => redirect_url.to_owned(),
-        Some(session) => with_uia_session(redirect_url, session),
+        Some(action) => with_query_marker(redirect_url, "action", action),
+    };
+    if let Some(session) = session {
+        url = with_uia_session(&url, session);
     }
+    url
 }
 
 /// Append or replace the UIAA session marker on a URL.
 fn with_uia_session(url: &str, session: &str) -> String {
+    with_query_marker(url, UIA_SESSION_QUERY, session)
+}
+
+/// Append or replace `key=value` on a URL's query, before any fragment.
+fn with_query_marker(url: &str, key: &str, value: &str) -> String {
     let (base, fragment) = match url.split_once('#') {
         Some((base, fragment)) => (base, Some(fragment)),
         None => (url, None),
@@ -822,11 +845,12 @@ fn with_uia_session(url: &str, session: &str) -> String {
         Some((path, query)) => (path, query),
         None => (base, ""),
     };
+    let prefix = format!("{key}=");
     let mut pairs: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with(&format!("{UIA_SESSION_QUERY}=")))
+        .filter(|pair| !pair.is_empty() && !pair.starts_with(&prefix))
         .collect();
-    let marker = format!("{UIA_SESSION_QUERY}={session}");
+    let marker = format!("{key}={value}");
     pairs.push(&marker);
     let marked = format!("{path}?{}", pairs.join("&"));
     match fragment {
@@ -2719,6 +2743,176 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
         assert_eq!(message(&error), "No SSO provider configured");
+    }
+
+    const SIGNING_KEY: &str = include_str!("../tests/fixtures/idp-signing.pem");
+    const SIGNING_N: &str = "oJPq1fRY96qY77xUnJD9fF73CZJ0t0jD3Kq6zs1UGfM9aM4dcHmTr4hngw5lOFSN_EuGTOaQURgT5bA1dTitrbWLR0DDKtCqtkW9hbjhXGIhtGfnW6-sfV_8bTG8F3TIBFOxK30T7VCUcxliCgnaQ-6k7cRr5hhRQj5_hxFNIx0ZjLV2-GC1tidRsT5BzcRHUCFqfAsWQQw7siMLOsOjt4ODhOMpmliSYvv7M0H-M07-f6A2skedwEBQymm73BJu-Nqc_rXRtTvdxmIL_REVkGZKSlJ_vHuaInwMoKe9i2M43Kxp4Y0x3p_tbNwiEZajy4v-NBXU4hS_a5PLD7KgJw";
+    const E: &str = "AQAB";
+    const OP_CLIENT_ID: &str = "matrix-client";
+
+    #[derive(Clone)]
+    struct Op {
+        issuer: String,
+        /// The nonce each issued authorization code must come back with.
+        codes: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    }
+
+    async fn op_discovery(
+        axum::extract::State(op): axum::extract::State<Op>,
+    ) -> axum::Json<JsonValue> {
+        axum::Json(json!({
+            "issuer": op.issuer,
+            "authorization_endpoint": format!("{}/authorize", op.issuer),
+            "token_endpoint": format!("{}/token", op.issuer),
+            "jwks_uri": format!("{}/jwks", op.issuer),
+        }))
+    }
+
+    async fn op_jwks() -> axum::Json<JsonValue> {
+        axum::Json(json!({ "keys": [{
+            "kty": "RSA", "kid": "test", "use": "sig", "alg": "RS256",
+            "n": SIGNING_N, "e": E,
+        }] }))
+    }
+
+    async fn op_token(
+        axum::extract::State(op): axum::extract::State<Op>,
+        axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+    ) -> axum::Json<JsonValue> {
+        let code = form.get("code").cloned().unwrap_or_default();
+        let nonce = op.codes.lock().unwrap().remove(&code).unwrap_or_default();
+        let now = credentials::now_ms() / 1000;
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("test".to_owned());
+        let payload = json!({
+            "iss": op.issuer,
+            "aud": OP_CLIENT_ID,
+            "sub": "subject-1",
+            "nonce": nonce,
+            "exp": now + 300,
+            "iat": now,
+            "preferred_username": "alice",
+        });
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(SIGNING_KEY.as_bytes()).unwrap();
+        let id_token = jsonwebtoken::encode(&header, &payload, &key).unwrap();
+        axum::Json(json!({ "id_token": id_token, "token_type": "Bearer" }))
+    }
+
+    /// A local OP: discovery, JWKS, and a token endpoint that signs with a real
+    /// RS256 key, so the callback path runs for real.
+    async fn start_op() -> Op {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let op = Op {
+            issuer: format!("http://{}", address),
+            codes: Arc::default(),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(op_discovery),
+            )
+            .route("/jwks", axum::routing::get(op_jwks))
+            .route("/token", axum::routing::post(op_token))
+            .with_state(op.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        op
+    }
+
+    #[tokio::test]
+    async fn sso_redirect_preserves_the_action_for_the_callback() {
+        let mut ctx = test_ctx().await;
+        let op = start_op().await;
+        ctx.config.idp.oidc_issuer = Some(op.issuer.clone());
+        ctx.config.idp.client_id = OP_CLIENT_ID.to_owned();
+        ctx.config.idp.auto_provision = true;
+        ctx.config.idp.redirect_base = "https://client.example".to_owned();
+        let client = "https://client.example/app?x=1";
+        let redirect_url = crate::idp::url_encode(client);
+
+        // Default, both actions: the IdP leg carries the state, and the
+        // callback hands the client back its URL with the action preserved.
+        for (index, (query, expected)) in [
+            ("", client.to_owned()),
+            ("&action=login", format!("{client}&action=login")),
+            ("&action=register", format!("{client}&action=register")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = redirect_to_sso(
+                &ctx,
+                get(&format!(
+                    "/_matrix/client/v3/login/sso/redirect?redirectUrl={redirect_url}{query}"
+                )),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FOUND, "{query}");
+            let location = response.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                location.starts_with(&format!("{}/authorize?", op.issuer)),
+                "{location}"
+            );
+
+            let params = location.split_once('?').unwrap().1;
+            let state = query_value(params, "state").unwrap();
+            let nonce = query_value(params, "nonce").unwrap();
+            let code = format!("code-{index}");
+            op.codes.lock().unwrap().insert(code.clone(), nonce);
+
+            let response = sso_callback(
+                &ctx,
+                get(&format!(
+                    "/_matrix/client/v3/login/sso/callback/oidc?code={code}&state={state}"
+                )),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FOUND, "{query}");
+            let returned = response.headers()[header::LOCATION].to_str().unwrap();
+            let expected = format!("{expected}&loginToken=");
+            assert!(returned.starts_with(&expected), "{query}: {returned}");
+        }
+
+        // The per-provider endpoint takes the same path.
+        let response = redirect_to_id_p(
+            &ctx,
+            get(&format!(
+                "/_matrix/client/v3/login/sso/redirect/oidc?redirectUrl={redirect_url}&action=register"
+            )),
+        )
+        .await
+        .unwrap();
+        let location = response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let params = location.split_once('?').unwrap().1;
+        let state = query_value(params, "state").unwrap();
+        let nonce = query_value(params, "nonce").unwrap();
+        op.codes
+            .lock()
+            .unwrap()
+            .insert("code-idp".to_owned(), nonce);
+
+        let response = sso_callback(
+            &ctx,
+            get(&format!(
+                "/_matrix/client/v3/login/sso/callback/oidc?code=code-idp&state={state}"
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let returned = response.headers()[header::LOCATION].to_str().unwrap();
+        let expected = format!("{client}&action=register&loginToken=");
+        assert!(returned.starts_with(&expected), "{returned}");
     }
 
     // -- checkUsernameAvailability -----------------------------------------

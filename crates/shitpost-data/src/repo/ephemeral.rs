@@ -651,15 +651,30 @@ pub async fn get_presence_for_users_since<C: ConnectionTrait>(
     since_stream_id: i64,
     to_stream_id: i64,
 ) -> Result<Vec<(i64, UserPresenceState)>, DbErr> {
+    get_presence_for_users_since_limited(db, since_stream_id, to_stream_id, None).await
+}
+
+/// [`get_presence_for_users_since`] with a row cap. The appservice ephemeral
+/// sender passes `MAX_EPHEMERAL` so one transaction cannot grow without bound;
+/// the returned rows are the oldest in the window and the caller advances its
+/// cursor to the last one it got.
+pub async fn get_presence_for_users_since_limited<C: ConnectionTrait>(
+    db: &C,
+    since_stream_id: i64,
+    to_stream_id: i64,
+    limit: Option<u64>,
+) -> Result<Vec<(i64, UserPresenceState)>, DbErr> {
     if since_stream_id >= to_stream_id {
         return Ok(Vec::new());
     }
-    let rows = presence_stream::Entity::find()
+    let mut select = presence_stream::Entity::find()
         .filter(presence_stream::Column::StreamId.gt(since_stream_id))
         .filter(presence_stream::Column::StreamId.lte(to_stream_id))
-        .order_by_asc(presence_stream::Column::StreamId)
-        .all(db)
-        .await?;
+        .order_by_asc(presence_stream::Column::StreamId);
+    if let Some(limit) = limit {
+        select = select.limit(limit);
+    }
+    let rows = select.all(db).await?;
     Ok(rows
         .iter()
         .map(|row| (row.stream_id, to_presence_state(row)))
@@ -1151,6 +1166,54 @@ pub async fn get_linearized_receipts_for_room<C: ConnectionTrait>(
         room_id.as_str(),
         merge_receipts_to_content(&rows_to_receipts(&rows)),
     )])
+}
+
+/// Receipts for every room in the window `(from_exclusive, to_inclusive]`, a
+/// page at a time — Synapse `get_linearized_receipts_for_all_rooms` as the
+/// appservice ephemeral sender uses it: `m.receipt` EDUs grouped by room (the
+/// same MSC4102 merge as /sync) plus the stream position actually reached.
+///
+/// `reached` is the last fetched row's `stream_id` when the page is full
+/// (more rows remain) and `to_inclusive` otherwise, so the caller persists
+/// `reached` and resumes there. `to_inclusive <= from_exclusive` is empty.
+pub async fn get_linearized_receipts_for_all_rooms<C: ConnectionTrait>(
+    db: &C,
+    from_exclusive: i64,
+    to_inclusive: i64,
+    limit: u64,
+) -> Result<(Vec<JsonValue>, i64), DbErr> {
+    if to_inclusive <= from_exclusive || limit == 0 {
+        return Ok((Vec::new(), to_inclusive.max(from_exclusive)));
+    }
+    let rows = receipts_linearized::Entity::find()
+        .filter(receipts_linearized::Column::StreamId.gt(from_exclusive))
+        .filter(receipts_linearized::Column::StreamId.lte(to_inclusive))
+        .order_by_asc(receipts_linearized::Column::StreamId)
+        .limit(limit)
+        .all(db)
+        .await?;
+    let reached = if rows.len() as u64 == limit {
+        rows.last().map_or(from_exclusive, |row| row.stream_id)
+    } else {
+        to_inclusive
+    };
+    let mut models_by_room: BTreeMap<String, Vec<receipts_linearized::Model>> = BTreeMap::new();
+    for row in rows {
+        models_by_room
+            .entry(row.room_id.clone())
+            .or_default()
+            .push(row);
+    }
+    let edus = models_by_room
+        .iter()
+        .map(|(room_id, models)| {
+            receipt_edu(
+                room_id,
+                merge_receipts_to_content(&rows_to_receipts(models)),
+            )
+        })
+        .collect();
+    Ok((edus, reached))
 }
 
 /// Current max receipts stream id (receipts.py `get_max_receipt_stream_id`).

@@ -224,6 +224,11 @@ pub struct FilterCollection {
     /// `org.matrix.labels` / `org.matrix.not_labels` off each section's own
     /// JSON, so `room.state` labels never leak into the timeline filter.
     room_sections: [LabelRule; 4],
+    /// MSC3773's unstable filter spelling
+    /// (`room.timeline.org.matrix.msc3773.unread_thread_notifications`). It is
+    /// equal in meaning to the stable field; keeping which one the client used
+    /// lets the response carry both spellings only to unstable clients.
+    unstable_unread_thread_notifications: bool,
 }
 
 impl FilterCollection {
@@ -235,6 +240,7 @@ impl FilterCollection {
         Self {
             definition,
             room_sections: std::array::from_fn(|_| LabelRule::default()),
+            unstable_unread_thread_notifications: false,
         }
     }
 
@@ -261,9 +267,15 @@ impl FilterCollection {
             let (labels, not_labels) = labels_from_value(&value);
             room_sections[section.index()] = LabelRule { labels, not_labels };
         }
+        let unstable_unread_thread_notifications = room
+            .and_then(|room| room.get(FilterSection::Timeline.key()))
+            .and_then(|timeline| timeline.get("org.matrix.msc3773.unread_thread_notifications"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         Self {
             definition,
             room_sections,
+            unstable_unread_thread_notifications,
         }
     }
 
@@ -335,9 +347,17 @@ impl FilterCollection {
     }
 
     /// Synapse `FilterCollection.room_timeline_filter`'s
-    /// `unread_thread_notifications`.
+    /// `unread_thread_notifications`, under either the stable field or MSC3773's
+    /// `org.matrix.msc3773.unread_thread_notifications` spelling.
     pub fn unread_thread_notifications(&self) -> bool {
         self.room_filter().timeline.unread_thread_notifications
+            || self.unstable_unread_thread_notifications
+    }
+
+    /// Whether the client asked through the unstable MSC3773 spelling, so the
+    /// response must carry that spelling as well as the stable one.
+    pub fn unread_thread_notifications_unstable(&self) -> bool {
+        self.unstable_unread_thread_notifications
     }
 
     /// The MSC2326 labels rule of one room section (Synapse builds one
@@ -772,6 +792,29 @@ mod tests {
         assert!(!collection.lazy_load_members());
         assert!(!collection.include_redundant_members());
         assert!(!collection.unread_thread_notifications());
+    }
+
+    /// MSC3773's unstable filter spelling means the same as the stable field,
+    /// and the collection remembers which one was used.
+    #[test]
+    fn msc3773_filter_accepts_the_unstable_spelling() {
+        let raw = json!({
+            "room": {
+                "timeline": {
+                    "org.matrix.msc3773.unread_thread_notifications": true,
+                }
+            },
+        });
+        let definition: FilterDefinition = serde_json::from_value(raw.clone()).unwrap();
+        let collection = FilterCollection::from_raw(definition, &raw);
+        assert!(collection.unread_thread_notifications());
+        assert!(collection.unread_thread_notifications_unstable());
+
+        let mut stable = FilterDefinition::default();
+        stable.room.timeline.unread_thread_notifications = true;
+        let collection = FilterCollection::new(stable);
+        assert!(collection.unread_thread_notifications());
+        assert!(!collection.unread_thread_notifications_unstable());
     }
 
     #[test]

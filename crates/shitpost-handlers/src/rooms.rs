@@ -736,7 +736,7 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         .room_alias_name
         .as_ref()
         .map(|name| format!("#{name}:{}", ctx.config.server_name));
-    let events = config.initial_events(&session.user_id, alias.as_deref());
+    let events = config.initial_events(&session.user_id, alias.as_deref())?;
 
     // v12 derives the room ID from the create event, so the event content and
     // timestamp are fixed before the rooms row exists. Older versions keep the
@@ -777,6 +777,22 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 
     if let Some(alias) = &alias {
         associate_room_alias(ctx, &room_id, alias, session.user_id.as_str()).await?;
+        // Synapse's directory handler reserves the alias in the cluster
+        // directory; a refusal must undo the local association. The directory
+        // endpoint answers 409, `createRoom` 400.
+        if let Err(error) = crate::directory::reserve_alias(ctx, alias, &room_id).await {
+            let _ = shitpost_data::repo::rooms::delete_room_alias(&ctx.database, alias).await;
+            crate::directory::release_alias(ctx, alias, &room_id).await;
+            return Err(if error.0.status_code == http::StatusCode::CONFLICT {
+                event_auth::custom_code_error(
+                    http::StatusCode::BAD_REQUEST,
+                    "M_ROOM_IN_USE",
+                    format!("Room alias {alias} already exists"),
+                )
+            } else {
+                error
+            });
+        }
     }
 
     let result = message::create_and_send_new_client_events(
@@ -816,7 +832,11 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             &[message::NewRoomEvent {
                 event_type: "m.room.member".to_owned(),
                 state_key: Some(invitee.to_string()),
-                content: json!({ "membership": "invite" }),
+                content: if config.is_direct {
+                    json!({ "membership": "invite", "is_direct": true })
+                } else {
+                    json!({ "membership": "invite" })
+                },
             }],
             true,
         )
@@ -831,6 +851,7 @@ pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             &third_party.address,
             &third_party.id_server,
             &third_party.id_access_token,
+            config.is_direct,
         )
         .await?;
     }
@@ -856,6 +877,7 @@ struct RoomCreationConfig {
     initial_state: Vec<Value>,
     invite: Vec<ruma::OwnedUserId>,
     invite_3pid: Vec<ruma::api::client::membership::Invite3pid>,
+    is_direct: bool,
     power_level_content_override: Option<Value>,
     creation_content: Value,
 }
@@ -898,6 +920,17 @@ impl RoomCreationConfig {
                 .map_err(|error| ApiError::bad_json(format!("initial_state: {error}")))?;
             initial_state.push(value);
         }
+        // Synapse indexes `initial_state` by `val["type"]` and `val["content"]`
+        // without defaulting, so a missing key is a 400 (`M_INVALID_ROOM_STATE`
+        // in the spec's error vocabulary for this endpoint).
+        for value in &initial_state {
+            if value.get("type").and_then(Value::as_str).is_none() || value.get("content").is_none()
+            {
+                return Err(invalid_room_state(
+                    "initial_state events must have a `type` and a `content`",
+                ));
+            }
+        }
 
         let power_level_content_override = request
             .power_level_content_override
@@ -925,19 +958,21 @@ impl RoomCreationConfig {
             initial_state,
             invite,
             invite_3pid,
+            is_direct: request.is_direct,
             power_level_content_override,
             creation_content,
         })
     }
 
     /// The event list Synapse's `_send_events_for_new_room` produces:
-    /// create → creator join → power levels → preset state → initial_state →
-    /// name/topic → canonical alias.
+    /// create → creator join → power levels → canonical alias → preset state →
+    /// initial_state → name/topic. The canonical alias lands before
+    /// `initial_state` so a supplied `m.room.canonical_alias` overrides it.
     fn initial_events(
         &self,
         creator: &ruma::UserId,
         alias: Option<&str>,
-    ) -> Vec<message::NewRoomEvent> {
+    ) -> Result<Vec<message::NewRoomEvent>> {
         let mut events = vec![
             message::NewRoomEvent {
                 event_type: "m.room.create".to_owned(),
@@ -951,6 +986,32 @@ impl RoomCreationConfig {
                         object
                             .entry("room_version".to_owned())
                             .or_insert_with(|| json!(self.room_version));
+                        // Trusted private chats make the invitees additional
+                        // creators where the version has creator power
+                        // (MSC4289). Dedupe against a client-supplied list.
+                        if self.preset == "trusted_private_chat"
+                            && !self.invite.is_empty()
+                            && event_auth::room_version_rules(&self.room_version)?
+                                .authorization
+                                .additional_room_creators
+                        {
+                            let mut creators: Vec<String> = object
+                                .get("additional_creators")
+                                .and_then(Value::as_array)
+                                .map(|list| {
+                                    list.iter()
+                                        .filter_map(|value| value.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for invitee in &self.invite {
+                                let invitee = invitee.to_string();
+                                if !creators.contains(&invitee) {
+                                    creators.push(invitee);
+                                }
+                            }
+                            object.insert("additional_creators".to_owned(), json!(creators));
+                        }
                     }
                     content
                 },
@@ -978,15 +1039,21 @@ impl RoomCreationConfig {
             message::NewRoomEvent {
                 event_type: "m.room.guest_access".to_owned(),
                 state_key: Some(String::new()),
-                content: json!({ "guest_access": "forbidden" }),
+                content: json!({ "guest_access": self.guest_access() }),
             },
         ];
 
+        if let Some(alias) = alias {
+            events.push(message::NewRoomEvent {
+                event_type: "m.room.canonical_alias".to_owned(),
+                state_key: Some(String::new()),
+                content: json!({ "alias": alias }),
+            });
+        }
+
         // User-supplied initial state overrides the preset events it names.
         for value in &self.initial_state {
-            if let Some(event) = state_event_from_json(value.clone()) {
-                events.push(event);
-            }
+            events.push(state_event_from_json(value)?);
         }
 
         // The name and topic convenience keys win over initial_state
@@ -1005,14 +1072,7 @@ impl RoomCreationConfig {
                 content: json!({ "topic": topic }),
             });
         }
-        if let Some(alias) = alias {
-            events.push(message::NewRoomEvent {
-                event_type: "m.room.canonical_alias".to_owned(),
-                state_key: Some(String::new()),
-                content: json!({ "alias": alias }),
-            });
-        }
-        events
+        Ok(events)
     }
 
     fn join_rule(&self) -> &'static str {
@@ -1022,17 +1082,38 @@ impl RoomCreationConfig {
         }
     }
 
+    /// The spec's preset table: private presets let guests join, public chats
+    /// forbid them.
+    fn guest_access(&self) -> &'static str {
+        match self.preset.as_str() {
+            "public_chat" => "forbidden",
+            _ => "can_join",
+        }
+    }
+
     /// Synapse's default `power_level_content` plus the preset tweaks and the
     /// request's `power_level_content_override`.
     fn power_levels(&self, creator: &ruma::UserId) -> Value {
-        let v12 = event_auth::room_version_rules(&self.room_version)
-            .map(|rules| !rules.event_format.require_room_create_room_id)
+        let rules = event_auth::room_version_rules(&self.room_version).ok();
+        // Room versions with creator power (MSC4289, v12+) leave the creator
+        // out of `users`: the create event's sender and `additional_creators`
+        // carry the privilege.
+        let creator_power = rules
+            .as_ref()
+            .map(|rules| rules.authorization.additional_room_creators)
             .unwrap_or(false);
-        let users = if v12 {
-            json!({})
-        } else {
-            json!({ creator.to_string(): 100 })
-        };
+        let mut users = serde_json::Map::new();
+        if !creator_power {
+            users.insert(creator.to_string(), json!(100));
+            // Trusted private chats give the invitees the creator's level —
+            // but only below v12, where the same users are additional
+            // creators and must not also sit in `users`.
+            if self.preset == "trusted_private_chat" {
+                for invitee in &self.invite {
+                    users.insert(invitee.to_string(), json!(100));
+                }
+            }
+        }
         let mut content = json!({
             "users": users,
             "users_default": 0,
@@ -1042,7 +1123,7 @@ impl RoomCreationConfig {
                 "m.room.history_visibility": 100,
                 "m.room.canonical_alias": 50,
                 "m.room.avatar": 50,
-                "m.room.tombstone": 100,
+                "m.room.tombstone": if creator_power { 150 } else { 100 },
                 "m.room.server_acl": 100,
                 "m.room.encryption": 100
             },
@@ -1070,19 +1151,61 @@ impl RoomCreationConfig {
                 object.insert(key.clone(), value.clone());
             }
         }
+        if creator_power {
+            // v12's tombstone must outrank `state_default`, even when the
+            // request overrode it, or the next upgrade is unsendable.
+            let state_default = content
+                .get("state_default")
+                .and_then(Value::as_i64)
+                .unwrap_or(50);
+            let floor = (state_default + 1).max(100);
+            if let Some(events) = content.get_mut("events").and_then(Value::as_object_mut) {
+                let current = events
+                    .get("m.room.tombstone")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if current < floor {
+                    events.insert("m.room.tombstone".to_owned(), json!(floor));
+                }
+            }
+            // The creator (nor invitees) cannot be in the `users` map: strip
+            // whoever an override put back.
+            let mut creator_ids: Vec<String> = vec![creator.to_string()];
+            creator_ids.extend(self.invite.iter().map(ToString::to_string));
+            if let Some(users) = content.get_mut("users").and_then(Value::as_object_mut) {
+                for creator_id in creator_ids {
+                    users.remove(&creator_id);
+                }
+            }
+        }
         content
     }
 }
 
-fn state_event_from_json(value: Value) -> Option<message::NewRoomEvent> {
-    let event_type = value.get("type")?.as_str()?.to_owned();
+fn invalid_room_state(message: impl Into<String>) -> ApiError {
+    event_auth::custom_code_error(
+        http::StatusCode::BAD_REQUEST,
+        "M_INVALID_ROOM_STATE",
+        message,
+    )
+}
+
+fn state_event_from_json(value: &Value) -> Result<message::NewRoomEvent> {
+    let event_type = value
+        .get("type")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| invalid_room_state("initial_state event missing `type`"))?
+        .to_owned();
     let state_key = value
         .get("state_key")
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_owned();
-    let content = value.get("content")?.clone();
-    Some(message::NewRoomEvent {
+    let content = value
+        .get("content")
+        .cloned()
+        .ok_or_else(|| invalid_room_state("initial_state event missing `content`"))?;
+    Ok(message::NewRoomEvent {
         event_type,
         state_key: Some(state_key),
         content,
@@ -1139,9 +1262,11 @@ async fn associate_room_alias(ctx: &Ctx, room_id: &str, alias: &str, creator: &s
     .await
     .map_err(|error| match error {
         shitpost_data::sea_orm::DbErr::Exec(_)
-        | shitpost_data::sea_orm::DbErr::RecordNotInserted => {
-            ApiError::invalid_param(format!("Room alias {alias} already exists"))
-        }
+        | shitpost_data::sea_orm::DbErr::RecordNotInserted => event_auth::custom_code_error(
+            http::StatusCode::BAD_REQUEST,
+            "M_ROOM_IN_USE",
+            format!("Room alias {alias} already exists"),
+        ),
         other => db(other),
     })?;
     Ok(())
@@ -1185,6 +1310,23 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
 
     let new_version = request.new_version.to_string();
     validate_new_room_version(&new_version)?;
+    // Same per-user gate as `createRoom`: capabilities and this handler must
+    // agree on whether the version is available.
+    if new_version == shitpost_core::room_version::MSC4242
+        && !crate::experimental_features::enabled(
+            &ctx.database,
+            session.user_id.as_str(),
+            "org.matrix.msc4242",
+            true,
+        )
+        .await?
+    {
+        return Err(event_auth::custom_code_error(
+            http::StatusCode::BAD_REQUEST,
+            "M_UNSUPPORTED_ROOM_VERSION",
+            "Room version org.matrix.msc4242 is not enabled for this user",
+        ));
+    }
 
     // The user must be able to send the tombstone (`m.room.tombstone`'s PL,
     // default 100) in the old room (Synapse checks this before building).
@@ -1196,6 +1338,10 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     )
     .await?;
     let state_before = current_state_ids(ctx, request.room_id.as_str()).await?;
+    // A second upgrade would tombstone an already replaced room.
+    if state_before.contains_key(&("m.room.tombstone".to_owned(), String::new())) {
+        return Err(ApiError::invalid_param("Room is already upgraded"));
+    }
     let user_level =
         event_auth::user_power_level(ctx, session.user_id.as_str(), &state_before).await?;
     let needed = event_auth::named_power_level(ctx, "m.room.tombstone", 100, &state_before).await?;
@@ -1325,11 +1471,26 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             if value.get("type").and_then(Value::as_str) != Some("m.room.power_levels") {
                 continue;
             }
-            if let Some(users) = value
-                .get_mut("content")
-                .and_then(|content| content.get_mut("users"))
-                .and_then(Value::as_object_mut)
-            {
+            let Some(content) = value.get_mut("content").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            // v12's tombstone must outrank `state_default`, even one the old
+            // room overrode, or the replacement can never be upgraded again.
+            let state_default = content
+                .get("state_default")
+                .and_then(Value::as_i64)
+                .unwrap_or(50);
+            let floor = (state_default + 1).max(100);
+            if let Some(events) = content.get_mut("events").and_then(Value::as_object_mut) {
+                let current = events
+                    .get("m.room.tombstone")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if current < floor {
+                    events.insert("m.room.tombstone".to_owned(), json!(floor));
+                }
+            }
+            if let Some(users) = content.get_mut("users").and_then(Value::as_object_mut) {
                 for creator in &creators {
                     users.remove(creator);
                 }
@@ -1338,9 +1499,7 @@ pub async fn upgrade_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     }
 
     for value in initial_state {
-        if let Some(event) = state_event_from_json(value) {
-            events.push(event);
-        }
+        events.push(state_event_from_json(&value)?);
     }
 
     if new_room_id.is_none() {
@@ -1951,6 +2110,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
             include_str!("../../shitpost-data/src/migrations/2200_federation_outbox.sql"),
         ] {
@@ -2740,6 +2900,97 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::OK);
     }
 
+    /// The upgrade gate honours the same per-user MSC4242 switch as
+    /// `createRoom` and capabilities.
+    #[tokio::test]
+    async fn upgrade_room_honours_a_per_user_msc4242_disable() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$joina",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$joina").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4242', FALSE)",
+            )
+            .await
+            .unwrap();
+
+        async fn upgrade(ctx: &Ctx) -> Result<Response> {
+            upgrade_room(
+                ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                    Some("alice-token"),
+                    Some(json!({"new_version": "org.matrix.msc4242"})),
+                ),
+            )
+            .await
+        }
+        let error = upgrade(&ctx).await.unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_UNSUPPORTED_ROOM_VERSION");
+
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4242'",
+            )
+            .await
+            .unwrap();
+        upgrade(&ctx).await.expect("enabled upgrade");
+    }
+
     /// v12 create IDs are the create event reference hash with `!`; storage
     /// omits `room_id` and the client serializer restores it (MSC4291).
     #[tokio::test]
@@ -2786,6 +3037,469 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(wire["room_id"], json!(room_id));
+    }
+
+    /// The spec's preset table: private presets let guests join, public chats
+    /// forbid guest access.
+    #[tokio::test]
+    async fn create_room_presets_set_guest_access_per_the_table() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        for (preset, expected) in [
+            ("private_chat", "can_join"),
+            ("trusted_private_chat", "can_join"),
+            ("public_chat", "forbidden"),
+        ] {
+            let response = create_room(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/createRoom",
+                    Some("alice-token"),
+                    Some(json!({"preset": preset})),
+                ),
+            )
+            .await
+            .expect("createRoom");
+            let room_id = body_json(response).await["room_id"]
+                .as_str()
+                .expect("room_id")
+                .to_owned();
+            let event = current_state_event(
+                &ctx,
+                &room_id,
+                &("m.room.guest_access".to_owned(), String::new()),
+            )
+            .await
+            .unwrap()
+            .expect("guest_access event");
+            assert_eq!(
+                event["content"]["guest_access"],
+                json!(expected),
+                "{preset}"
+            );
+        }
+    }
+
+    /// trusted_private_chat promotes every invitee to the creator's power
+    /// level: in `users` below v12, as `additional_creators` (MSC4289) from v12
+    /// on, where the `users` map no longer carries creators.
+    #[tokio::test]
+    async fn create_room_trusted_preset_promotes_invitees() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "preset": "trusted_private_chat",
+                    "invite": ["@bob:example.org"],
+                    "room_version": "11",
+                })),
+            ),
+        )
+        .await
+        .expect("v11 createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let pl = current_state_event(
+            &ctx,
+            &room_id,
+            &("m.room.power_levels".to_owned(), String::new()),
+        )
+        .await
+        .unwrap()
+        .expect("power levels");
+        assert_eq!(pl["content"]["users"]["@bob:example.org"], json!(100));
+        let create =
+            current_state_event(&ctx, &room_id, &("m.room.create".to_owned(), String::new()))
+                .await
+                .unwrap()
+                .expect("create event");
+        assert!(
+            create["content"].get("additional_creators").is_none(),
+            "additional_creators is v12+"
+        );
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "preset": "trusted_private_chat",
+                    "invite": ["@bob:example.org"],
+                    "room_version": "12",
+                })),
+            ),
+        )
+        .await
+        .expect("v12 createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let create =
+            current_state_event(&ctx, &room_id, &("m.room.create".to_owned(), String::new()))
+                .await
+                .unwrap()
+                .expect("create event");
+        assert_eq!(
+            create["content"]["additional_creators"],
+            json!(["@bob:example.org"])
+        );
+        let pl = current_state_event(
+            &ctx,
+            &room_id,
+            &("m.room.power_levels".to_owned(), String::new()),
+        )
+        .await
+        .unwrap()
+        .expect("power levels");
+        assert!(
+            pl["content"]["users"].get("@bob:example.org").is_none(),
+            "v12 invitees are creators, not users entries"
+        );
+    }
+
+    /// `is_direct` rides on the invite content it was requested with.
+    #[tokio::test]
+    async fn create_room_is_direct_marks_local_invites() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"invite": ["@bob:example.org"], "is_direct": true})),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let event = current_state_event(
+            &ctx,
+            &room_id,
+            &("m.room.member".to_owned(), "@bob:example.org".to_owned()),
+        )
+        .await
+        .unwrap()
+        .expect("invite");
+        assert_eq!(event["content"]["membership"], json!("invite"));
+        assert_eq!(event["content"]["is_direct"], json!(true));
+    }
+
+    /// `is_direct` also lands on the `m.room.third_party_invite` content.
+    #[tokio::test]
+    async fn create_room_is_direct_marks_third_party_invites() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let (id_server, _seen) = spawn_stub(|method, uri, _body| {
+            if method == "POST" && uri.contains("/_matrix/identity/v2/store-invite") {
+                (
+                    200,
+                    json!({
+                        "token": "tok-direct",
+                        "display_name": "Bob",
+                        "public_keys": [
+                            {"public_key": "pkey", "validity_url": "https://id/key"}
+                        ],
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "is_direct": true,
+                    "invite_3pid": [{
+                        "id_server": format!("http://{id_server}"),
+                        "id_access_token": "secret",
+                        "medium": "email",
+                        "address": "bob@example.org",
+                    }],
+                })),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let event_id = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            &room_id,
+            "m.room.third_party_invite",
+            "tok-direct",
+        )
+        .await
+        .unwrap()
+        .expect("third party invite");
+        let raw = shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
+            .await
+            .unwrap()
+            .expect("stored event");
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored["content"]["is_direct"], json!(true));
+    }
+
+    /// The canonical alias is sent before `initial_state`, so a supplied
+    /// `m.room.canonical_alias` wins over the request's `room_alias_name`.
+    #[tokio::test]
+    async fn create_room_initial_state_canonical_alias_overrides_the_alias() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "room_alias_name": "generated",
+                    "initial_state": [{
+                        "type": "m.room.canonical_alias",
+                        "state_key": "",
+                        "content": {"alias": "#supplied:example.org"},
+                    }],
+                })),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let event = current_state_event(
+            &ctx,
+            &room_id,
+            &("m.room.canonical_alias".to_owned(), String::new()),
+        )
+        .await
+        .unwrap()
+        .expect("canonical alias");
+        assert_eq!(
+            event["content"]["alias"],
+            json!("#supplied:example.org"),
+            "initial_state must override the request alias"
+        );
+    }
+
+    /// A taken alias is a 400 `M_ROOM_IN_USE`.
+    #[tokio::test]
+    async fn create_room_alias_collision_is_room_in_use() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_alias_name": "taken"})),
+            ),
+        )
+        .await
+        .expect("first createRoom");
+        let error = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_alias_name": "taken"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_ROOM_IN_USE");
+    }
+
+    /// `initial_state` entries without `type` or `content` are a 400
+    /// `M_INVALID_ROOM_STATE`.
+    #[tokio::test]
+    async fn create_room_initial_state_missing_keys_is_invalid_room_state() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        for broken in [
+            json!({"state_key": "", "content": {}}),
+            json!({"type": "m.room.topic", "state_key": ""}),
+        ] {
+            let error = create_room(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/createRoom",
+                    Some("alice-token"),
+                    Some(json!({"initial_state": [broken]})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+            assert_eq!(errcode_of(&error), "M_INVALID_ROOM_STATE");
+        }
+    }
+
+    /// v12 keeps the tombstone power above an overridden `state_default` and
+    /// strips the creator from an overridden `users` map.
+    #[tokio::test]
+    async fn create_room_v12_power_levels_protect_the_tombstone() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({
+                    "room_version": "12",
+                    "power_level_content_override": {
+                        "state_default": 200,
+                        "users": {"@alice:example.org": 100},
+                    },
+                })),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let pl = current_state_event(
+            &ctx,
+            &room_id,
+            &("m.room.power_levels".to_owned(), String::new()),
+        )
+        .await
+        .unwrap()
+        .expect("power levels");
+        assert_eq!(
+            pl["content"]["events"]["m.room.tombstone"],
+            json!(201),
+            "tombstone must outrank the overridden state_default"
+        );
+        assert!(
+            pl["content"]["users"].get("@alice:example.org").is_none(),
+            "the v12 creator cannot be in users"
+        );
+    }
+
+    /// A createRoom alias is reserved in the cluster directory.
+    #[tokio::test]
+    async fn create_room_reserves_the_alias_through_the_cluster() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+
+        let response = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_alias_name": "reserved"})),
+            ),
+        )
+        .await
+        .expect("createRoom");
+        let room_id = body_json(response).await["room_id"]
+            .as_str()
+            .expect("room_id")
+            .to_owned();
+        let cluster = ctx.cluster.as_ref().expect("cluster");
+        assert_eq!(
+            cluster
+                .resolve_alias("#reserved:example.org")
+                .await
+                .unwrap(),
+            Some(room_id)
+        );
+    }
+
+    /// A refused cluster reservation undoes the local association.
+    #[tokio::test]
+    async fn create_room_releases_a_refused_cluster_reservation() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        let cluster = ctx.cluster.as_ref().expect("cluster");
+        cluster
+            .reserve_alias("#reserved:example.org", "!other:example.org")
+            .await
+            .unwrap();
+
+        let error = create_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/createRoom",
+                Some("alice-token"),
+                Some(json!({"room_alias_name": "reserved"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_ROOM_IN_USE");
+        assert!(
+            shitpost_data::repo::rooms::get_association_from_room_alias(
+                &ctx.database,
+                "#reserved:example.org"
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "local association must be released"
+        );
+        assert_eq!(
+            cluster
+                .resolve_alias("#reserved:example.org")
+                .await
+                .unwrap(),
+            Some("!other:example.org".to_owned())
+        );
     }
 
     /// `upgradeRoom` sends the tombstone first and points the replacement's
@@ -3224,6 +3938,212 @@ mod tests {
                 "truthy {truthy:?} must leave the replacement federatable"
             );
         }
+    }
+
+    /// A room that already carries a tombstone cannot be upgraded again.
+    #[tokio::test]
+    async fn upgrade_room_already_tombstoned_is_400() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$tombstone",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.tombstone",
+            Some(""),
+            json!({"replacement_room": "!new:example.org"}),
+            103,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            102,
+            "!old:example.org",
+            "$tombstone",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.tombstone", "", "$tombstone"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$tombstone").await;
+
+        let error = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "11"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+    }
+
+    /// The per-user MSC4242 switch gates `upgradeRoom` exactly as
+    /// `getCapabilities` advertises it.
+    #[tokio::test]
+    async fn upgrade_room_msc4242_switch_matches_capabilities() {
+        let db = test_db().await;
+        let ctx = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice-token").await;
+        seed_room(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "11",
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$create",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            101,
+        )
+        .await;
+        seed_event(
+            &ctx.database,
+            "$joina",
+            "!old:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            102,
+        )
+        .await;
+        seed_membership(
+            &ctx.database,
+            "!old:example.org",
+            "@alice:example.org",
+            "$joina",
+            "join",
+            102,
+        )
+        .await;
+        seed_state_snapshot(
+            &ctx.database,
+            101,
+            "!old:example.org",
+            "$joina",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+            ],
+        )
+        .await;
+        seed_extremity(&ctx.database, "!old:example.org", "$joina").await;
+
+        let advertised = |body: &Value| {
+            body["capabilities"]["m.room_versions"]["available"]
+                .get("org.matrix.msc4242")
+                .is_some()
+        };
+        let capabilities = || {
+            crate::discovery::get_capabilities(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/capabilities",
+                    Some("alice-token"),
+                    None,
+                ),
+            )
+        };
+
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4242', FALSE)",
+            )
+            .await
+            .unwrap();
+        assert!(!advertised(
+            &body_json(capabilities().await.expect("capabilities")).await
+        ));
+        let error = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "org.matrix.msc4242"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::BAD_REQUEST);
+        assert_eq!(errcode_of(&error), "M_UNSUPPORTED_ROOM_VERSION");
+
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4242'",
+            )
+            .await
+            .unwrap();
+        assert!(advertised(
+            &body_json(capabilities().await.expect("capabilities")).await
+        ));
+        let response = upgrade_room(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/rooms/!old:example.org/upgrade",
+                Some("alice-token"),
+                Some(json!({"new_version": "org.matrix.msc4242"})),
+            ),
+        )
+        .await
+        .expect("upgrade to msc4242");
+        assert_eq!(response.status(), http::StatusCode::OK);
     }
 
     /// The replacement room's `m.room.create` content, by room id.

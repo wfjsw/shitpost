@@ -222,7 +222,25 @@ async fn stream_instances(ctx: &Ctx) -> Result<StreamInstances> {
 /// [`StreamToken`] (Synapse `PaginationConfig.from_request` →
 /// `StreamToken.from_string`). A bare room token still decodes: the missing
 /// trailing keys read as zero.
-async fn decode_page_token(ctx: &Ctx, token: &str) -> Result<StreamToken> {
+///
+/// An MSC4186 sliding-sync `pos` is accepted too, exactly like a `next_batch`
+/// token: it resolves to the stream position its connection frontier names,
+/// and only for the user/device/generation it was issued to.
+async fn decode_page_token(ctx: &Ctx, session: &Session, token: &str) -> Result<StreamToken> {
+    if crate::sliding_sync::is_pos(token) {
+        let device_id = session
+            .device_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        return crate::sliding_sync::pos_to_stream_token(
+            ctx,
+            session.user_id.as_str(),
+            &device_id,
+            token,
+        )
+        .await;
+    }
     StreamToken::decode(token, &stream_instances(ctx).await?).map_err(token_error)
 }
 
@@ -830,6 +848,7 @@ pub async fn get_relating_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resu
         request.from,
         request.to,
         request.dir,
+        request.recurse,
     )
     .await
 }
@@ -859,6 +878,7 @@ pub async fn get_relating_events_with_rel_type(
         request.from,
         request.to,
         request.dir,
+        request.recurse,
     )
     .await
 }
@@ -888,6 +908,7 @@ pub async fn get_relating_events_with_rel_type_and_event_type(
         request.from,
         request.to,
         request.dir,
+        request.recurse,
     )
     .await
 }
@@ -906,6 +927,7 @@ async fn relate_page(
     from: Option<String>,
     to: Option<String>,
     dir: Direction,
+    recurse: bool,
 ) -> Result<Response> {
     let (membership, member_event_id) = event_auth::check_user_in_room_or_world_readable(
         ctx,
@@ -944,14 +966,14 @@ async fn relate_page(
     let forward = dir != Direction::Backward;
     let from_bound = match &from {
         Some(token) => {
-            let token = decode_page_token(ctx, token).await?;
+            let token = decode_page_token(ctx, session, token).await?;
             Some(topo_bound(&token.room_key))
         }
         None => None,
     };
     let to_bound = match &to {
         Some(token) => {
-            let token = decode_page_token(ctx, token).await?;
+            let token = decode_page_token(ctx, session, token).await?;
             Some(topo_bound(&token.room_key))
         }
         None => None,
@@ -967,6 +989,7 @@ async fn relate_page(
         forward,
         from_bound,
         to_bound,
+        recurse,
     )
     .await
     .map_err(db)?;
@@ -992,6 +1015,10 @@ async fn relate_page(
     let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered).await?;
 
     let mut response = get_relating_events::v1::Response::new(chunk);
+    // The fixed bound the recursive query walks (Synapse relations.py:166).
+    if recurse {
+        response.recursion_depth = Some(3u32.into());
+    }
     if let Some(next) = next {
         let room = room_token_from_bound(next);
         response.next_batch = Some(encode_page_token(ctx, &room, None).await?);
@@ -1478,7 +1505,11 @@ pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
         request.filter.lazy_load_options,
         ruma::api::client::filter::LazyLoadOptions::Disabled
     );
+    // Synapse applies the same event filter to the state snapshot
+    // (handlers/room.py:2143-2144).
     let state = state_for_event(ctx, &last_event_id, lazy_load, &before, &target, &after).await?;
+    let state = apply_room_filter(&request.filter, state)?;
+    let state = apply_label_filter(ctx, &label_filter, state).await?;
 
     let mut response = get_context::v3::Response::new();
     response.start = Some(encode_page_token(ctx, &room_token_from_bound(start_bound), None).await?);
@@ -1560,7 +1591,7 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 
     // Synapse's PaginationConfig: `from`/`to` are full StreamTokens.
     let from_token = match &request.from {
-        Some(token) => decode_page_token(ctx, token).await?,
+        Some(token) => decode_page_token(ctx, &session, token).await?,
         // Synapse: no `from` means "the end of history" — a historical token
         // at the room's current position when going backwards, the start of
         // the stream when going forwards.
@@ -1587,7 +1618,7 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         }
     };
     let to_token = match &request.to {
-        Some(token) => Some(decode_page_token(ctx, token).await?),
+        Some(token) => Some(decode_page_token(ctx, &session, token).await?),
         None => None,
     };
 
@@ -1993,30 +2024,33 @@ pub(crate) fn filter_out_private_receipts(receipts: Vec<Value>, requester: &str)
         .filter_map(|edu| {
             let mut edu = edu;
             let content = edu.get("content")?.as_object()?.clone();
+            // Content nests `event -> receipt_type -> user_id -> data`
+            // (`merge_receipts_to_content`), so the private check runs on the
+            // innermost user map.
             let mut kept: Vec<Value> = Vec::new();
-            for (event_id, user_map) in &content {
-                let Some(user_map) = user_map.as_object() else {
+            for (event_id, type_map) in &content {
+                let Some(type_map) = type_map.as_object() else {
                     continue;
                 };
-                let mut kept_users = serde_json::Map::new();
-                for (user_id, receipt_types) in user_map {
-                    let Some(receipt_types) = receipt_types.as_object() else {
+                let mut kept_types = serde_json::Map::new();
+                for (receipt_type, user_map) in type_map {
+                    let Some(user_map) = user_map.as_object() else {
                         continue;
                     };
-                    let mut kept_types = serde_json::Map::new();
-                    for (receipt_type, data) in receipt_types {
+                    let mut kept_users = serde_json::Map::new();
+                    for (user_id, data) in user_map {
                         let is_foreign_private =
                             receipt_type == "m.read.private" && user_id.as_str() != requester;
                         if !is_foreign_private {
-                            kept_types.insert(receipt_type.clone(), data.clone());
+                            kept_users.insert(user_id.clone(), data.clone());
                         }
                     }
-                    if !kept_types.is_empty() {
-                        kept_users.insert(user_id.clone(), Value::Object(kept_types));
+                    if !kept_users.is_empty() {
+                        kept_types.insert(receipt_type.clone(), Value::Object(kept_users));
                     }
                 }
-                if !kept_users.is_empty() {
-                    kept.push(json!({ event_id: Value::Object(kept_users) }));
+                if !kept_types.is_empty() {
+                    kept.push(json!({ event_id: Value::Object(kept_types) }));
                 }
             }
             if kept.is_empty() {
@@ -2377,6 +2411,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
         ] {
             let body: String = file
@@ -3242,7 +3277,15 @@ mod tests {
         // `stream - 1` convention (Synapse generate_next_token,
         // stream.py:304-311) — NOT the oldest surviving non-muted event.
         let end = body["end"].as_str().expect("end").to_owned();
-        let end_token = decode_page_token(&ctx, &end).await.expect("end token");
+        let session = authenticate(
+            &ctx,
+            &request(http::Method::GET, "/", Some("alice-token"), None),
+        )
+        .await
+        .expect("session");
+        let end_token = decode_page_token(&ctx, &session, &end)
+            .await
+            .expect("end token");
         assert_eq!(
             topo_bound(&end_token.room_key),
             (Some(17), 16),
@@ -3355,6 +3398,43 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_event_context_filters_the_state_snapshot() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+
+        // `not_types` keeps the membership out of the state snapshot while
+        // the rest of the state and the window still come back.
+        let response = get_event_context(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/context/$m2?limit=4&filter=%7B%22not_types%22%3A%5B%22m.room.member%22%5D%7D",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = body_json(response).await;
+        let state = body["state"].as_array().unwrap();
+        assert!(
+            !state
+                .iter()
+                .any(|event| event["type"] == json!("m.room.member")),
+            "the excluded state type must not be served: {state:?}"
+        );
+        assert!(
+            state
+                .iter()
+                .any(|event| event["type"] == json!("m.room.power_levels")),
+            "other state stays: {state:?}"
+        );
+        assert_eq!(body["events_before"][0]["event_id"], json!("$m1"));
+        assert_eq!(body["events_after"][0]["event_id"], json!("$m3"));
     }
 
     // -- /threads ---------------------------------------------------------
@@ -3492,6 +3572,139 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+    }
+
+    /// `$m1` with a two-level reply chain hanging off it, all from Alice.
+    async fn seed_relation_chain(ctx: &Ctx) {
+        standard_seed(&ctx.database).await;
+        for (id, body, topo, stream) in [
+            ("$direct", "direct", 20, 20),
+            ("$indirect", "indirect", 21, 21),
+            ("$deep", "deep", 22, 22),
+            ("$beyond", "beyond", 23, 23),
+            ("$past_bound", "past bound", 24, 24),
+        ] {
+            seed_event(
+                &ctx.database,
+                id,
+                "!room:example.org",
+                "@alice:example.org",
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": body}),
+                1200,
+                topo,
+                stream,
+            )
+            .await;
+        }
+        for (child, parent) in [
+            ("$direct", "$m1"),
+            ("$indirect", "$direct"),
+            ("$deep", "$indirect"),
+            ("$beyond", "$deep"),
+            ("$past_bound", "$beyond"),
+        ] {
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                     VALUES ('{child}', '{parent}', 'm.in_reply_to')"
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn chunk_ids(body: &Value) -> Vec<String> {
+        body["chunk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["event_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn relation_pages_do_not_recurse_by_default() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_relation_chain(&ctx).await;
+
+        let response = get_relating_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$direct"]);
+        assert!(body.get("recursion_depth").is_none());
+    }
+
+    #[tokio::test]
+    async fn relation_pages_recurse_to_the_bound_and_report_the_depth() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_relation_chain(&ctx).await;
+
+        let response = get_relating_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?recurse=true",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = body_json(response).await;
+        // Direct plus the four recursive levels; the default direction is
+        // backwards, so the newest lands first.
+        assert_eq!(
+            chunk_ids(&body),
+            ["$past_bound", "$beyond", "$deep", "$indirect", "$direct"]
+        );
+        assert_eq!(body["recursion_depth"], json!(3));
+
+        // The path-scoped endpoint recurses the same way.
+        let response = get_relating_events_with_rel_type(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1/m.in_reply_to?recurse=true",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(
+            chunk_ids(&body),
+            ["$past_bound", "$beyond", "$deep", "$indirect", "$direct"]
+        );
+
+        // `recurse=false` explicitly stays direct-only and omits the depth.
+        let response = get_relating_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?recurse=false",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(chunk_ids(&body), ["$direct"]);
+        assert!(body.get("recursion_depth").is_none());
     }
 
     // -- send / redact ----------------------------------------------------

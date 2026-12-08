@@ -12,7 +12,8 @@ In scope: the 166 client-server operations, the server-server API, and these MSC
 simplified sliding sync (MSC4186), delayed events including membership (MSC4140), dehydrated devices
 (MSC3814), thread subscriptions (MSC4306), historical batch import (MSC2716), and state DAGs
 (MSC4242). Server notices and per-user experimental-feature overrides are supported. Federation
-includes remote device keys and remote-alias membership resolution. Room versions 1–12 are accepted;
+includes remote device keys, remote-alias membership, remote leave/reject/rescind and full appservice
+ephemeral fan-out. Room versions 1–12 are accepted;
 version 1 uses the implemented state-resolution v1 algorithm, 2+ use v2. Application-service URLs may
 be `http` or `https`. UIAA offers terms, email, msisdn and SSO stages when their provider/config exists.
 One homeserver, many processes.

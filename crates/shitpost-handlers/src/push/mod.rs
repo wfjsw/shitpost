@@ -1224,6 +1224,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/1600_moderation.sql"),
             include_str!("../../../shitpost-data/src/migrations/1700_threads.sql"),
             include_str!("../../../shitpost-data/src/migrations/1800_sticky.sql"),

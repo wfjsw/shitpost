@@ -898,6 +898,156 @@ async fn allow_remote_false_still_serves_local_media() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn inline_safe_covers_browser_viewable_types() {
+    for allowed in [
+        "image/png",
+        "image/svg+xml",
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "application/pdf",
+        "audio/mpeg",
+        "video/mp4",
+        "IMAGE/PNG",
+    ] {
+        assert!(inline_safe(allowed), "{allowed}");
+    }
+    for denied in [
+        "application/octet-stream",
+        "application/zip",
+        "application/json",
+        "application/pdfx",
+    ] {
+        assert!(!inline_safe(denied), "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn downloads_inline_only_viewable_types_and_always_name_the_file() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let server = ctx.config.server_name.clone();
+
+    for (content_type, expected) in [
+        ("text/plain", "inline"),
+        ("application/pdf", "inline"),
+        ("application/zip", "attachment"),
+    ] {
+        let media_id = store_content(&ctx, &session(), None, Some(content_type), None, b"body")
+            .await
+            .unwrap();
+        let response = serve_local_media(
+            &ctx,
+            &server,
+            &media_id,
+            Some("file.bin"),
+            Duration::ZERO,
+            false,
+        )
+        .await
+        .unwrap();
+        let disposition = response.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            disposition.starts_with(expected),
+            "{content_type}: {disposition}"
+        );
+        assert!(
+            disposition.contains("file.bin"),
+            "{content_type}: {disposition}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn thumbnails_are_always_inline_and_unnamed() {
+    let root = temp_root();
+    let mut ctx = test_ctx(root.clone()).await;
+    ctx.config.media.enable_authenticated_media = false;
+    let server = ctx.config.server_name.clone();
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([1, 2, 3])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let media_id = store_content(&ctx, &session(), None, Some("image/png"), None, &png)
+        .await
+        .unwrap();
+
+    let response = serve_thumbnail(
+        &ctx,
+        &server,
+        &media_id,
+        UInt::from(8u8),
+        UInt::from(8u8),
+        None,
+        false,
+        Duration::ZERO,
+        true,
+    )
+    .await
+    .unwrap();
+    let disposition = response.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert!(disposition.starts_with("inline"), "{disposition}");
+    assert!(!disposition.contains("filename"), "{disposition}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn allow_redirect_is_a_307_to_the_same_download_with_redirect_off() {
+    let mock = spawn_media("download", 200, multipart("text/plain", b"hello", None)).await;
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let media_id = "aabbccddeeff0011223344";
+    let path = format!("/_matrix/media/v3/download/{}/{media_id}", mock.addr);
+
+    let response = get_content(
+        &ctx,
+        request(&format!("{path}?timeout_ms=1000&allow_redirect=true")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    assert_eq!(
+        location,
+        format!("{path}?timeout_ms=1000&allow_redirect=false")
+    );
+    // The redirect is answered before the bytes (and the federation fetch).
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+
+    // One hop to the returned Location serves the media.
+    let location = location.to_owned();
+    let response = get_content(&ctx, request(&location)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, b"hello");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    // Thumbnails ignore `allow_redirect` and answer with the bytes.
+    let response = get_content_thumbnail(
+        &ctx,
+        request(&format!(
+            "/_matrix/media/v3/thumbnail/{}/{media_id}?width=8&height=8&allow_redirect=true",
+            mock.addr
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, b"hello");
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn oversized_png() -> Vec<u8> {
     let height = 36_700_160u32 / 6000 + 1;
     let source = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

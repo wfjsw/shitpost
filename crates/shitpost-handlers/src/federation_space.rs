@@ -485,6 +485,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             for statement in split_sql(migration) {
                 database

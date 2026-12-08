@@ -259,7 +259,8 @@ impl MembershipRequest {
 }
 
 /// Synapse `update_membership` + `update_membership_locked` +
-/// `_local_membership_update` (the local-only cut).
+/// `_local_membership_update`, plus the remote `make_*` / `send_*` branch for
+/// a room this server is not resident in.
 pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result<(String, i64)> {
     let membership = request.effective_membership()?;
     if !request.new_room {
@@ -450,7 +451,39 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
         }
     }
 
-    // --- restricted-join authoriser (local-only; no remote authoriser) -----
+    // --- remote leave / reject / rescind -------------------------------
+    // A room hosted elsewhere that this server is not resident in takes the
+    // leave over federation: the event is signed here and sent to a resident
+    // (`make_leave` -> `send_leave`) instead of being written locally
+    // (Synapse `update_membership`'s not-`is_host_in_room` branch ->
+    // `do_remotely_reject_invite`). "Resident" is a local joined member other
+    // than the leaver — the leaver's own join sits in `local_current_membership`
+    // and must not make a remote room look local. A local room, or one with
+    // another local member, writes the event below; a remote failure is
+    // returned, never silently downgraded to a local-only event.
+    if membership == "leave" && !request.new_room {
+        let local_members =
+            shitpost_data::repo::rooms::get_local_users_in_room(&ctx.database, &request.room_id)
+                .await
+                .map_err(db)?;
+        let resident = local_members.iter().any(|member| member != &request.target);
+        if !resident {
+            let mut hosts = remote_room_servers(ctx, &request.room_id).await?;
+            for host in &request.remote_room_hosts {
+                if !hosts.contains(host) {
+                    hosts.push(host.clone());
+                }
+            }
+            if !hosts.is_empty() {
+                let remote = MembershipRequest {
+                    remote_room_hosts: hosts,
+                    ..request.clone()
+                };
+                return remote_membership(ctx, &remote, membership).await;
+            }
+        }
+    }
+
     let room_version =
         shitpost_data::repo::rooms::get_room_version(&ctx.database, &request.room_id)
             .await
@@ -784,9 +817,10 @@ fn encode_component(input: &str) -> String {
     out
 }
 
-/// Synapse `update_membership`'s remote branch: ask a server that is in the
-/// room for a template, sign it, send it, and persist the state the resident
-/// returns plus the signed local membership event. Tries each host in turn.
+/// Synapse `update_membership`'s remote branch (`do_invite_join` and
+/// `do_remotely_reject_invite`): ask a server that is in the room for a
+/// template, sign it, send it, and persist the returned/known state. Tries
+/// each host in turn.
 async fn remote_membership(
     ctx: &Ctx,
     request: &MembershipRequest,
@@ -815,7 +849,13 @@ async fn remote_membership_on(
         .map(|version| format!("ver={version}"))
         .collect::<Vec<_>>()
         .join("&");
-    let make_uri = format!("/_matrix/federation/v1/make_{membership}/{room}/{user}?{query}");
+    // `make_leave` negotiates no version (the room's version is fixed); join
+    // and knock advertise what this server can handle.
+    let make_uri = if membership == "leave" {
+        format!("/_matrix/federation/v1/make_leave/{room}/{user}")
+    } else {
+        format!("/_matrix/federation/v1/make_{membership}/{room}/{user}?{query}")
+    };
     let (status, bytes) = crate::directory::federation_get(ctx, host.as_str(), &make_uri).await?;
     if status != 200 {
         return Err(ApiError::internal_error(format!(
@@ -854,20 +894,25 @@ async fn remote_membership_on(
     let event_id = format!("${}", message::reference_hash_for_pdu(&pdu, &rules)?);
     crate::federation::sign_pdu(ctx, &mut pdu, &rules).await?;
 
-    let (send_uri, body) = if membership == "join" {
-        (
+    let (send_uri, body) = match membership {
+        "join" => (
             format!("/_matrix/federation/v2/send_join/{room}/{event_id}"),
             pdu.clone(),
-        )
-    } else {
-        let mut body = json!({"event": pdu.clone()});
-        if let Some(reason) = request.content.get("reason") {
-            body["reason"] = reason.clone();
+        ),
+        "leave" => (
+            format!("/_matrix/federation/v2/send_leave/{room}/{event_id}"),
+            json!({"event": pdu.clone()}),
+        ),
+        _ => {
+            let mut body = json!({"event": pdu.clone()});
+            if let Some(reason) = request.content.get("reason") {
+                body["reason"] = reason.clone();
+            }
+            (
+                format!("/_matrix/federation/v1/send_knock/{room}/{event_id}"),
+                body,
+            )
         }
-        (
-            format!("/_matrix/federation/v1/send_knock/{room}/{event_id}"),
-            body,
-        )
     };
     let (status, bytes) =
         crate::directory::federation_put(ctx, host.as_str(), &send_uri, &body).await?;
@@ -886,6 +931,8 @@ async fn remote_membership_on(
             answer["state"].as_array().cloned().unwrap_or_default(),
             answer["auth_chain"].as_array().cloned().unwrap_or_default(),
         ),
+        // `send_leave` answers `{}`; the invite's room state is already local.
+        "leave" => (Vec::new(), Vec::new()),
         _ => (
             answer["knock_room_state"]
                 .as_array()
@@ -1139,6 +1186,37 @@ async fn current_state_ids(
         .into_iter()
         .map(|((event_type, state_key), event_id)| ((event_type, state_key), event_id.to_string()))
         .collect())
+}
+
+/// Servers with a current-state event in the room, this server excluded — the
+/// hosts an out-of-band leave is offered to (Synapse `get_servers_in_room`).
+async fn remote_room_servers(ctx: &Ctx, room_id: &str) -> Result<Vec<OwnedServerName>> {
+    let state = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?;
+    let mut hosts: Vec<OwnedServerName> = Vec::new();
+    for ((event_type, _), event_id) in &state {
+        if event_type != "m.room.create" && event_type != "m.room.member" {
+            continue;
+        }
+        let Some(stored) = shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
+            .await
+            .map_err(db)?
+        else {
+            continue;
+        };
+        let server = stored.event.sender().server_name();
+        if server.as_str() != ctx.config.server_name.as_str()
+            && !hosts.iter().any(|host| host.as_str() == server.as_str())
+        {
+            hosts.push(server.to_owned());
+        }
+    }
+    Ok(hosts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,6 +1642,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         address,
         id_server,
         id_access_token,
+        false,
     )
     .await?;
     respond(invite_user::v3::Response::new())
@@ -1571,6 +1650,7 @@ pub async fn invite_by_3pid(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
 
 /// The shared 3PID invite path: `/invite` with a 3PID body and
 /// `/createRoom`'s `invite_3pid` list both land here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invite_3pid_core(
     ctx: &Ctx,
     session: &Session,
@@ -1579,6 +1659,7 @@ pub(crate) async fn invite_3pid_core(
     address: &str,
     id_server: &str,
     id_access_token: &str,
+    is_direct: bool,
 ) -> Result<()> {
     crate::threepid::validate_id_server(id_server)?;
     ctx.ensure_room(room_id).await?;
@@ -1663,6 +1744,9 @@ pub(crate) async fn invite_3pid_core(
         );
     }
     content.insert("public_keys".to_owned(), Value::Array(stored.public_keys));
+    if is_direct {
+        content.insert("is_direct".to_owned(), json!(true));
+    }
     message::create_and_send_nonmember_event(
         ctx,
         &ClientEventRequest {
@@ -2144,11 +2228,22 @@ mod tests {
         events
     }
 
-    /// A resident server: answers the directory query and the `make_*` /
-    /// `send_*` handshake for `kind` (`join` or `knock`), recording paths.
+    /// A resident server: answers the directory query, the `make_*` /
+    /// `send_*` handshake for `kind` (`join` or `knock`) and the out-of-band
+    /// `make_leave` / `send_leave` pair, recording paths.
     async fn spawn_federation_stub(
         kind: &str,
         signer: &TestSigner,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        spawn_federation_stub_with_leave_status(kind, signer, 200).await
+    }
+
+    /// [`spawn_federation_stub`] with a chosen `make_leave` status, so a
+    /// refused remote leave can be exercised.
+    async fn spawn_federation_stub_with_leave_status(
+        kind: &str,
+        signer: &TestSigner,
+        leave_status: u16,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2192,6 +2287,21 @@ mod tests {
                     json!({"room_version": "10", "event": template})
                 } else if uri.contains("/send_join/") {
                     json!({"state": state, "auth_chain": []})
+                } else if uri.contains("/make_leave/") {
+                    if leave_status != 200 {
+                        return http::Response::builder()
+                            .status(leave_status)
+                            .header(http::header::CONTENT_TYPE, "application/json")
+                            .body(axum::body::Body::from(
+                                json!({"errcode": "M_FORBIDDEN", "error": "no"}).to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let mut leave = template.clone();
+                    leave["content"] = json!({"membership": "leave"});
+                    json!({"room_version": "10", "event": leave})
+                } else if uri.contains("/send_leave/") {
+                    json!({})
                 } else {
                     json!({"knock_room_state": state})
                 };
@@ -2392,5 +2502,282 @@ mod tests {
             .as_deref(),
             Some("knock")
         );
+    }
+
+    /// Store remote room state locally the way an earlier federation
+    /// exchange would have left it: rows, current state, and one shared state
+    /// group behind the newest tip so an incoming PDU can resolve its state
+    /// before.
+    async fn seed_remote_state(ctx: &Ctx, server: &str, state: &[Value]) {
+        let room = "!remote:example.net";
+        let creator = format!("@creator:{server}");
+        shitpost_data::repo::rooms::store_room(&ctx.database, room, &creator, false, "10")
+            .await
+            .unwrap();
+        let mut full: shitpost_core::types::StateMap<ruma::OwnedEventId> = Default::default();
+        for (index, event) in state.iter().enumerate() {
+            let id = event["event_id"].as_str().unwrap().to_owned();
+            let event_type = event["type"].as_str().unwrap().to_owned();
+            let state_key = event["state_key"].as_str().unwrap_or("").to_owned();
+            let body = event.to_string().replace('\'', "''");
+            // Above the ids the stream allocator hands out for this DB.
+            let stream = 10_000 + index as i64;
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+                     depth, origin_server_ts, received_ts, sender, stream_ordering, state_key) \
+                     VALUES ({index}, '{id}', '{event_type}', '{room}', 0, {index}, 1000, 1000, \
+                     '{creator}', {stream}, '{state_key}')"
+                ))
+                .await
+                .unwrap();
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO event_json (event_id, room_id, internal_metadata, json, \
+                     format_version) VALUES ('{id}', '{room}', '{{}}', '{body}', 2)"
+                ))
+                .await
+                .unwrap();
+            ctx.database
+                .execute_unprepared(&format!(
+                    "INSERT INTO current_state_events (event_id, room_id, type, state_key, \
+                     membership, event_stream_ordering) VALUES ('{id}', '{room}', \
+                     '{event_type}', '{state_key}', NULL, {stream})"
+                ))
+                .await
+                .unwrap();
+            full.insert((event_type, state_key), id.parse().unwrap());
+        }
+        // The newest event alone is the tip; every state event shares its
+        // full map, so resolution is the fast path.
+        let tip = state.last().unwrap()["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_forward_extremities (event_id, room_id) VALUES ('{tip}', '{room}')"
+            ))
+            .await
+            .unwrap();
+        let txn = ctx.database.begin().await.unwrap();
+        shitpost_data::repo::state::store_state_group(&txn, &tip, room, None, None, Some(full))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    /// Put a signed remote invite for `@u:example.org` in a remote room
+    /// through the inbound federation handler, the way another server's
+    /// invite arrives.
+    async fn seed_remote_invite(ctx: &Ctx, server: &str, signer: &TestSigner) {
+        let room = "!remote:example.net";
+        let rules = crate::event_auth::room_version_rules("10").unwrap();
+        let mut state = stub_state(server, signer, "join").await;
+        // The invite's auth check needs the inviter to be joined.
+        let creator = format!("@creator:{server}");
+        let auth: Vec<String> = state
+            .iter()
+            .filter_map(|event| event["event_id"].as_str().map(str::to_owned))
+            .collect();
+        let mut join = json!({
+            "room_id": room,
+            "sender": creator,
+            "type": "m.room.member",
+            "state_key": creator,
+            "origin_server_ts": 1_500,
+            "depth": 3,
+            "prev_events": [auth.last().unwrap()],
+            "auth_events": auth,
+            "content": {"membership": "join"},
+        });
+        let join_id = format!(
+            "${}",
+            message::reference_hash_for_pdu(&join, &rules).unwrap()
+        );
+        join["event_id"] = json!(join_id);
+        sign_event(server, signer, &mut join, &rules).await;
+        state.push(join);
+        seed_remote_state(ctx, server, &state).await;
+        let ids: Vec<String> = state
+            .iter()
+            .filter_map(|event| event["event_id"].as_str().map(str::to_owned))
+            .collect();
+        let mut pdu = json!({
+            "room_id": room,
+            "sender": format!("@creator:{server}"),
+            "type": "m.room.member",
+            "state_key": "@u:example.org",
+            "origin_server_ts": 2_000,
+            "depth": 20,
+            // The newest remote state event alone: its state group already
+            // holds the whole room state (the seed shares one group).
+            "prev_events": [ids.last().unwrap()],
+            "auth_events": ids,
+            "content": {"membership": "invite"},
+        });
+        let event_id = format!(
+            "${}",
+            message::reference_hash_for_pdu(&pdu, &rules).unwrap()
+        );
+        pdu["event_id"] = json!(event_id);
+        sign_event(server, signer, &mut pdu, &rules).await;
+        let body = json!({"room_version": "10", "event": pdu, "invite_room_state": state});
+        crate::federation::invite(ctx, room, &event_id, body, server, true)
+            .await
+            .expect("invite accepted");
+    }
+
+    async fn assert_leave_event(ctx: &Ctx, room: &str, user: &str) {
+        let member = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            room,
+            "m.room.member",
+            user,
+        )
+        .await
+        .unwrap()
+        .expect("member state exists");
+        assert!(
+            !member.as_str().starts_with("$sh-leave"),
+            "a real event id, not the old placeholder: {member}"
+        );
+        let stored = shitpost_data::repo::events::get_event_json(&ctx.database, member.as_str())
+            .await
+            .unwrap()
+            .expect("stored event");
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["event_id"], member.as_str());
+        assert_eq!(stored["content"]["membership"], "leave");
+    }
+
+    /// A leave from a room hosted elsewhere federates, even when the leaver is
+    /// the only local user (their own join must not look like residency): the
+    /// event is a signed `make_leave` / `send_leave` and the resident's copy
+    /// becomes the current membership.
+    #[tokio::test]
+    async fn leave_with_one_local_user_in_a_remote_room_federates() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@u:example.org", "syt_u").await;
+        let remote = TestSigner::new();
+        let (server, seen) = spawn_federation_stub("join", &remote).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+
+        let path = format!("/_matrix/client/v3/join/%23room%3A{server}");
+        join_room(&ctx, post_request(&path, "syt_u"))
+            .await
+            .expect("remote join");
+        // The leaver is the room's only local joined member here.
+        assert_eq!(
+            shitpost_data::repo::rooms::get_local_users_in_room(
+                &ctx.database,
+                "!remote:example.net",
+            )
+            .await
+            .unwrap(),
+            vec!["@u:example.org".to_owned()]
+        );
+
+        let leave = "/_matrix/client/v3/rooms/!remote:example.net/leave";
+        let response = leave_room(&ctx, post_request(leave, "syt_u"))
+            .await
+            .expect("remote leave");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert!(
+            seen[3].starts_with("/_matrix/federation/v1/make_leave/"),
+            "unexpected request {}",
+            seen[3]
+        );
+        assert!(
+            seen[4].starts_with("/_matrix/federation/v2/send_leave/"),
+            "unexpected request {}",
+            seen[4]
+        );
+        assert_leave_event(&ctx, "!remote:example.net", "@u:example.org").await;
+        assert_eq!(
+            shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
+                &ctx.database,
+                "@u:example.org",
+                "!remote:example.net",
+            )
+            .await
+            .unwrap()
+            .map(|(_, membership)| membership)
+            .as_deref(),
+            Some("leave")
+        );
+    }
+
+    /// A refused remote leave is the request's error — it is never silently
+    /// replaced by a local-only event.
+    #[tokio::test]
+    async fn refused_remote_leave_does_not_write_a_local_event() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@u:example.org", "syt_u").await;
+        let remote = TestSigner::new();
+        let (server, _seen) = spawn_federation_stub_with_leave_status("join", &remote, 403).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+
+        let path = format!("/_matrix/client/v3/join/%23room%3A{server}");
+        join_room(&ctx, post_request(&path, "syt_u"))
+            .await
+            .expect("remote join");
+        let before = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            "!remote:example.net",
+            "m.room.member",
+            "@u:example.org",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let leave = "/_matrix/client/v3/rooms/!remote:example.net/leave";
+        let error = leave_room(&ctx, post_request(leave, "syt_u"))
+            .await
+            .expect_err("the resident refused");
+        assert!(
+            error.to_string().contains("403"),
+            "the refusal surfaces: {error}"
+        );
+        let after = shitpost_data::repo::state::get_current_state_event_id(
+            &ctx.database,
+            "!remote:example.net",
+            "m.room.member",
+            "@u:example.org",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(before, after, "no local leave event was written");
+    }
+
+    /// Rejecting a remote invite is the same federated leave from `invite`.
+    #[tokio::test]
+    async fn rejecting_a_remote_invite_federates_the_leave() {
+        let db = test_db().await;
+        let (ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@u:example.org", "syt_u").await;
+        let remote = TestSigner::new();
+        let (server, seen) = spawn_federation_stub("join", &remote).await;
+        seed_remote_key(&ctx, &server, &remote).await;
+        seed_remote_invite(&ctx, &server, &remote).await;
+
+        let leave = "/_matrix/client/v3/rooms/!remote:example.net/leave";
+        let response = leave_room(&ctx, post_request(leave, "syt_u"))
+            .await
+            .expect("reject");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].starts_with("/_matrix/federation/v1/make_leave/"));
+        assert!(seen[1].starts_with("/_matrix/federation/v2/send_leave/"));
+        assert_leave_event(&ctx, "!remote:example.net", "@u:example.org").await;
     }
 }

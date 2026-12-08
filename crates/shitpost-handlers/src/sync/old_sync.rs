@@ -192,9 +192,14 @@ async fn event_stream(ctx: &Ctx, request: HttpRequest<Bytes>, peeking: bool) -> 
         }
     };
 
+    let delayed = crate::sync::delayed_for(ctx, &events).await?;
     let mut chunk = Vec::with_capacity(events.len());
     for event in &events {
-        chunk.push(client_event_json(ctx, event)?);
+        chunk.push(client_event_json(
+            event,
+            session.user_id.as_str(),
+            &delayed,
+        )?);
     }
     let next_batch = next.encode(&instances).map_err(token_error)?;
 
@@ -250,7 +255,12 @@ pub async fn get_one_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
     let Some(event) = filtered.into_iter().next() else {
         return Err(ApiError::not_found("Event not found"));
     };
-    json_response(&client_event_json(ctx, &event)?)
+    let delayed = crate::sync::delayed_for(ctx, std::slice::from_ref(&event)).await?;
+    json_response(&client_event_json(
+        &event,
+        session.user_id.as_str(),
+        &delayed,
+    )?)
 }
 
 /// `GET /_matrix/client/v3/initialSync` — initialSync
@@ -354,7 +364,11 @@ pub async fn initial_sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
                     "inviter".to_owned(),
                     json!(stored.event.sender().to_string()),
                 );
-                d.insert("invite".to_owned(), client_event_json(ctx, &stored)?);
+                let delayed = crate::sync::delayed_for(ctx, std::slice::from_ref(&stored)).await?;
+                d.insert(
+                    "invite".to_owned(),
+                    client_event_json(&stored, &user_id, &delayed)?,
+                );
             }
             rooms.push(Value::Object(d));
             continue;
@@ -401,9 +415,10 @@ pub async fn initial_sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             &HashSet::new(),
         )
         .await?;
+        let delayed = crate::sync::delayed_for(ctx, &filtered).await?;
         let mut chunk = Vec::with_capacity(filtered.len());
         for event in &filtered {
-            chunk.push(client_event_json(ctx, event)?);
+            chunk.push(client_event_json(event, &user_id, &delayed)?);
         }
 
         // Synapse: current state for a join, the state at the departure for a
@@ -455,9 +470,10 @@ pub async fn initial_sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             &HashSet::new(),
         )
         .await?;
+        let delayed = crate::sync::delayed_for(ctx, &state_events).await?;
         let mut state = Vec::with_capacity(state_events.len());
         for event in &state_events {
-            state.push(client_event_json(ctx, event)?);
+            state.push(client_event_json(event, &user_id, &delayed)?);
         }
 
         // Room account data (incl. `m.tag`) — Synapse `account_data_events`.
@@ -616,7 +632,14 @@ async fn current_token(ctx: &Ctx) -> Result<StreamToken> {
 }
 
 /// Client-format JSON for one event, with `unsigned.age` added.
-fn client_event_json(_ctx: &Ctx, event: &StoredEvent) -> Result<Value> {
+///
+/// The sender of an MSC4140 delayed event sees `unsigned.delay_id` instead of
+/// `unsigned.transaction_id`; everyone else sees the ordinary event.
+fn client_event_json(
+    event: &StoredEvent,
+    user_id: &str,
+    delayed: &std::collections::HashMap<String, (String, String)>,
+) -> Result<Value> {
     let mut extras = UnsignedExtras::new();
     extras.insert(
         "age".to_owned(),
@@ -625,7 +648,18 @@ fn client_event_json(_ctx: &Ctx, event: &StoredEvent) -> Result<Value> {
                 - crate::event_auth::millis_as_i64(event.event.origin_server_ts())
         ),
     );
-    wire_stored(event, &extras)
+    let event_id = event.event.event_id().to_string();
+    let is_delayed = delayed
+        .get(&event_id)
+        .is_some_and(|(owner, _)| owner == user_id);
+    if let Some((_, delay_id)) = delayed.get(&event_id).filter(|_| is_delayed) {
+        extras.insert("delay_id".to_owned(), json!(delay_id));
+    }
+    let mut json = wire_stored(event, &extras)?;
+    if is_delayed && let Some(unsigned) = json.get_mut("unsigned").and_then(Value::as_object_mut) {
+        unsigned.remove("transaction_id");
+    }
+    Ok(json)
 }
 
 pub(crate) fn json_response(body: &Value) -> Result<Response> {
@@ -685,6 +719,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1200_media.sql"),
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -1183,5 +1218,145 @@ mod tests {
             json!("@alice:example.org")
         );
         assert_eq!(presence[0]["content"]["presence"], json!("online"));
+    }
+
+    /// MSC4140: the sender of a delayed event sees `unsigned.delay_id`
+    /// instead of `unsigned.transaction_id` on every legacy read; everyone
+    /// else sees the ordinary transaction id.
+    #[tokio::test]
+    async fn legacy_reads_show_the_sender_delay_id_not_the_transaction_id() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "A").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "B").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        for (event_id, user) in [("$ja", "@alice:example.org"), ("$jb", "@bob:example.org")] {
+            seed_membership(&db, "!room:example.org", user, event_id, "join", 1).await;
+        }
+        seed_event(
+            &db,
+            "$delayed",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.message",
+            None,
+            json!({ "msgtype": "m.text", "body": "later" }),
+            5,
+        )
+        .await;
+        db.execute_unprepared(
+            "UPDATE event_json SET json = REPLACE(json, '\"content\"', \
+             '\"unsigned\":{\"transaction_id\":\"txn-1\"},\"content\"') \
+             WHERE event_id = '$delayed'",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO delayed_events (delay_id, user_id, room_id, event_type, content_json, \
+             delay_ms, running_since, due_ts, region, status, event_id, created_ts) \
+             VALUES ('delay-1', '@alice:example.org', '!room:example.org', 'm.room.message', \
+             '{}', 1000, 1, 2, 'local', 'finalised', '$delayed', 1)",
+        )
+        .await
+        .unwrap();
+        // The state group both memberships and the event resolve through.
+        db.execute_unprepared(
+            "INSERT INTO state_groups (id, room_id, event_id) \
+             VALUES (1, '!room:example.org', '$ja')",
+        )
+        .await
+        .unwrap();
+        for event_id in ["$ja", "$jb"] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id) \
+                 VALUES (1, '!room:example.org', 'm.room.member', '{}', '{}')",
+                if event_id == "$ja" {
+                    "@alice:example.org"
+                } else {
+                    "@bob:example.org"
+                },
+                event_id
+            ))
+            .await
+            .unwrap();
+        }
+        db.execute_unprepared(
+            "INSERT INTO event_to_state_groups (event_id, state_group) VALUES ('$delayed', 1)",
+        )
+        .await
+        .unwrap();
+
+        let chunk_event = |token: &'static str| {
+            let ctx = &ctx;
+            async move {
+                let response = get_events(
+                    ctx,
+                    request(
+                        http::Method::GET,
+                        "/_matrix/client/v3/events?timeout=0",
+                        Some(token),
+                    ),
+                )
+                .await
+                .expect("getEvents");
+                let body = body_json(response).await;
+                body["chunk"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|event| event["event_id"] == json!("$delayed"))
+                    .cloned()
+                    .expect("delayed event in the stream")
+            }
+        };
+
+        let sender = chunk_event("alice-token").await;
+        assert_eq!(sender["unsigned"]["delay_id"], json!("delay-1"));
+        assert!(sender["unsigned"].get("transaction_id").is_none());
+
+        let other = chunk_event("bob-token").await;
+        assert_eq!(other["unsigned"]["transaction_id"], json!("txn-1"));
+        assert!(other["unsigned"].get("delay_id").is_none());
+
+        // getOneEvent takes the same serializer.
+        let response = get_one_event(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/events/$delayed",
+                Some("alice-token"),
+            ),
+        )
+        .await
+        .expect("getOneEvent");
+        let body = body_json(response).await;
+        assert_eq!(body["unsigned"]["delay_id"], json!("delay-1"));
+        assert!(body["unsigned"].get("transaction_id").is_none());
+
+        // ...and so does the initialSync snapshot.
+        let response = initial_sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/initialSync?limit=10",
+                Some("alice-token"),
+            ),
+        )
+        .await
+        .expect("initialSync");
+        let body = body_json(response).await;
+        let event = body["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|room| room["room_id"] == json!("!room:example.org"))
+            .and_then(|room| room["messages"]["chunk"].as_array())
+            .unwrap()
+            .iter()
+            .find(|event| event["event_id"] == json!("$delayed"))
+            .cloned()
+            .expect("delayed event in the snapshot");
+        assert_eq!(event["unsigned"]["delay_id"], json!("delay-1"));
+        assert!(event["unsigned"].get("transaction_id").is_none());
     }
 }

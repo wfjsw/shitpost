@@ -59,6 +59,7 @@ async fn test_db() -> DatabaseConnection {
         include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
         include_str!("../../../shitpost-data/src/migrations/1400_directory.sql"),
         include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
+        include_str!("../../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         include_str!("../../../shitpost-data/src/migrations/1600_moderation.sql"),
     ] {
         for statement in split_sql(file) {

@@ -26,7 +26,6 @@
 use std::time::Duration;
 
 use shitpost_core::{ApiError, Result};
-use shitpost_data::DatabaseConnection;
 use shitpost_data::repo::{accounts, rooms, streams};
 use shitpost_data::sea_orm::TransactionTrait;
 
@@ -52,7 +51,7 @@ pub async fn run(ctx: Ctx) {
     let instance_name = instance_name();
     tracing::info!(instance = %instance_name, "user parter starting");
     loop {
-        match drain_pending_deactivations(&ctx.database, &instance_name).await {
+        match drain_pending_deactivations(&ctx, &instance_name).await {
             Ok(0) => {}
             Ok(parted) => tracing::info!(parted, "user parter finished a pass"),
             Err(error) => {
@@ -98,13 +97,10 @@ pub(super) async fn send_expiry_notices(ctx: &Ctx) -> Result<usize> {
 /// One drain pass: hold the advisory lease, part every queued user, release.
 /// Returns how many users were parted (0 when the lease is someone else's or
 /// the queue is empty).
-pub async fn drain_pending_deactivations(
-    database: &DatabaseConnection,
-    instance_name: &str,
-) -> Result<usize> {
+pub async fn drain_pending_deactivations(ctx: &Ctx, instance_name: &str) -> Result<usize> {
     let token = lock_token();
     let now = now_ms();
-    let txn = database.begin().await.map_err(db_err)?;
+    let txn = ctx.database.begin().await.map_err(db_err)?;
     let acquired = streams::worker_locks::try_acquire_lock(
         &txn,
         LOCK_NAME,
@@ -122,9 +118,9 @@ pub async fn drain_pending_deactivations(
 
     // The lease is advisory; a takeover mid-pass is safe because each user's
     // parting is idempotent and the queue row is deleted only after it.
-    let result = drain_queue(database, instance_name, &token).await;
+    let result = drain_queue(ctx, instance_name, &token).await;
 
-    let txn = database.begin().await.map_err(db_err)?;
+    let txn = ctx.database.begin().await.map_err(db_err)?;
     let _ = streams::worker_locks::release_lock(&txn, LOCK_NAME, LOCK_KEY, &token)
         .await
         .map_err(db_err);
@@ -132,26 +128,22 @@ pub async fn drain_pending_deactivations(
     result
 }
 
-async fn drain_queue(
-    database: &DatabaseConnection,
-    instance_name: &str,
-    token: &str,
-) -> Result<usize> {
+async fn drain_queue(ctx: &Ctx, instance_name: &str, token: &str) -> Result<usize> {
     let mut parted = 0;
-    while let Some(user_id) = accounts::get_user_pending_deactivation(database).await? {
+    while let Some(user_id) = accounts::get_user_pending_deactivation(&ctx.database).await? {
         // Re-check the lease between users (Synapse `Lock.is_still_valid`):
         // if another process stole it, stop and let them finish the queue.
-        if !streams::worker_locks::is_lock_still_valid(database, LOCK_NAME, LOCK_KEY, token)
+        if !streams::worker_locks::is_lock_still_valid(&ctx.database, LOCK_NAME, LOCK_KEY, token)
             .await
             .map_err(db_err)?
         {
             tracing::info!(%instance_name, "user parter lost its lease mid-pass");
             break;
         }
-        part_user(database, &user_id).await?;
+        part_user(ctx, &user_id).await?;
         // Only now is the work done: delete every matching row (Synapse's
         // `del_user_pending_deactivation` deletes all, duplicates included).
-        accounts::del_user_pending_deactivation(database, &user_id).await?;
+        accounts::del_user_pending_deactivation(&ctx.database, &user_id).await?;
         parted += 1;
         tracing::info!(user = %user_id, "user parter parted a deactivated user");
     }
@@ -165,25 +157,25 @@ async fn drain_queue(
 /// invites and knocks were already rejected synchronously by
 /// `apply_account_deactivation`. The invited/knocked sets are walked here as
 /// well so a crash between the synchronous reject and this loop cannot strand
-/// a membership row. The leave itself is [`force_leave_rooms`]: the durable
-/// membership outcome, with the `m.room.member` event write riding the
-/// event-persist seam (see that helper's docs).
+/// a membership row. The leave itself is [`force_leave_rooms`], which writes
+/// a real `m.room.member` leave through the membership service (see that
+/// helper's docs).
 ///
 /// Synapse also redacts the user's membership events when the account was
 /// erased; that is an event write on the same seam and is not duplicated here.
-async fn part_user(database: &DatabaseConnection, user_id: &str) -> Result<()> {
-    let mut room_ids: Vec<String> = rooms::get_rooms_for_user(database, user_id)
+async fn part_user(ctx: &Ctx, user_id: &str) -> Result<()> {
+    let mut room_ids: Vec<String> = rooms::get_rooms_for_user(&ctx.database, user_id)
         .await
         .map_err(db_err)?
         .into_iter()
         .collect();
     room_ids.extend(
-        rooms::get_invited_rooms_for_local_user(database, user_id)
+        rooms::get_invited_rooms_for_local_user(&ctx.database, user_id)
             .await
             .map_err(db_err)?
             .into_iter()
             .chain(
-                rooms::get_knocked_at_rooms_for_local_user(database, user_id)
+                rooms::get_knocked_at_rooms_for_local_user(&ctx.database, user_id)
                     .await
                     .map_err(db_err)?,
             ),
@@ -193,7 +185,7 @@ async fn part_user(database: &DatabaseConnection, user_id: &str) -> Result<()> {
     if room_ids.is_empty() {
         return Ok(());
     }
-    force_leave_rooms(database, user_id, &room_ids).await
+    force_leave_rooms(ctx, user_id, &room_ids).await
 }
 
 /// The instance name the advisory lease is taken under. Stable across

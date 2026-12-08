@@ -23,6 +23,7 @@ use crate::Ctx;
 use crate::auth::login as credentials;
 
 pub mod background;
+pub mod ephemeral;
 pub mod outbound;
 
 /// `POST /_matrix/client/v1/appservice/{appserviceId}/ping` — pingAppservice

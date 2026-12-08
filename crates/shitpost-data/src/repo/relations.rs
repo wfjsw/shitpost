@@ -90,7 +90,13 @@ fn pagination_clause(forward: bool, from: Option<TopoBound>, to: Option<TopoBoun
 
 /// One related event of `event_id`, ordered topologically — Synapse
 /// `RelationsWorkerStore.get_relations_for_event` (relations.py:163-289),
-/// without the recursive variant (thread recursion is out of scope here).
+/// including the recursive variant.
+///
+/// With `recurse` the SQL follows the relation chain down to a fixed depth
+/// (`depth <= 3`, Synapse's bound) before the filters and the page are
+/// applied, so indirect relations share the page and its ordering with the
+/// direct ones. The walk is bounded by that depth alone, which keeps cyclic
+/// relation graphs from looping.
 ///
 /// `from_token`/`to_token` are `(topological, stream)` pairs; `None` in the
 /// topological slot means the token is live (stream-only bound). Returns the
@@ -104,37 +110,91 @@ pub async fn get_relations_for_event(
     forward: bool,
     from_token: Option<TopoBound>,
     to_token: Option<TopoBound>,
+    recurse: bool,
 ) -> Result<(Vec<RelatedEventRow>, Option<TopoBound>), DbErr> {
     if limit <= 0 {
         return Ok((Vec::new(), None));
     }
-    let mut where_clause = vec![
-        "r.relates_to_id = ?".to_owned(),
-        "NOT e.soft_failed".to_owned(),
-    ];
-    let mut args: Vec<Value> = vec![event_id.into()];
-    if let Some(rel_type) = relation_type {
-        where_clause.push("r.relation_type = ?".to_owned());
-        args.push(rel_type.into());
-    }
-    if let Some(event_type) = event_type {
-        where_clause.push("e.type = ?".to_owned());
-        args.push(event_type.into());
-    }
     let page_clause = pagination_clause(forward, from_token, to_token);
-    if !page_clause.is_empty() {
-        where_clause.push(page_clause);
-    }
     let order = if forward { "ASC" } else { "DESC" };
-    args.push((limit + 1).into());
-    let sql = format!(
-        "SELECT r.event_id, r.relation_type, e.sender, e.topological_ordering, e.stream_ordering
-         FROM event_relations r INNER JOIN events e ON e.event_id = r.event_id
-         WHERE {}
-         ORDER BY e.topological_ordering {order}, e.stream_ordering {order}
-         LIMIT ?",
-        where_clause.join(" AND ")
-    );
+
+    let (sql, args): (String, Vec<Value>) = if recurse {
+        // `relates_to_id` anchors the CTE; every other filter applies to the
+        // CTE's output, exactly the outer SELECT Synapse uses.
+        let mut where_clause = vec!["NOT soft_failed".to_owned()];
+        let mut args: Vec<Value> = vec![event_id.into()];
+        if let Some(rel_type) = relation_type {
+            where_clause.push("relation_type = ?".to_owned());
+            args.push(rel_type.into());
+        }
+        if let Some(event_type) = event_type {
+            where_clause.push("type = ?".to_owned());
+            args.push(event_type.into());
+        }
+        if !page_clause.is_empty() {
+            where_clause.push(page_clause);
+        }
+        args.push((limit + 1).into());
+        // Synapse joins `events` inside the recursion so every step is an
+        // index probe; the depth column bounds the walk.
+        (
+            format!(
+                "WITH RECURSIVE related_events AS (
+                     SELECT er.event_id, er.relation_type, ev.room_id, ev.sender,
+                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed,
+                         0 AS depth
+                     FROM event_relations er
+                     INNER JOIN events ev ON ev.event_id = er.event_id
+                     WHERE er.relates_to_id = ?
+                     UNION ALL
+                     SELECT er.event_id, er.relation_type, ev.room_id, ev.sender,
+                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed,
+                         r.depth + 1
+                     FROM related_events r
+                     INNER JOIN event_relations er ON er.relates_to_id = r.event_id
+                     INNER JOIN events ev ON ev.event_id = er.event_id
+                     WHERE r.depth <= 3
+                 )
+                 SELECT event_id, relation_type, sender, topological_ordering, stream_ordering
+                 FROM related_events
+                 WHERE {}
+                 ORDER BY topological_ordering {order}, stream_ordering {order}
+                 LIMIT ?",
+                where_clause.join(" AND ")
+            ),
+            args,
+        )
+    } else {
+        let mut where_clause = vec![
+            "r.relates_to_id = ?".to_owned(),
+            "NOT e.soft_failed".to_owned(),
+        ];
+        let mut args: Vec<Value> = vec![event_id.into()];
+        if let Some(rel_type) = relation_type {
+            where_clause.push("r.relation_type = ?".to_owned());
+            args.push(rel_type.into());
+        }
+        if let Some(event_type) = event_type {
+            where_clause.push("e.type = ?".to_owned());
+            args.push(event_type.into());
+        }
+        if !page_clause.is_empty() {
+            where_clause.push(page_clause);
+        }
+        args.push((limit + 1).into());
+        (
+            format!(
+                "SELECT r.event_id, r.relation_type, e.sender, e.topological_ordering, e.stream_ordering
+                 FROM event_relations r INNER JOIN events e ON e.event_id = r.event_id
+                 WHERE {}
+                 ORDER BY e.topological_ordering {order}, e.stream_ordering {order}
+                 LIMIT ?",
+                where_clause.join(" AND ")
+            ),
+            args,
+        )
+    };
+
     let rows = db.query_all_raw(stmt(db, &sql, args)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -935,9 +995,10 @@ mod tests {
         let db = test_db().await;
         seed_kinds(&db).await;
 
-        let (rows, next) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None)
-            .await
-            .unwrap();
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 10, true, None, None, false)
+                .await
+                .unwrap();
         // Topological ordering, ascending: reply, edit, reaction.
         assert_eq!(ids_of(&rows), ["$reply", "$edit", "$react"]);
         assert_eq!(next, None);
@@ -949,15 +1010,16 @@ mod tests {
         assert_eq!(rows[2].stream_ordering, 4);
 
         // Backwards is the Synapse default direction: newest first.
-        let (rows, next) = get_relations_for_event(&db, "$p", None, None, 10, false, None, None)
-            .await
-            .unwrap();
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 10, false, None, None, false)
+                .await
+                .unwrap();
         assert_eq!(ids_of(&rows), ["$react", "$edit", "$reply"]);
         assert_eq!(next, None);
 
         // Unknown parent: empty page.
         let (rows, next) =
-            get_relations_for_event(&db, "$missing", None, None, 10, true, None, None)
+            get_relations_for_event(&db, "$missing", None, None, 10, true, None, None, false)
                 .await
                 .unwrap();
         assert!(rows.is_empty());
@@ -985,7 +1047,7 @@ mod tests {
         // relations.py:281-283 (they leak the original content); that check
         // is the caller's (it knows the parent's redaction state), exactly as
         // the module doc says.
-        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None)
+        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, false)
             .await
             .unwrap();
         assert_eq!(rows.len(), 3);
@@ -1003,16 +1065,34 @@ mod tests {
         let db = test_db().await;
         seed_kinds(&db).await;
 
-        let (rows, _) =
-            get_relations_for_event(&db, "$p", Some("m.annotation"), None, 10, true, None, None)
-                .await
-                .unwrap();
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            Some("m.annotation"),
+            None,
+            10,
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$react"]);
 
-        let (rows, _) =
-            get_relations_for_event(&db, "$p", None, Some("m.reaction"), 10, true, None, None)
-                .await
-                .unwrap();
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            None,
+            Some("m.reaction"),
+            10,
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$react"]);
 
         let (rows, _) = get_relations_for_event(
@@ -1024,6 +1104,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1039,6 +1120,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1053,6 +1135,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1076,39 +1159,68 @@ mod tests {
         }
 
         // Forward: oldest first, next token is the last row verbatim.
-        let (rows, next) = get_relations_for_event(&db, "$p", None, None, 2, true, None, None)
-            .await
-            .unwrap();
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 2, true, None, None, false)
+                .await
+                .unwrap();
         assert_eq!(ids_of(&rows), ["$c1", "$c2"]);
         assert_eq!(next, Some((Some(2), 21)));
 
         // Resuming forward is exclusive of the token's row.
-        let (rows, next) =
-            get_relations_for_event(&db, "$p", None, None, 2, true, Some((Some(2), 21)), None)
-                .await
-                .unwrap();
+        let (rows, next) = get_relations_for_event(
+            &db,
+            "$p",
+            None,
+            None,
+            2,
+            true,
+            Some((Some(2), 21)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$c3", "$c4"]);
         assert_eq!(next, None);
 
         // Backwards: newest first, next token is `stream - 1` so the last
         // row of the chunk is not returned again.
-        let (rows, next) = get_relations_for_event(&db, "$p", None, None, 1, false, None, None)
-            .await
-            .unwrap();
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 1, false, None, None, false)
+                .await
+                .unwrap();
         assert_eq!(ids_of(&rows), ["$c4"]);
         assert_eq!(next, Some((Some(4), 22)));
 
-        let (rows, _) =
-            get_relations_for_event(&db, "$p", None, None, 10, false, Some((Some(4), 22)), None)
-                .await
-                .unwrap();
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            None,
+            None,
+            10,
+            false,
+            Some((Some(4), 22)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$c3", "$c2", "$c1"]);
 
         // The equal-topo row is found through the stream column only.
-        let (rows, _) =
-            get_relations_for_event(&db, "$p", None, None, 10, true, Some((Some(2), 20)), None)
-                .await
-                .unwrap();
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            None,
+            None,
+            10,
+            true,
+            Some((Some(2), 20)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$c2", "$c3", "$c4"]);
 
         // `to` is inclusive forwards and exclusive backwards (Synapse
@@ -1122,6 +1234,7 @@ mod tests {
             true,
             Some((Some(2), 20)),
             Some((Some(3), 22)),
+            false,
         )
         .await
         .unwrap();
@@ -1136,24 +1249,130 @@ mod tests {
             false,
             Some((Some(3), 22)),
             Some((Some(2), 20)),
+            false,
         )
         .await
         .unwrap();
         assert_eq!(ids_of(&rows), ["$c3", "$c2"]);
 
         // A live token has no topological slot and bounds the stream only.
-        let (rows, _) =
-            get_relations_for_event(&db, "$p", None, None, 10, true, Some((None, 21)), None)
-                .await
-                .unwrap();
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            None,
+            None,
+            10,
+            true,
+            Some((None, 21)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&rows), ["$c3", "$c4"]);
 
         // Non-positive limits are a short-circuit empty page.
-        let (rows, next) = get_relations_for_event(&db, "$p", None, None, 0, true, None, None)
-            .await
-            .unwrap();
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 0, true, None, None, false)
+                .await
+                .unwrap();
         assert!(rows.is_empty());
         assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn relations_for_event_recurse_follows_the_chain_to_the_bound() {
+        let db = test_db().await;
+        seed_msg(&db, "$p", 1, 1, "@alice:hs", "m.room.message").await;
+        // $a..$f: a five-level chain hanging off $p.
+        for (id, topo, stream) in [
+            ("$a", 2, 20),
+            ("$b", 3, 21),
+            ("$c", 4, 22),
+            ("$d", 5, 23),
+            ("$e", 6, 24),
+            ("$f", 7, 25),
+        ] {
+            seed_msg(&db, id, topo, stream, "@bob:hs", "m.room.message").await;
+        }
+        seed_relation(&db, "$a", "$p", "m.in_reply_to", None).await;
+        seed_relation(&db, "$b", "$a", "m.in_reply_to", None).await;
+        seed_relation(&db, "$c", "$b", "m.in_reply_to", None).await;
+        seed_relation(&db, "$d", "$c", "m.in_reply_to", None).await;
+        seed_relation(&db, "$e", "$d", "m.in_reply_to", None).await;
+        seed_relation(&db, "$f", "$e", "m.in_reply_to", None).await;
+
+        // Without recursion only the direct child.
+        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&rows), ["$a"]);
+
+        // Recursion reaches depth 4 (`depth <= 3`), so $f at depth 5 is out.
+        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&rows), ["$a", "$b", "$c", "$d", "$e"]);
+
+        // The page and its lookahead span the whole recursive set.
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 2, true, None, None, true)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&rows), ["$a", "$b"]);
+        assert_eq!(next, Some((Some(3), 21)));
+        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, next, None, true)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&rows), ["$c", "$d", "$e"]);
+    }
+
+    #[tokio::test]
+    async fn relations_for_event_recurse_filters_every_level() {
+        let db = test_db().await;
+        seed_msg(&db, "$p", 1, 1, "@alice:hs", "m.room.message").await;
+        // A message, a reaction, then another message.
+        seed_msg(&db, "$a", 2, 20, "@bob:hs", "m.room.message").await;
+        seed_msg(&db, "$b", 3, 21, "@bob:hs", "m.reaction").await;
+        seed_msg(&db, "$c", 4, 22, "@bob:hs", "m.room.message").await;
+        seed_relation(&db, "$a", "$p", "m.annotation", None).await;
+        seed_relation(&db, "$b", "$a", "m.annotation", None).await;
+        seed_relation(&db, "$c", "$b", "m.annotation", None).await;
+
+        // The relation-type filter keeps the reaction out of the result, and
+        // the walk still traverses it to find `$c`.
+        let (rows, _) = get_relations_for_event(
+            &db,
+            "$p",
+            Some("m.annotation"),
+            Some("m.room.message"),
+            10,
+            true,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids_of(&rows), ["$a", "$c"]);
+    }
+
+    #[tokio::test]
+    async fn relations_for_event_recurse_terminates_on_a_cycle() {
+        let db = test_db().await;
+        seed_msg(&db, "$p", 1, 1, "@alice:hs", "m.room.message").await;
+        seed_msg(&db, "$a", 2, 20, "@bob:hs", "m.room.message").await;
+        // `$p -> $a -> $p -> ...`: one row per event, so this pair is a cycle.
+        seed_relation(&db, "$a", "$p", "m.in_reply_to", None).await;
+        seed_relation(&db, "$p", "$a", "m.in_reply_to", None).await;
+
+        // The depth bound ends the walk after five rows instead of looping.
+        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.iter().filter(|row| row.event_id == "$p").count(), 2);
+        assert_eq!(rows.iter().filter(|row| row.event_id == "$a").count(), 3);
     }
 
     // -- thread summaries / participation ----------------------------------

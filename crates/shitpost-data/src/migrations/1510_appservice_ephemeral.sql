@@ -1,0 +1,12 @@
+-- 1510_appservice_ephemeral: ephemeral EDU payload on queued AS transactions
+-- (domain: appservice, topic: ephemeral).
+--
+-- Synapse `application_services_txns.ephemeral` (full_schemas/72/full.sql.postgres
+-- 54-64; delta 15/appservice_txns.sql adds the column). The column is
+-- `json_encoder.encode(ephemeral)` of the `ephemeral` key of the transaction
+-- body — the typing / receipt / presence EDUs destined for one AS.
+--
+-- Nullable (not `NOT NULL DEFAULT '[]'`): MySQL before 8.0.13 cannot default a
+-- TEXT column, and a NULL decodes as "no ephemeral payload" exactly like an
+-- empty array (repo::appservice::decode_ephemeral).
+ALTER TABLE application_services_txns ADD COLUMN ephemeral TEXT;

@@ -549,6 +549,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/2600_dehydrated_devices.sql"),
         ] {
             let body: String = file

@@ -421,6 +421,52 @@ fn unknown_pos() -> ApiError {
     )
 }
 
+/// Does `token` have the shape of a sliding-sync `pos`
+/// (`connection_id.generation.random`)? StreamTokens join their fields with
+/// `_`, so a dotted, underscore-free token is unambiguous.
+pub(crate) fn is_pos(token: &str) -> bool {
+    if token.contains('_') {
+        return false;
+    }
+    let mut parts = token.split('.');
+    let (Some(connection_id), Some(generation), Some(random), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !connection_id.is_empty() && generation.parse::<i64>().is_ok() && !random.is_empty()
+}
+
+/// Resolve a `pos` to the stream position it stands for, for `/messages` and
+/// `/relations` `from`/`to`. Ownership is user **and** device and the token
+/// only names its own connection generation, so a foreign or stale token is
+/// rejected instead of silently paginating from another connection.
+pub(crate) async fn pos_to_stream_token(
+    ctx: &Ctx,
+    user_id: &str,
+    device_id: &str,
+    pos: &str,
+) -> Result<StreamToken> {
+    let parsed = decode_pos(pos).ok_or_else(unknown_pos)?;
+    let connection =
+        shitpost_data::repo::sliding_sync::get_connection(&ctx.database, &parsed.connection_id)
+            .await
+            .map_err(crate::sync::db)?
+            .ok_or_else(unknown_pos)?;
+    let now = shitpost_data::repo::sliding_sync::now_ms();
+    if connection.user_id != user_id
+        || connection.device_id != device_id
+        || connection.generation != parsed.generation
+        || connection.expires_ts <= now
+    {
+        return Err(unknown_pos());
+    }
+    Ok(StreamToken {
+        room_key: RoomStreamToken::live(connection.frontier),
+        ..Default::default()
+    })
+}
+
 /// The live connection a `conn_id` already names, if any. `conn_id` is unique
 /// per user and device: an initial request that carries one resumes that
 /// connection instead of starting a second one.
@@ -687,9 +733,18 @@ async fn apply_sync_presence(ctx: &Ctx, user_id: &str, presence: &str) -> Result
         status_msg: None,
         currently_active: presence == "online",
     };
-    shitpost_data::repo::ephemeral::update_presence(&ctx.database, std::slice::from_ref(&update))
-        .await
-        .map_err(crate::sync::db)?;
+    let (_, token) = shitpost_data::repo::ephemeral::update_presence(
+        &ctx.database,
+        std::slice::from_ref(&update),
+    )
+    .await
+    .map_err(crate::sync::db)?;
+    crate::appservice::ephemeral::notify_presence(
+        ctx,
+        std::slice::from_ref(&update.user_id),
+        token,
+    )
+    .await;
     // The live cache is optional (no Redis in tests / single process).
     if ctx.temp.is_available() {
         ctx.temp
@@ -1732,6 +1787,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/2800_sliding_sync.sql"),
             include_str!("../../shitpost-data/src/migrations/3100_sliding_snapshots.sql"),
             include_str!("../../shitpost-data/src/migrations/3200_sliding_sent_lists.sql"),
@@ -2263,6 +2319,122 @@ mod tests {
         )
         .await;
         assert_eq!(page["chunk"].as_array().unwrap().len(), 5);
+    }
+
+    /// An MSC4186 `pos` is a valid `/messages` `from`, resolving to the
+    /// connection frontier; the response tokens round-trip back into
+    /// `/messages`.
+    #[tokio::test]
+    async fn sliding_pos_decodes_as_a_messages_token() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        for stream in 2..=15 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let first = read(call(&ctx, TOKEN, body(Some([0, 9]))).await.unwrap()).await;
+        let pos = first["pos"].as_str().expect("pos").to_owned();
+
+        let messages = |from: String| {
+            let ctx = &ctx;
+            async move {
+                let request = HttpRequest::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/_matrix/client/v3/rooms/!a:example.org/messages?dir=b&limit=5&from={from}"
+                    ))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Bytes::new())
+                    .unwrap();
+                read(
+                    crate::room_events::get_room_events(ctx, request)
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let page = messages(pos).await;
+        assert_eq!(page["chunk"].as_array().unwrap().len(), 5);
+        let end = page["end"].as_str().expect("end token").to_owned();
+        // The token the pos-based page minted decodes again.
+        let next = messages(end).await;
+        assert_eq!(next["chunk"].as_array().unwrap().len(), 5);
+    }
+
+    /// The same `pos` decodes in `/relations`, and the returned token
+    /// round-trips.
+    #[tokio::test]
+    async fn sliding_pos_decodes_as_a_relations_token() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        let root = seed_message(&ctx, "!a:example.org", 2).await;
+        for stream in 3..=10 {
+            let child = seed_message(&ctx, "!a:example.org", stream).await;
+            relate(&ctx, "!a:example.org", &child, &root).await;
+        }
+        for stream in 11..=20 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let first = read(call(&ctx, TOKEN, body(Some([0, 9]))).await.unwrap()).await;
+        let pos = first["pos"].as_str().expect("pos").to_owned();
+
+        let relations = |from: String| {
+            let ctx = &ctx;
+            let root = root.clone();
+            async move {
+                let request = HttpRequest::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/_matrix/client/v1/rooms/!a:example.org/relations/{root}?dir=b&limit=5&from={from}"
+                    ))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Bytes::new())
+                    .unwrap();
+                read(
+                    crate::room_events::get_relating_events(ctx, request)
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let page = relations(pos).await;
+        assert_eq!(page["chunk"].as_array().unwrap().len(), 5);
+        let end = page["next_batch"].as_str().expect("next_batch").to_owned();
+        let next = relations(end).await;
+        assert!(!next["chunk"].as_array().unwrap().is_empty());
+    }
+
+    /// A pos names one user/device/generation: another user's token is
+    /// `M_UNKNOWN_POS`, not silently honoured.
+    #[tokio::test]
+    async fn a_foreign_pos_is_unknown_in_messages() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_user(&ctx, OTHER, OTHER_DEVICE, OTHER_TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        seed_membership(&ctx, "!a:example.org", OTHER, "join", OTHER, 2).await;
+        seed_message(&ctx, "!a:example.org", 3).await;
+        let first = read(call(&ctx, OTHER_TOKEN, body(Some([0, 9]))).await.unwrap()).await;
+        let pos = first["pos"].as_str().expect("pos").to_owned();
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri(format!(
+                "/_matrix/client/v3/rooms/!a:example.org/messages?dir=b&from={pos}"
+            ))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Bytes::new())
+            .unwrap();
+        let error = crate::room_events::get_room_events(&ctx, request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN_POS");
     }
 
     #[tokio::test]

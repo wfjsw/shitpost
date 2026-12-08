@@ -801,15 +801,18 @@ async fn claim_threepid(ctx: &Ctx, user_id: &str, client_secret: &str, sid: &str
 
 /// Synapse `handlers/identity.py:IdentityHandler.try_unbind_threepid`.
 ///
-/// Every server the user is bound on is asked; `user_threepid_id_server` rows
-/// drop only after a successful remote unbind (`crate::threepid`).
+/// A named server is the only one asked; otherwise every server the user is
+/// bound on is asked. `user_threepid_id_server` rows drop only after a
+/// successful remote unbind (`crate::threepid`), and a server that does not
+/// implement unbind reports "no support" rather than failing the request.
 async fn try_unbind_threepid(
     ctx: &Ctx,
     user_id: &str,
     medium: &str,
     address: &str,
+    id_server: Option<&str>,
 ) -> Result<bool> {
-    crate::threepid::unbind_threepid(ctx, user_id, medium, address, None).await
+    crate::threepid::unbind_threepid(ctx, user_id, medium, address, id_server).await
 }
 
 /// The `id_server_unbind_result` field both 3pid-removal responses carry.
@@ -851,48 +854,32 @@ async fn apply_password_change(
 
 /// Force a user's membership in each of `room_ids` to `leave`.
 ///
-/// Synapse sends a real `m.room.member` leave through
-/// `RoomMemberHandler.update_membership` (with a server requester). The event
-/// write rides the event-persist seam (`repo::persist::persist_events_txn`,
-/// still `not implemented` in this tree and owned by the event-persist group),
-/// so this helper writes the durable membership outcome the CS surface reads —
-/// `local_current_membership` (what `get_rooms_for_local_user_where_membership_is`
-/// / `get_invited_users_in_room` / `/sync` invitee lists consult) and the
-/// `room_memberships` history row — in one transaction. The `event_id` is a
-/// deterministic placeholder for the leave event until that seam mints real
-/// ids; `store_room_memberships_txn`'s `ON CONFLICT DO NOTHING` makes the
-/// whole helper idempotent.
-pub(super) async fn force_leave_rooms(
-    database: &shitpost_data::DatabaseConnection,
-    user_id: &str,
-    room_ids: &[String],
-) -> Result<()> {
-    if room_ids.is_empty() {
-        return Ok(());
-    }
-    let txn = database.begin().await.map_err(db_err)?;
+/// Synapse `DeactivateAccountHandler` parts a user through
+/// `RoomMemberHandler.update_membership` with the user as requester, so the
+/// parting writes a real `m.room.member` leave event through the message /
+/// persist pipeline (which updates `local_current_membership` and
+/// `room_memberships` as part of persisting the event). A room is skipped with
+/// a warning when its leave cannot be written — Synapse logs and continues so
+/// one bad room cannot strand the rest of the account (or the deactivation).
+pub(super) async fn force_leave_rooms(ctx: &Ctx, user_id: &str, room_ids: &[String]) -> Result<()> {
     for room_id in room_ids {
-        let event_id = format!("$sh-leave:{room_id}:{user_id}");
-        rooms::store_room_memberships_txn(
-            &txn,
-            &[rooms::RoomMembershipRow {
-                event_id: event_id.clone(),
-                user_id: user_id.to_owned(),
-                sender: user_id.to_owned(),
-                room_id: room_id.clone(),
-                membership: "leave".to_owned(),
-                display_name: None,
-                avatar_url: None,
-                event_stream_ordering: None,
-            }],
-        )
-        .await
-        .map_err(db_err)?;
-        rooms::upsert_local_current_membership(&txn, room_id, user_id, &event_id, "leave", None)
-            .await
-            .map_err(db_err)?;
+        let request = crate::room_membership::MembershipRequest {
+            requester: user_id.to_owned(),
+            target: user_id.to_owned(),
+            room_id: room_id.clone(),
+            remote_room_hosts: Vec::new(),
+            action: "leave".to_owned(),
+            txn_id: None,
+            content: json!({}),
+            prev_event_ids: None,
+            new_room: false,
+            ratelimit: false,
+            device_id: None,
+        };
+        if let Err(error) = crate::room_membership::update_membership(ctx, &request).await {
+            tracing::warn!(%user_id, %room_id, %error, "parting: leave failed");
+        }
     }
-    txn.commit().await.map_err(db_err)?;
     Ok(())
 }
 
@@ -1131,14 +1118,16 @@ async fn apply_account_deactivation(
     ctx: &Ctx,
     user_id: &str,
     erase: bool,
-    _id_server: Option<&str>,
+    id_server: Option<&str>,
 ) -> Result<bool> {
     let mut unbind_supported = true;
 
     // Unbind first: if a bound 3pid cannot be unbound the account is left
-    // active so the user can try again (Synapse's ordering).
+    // active so the user can try again (Synapse's ordering). A supplied
+    // `id_server` is the only server asked and a server without unbind
+    // support yields the "no-support" answer instead of a failure.
     for (medium, address) in accounts::user_get_bound_threepids(&ctx.database, user_id).await? {
-        unbind_supported &= try_unbind_threepid(ctx, user_id, &medium, &address).await?;
+        unbind_supported &= try_unbind_threepid(ctx, user_id, &medium, &address, id_server).await?;
     }
 
     for threepid in accounts::user_get_threepids(&ctx.database, user_id).await? {
@@ -1198,7 +1187,7 @@ async fn apply_account_deactivation(
         )
         .collect::<Vec<_>>();
     if !pending.is_empty() {
-        force_leave_rooms(&ctx.database, user_id, &pending).await?;
+        force_leave_rooms(ctx, user_id, &pending).await?;
     }
 
     accounts::delete_account_validity_for_user(&ctx.database, user_id).await?;
@@ -1617,7 +1606,14 @@ pub async fn delete_3pid_from_account(ctx: &Ctx, request: HttpRequest<Bytes>) ->
         &[],
     )?;
     let medium = request.medium.as_str().to_owned();
-    let supported = try_unbind_threepid(ctx, &lookup.user_id, &medium, &request.address).await?;
+    let supported = try_unbind_threepid(
+        ctx,
+        &lookup.user_id,
+        &medium,
+        &request.address,
+        request.id_server.as_deref(),
+    )
+    .await?;
     apply_threepid_delete(ctx, &lookup.user_id, &medium, &request.address).await?;
     ruma_response(r_account::delete_3pid::v3::Response::new(unbind_result(
         supported,
@@ -1797,18 +1793,22 @@ pub async fn deactivate_account(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         http::Request::from_parts(parts, body_bytes.as_ref()),
         &[],
     )?;
+    // A named identity server is the only one asked during the unbind; check
+    // its shape before any state is torn down.
+    let id_server = match request.id_server.as_deref() {
+        Some(server) if !server.is_empty() => {
+            crate::threepid::validate_id_server(server)?;
+            Some(server)
+        }
+        _ => None,
+    };
     if lookup.appservice_id.is_none() {
         // Application services may deactivate their own users without UIAA.
         validate_user_via_ui_auth(ctx, &uia_request, &body, &lookup, "deactivate your account")
             .await?;
     }
-    let supported = apply_account_deactivation(
-        ctx,
-        &lookup.user_id,
-        request.erase,
-        request.id_server.as_deref(),
-    )
-    .await?;
+    let supported =
+        apply_account_deactivation(ctx, &lookup.user_id, request.erase, id_server).await?;
     ruma_response(r_account::deactivate::v3::Response::new(unbind_result(
         supported,
     )))
@@ -1818,10 +1818,10 @@ pub async fn deactivate_account(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
 ///
 /// Synapse: synapse/rest/client/account.py:PasswordRestServlet + synapse/handlers/set_password.py
 ///
-/// Without an access token Synapse runs the logged-out reset through the
-/// `m.login.email.identity` UIAA stage, which this server does not offer
-/// (`docs/design/algo-uia.json` drops the email/msisdn/SSO checkers), so the
-/// tokenless path is the seam below rather than a fake reset.
+/// Without an access token the request is a logged-out reset: the validated
+/// `m.login.email.identity` / `m.login.msisdn` UIAA stage names the account
+/// and the reset applies to it (Synapse's `PasswordRestServlet`
+/// no-requester branch). Only media with a delivery channel are offered.
 ///
 /// The body is read by hand (Synapse's `PostBody`: `new_password` is optional
 /// with a 512-char cap) rather than through ruma's `change_password::v3::Request`,
@@ -1833,16 +1833,6 @@ pub async fn change_password(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
             StatusCode::BAD_REQUEST,
             ErrorKind::Unknown,
             "Password change is disabled on this server",
-        ));
-    }
-    let has_token = ruma::api::auth_scheme::extract_bearer_or_query_token(&request)
-        .map_err(|_| ApiError::missing_token())?
-        .is_some();
-    if !has_token {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorKind::Unknown,
-            "Email-based password resets have been disabled on this server",
         ));
     }
     let uia_request = request.clone();
@@ -1873,47 +1863,33 @@ pub async fn change_password(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         object.remove("new_password");
     }
 
-    let lookup = require_session(ctx, &uia_request, false).await?;
-    let outcome = match validate_user_via_ui_auth(
-        ctx,
-        &uia_request,
-        &body,
-        &lookup,
-        "modify your account password",
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // Synapse stashes the hash of the submitted password against the
-            // UIAA session so the user need not re-send it with every stage
-            // (`UIAuthSessionDataConstants.PASSWORD_HASH`).
-            if let Some(session_id) = uiaa_session_of(&error)
-                && let Some(password) = &new_password
-            {
-                let stashed = auth_repo::get_ui_auth_session_data_key(
-                    &ctx.database,
-                    &session_id,
-                    crate::auth::uia::SESSION_KEY_PASSWORD_HASH,
-                )
-                .await
-                .map_err(db_err)?;
-                if stashed.is_none() {
-                    // Synapse `AuthHandler.hash` — the login path's hasher.
-                    let hash = crate::auth::login::hash_password(&ctx.database, password)
-                        .await
-                        .map_err(db_err)?;
-                    auth_repo::set_ui_auth_session_data_key(
-                        &ctx.database,
-                        &session_id,
-                        crate::auth::uia::SESSION_KEY_PASSWORD_HASH,
-                        &json!(hash),
-                    )
-                    .await
-                    .map_err(db_err)?;
-                }
+    let has_token = ruma::api::auth_scheme::extract_bearer_or_query_token(&request)
+        .map_err(|_| ApiError::missing_token())?
+        .is_some();
+    let (lookup, outcome) = if has_token {
+        let lookup = require_session(ctx, &uia_request, false).await?;
+        match validate_user_via_ui_auth(
+            ctx,
+            &uia_request,
+            &body,
+            &lookup,
+            "modify your account password",
+        )
+        .await
+        {
+            Ok(outcome) => (lookup, outcome),
+            Err(error) => {
+                stash_password_hash(ctx, &error, new_password.as_deref()).await?;
+                return Err(error);
             }
-            return Err(error);
+        }
+    } else {
+        match reset_without_token(ctx, &uia_request, &body).await {
+            Ok(reset) => reset,
+            Err(error) => {
+                stash_password_hash(ctx, &error, new_password.as_deref()).await?;
+                return Err(error);
+            }
         }
     };
     // Prefer the password of this request; otherwise the hash stashed on an
@@ -1948,6 +1924,169 @@ pub async fn change_password(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         .unwrap_or(true);
     apply_password_change(ctx, &lookup, &password_hash, logout_devices).await?;
     ruma_response(r_account::change_password::v3::Response::new())
+}
+
+/// Stash the submitted password's hash against a mid-flow UIAA session so the
+/// client need not re-send it with every stage (Synapse's
+/// `UIAuthSessionDataConstants.PASSWORD_HASH` and `AuthHandler.hash`). Only an
+/// incomplete/failed round with a session is stashed; later rounds read it
+/// back.
+async fn stash_password_hash(ctx: &Ctx, error: &ApiError, password: Option<&str>) -> Result<()> {
+    let Some(password) = password else {
+        return Ok(());
+    };
+    let Some(session_id) = uiaa_session_of(error) else {
+        return Ok(());
+    };
+    let stashed = auth_repo::get_ui_auth_session_data_key(
+        &ctx.database,
+        &session_id,
+        crate::auth::uia::SESSION_KEY_PASSWORD_HASH,
+    )
+    .await
+    .map_err(db_err)?;
+    if stashed.is_none() {
+        let hash = crate::auth::login::hash_password(&ctx.database, password)
+            .await
+            .map_err(db_err)?;
+        auth_repo::set_ui_auth_session_data_key(
+            &ctx.database,
+            &session_id,
+            crate::auth::uia::SESSION_KEY_PASSWORD_HASH,
+            &json!(hash),
+        )
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// Synapse `PasswordRestServlet`'s logged-out reset: resolve the account the
+/// submitted `threepid_creds` validated, then complete UIAA against the
+/// enabled email/msisdn stages.
+///
+/// An unknown address is `M_THREEPID_NOT_FOUND` before any session opens; a
+/// `threepid_creds` naming no validated session of the presented medium is
+/// the stage checker's own failure. A request with no `auth` yet only starts
+/// the session and answers the `UiaaInfo` 401.
+async fn reset_without_token(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    body: &Value,
+) -> Result<(auth_repo::TokenLookupResult, UiAuthOutcome)> {
+    let mut flows: Vec<Vec<String>> = Vec::new();
+    if crate::threepid::medium_available(ctx, "email") {
+        flows.push(vec![
+            crate::auth::uia::SESSION_KEY_THREEPID_EMAIL.to_owned(),
+        ]);
+    }
+    if crate::threepid::medium_available(ctx, "msisdn") {
+        flows.push(vec![
+            crate::auth::uia::SESSION_KEY_THREEPID_MSISDN.to_owned(),
+        ]);
+    }
+    if flows.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::Unknown,
+            "Email-based password resets have been disabled on this server",
+        ));
+    }
+
+    let Some(auth) = body.get("auth").and_then(Value::as_object) else {
+        // First round: the flows are the only answer.
+        return match crate::auth::uia::check_ui_auth(
+            ctx,
+            request,
+            &flows,
+            body,
+            "modify your account password",
+            None,
+        )
+        .await?
+        {
+            crate::auth::uia::Checked::Done(outcome) => Err(session_only(outcome)),
+            crate::auth::uia::Checked::More { error, .. } => Err(error),
+        };
+    };
+    let medium = match auth.get("type").and_then(Value::as_str).unwrap_or_default() {
+        crate::auth::uia::SESSION_KEY_THREEPID_EMAIL => "email",
+        crate::auth::uia::SESSION_KEY_THREEPID_MSISDN => "msisdn",
+        stage => {
+            return Err(ApiError::invalid_param(format!(
+                "Unsupported auth type: {stage}"
+            )));
+        }
+    };
+    let creds = auth
+        .get("threepid_creds")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::missing_param("Missing 'threepid_creds' argument"))?;
+    let sid = creds
+        .get("sid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing 'sid'"))?;
+    let client_secret = creds
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::missing_param("Missing 'client_secret'"))?;
+    let validation =
+        accounts::get_threepid_validation_session(&ctx.database, Some(sid), client_secret)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorKind::ThreepidAuthFailed,
+                    "Validation session not complete",
+                )
+            })?;
+    if validation.medium != medium || validation.validated_at.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorKind::ThreepidAuthFailed,
+            "Validation session not complete",
+        ));
+    }
+    let user_id =
+        accounts::get_user_id_by_threepid(&ctx.database, &validation.medium, &validation.address)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorKind::ThreepidNotFound,
+                    "Email not found",
+                )
+            })?;
+
+    let outcome = match crate::auth::uia::check_ui_auth(
+        ctx,
+        request,
+        &flows,
+        body,
+        "modify your account password",
+        None,
+    )
+    .await?
+    {
+        crate::auth::uia::Checked::Done(outcome) => outcome,
+        crate::auth::uia::Checked::More { error, .. } => return Err(error),
+    };
+    let lookup = auth_repo::TokenLookupResult {
+        user_id,
+        device_id: None,
+        token_id: None,
+        is_guest: false,
+        appservice_id: None,
+        valid_until_ms: None,
+    };
+    Ok((lookup, outcome))
+}
+
+fn session_only(outcome: UiAuthOutcome) -> ApiError {
+    ApiError::internal_error(format!(
+        "UIAA completed with no stage ({})",
+        outcome.session_id
+    ))
 }
 
 /// `POST /_matrix/client/v3/account/password/email/requestToken` — requestTokenToResetPasswordEmail
@@ -2222,6 +2361,8 @@ mod tests {
     //! helpers plus the gate: `check_ui_auth` is the shared seam
     //! (`handlers/src/auth/uia.rs`) and is not this group's to implement.
 
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     use super::*;
     use shitpost_core::config::{
         EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
@@ -2260,6 +2401,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -3468,6 +3610,166 @@ mod tests {
         assert_eq!(err.0.status_code, StatusCode::BAD_REQUEST);
     }
 
+    /// One stored event with its current-state / extremity rows, the way the
+    /// persist path leaves them, so a later leave builds on real state.
+    async fn seed_event(
+        ctx: &Ctx,
+        room_id: &str,
+        event_id: &str,
+        sender: &str,
+        event_type: &str,
+        state_key: &str,
+        content: Value,
+    ) {
+        static STREAM: AtomicI64 = AtomicI64::new(10_000);
+        let stream = STREAM.fetch_add(1, Ordering::Relaxed);
+        let json = json!({
+            "event_id": event_id,
+            "room_id": room_id,
+            "sender": sender,
+            "type": event_type,
+            "state_key": state_key,
+            "origin_server_ts": 1000,
+            "depth": stream,
+            "prev_events": [],
+            "auth_events": [],
+            "content": content,
+        })
+        .to_string()
+        .replace('\'', "''");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, \
+                 depth, origin_server_ts, received_ts, sender, stream_ordering, state_key) \
+                 VALUES ({stream}, '{event_id}', '{event_type}', '{room_id}', 0, {stream}, \
+                 1000, 1000, '{sender}', {stream}, '{state_key}')"
+            ))
+            .await
+            .expect("events row");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, room_id, internal_metadata, json, \
+                 format_version) VALUES ('{event_id}', '{room_id}', '{{}}', '{json}', 2)"
+            ))
+            .await
+            .expect("event_json row");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO current_state_events (event_id, room_id, type, state_key, \
+                 membership, event_stream_ordering) VALUES ('{event_id}', '{room_id}', \
+                 '{event_type}', '{state_key}', NULL, {stream})"
+            ))
+            .await
+            .expect("current_state row");
+        ctx.database
+            .execute_unprepared(&format!(
+                "INSERT INTO event_forward_extremities (event_id, room_id) \
+                 VALUES ('{event_id}', '{room_id}')"
+            ))
+            .await
+            .expect("extremity row");
+    }
+
+    /// A real local room (create / power levels / join rules plus the user's
+    /// member event) so the leave goes through the membership pipeline.
+    async fn seed_room(ctx: &Ctx, room_id: &str, user_id: &str, membership: &str) -> String {
+        let slug: String = room_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        rooms::store_room(&ctx.database, room_id, OTHER, false, "10")
+            .await
+            .unwrap();
+        let create = format!("$create-{slug}");
+        seed_event(
+            ctx,
+            room_id,
+            &create,
+            OTHER,
+            "m.room.create",
+            "",
+            json!({"creator": OTHER, "room_version": "10"}),
+        )
+        .await;
+        seed_event(
+            ctx,
+            room_id,
+            &format!("$power-{slug}"),
+            OTHER,
+            "m.room.power_levels",
+            "",
+            json!({"users_default": 0, "invite": 0}),
+        )
+        .await;
+        seed_event(
+            ctx,
+            room_id,
+            &format!("$joinrules-{slug}"),
+            OTHER,
+            "m.room.join_rules",
+            "",
+            json!({"join_rule": "private"}),
+        )
+        .await;
+        let member = format!("${membership}-{slug}");
+        seed_event(
+            ctx,
+            room_id,
+            &member,
+            user_id,
+            "m.room.member",
+            user_id,
+            json!({"membership": membership}),
+        )
+        .await;
+        seed_membership(ctx, room_id, user_id, &member, membership).await;
+        // One state group per seeded event over the same full state, so the
+        // leave's DAG build resolves the state the room already has.
+        let power = format!("$power-{slug}");
+        let joinrules = format!("$joinrules-{slug}");
+        let full: shitpost_core::types::StateMap<ruma::OwnedEventId> = [
+            ("m.room.create".to_owned(), String::new(), create.clone()),
+            (
+                "m.room.power_levels".to_owned(),
+                String::new(),
+                power.clone(),
+            ),
+            (
+                "m.room.join_rules".to_owned(),
+                String::new(),
+                joinrules.clone(),
+            ),
+            (
+                "m.room.member".to_owned(),
+                user_id.to_owned(),
+                member.clone(),
+            ),
+        ]
+        .into_iter()
+        .map(|(event_type, state_key, event_id)| {
+            (
+                (event_type, state_key),
+                event_id.parse().expect("valid event id"),
+            )
+        })
+        .collect();
+        let txn = ctx.database.begin().await.unwrap();
+        for event_id in [&create, &power, &joinrules, &member] {
+            shitpost_data::repo::state::store_state_group(
+                &txn,
+                event_id,
+                room_id,
+                None,
+                None,
+                Some(full.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+        member
+    }
+
     /// One `local_current_membership` row, the way the persist path writes it.
     async fn seed_membership(
         ctx: &Ctx,
@@ -3678,18 +3980,9 @@ mod tests {
     async fn deactivation_rejects_pending_invites_and_knocks() {
         let ctx = test_ctx(test_db().await, true).await;
         seed_user(&ctx, USER, "D1", "tok").await;
-        rooms::store_room(&ctx.database, "!invite:example.org", OTHER, false, "10")
-            .await
-            .unwrap();
-        rooms::store_room(&ctx.database, "!knock:example.org", OTHER, false, "10")
-            .await
-            .unwrap();
-        rooms::store_room(&ctx.database, "!joined:example.org", OTHER, false, "10")
-            .await
-            .unwrap();
-        seed_membership(&ctx, "!invite:example.org", USER, "$invite", "invite").await;
-        seed_membership(&ctx, "!knock:example.org", USER, "$knock", "knock").await;
-        seed_membership(&ctx, "!joined:example.org", USER, "$join", "join").await;
+        seed_room(&ctx, "!invite:example.org", USER, "invite").await;
+        seed_room(&ctx, "!knock:example.org", USER, "knock").await;
+        seed_room(&ctx, "!joined:example.org", USER, "join").await;
 
         apply_account_deactivation(&ctx, USER, false, None)
             .await
@@ -3709,6 +4002,30 @@ mod tests {
                 .is_empty(),
             "the knocker's knock list no longer carries the deactivated user"
         );
+        // The rejects are real leave events in current state, not the old
+        // `$sh-leave` placeholders.
+        for room in ["!invite:example.org", "!knock:example.org"] {
+            let member = shitpost_data::repo::state::get_current_state_event_id(
+                &ctx.database,
+                room,
+                "m.room.member",
+                USER,
+            )
+            .await
+            .unwrap()
+            .expect("member state");
+            assert!(
+                !member.as_str().starts_with("$sh-leave"),
+                "real event id expected, got {member}"
+            );
+            let stored =
+                shitpost_data::repo::events::get_event_json(&ctx.database, member.as_str())
+                    .await
+                    .unwrap()
+                    .expect("stored leave");
+            let stored: Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(stored["content"]["membership"], "leave");
+        }
         // Joined rooms are the background parter's share (Synapse's split).
         assert_eq!(
             rooms::get_rooms_for_user(&ctx.database, USER)
@@ -3723,19 +4040,13 @@ mod tests {
     async fn user_parter_parts_queued_users_and_clears_the_queue() {
         let ctx = test_ctx(test_db().await, true).await;
         seed_user(&ctx, USER, "D1", "tok").await;
-        rooms::store_room(&ctx.database, "!a:example.org", OTHER, false, "10")
-            .await
-            .unwrap();
-        rooms::store_room(&ctx.database, "!b:example.org", OTHER, false, "10")
-            .await
-            .unwrap();
-        seed_membership(&ctx, "!a:example.org", USER, "$join-a", "join").await;
-        seed_membership(&ctx, "!b:example.org", USER, "$invite-b", "invite").await;
+        seed_room(&ctx, "!a:example.org", USER, "join").await;
+        seed_room(&ctx, "!b:example.org", USER, "invite").await;
         accounts::add_user_pending_deactivation(&ctx.database, USER)
             .await
             .unwrap();
 
-        let parted = background::drain_pending_deactivations(&ctx.database, "test-instance")
+        let parted = background::drain_pending_deactivations(&ctx, "test-instance")
             .await
             .unwrap();
         assert_eq!(parted, 1);
@@ -3752,6 +4063,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // The parting wrote real leave events.
+        for room in ["!a:example.org", "!b:example.org"] {
+            let member = shitpost_data::repo::state::get_current_state_event_id(
+                &ctx.database,
+                room,
+                "m.room.member",
+                USER,
+            )
+            .await
+            .unwrap()
+            .expect("member state");
+            let stored =
+                shitpost_data::repo::events::get_event_json(&ctx.database, member.as_str())
+                    .await
+                    .unwrap()
+                    .expect("stored leave");
+            let stored: Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(stored["content"]["membership"], "leave");
+        }
         assert!(
             accounts::get_user_pending_deactivation(&ctx.database)
                 .await
@@ -3800,5 +4130,293 @@ mod tests {
             in_room.iter().any(|(user, _device)| user.as_str() == USER),
             "the room the user shares with room-mates carries the change: {in_room:?}"
         );
+    }
+
+    /// One identity-server double: records request paths and answers a fixed
+    /// status (200 = unbind supported, 400 = not supported).
+    async fn spawn_identity(
+        status: u16,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let recorded = recorded.clone();
+            async move {
+                recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(request.uri().to_string());
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::yield_now().await;
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    #[tokio::test]
+    async fn deactivation_unbinds_only_the_supplied_id_server() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        apply_threepid_add(&ctx, USER, "email", "alice@example.org", 5)
+            .await
+            .unwrap();
+        apply_threepid_add(&ctx, USER, "email", "other@example.org", 5)
+            .await
+            .unwrap();
+        let (asked, asked_seen) = spawn_identity(200).await;
+        let (untouched, untouched_seen) = spawn_identity(200).await;
+        accounts::add_user_bound_threepid(
+            &ctx.database,
+            USER,
+            "email",
+            "alice@example.org",
+            &asked,
+        )
+        .await
+        .unwrap();
+        accounts::add_user_bound_threepid(
+            &ctx.database,
+            USER,
+            "email",
+            "other@example.org",
+            &untouched,
+        )
+        .await
+        .unwrap();
+
+        let supported = apply_account_deactivation(&ctx, USER, false, Some(&asked))
+            .await
+            .unwrap();
+        assert!(supported, "the supplied server supports unbinding");
+        let asked = asked_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(asked.len(), 2, "every bound 3pid is unbound: {asked:?}");
+        assert!(
+            asked
+                .iter()
+                .all(|uri| uri == "/_matrix/identity/v2/3pid/unbind"),
+            "{asked:?}"
+        );
+        assert!(
+            untouched_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the configured-but-unsupplied server is not asked"
+        );
+        let bound = accounts::user_get_bound_threepids(&ctx.database, USER)
+            .await
+            .unwrap();
+        assert_eq!(
+            bound,
+            vec![("email".to_owned(), "other@example.org".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn deactivation_from_a_server_without_unbind_reports_no_support() {
+        let ctx = test_ctx(test_db().await, true).await;
+        seed_user(&ctx, USER, "D1", "tok").await;
+        apply_threepid_add(&ctx, USER, "email", "alice@example.org", 5)
+            .await
+            .unwrap();
+        let (server, _seen) = spawn_identity(400).await;
+        accounts::add_user_bound_threepid(
+            &ctx.database,
+            USER,
+            "email",
+            "alice@example.org",
+            &server,
+        )
+        .await
+        .unwrap();
+
+        let supported = apply_account_deactivation(&ctx, USER, false, Some(&server))
+            .await
+            .unwrap();
+        assert!(!supported, "a 400 from the identity server is no-support");
+        assert!(matches!(
+            unbind_result(supported),
+            r_account::ThirdPartyIdRemovalStatus::NoSupport
+        ));
+        assert_eq!(
+            accounts::user_get_bound_threepids(&ctx.database, USER)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the bind row survives a refused remote unbind"
+        );
+    }
+
+    /// A context that can deliver email and SMS (the reset stages only need
+    /// the channels to be enabled; no send happens here).
+    async fn reset_ctx() -> Ctx {
+        let mut ctx = test_ctx(test_db().await, true).await;
+        ctx.config.threepid.email_gateway_url = Some("http://127.0.0.1:1/gw".to_owned());
+        ctx.config.threepid.sms_gateway_url = Some("http://127.0.0.1:1/gw".to_owned());
+        ctx
+    }
+
+    /// A validated email validation session for `address`, the state
+    /// `/account/password/email/requestToken` + validation leaves behind.
+    async fn seed_validated_session(ctx: &Ctx, medium: &str, address: &str, sid: &str) {
+        let now = now_ms();
+        accounts::start_or_continue_validation_session(
+            &ctx.database,
+            medium,
+            address,
+            sid,
+            "secret",
+            1,
+            None,
+            "token",
+            now + 600_000,
+        )
+        .await
+        .unwrap();
+        accounts::validate_threepid_session(&ctx.database, sid, "secret", "token", now)
+            .await
+            .unwrap();
+    }
+
+    fn reset_auth(session: &str, sid: &str) -> Value {
+        json!({
+            "type": "m.login.email.identity",
+            "threepid_creds": {
+                "sid": sid,
+                "client_secret": "secret",
+                "session": session,
+            },
+            "session": session,
+        })
+    }
+
+    #[tokio::test]
+    async fn tokenless_password_reset_offers_the_enabled_stages_and_resets() {
+        let ctx = reset_ctx().await;
+        let old = "correct horse battery staple";
+        let hash = crate::auth::login::hash_password(&ctx.database, old)
+            .await
+            .unwrap();
+        accounts::register_user(
+            &ctx.database,
+            USER,
+            Some(&hash),
+            true,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        seed_device(&ctx, USER, "D1", Some("tok1")).await;
+        seed_device(&ctx, USER, "D2", Some("tok2")).await;
+        apply_threepid_add(&ctx, USER, "email", "alice@example.org", 5)
+            .await
+            .unwrap();
+        seed_validated_session(&ctx, "email", "alice@example.org", "sid").await;
+
+        // Round one, no token and no auth: the UiaaInfo offers both enabled
+        // stages and a session.
+        let error = change_password(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/account/password",
+                None,
+                Some(json!({"new_password": "brand new password"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+        let session = assert_uiaa_info(&error);
+        let body = match &error.0.body {
+            ErrorBody::Json(value) => value.clone(),
+            other => panic!("not JSON: {other:?}"),
+        };
+        let offered: Vec<Vec<String>> = body["flows"]
+            .as_array()
+            .expect("flows array")
+            .iter()
+            .map(|flow| {
+                flow["stages"]
+                    .as_array()
+                    .expect("stages array")
+                    .iter()
+                    .map(|stage| stage.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            offered.contains(&vec!["m.login.email.identity".to_owned()]),
+            "email is offered: {offered:?}"
+        );
+        assert!(
+            offered.contains(&vec!["m.login.msisdn".to_owned()]),
+            "msisdn is offered: {offered:?}"
+        );
+
+        // Round two: the validated address names the account and the stage
+        // completes; the reset applies to it and logs the other devices out.
+        let mut auth = reset_auth(&session, "sid");
+        auth["session"] = json!(session);
+        let response = change_password(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/account/password",
+                None,
+                Some(json!({"new_password": "brand new password", "auth": auth})),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = accounts::get_user_password_hash(&ctx.database, USER)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored, hash);
+        assert!(
+            crate::auth::login::verify_password("brand new password", &stored),
+            "the reset password verifies"
+        );
+        assert!(
+            auth_repo::get_user_by_access_token(&ctx.database, "tok1")
+                .await
+                .unwrap()
+                .is_none(),
+            "a tokenless reset logs every device out"
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenless_reset_of_an_unknown_address_is_threepid_not_found() {
+        let ctx = reset_ctx().await;
+        seed_validated_session(&ctx, "email", "nobody@example.org", "sid").await;
+
+        let error = change_password(
+            &ctx,
+            request(
+                http::Method::POST,
+                "/_matrix/client/v3/account/password",
+                None,
+                Some(json!({
+                    "new_password": "p",
+                    "auth": reset_auth("", "sid"),
+                })),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(errcode(&error), "M_THREEPID_NOT_FOUND");
     }
 }

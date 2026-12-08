@@ -114,7 +114,7 @@ async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
     )
     .await?
     {
-        return Err(ApiError::not_found("Delayed events are disabled"));
+        return Err(ApiError::forbidden("Delayed events are disabled"));
     }
     Ok(())
 }
@@ -836,6 +836,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/2500_delayed_events.sql"),
@@ -1317,7 +1318,8 @@ mod tests {
         seed_room_state(&ctx.database).await;
         ctx.config.delayed_events.enabled = false;
         let error = schedule(&ctx, "off", 10).await.unwrap_err();
-        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(error.errcode().as_str(), "M_FORBIDDEN");
     }
 
     #[tokio::test]
@@ -1630,7 +1632,7 @@ mod feature_gate_tests {
             .await
             .unwrap();
         let error = ensure_enabled(&ctx, USER).await.unwrap_err();
-        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.0.status_code, http::StatusCode::FORBIDDEN);
 
         ctx.config.delayed_events.enabled = false;
         ctx.database

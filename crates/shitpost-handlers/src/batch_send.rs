@@ -634,6 +634,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
         ] {
             for statement in split_sql(file) {

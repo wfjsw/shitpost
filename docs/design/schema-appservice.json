@@ -60,7 +60,7 @@
      "ty": "boolean",
      "nullable": false,
      "default": "false",
-     "notes": "ApplicationService.supports_ephemeral / supports_unstable_ephemeral collapsed to one flag (MSC2409/ephemeral in AS txns). Read when enqueueing AS transactions."
+     "notes": "ApplicationService.supports_ephemeral / supports_unstable_ephemeral collapsed to one flag (MSC2409/ephemeral in AS txns). Read when enqueueing AS transactions; ephemeral typing/receipt/presence EDUs are persisted on the transaction and replayed on retry."
     },
     {
      "name": "ip_range_whitelist",

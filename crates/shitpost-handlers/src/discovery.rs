@@ -345,8 +345,21 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         shitpost_data::repo::accounts::is_server_admin(&ctx.database, session.user_id.as_str())
             .await?;
 
+    // MSC4242 is per-user gated in `createRoom`/`upgradeRoom`, so the
+    // advertised list must follow the same switch or a client that trusts
+    // capabilities lands on `M_UNSUPPORTED_ROOM_VERSION`.
+    let msc4242_enabled = crate::experimental_features::enabled(
+        &ctx.database,
+        session.user_id.as_str(),
+        "org.matrix.msc4242",
+        true,
+    )
+    .await?;
     let mut available = serde_json::Map::new();
     for (version, disposition) in AVAILABLE_ROOM_VERSIONS {
+        if *version == shitpost_core::room_version::MSC4242 && !msc4242_enabled {
+            continue;
+        }
         available.insert((*version).to_owned(), json!(disposition));
     }
 
@@ -513,6 +526,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0200_auth.sql"),
             include_str!("../../shitpost-data/src/migrations/0300_devices.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -773,6 +787,36 @@ mod tests {
         // Not an admin: `m.account_moderation` is omitted (spec: the property
         // is dropped when both flags would be false).
         assert!(capabilities.get("m.account_moderation").is_none());
+    }
+
+    /// MSC4242 is gated per user: a user who turned it off must not be told
+    /// the version is available (so a capabilities-driven client never asks
+    /// for a version the create/upgrade gate then refuses).
+    #[tokio::test]
+    async fn get_capabilities_omits_msc4242_for_a_user_who_disabled_it() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        async fn capabilities(ctx: &Ctx) -> JsonValue {
+            let request = request("/_matrix/client/v3/capabilities", Some("tok-a"));
+            let body = json_body(get_capabilities(ctx, request).await.unwrap()).await;
+            body["capabilities"]["m.room_versions"]["available"].clone()
+        }
+        let available = capabilities(&ctx).await;
+        assert_eq!(available["org.matrix.msc4242"], json!("unstable"));
+
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4242', FALSE)",
+            )
+            .await
+            .unwrap();
+        let available = capabilities(&ctx).await;
+        assert!(
+            available.get("org.matrix.msc4242").is_none(),
+            "the disabled version must be omitted: {available}"
+        );
+        assert_eq!(available["11"], json!("stable"));
     }
 
     #[tokio::test]

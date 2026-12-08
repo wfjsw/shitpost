@@ -85,6 +85,20 @@ fn decode_event_ids(raw: &str) -> Result<Vec<String>, DbErr> {
         .map_err(|e| DbErr::Json(format!("application_services_txns.event_ids: {e}")))
 }
 
+/// `application_services_txns.ephemeral`: JSON array of transaction EDUs, NULL
+/// or `[]` when none (Synapse `json_encoder.encode` / `db_to_json`).
+fn encode_ephemeral(ephemeral: &[JsonValue]) -> Result<String, DbErr> {
+    serde_json::to_string(ephemeral).map_err(|e| DbErr::Json(format!("appservice ephemeral: {e}")))
+}
+
+fn decode_ephemeral(raw: Option<String>) -> Result<Vec<JsonValue>, DbErr> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| DbErr::Json(format!("application_services_txns.ephemeral: {e}"))),
+    }
+}
+
 /// Decode one optional JSON-text column (`namespaces`, `protocols`).
 fn decode_json_col(raw: Option<String>, what: &str) -> Result<Option<JsonValue>, DbErr> {
     raw.map(|s| {
@@ -976,40 +990,14 @@ async fn allocate_as_txn_id(db: &impl ConnectionTrait) -> Result<i64, DbErr> {
     })
 }
 
-/// Allocate a new txn id and insert `(as_id, txn_id, event_ids)`.
-/// Synapse `create_appservice_txn` (its `runInteraction` shape: the insert is
-/// the transaction). Only event ids are persisted — ephemeral / to-device /
-/// one-time-key / device-list payloads are Synapse-ephemeral and are not
-/// carried.
-///
-/// `txn_id` is globally increasing and never reused (Synapse's PostgreSQL
-/// SEQUENCE; see [`allocate_as_txn_id`]). A given `(as_id, txn_id)` therefore
-/// always denotes the same payload, which is the retry contract the AS
-/// transaction API is built on.
-///
-/// Two processes creating txns for the same AS at the same time: the
-/// allocation first takes the row lock of that AS's `application_services_state`
-/// row (a `NULL`-state row is semantically inert — `get_appservice_state`
-/// reads `None` and `get_type_stream_id_for_appservice` reads `1` either way),
-/// so callers that pass an open [`sea_orm::DatabaseTransaction`] get Synapse's
-/// "one allocation at a time" serialisation for free. On a bare connection the
-/// unique constraint plus the retry is what keeps ids per-`(as_id, txn_id)`
-/// unique and increasing in insert order — which is exactly the order
-/// `get_oldest_unsent_txn` drains them.
-pub async fn create_appservice_txn(
-    db: &impl ConnectionTrait,
-    as_id: &str,
-    event_ids: Vec<OwnedEventId>,
-) -> Result<ApplicationServiceTxn, DbErr> {
-    let ids: Vec<String> = event_ids.iter().map(ToString::to_string).collect();
-    let encoded = encode_event_ids(&ids)?;
-
-    // Serialisation point for concurrent creators of one AS (row lock for the
-    // duration of a caller's transaction; harmless otherwise). Provision the
-    // row we lock (a `NULL`-state row is semantically inert —
-    // `get_appservice_state` reads `None` and `get_type_stream_id_for_appservice`
-    // reads `1` either way). `ON CONFLICT DO NOTHING` / `INSERT IGNORE` keeps
-    // this exception-free, like streams.rs's sequence provisioning.
+/// Serialisation point for concurrent creators / ephemeral readers of one AS:
+/// takes the row lock of that AS's `application_services_state` row for the
+/// caller's transaction. A `NULL`-state row is semantically inert —
+/// `get_appservice_state` reads `None` and `get_type_stream_id_for_appservice`
+/// reads `1` either way — so provisioning it here is safe. `ON CONFLICT DO
+/// NOTHING` / `INSERT IGNORE` keeps this exception-free, like streams.rs's
+/// sequence provisioning.
+pub async fn lock_appservice_state(db: &impl ConnectionTrait, as_id: &str) -> Result<(), DbErr> {
     let lock = stmt(
         db,
         if db.get_database_backend() == sea_orm::DbBackend::MySql {
@@ -1027,16 +1015,46 @@ pub async fn create_appservice_txn(
         vec![Value::from(as_id)],
     );
     db.execute_raw(lock).await?;
+    Ok(())
+}
+
+/// Allocate a new txn id and insert `(as_id, txn_id, event_ids, ephemeral)`.
+/// Synapse `create_appservice_txn` (its `runInteraction` shape: the insert is
+/// the transaction). `event_ids` / `ephemeral` may both be empty; the sender
+/// skips an entirely empty transaction.
+///
+/// `txn_id` is globally increasing and never reused (Synapse's PostgreSQL
+/// SEQUENCE; see [`allocate_as_txn_id`]). A given `(as_id, txn_id)` therefore
+/// always denotes the same payload, which is the retry contract the AS
+/// transaction API is built on.
+///
+/// Concurrent creators of one AS serialise on [`lock_appservice_state`]; on a
+/// bare connection the unique constraint plus the retry is what keeps ids
+/// per-`(as_id, txn_id)` unique and increasing in insert order — which is
+/// exactly the order `get_oldest_unsent_txn` drains them.
+pub async fn create_appservice_txn(
+    db: &impl ConnectionTrait,
+    as_id: &str,
+    event_ids: Vec<OwnedEventId>,
+    ephemeral: Vec<JsonValue>,
+) -> Result<ApplicationServiceTxn, DbErr> {
+    let ids: Vec<String> = event_ids.iter().map(ToString::to_string).collect();
+    let encoded = encode_event_ids(&ids)?;
+    let ephemeral = encode_ephemeral(&ephemeral)?;
+
+    lock_appservice_state(db, as_id).await?;
 
     for _ in 0..TXN_ID_ALLOC_ATTEMPTS {
         let txn_id = allocate_as_txn_id(db).await?;
         let insert = stmt(
             db,
-            "INSERT INTO application_services_txns (as_id, txn_id, event_ids) VALUES (?, ?, ?)",
+            "INSERT INTO application_services_txns \
+             (as_id, txn_id, event_ids, ephemeral) VALUES (?, ?, ?, ?)",
             vec![
                 Value::from(as_id),
                 Value::from(txn_id),
                 Value::from(encoded.clone()),
+                Value::from(ephemeral.clone()),
             ],
         );
         match db.execute_raw(insert).await {
@@ -1045,6 +1063,7 @@ pub async fn create_appservice_txn(
                     as_id: as_id.to_owned(),
                     txn_id,
                     event_ids: ids,
+                    ephemeral: decode_ephemeral(Some(ephemeral))?,
                 });
             }
             Err(err) if is_unique_violation(&err) => continue,
@@ -1076,6 +1095,7 @@ pub async fn get_oldest_unsent_txn(
             as_id: row.as_id,
             txn_id: row.txn_id,
             event_ids: decode_event_ids(&row.event_ids)?,
+            ephemeral: decode_ephemeral(row.ephemeral)?,
         })),
     }
 }
@@ -1374,8 +1394,13 @@ mod tests {
         let mut options = ConnectOptions::new("sqlite::memory:");
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await.expect("connect");
-        for statement in split_sql(include_str!("../migrations/1500_appservice.sql")) {
-            db.execute_unprepared(&statement).await.expect("migration");
+        for file in [
+            include_str!("../migrations/1500_appservice.sql"),
+            include_str!("../migrations/1510_appservice_ephemeral.sql"),
+        ] {
+            for statement in split_sql(file) {
+                db.execute_unprepared(&statement).await.expect("migration");
+            }
         }
         db.execute_unprepared(
             "CREATE TABLE local_current_membership (
@@ -1673,7 +1698,9 @@ mod tests {
         assert!(get_oldest_unsent_txn(&db, "as-1").await.unwrap().is_none());
 
         let e1 = vec!["$one:test".try_into().unwrap()];
-        let t1 = create_appservice_txn(&db, "as-1", e1).await.unwrap();
+        let t1 = create_appservice_txn(&db, "as-1", e1, Vec::new())
+            .await
+            .unwrap();
         assert_eq!(t1.as_id, "as-1");
         assert_eq!(t1.txn_id, 1);
         assert_eq!(t1.event_ids, vec!["$one:test".to_owned()]);
@@ -1682,14 +1709,21 @@ mod tests {
             "$two:test".try_into().unwrap(),
             "$three:test".try_into().unwrap(),
         ];
-        let t2 = create_appservice_txn(&db, "as-1", e2).await.unwrap();
+        let t2 = create_appservice_txn(&db, "as-1", e2, Vec::new())
+            .await
+            .unwrap();
         assert_eq!(t2.txn_id, 2);
         assert_eq!(t2.event_ids.len(), 2);
 
         // a second AS gets its own queue head
-        let t3 = create_appservice_txn(&db, "as-2", vec!["$four:test".try_into().unwrap()])
-            .await
-            .unwrap();
+        let t3 = create_appservice_txn(
+            &db,
+            "as-2",
+            vec!["$four:test".try_into().unwrap()],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(t3.as_id, "as-2");
 
         // oldest = lowest txn_id per as_id
@@ -1711,12 +1745,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ephemeral_payload_round_trips() {
+        let db = test_db().await;
+        let edu = serde_json::json!({
+            "type": "m.typing",
+            "room_id": "!room:test",
+            "content": { "user_ids": ["@alice:test"] },
+        });
+        let txn = create_appservice_txn(&db, "as-1", Vec::new(), vec![edu.clone()])
+            .await
+            .unwrap();
+        assert!(txn.event_ids.is_empty());
+        assert_eq!(txn.ephemeral, vec![edu.clone()]);
+
+        // A retry resends the same durable payload, and an event-only txn
+        // (NULL column) decodes as no ephemeral data.
+        let oldest = get_oldest_unsent_txn(&db, "as-1").await.unwrap().unwrap();
+        assert_eq!(oldest.ephemeral, vec![edu]);
+        complete_appservice_txn(&db, "as-1", txn.txn_id)
+            .await
+            .unwrap();
+
+        let plain =
+            create_appservice_txn(&db, "as-1", vec!["$e:test".try_into().unwrap()], Vec::new())
+                .await
+                .unwrap();
+        let oldest = get_oldest_unsent_txn(&db, "as-1").await.unwrap().unwrap();
+        assert_eq!(oldest.txn_id, plain.txn_id);
+        assert!(oldest.ephemeral.is_empty());
+    }
+
+    #[tokio::test]
     async fn txn_ids_stay_monotonic() {
         let db = test_db().await;
         let mut prev = 0;
         for i in 0..5 {
             let event = OwnedEventId::try_from(format!("$ev{i}:test")).unwrap();
-            let txn = create_appservice_txn(&db, "as-1", vec![event])
+            let txn = create_appservice_txn(&db, "as-1", vec![event], Vec::new())
                 .await
                 .unwrap();
             assert!(txn.txn_id > prev, "txn ids must increase");
@@ -1731,17 +1796,27 @@ mod tests {
     #[tokio::test]
     async fn txn_ids_are_never_reissued_after_completion() {
         let db = test_db().await;
-        let t1 = create_appservice_txn(&db, "as-1", vec!["$one:test".try_into().unwrap()])
-            .await
-            .unwrap();
+        let t1 = create_appservice_txn(
+            &db,
+            "as-1",
+            vec!["$one:test".try_into().unwrap()],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         complete_appservice_txn(&db, "as-1", t1.txn_id)
             .await
             .unwrap();
         assert!(get_oldest_unsent_txn(&db, "as-1").await.unwrap().is_none());
 
-        let t2 = create_appservice_txn(&db, "as-1", vec!["$two:test".try_into().unwrap()])
-            .await
-            .unwrap();
+        let t2 = create_appservice_txn(
+            &db,
+            "as-1",
+            vec!["$two:test".try_into().unwrap()],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             t2.txn_id > t1.txn_id,
             "completed txn id {} must not be reissued as {}",

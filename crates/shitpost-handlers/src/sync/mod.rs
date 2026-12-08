@@ -429,6 +429,28 @@ pub async fn sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
         parsed.use_state_after,
     )
     .await?;
+    if filter.unread_thread_notifications_unstable() {
+        // MSC3773: a client that asked through the unstable filter spelling
+        // gets both response spellings for the per-thread map.
+        let encoded = response
+            .try_into_http_response::<Vec<u8>>()
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let mut body: Value = serde_json::from_slice(encoded.body())
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if let Some(joined) = body
+            .get_mut("rooms")
+            .and_then(Value::as_object_mut)
+            .and_then(|rooms| rooms.get_mut("join"))
+            .and_then(Value::as_object_mut)
+        {
+            for room in joined.values_mut() {
+                if let Some(threads) = room.get("unread_thread_notifications").cloned() {
+                    room["org.matrix.msc3773.unread_thread_notifications"] = threads;
+                }
+            }
+        }
+        return old_sync::json_response(&body);
+    }
     respond(response)
 }
 
@@ -1042,7 +1064,7 @@ async fn generate_joined_room(
     entry.state = state;
 
     entry.ephemeral =
-        generate_room_ephemeral(ctx, room_id, filter, since, now, typing_reset).await?;
+        generate_room_ephemeral(ctx, user_id, room_id, filter, since, now, typing_reset).await?;
     entry.account_data =
         generate_room_account_data(ctx, user_id, room_id, filter, since, now).await?;
 
@@ -2024,6 +2046,7 @@ async fn compute_state_delta(
 /// room, which after a flush is the empty set — CS-visible as "typing cleared".
 async fn generate_room_ephemeral(
     ctx: &Ctx,
+    user_id: &str,
     room_id: &str,
     filter: &FilterCollection,
     since: Option<&StreamToken>,
@@ -2073,6 +2096,10 @@ async fn generate_room_ephemeral(
     // `get_linearized_receipts_for_room` returns whole `m.receipt` EDUs
     // (Synapse `receipt_edu`) with their `room_id` still on — Synapse filters
     // first and strips `room_id` from the OUTGOING shape only.
+    //
+    // Another user's `m.read.private` receipt must not be disclosed to this
+    // recipient (Synapse `ReceiptEventSource.filter_out_private_receipts`).
+    let receipts = crate::room_events::filter_out_private_receipts(receipts, user_id);
     for receipt in receipts {
         events.push(raw_of(&receipt)?);
     }
@@ -2995,7 +3022,7 @@ async fn unused_fallback_key_types(
 /// Serialize one timeline event in the client event format: `room_id` is
 /// stripped (Synapse's `client_event=True`), `unsigned.age` is added, and the
 /// filter's `event_fields` projection is applied.
-async fn delayed_for(
+pub(crate) async fn delayed_for(
     ctx: &Ctx,
     events: &[StoredEvent],
 ) -> Result<std::collections::HashMap<String, (String, String)>> {
@@ -3099,6 +3126,7 @@ pub async fn set_typing(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     // One hint per request, after the write landed: typing is part of the
     // /sync token, so a waiter may now have something new to show.
     ctx.notify.publish("typing");
+    crate::appservice::ephemeral::notify_typing(ctx, room_id).await;
     respond(create_typing_event::v3::Response::new())
 }
 
@@ -3186,7 +3214,7 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             return Err(ApiError::invalid_param(message));
         }
     }
-    shitpost_data::repo::ephemeral::insert_receipt(
+    let position = shitpost_data::repo::ephemeral::insert_receipt(
         &ctx.database,
         &parsed.room_id,
         receipt_type,
@@ -3198,6 +3226,9 @@ pub async fn post_receipt(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     .await
     .map_err(db)?;
     ctx.notify.publish("receipts");
+    if let Some(position) = position {
+        crate::appservice::ephemeral::notify_receipt(ctx, position.stream_id).await;
+    }
     respond(create_receipt::v3::Response::new())
 }
 
@@ -3270,7 +3301,7 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         ("m.read.private", parsed.private_read_receipt.as_ref()),
     ] {
         let Some(event_id) = event_id else { continue };
-        shitpost_data::repo::ephemeral::insert_receipt(
+        let position = shitpost_data::repo::ephemeral::insert_receipt(
             &ctx.database,
             &parsed.room_id,
             receipt_type,
@@ -3281,6 +3312,9 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         )
         .await
         .map_err(db)?;
+        if let Some(position) = position {
+            crate::appservice::ephemeral::notify_receipt(ctx, position.stream_id).await;
+        }
     }
     respond(set_read_marker::v3::Response::new())
 }
@@ -3424,9 +3458,18 @@ async fn apply_presence(
         status_msg,
         currently_active: state == "online",
     };
-    shitpost_data::repo::ephemeral::update_presence(&ctx.database, std::slice::from_ref(&update))
-        .await
-        .map_err(db)?;
+    let (_, token) = shitpost_data::repo::ephemeral::update_presence(
+        &ctx.database,
+        std::slice::from_ref(&update),
+    )
+    .await
+    .map_err(db)?;
+    crate::appservice::ephemeral::notify_presence(
+        ctx,
+        std::slice::from_ref(&user_id.to_owned()),
+        token,
+    )
+    .await;
     // The live TTL is Redis-only; without Redis the durable row above is the
     // whole effect (same as the other Temp-backed limits).
     if ctx.temp.is_available() {
@@ -3688,6 +3731,7 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/1200_media.sql"),
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             let body: String = file
                 .lines()
@@ -4077,6 +4121,90 @@ mod tests {
         assert_eq!(
             entry.unread_notifications.highlight_count,
             Some(ruma::UInt::from(1u32))
+        );
+    }
+
+    /// MSC3773 response spelling: a client that asked through the unstable
+    /// filter field gets the per-thread map under BOTH keys; a stable-filter
+    /// client gets only the stable one.
+    #[tokio::test]
+    async fn unread_thread_notifications_emit_both_spellings_for_unstable_filters() {
+        const STABLE: &str = "%7B%22room%22%3A%7B%22timeline%22%3A%7B%22unread_thread_notifications%22%3Atrue%7D%7D%7D";
+        const UNSTABLE: &str = "%7B%22room%22%3A%7B%22timeline%22%3A%7B%22org.matrix.msc3773.unread_thread_notifications%22%3Atrue%7D%7D%7D";
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+             origin_server_ts, sender, stream_ordering, state_key) \
+             VALUES (2, '$msg', 'm.room.message', '!room:example.org', 0, 2, 1000, \
+             '@alice:example.org', 2, NULL)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO event_json (event_id, room_id, internal_metadata, json) \
+             VALUES ('$msg', '!room:example.org', '{}', \
+             '{\"event_id\":\"$msg\",\"room_id\":\"!room:example.org\",\"sender\":\"@alice:example.org\",\"type\":\"m.room.message\",\"origin_server_ts\":1000,\"content\":{\"msgtype\":\"m.text\",\"body\":\"hi\"}}')",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO event_push_actions (room_id, event_id, user_id, actions, \
+             stream_ordering, topological_ordering, notif, highlight, unread, thread_id) \
+             VALUES ('!room:example.org', '$msg', '@alice:example.org', '[\"notify\"]', \
+             2, 2, 0, 0, 1, '$root')",
+        )
+        .await
+        .unwrap();
+
+        let sync_with = |filter: &'static str| {
+            let ctx = &ctx;
+            async move {
+                let response = sync(
+                    ctx,
+                    request(
+                        http::Method::GET,
+                        &format!("/_matrix/client/v3/sync?timeout=0&filter={filter}"),
+                        Some("alice-token"),
+                        None,
+                    ),
+                )
+                .await
+                .expect("sync");
+                body_json(response).await
+            }
+        };
+
+        let stable = sync_with(STABLE).await;
+        let entry = &stable["rooms"]["join"]["!room:example.org"];
+        assert!(
+            entry.get("unread_thread_notifications").is_some(),
+            "the stable spelling is always used: {entry}"
+        );
+        assert!(
+            entry
+                .get("org.matrix.msc3773.unread_thread_notifications")
+                .is_none(),
+            "the unstable twin is only for unstable filters: {entry}"
+        );
+
+        let unstable = sync_with(UNSTABLE).await;
+        let entry = &unstable["rooms"]["join"]["!room:example.org"];
+        assert_eq!(
+            entry["unread_thread_notifications"],
+            entry["org.matrix.msc3773.unread_thread_notifications"],
+            "an unstable filter gets both spellings with the same map: {entry}"
         );
     }
 
@@ -7491,6 +7619,7 @@ mod tests {
 
         let unfiltered = generate_room_ephemeral(
             &ctx,
+            "@alice:example.org",
             "!room:example.org",
             &FilterCollection::new(FilterDefinition::default()),
             None,
@@ -7510,10 +7639,17 @@ mod tests {
         // drops it.
         let raw = json!({ "room": { "ephemeral": { "org.matrix.labels": ["pin"] } } });
         let filter = FilterCollection::from_raw(FilterDefinition::default(), &raw);
-        let filtered =
-            generate_room_ephemeral(&ctx, "!room:example.org", &filter, None, &now, false)
-                .await
-                .expect("ephemeral");
+        let filtered = generate_room_ephemeral(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            None,
+            &now,
+            false,
+        )
+        .await
+        .expect("ephemeral");
         assert!(
             filtered.events.is_empty(),
             "room.ephemeral org.matrix.labels must drop an unlabelled EDU \
@@ -7525,10 +7661,98 @@ mod tests {
         // "any labels filter empties the block".
         let raw = json!({ "room": { "ephemeral": { "org.matrix.not_labels": ["pin"] } } });
         let filter = FilterCollection::from_raw(FilterDefinition::default(), &raw);
-        let kept = generate_room_ephemeral(&ctx, "!room:example.org", &filter, None, &now, false)
-            .await
-            .expect("ephemeral");
+        let kept = generate_room_ephemeral(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            None,
+            &now,
+            false,
+        )
+        .await
+        .expect("ephemeral");
         assert_eq!(kept.events.len(), 1);
+    }
+
+    /// Another user's `m.read.private` receipt must not be disclosed to this
+    /// recipient (Synapse `ReceiptEventSource.filter_out_private_receipts`);
+    /// its owner still sees it.
+    #[tokio::test]
+    async fn private_receipts_only_reach_their_owner() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO receipts_linearized (stream_id, room_id, receipt_type, user_id, \
+             event_id, event_stream_ordering, thread_id, data, instance_name) \
+             VALUES (1, '!room:example.org', 'm.read', '@bob:example.org', '$public', 10, \
+             '', '{}', 'master'), \
+             (2, '!room:example.org', 'm.read.private', '@bob:example.org', '$private', 11, \
+             '', '{}', 'master')",
+        )
+        .await
+        .unwrap();
+        let now = StreamToken {
+            receipt_key: MultiWriterStreamToken {
+                stream: 100,
+                instance_map: BTreeMap::new(),
+            },
+            ..Default::default()
+        };
+        let for_user = |user: &'static str| {
+            let ctx = &ctx;
+            let now = &now;
+            async move {
+                generate_room_ephemeral(
+                    ctx,
+                    user,
+                    "!room:example.org",
+                    &FilterCollection::new(FilterDefinition::default()),
+                    None,
+                    now,
+                    false,
+                )
+                .await
+                .expect("ephemeral")
+            }
+        };
+        let events_of = |ephemeral: &Ephemeral| -> Vec<Value> {
+            ephemeral
+                .events
+                .iter()
+                .map(|raw| serde_json::from_str(raw.json().get()).unwrap())
+                .collect()
+        };
+
+        let alice = events_of(&for_user("@alice:example.org").await);
+        assert_eq!(alice.len(), 1);
+        assert!(alice[0]["content"].get("$public").is_some());
+        assert!(
+            alice[0]["content"].get("$private").is_none(),
+            "another user's private receipt leaked: {}",
+            alice[0]
+        );
+
+        let bob = events_of(&for_user("@bob:example.org").await);
+        assert_eq!(bob.len(), 1);
+        assert!(bob[0]["content"].get("$public").is_some());
+        assert!(
+            bob[0]["content"].get("$private").is_some(),
+            "the owner must see their private receipt: {}",
+            bob[0]
+        );
     }
 
     /// Synapse `FilterCollection.filter_room_account_data`
@@ -7663,10 +7887,17 @@ mod tests {
             FilterCollection::from_raw(definition, &raw)
         };
         let filter = collection(json!({ "room": { "ephemeral": { "types": ["m.typing"] } } }));
-        let filtered =
-            generate_room_ephemeral(&ctx, "!room:example.org", &filter, None, &now, false)
-                .await
-                .expect("ephemeral");
+        let filtered = generate_room_ephemeral(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            None,
+            &now,
+            false,
+        )
+        .await
+        .expect("ephemeral");
         assert!(
             filtered.events.is_empty(),
             "room.ephemeral types:[\"m.typing\"] must drop an m.receipt EDU \
@@ -7681,9 +7912,17 @@ mod tests {
         // The matching type is kept — the rule is an allowlist, not a
         // blanket reject.
         let filter = collection(json!({ "room": { "ephemeral": { "types": ["m.receipt"] } } }));
-        let kept = generate_room_ephemeral(&ctx, "!room:example.org", &filter, None, &now, false)
-            .await
-            .expect("ephemeral");
+        let kept = generate_room_ephemeral(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            None,
+            &now,
+            false,
+        )
+        .await
+        .expect("ephemeral");
         assert_eq!(kept.events.len(), 1);
     }
 

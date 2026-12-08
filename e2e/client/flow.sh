@@ -441,7 +441,7 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-sub.json -w '%{http_code}
     && ok "thread subscription" || no "thread subscription ($status)"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-get.json -w '%{http_code}' \
     "$BASE$THREAD_URI" -H "Authorization: Bearer $ALICE")
-[ "$status" = "200" ] && [ "$(json /tmp/thread-get.json .subscribed)" = "true" ] \
+[ "$status" = "200" ] && [ "$(jq -r .automatic /tmp/thread-get.json)" = "false" ] \
     && ok "thread subscription read" || no "thread subscription read ($status: $(cat /tmp/thread-get.json 2>/dev/null))"
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/thread-del.json -w '%{http_code}' \
     -X DELETE "$BASE$THREAD_URI" -H "Authorization: Bearer $ALICE")

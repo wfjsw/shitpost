@@ -288,6 +288,7 @@ pub async fn enqueue_event_for_appservices(
                     .parse()
                     .map_err(|error| DbErr::Custom(format!("event_id: {error}")))?,
             ],
+            Vec::new(),
         )
         .await?;
         queued.push(txn.as_id);
@@ -421,7 +422,7 @@ async fn drain_service_locked(ctx: &Ctx, service: &ApplicationService, token: &s
             None => return Ok(()),
         };
 
-        match send_txn(ctx, service, &txn.event_ids, txn.txn_id).await {
+        match send_txn(ctx, service, &txn.event_ids, &txn.ephemeral, txn.txn_id).await {
             Ok(true) => {
                 repo::appservice::complete_appservice_txn(&ctx.database, &service.id, txn.txn_id)
                     .await
@@ -480,6 +481,7 @@ async fn send_txn(
     ctx: &Ctx,
     service: &ApplicationService,
     event_ids: &[String],
+    ephemeral: &[Value],
     txn_id: i64,
 ) -> Result<bool> {
     let Some(url) = service.url.as_deref().filter(|url| !url.is_empty()) else {
@@ -510,10 +512,10 @@ async fn send_txn(
     let mut body = serde_json::Map::new();
     body.insert("events".to_owned(), Value::Array(events));
     if service.supports_ephemeral {
-        // Ephemeral fan-out (typing / receipts / presence) is a separate
-        // stream follower and is not wired yet; the key is present only for
-        // ASes that declared support, matching the transaction shape.
-        body.insert("ephemeral".to_owned(), Value::Array(Vec::new()));
+        // Always present for a supporting AS, even when empty: Synapse
+        // `ApplicationServiceApi.push_bulk` keys it on the flag alone. The
+        // payload is the durable txn's own copy, so a retry resends it.
+        body.insert("ephemeral".to_owned(), Value::Array(ephemeral.to_vec()));
     }
 
     let endpoint = outbound::as_endpoint(url, &format!("/transactions/{txn_id}"));

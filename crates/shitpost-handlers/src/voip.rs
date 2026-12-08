@@ -686,6 +686,13 @@ mod tests {
         )) {
             db.execute_unprepared(&statement).await.expect("appservice");
         }
+        for statement in split_sql(include_str!(
+            "../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"
+        )) {
+            db.execute_unprepared(&statement)
+                .await
+                .expect("appservice ephemeral");
+        }
         db
     }
 

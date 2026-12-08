@@ -930,7 +930,10 @@ pub async fn get_user_profile(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
 /// an unset `displayname` / `avatar_url` on a profile row that exists answers
 /// `200` with a **JSON null** (`get_displayname` returns `None`), while a
 /// missing custom field answers `404 M_NOT_FOUND "Profile was not found"`
-/// (the storage lookup raises 404).
+/// (the storage lookup raises 404). The remote profile is the same contract:
+/// the federation query is asked for the field, and a custom field the remote
+/// omits from its body is a 404 while an omitted static field stays a 200
+/// null.
 pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let (parts, body) = request.into_parts();
     let (user_arg, key_arg) = profile_path_args(parts.uri.path());
@@ -945,11 +948,17 @@ pub async fn get_profile_field(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
 
     if !is_local(ctx, &target) {
         let profile = remote_profile(ctx, &target, Some(&field)).await?;
+        let value = match profile.get(&field) {
+            Some(value) => value.clone(),
+            // The remote omits absent custom keys, the same 404 a local
+            // missing key raises.
+            None if !matches!(field.as_str(), "displayname" | "avatar_url") => {
+                return Err(ApiError::not_found("Profile was not found"));
+            }
+            None => Value::Null,
+        };
         let mut object = Map::new();
-        object.insert(
-            field.clone(),
-            profile.get(&field).cloned().unwrap_or(Value::Null),
-        );
+        object.insert(field, value);
         return json_body(StatusCode::OK, Value::Object(object));
     }
 
@@ -1262,6 +1271,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
         ] {
             for statement in split_sql(migration) {
@@ -1636,6 +1646,61 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await, json!({"displayname": null}));
+    }
+
+    #[tokio::test]
+    async fn get_profile_field_returns_a_remote_custom_key_when_present() {
+        let mock = spawn_profile(200, json!({"com.example.custom": "value"})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!(
+            "/_matrix/client/v3/profile/@bob:{}/com.example.custom",
+            mock.addr
+        );
+        let response = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({"com.example.custom": "value"})
+        );
+        let query = &mock.queries.lock().unwrap()[0];
+        // The field name is percent-encoded on the wire (dots too).
+        assert!(query.contains("field=com%2Eexample%2Ecustom"), "{query}");
+    }
+
+    #[tokio::test]
+    async fn get_profile_field_404s_for_an_absent_remote_custom_key() {
+        let mock = spawn_profile(200, json!({})).await;
+        let ctx = federation_ctx().await;
+        let uri = format!(
+            "/_matrix/client/v3/profile/@bob:{}/com.example.custom",
+            mock.addr
+        );
+        let error = get_profile_field(&ctx, request(http::Method::GET, &uri, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn get_profile_field_404s_for_an_absent_local_custom_key() {
+        let ctx = test_ctx().await;
+        user_with_token(&ctx, "@alice:example.org", "tok").await;
+        let error = get_profile_field(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/profile/@alice:example.org/com.example.custom",
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(error_json(&error)["errcode"], "M_NOT_FOUND");
     }
 
     #[tokio::test]

@@ -313,12 +313,14 @@ pub struct ApplicationService {
     pub ip_range_whitelist: Option<String>,
 }
 
-/// `application_services_txns` row: only event ids are persisted (Synapse).
+/// `application_services_txns` row: event ids plus the ephemeral EDU payload
+/// (Synapse persists both so a retry cannot lose them).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplicationServiceTxn {
     pub as_id: String,
     pub txn_id: i64,
     pub event_ids: Vec<String>,
+    pub ephemeral: Vec<JsonValue>,
 }
 
 /// AS connectivity state as the scheduler stores it.

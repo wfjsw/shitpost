@@ -175,7 +175,7 @@ pub async fn get_thread_subscription(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
     .await
     .map_err(|error| ApiError::internal_error(error.to_string()))?
     .ok_or_else(not_found)?;
-    let body = json!({ "subscribed": true, "automatic": subscription.automatic });
+    let body = json!({ "automatic": subscription.automatic });
     Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/json")
@@ -342,6 +342,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/1700_threads.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
@@ -575,6 +576,51 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_subscription_body_carries_only_the_contract_fields() {
+        let ctx = test_ctx().await;
+        seed(&ctx).await;
+
+        // An automatic subscription (no row yet) reports `automatic: true`.
+        put_thread_subscription(
+            &ctx,
+            request(
+                "PUT",
+                &stable_path(),
+                Some(json!({ "automatic": "$cause:example.org" })),
+            ),
+        )
+        .await
+        .unwrap();
+        let response = get_thread_subscription(&ctx, request("GET", &stable_path(), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // `subscribed` is not part of the contract: success is implicit.
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "automatic": true })
+        );
+
+        // A manual PUT upgrades the subscription and clears the flag.
+        put_thread_subscription(&ctx, request("PUT", &stable_path(), Some(json!({}))))
+            .await
+            .unwrap();
+        let response = get_thread_subscription(&ctx, request("GET", &stable_path(), None))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "automatic": false })
+        );
     }
 
     #[tokio::test]

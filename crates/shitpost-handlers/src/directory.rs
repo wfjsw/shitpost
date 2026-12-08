@@ -3737,7 +3737,7 @@ pub async fn set_room_alias(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         .map(axum::body::Body::from))
 }
 
-async fn reserve_alias(ctx: &Ctx, alias: &str, room_id: &str) -> Result<()> {
+pub(crate) async fn reserve_alias(ctx: &Ctx, alias: &str, room_id: &str) -> Result<()> {
     let Some(cluster) = &ctx.cluster else {
         return Ok(());
     };
@@ -3754,7 +3754,7 @@ async fn reserve_alias(ctx: &Ctx, alias: &str, room_id: &str) -> Result<()> {
     }
 }
 
-async fn release_alias(ctx: &Ctx, alias: &str, room_id: &str) {
+pub(crate) async fn release_alias(ctx: &Ctx, alias: &str, room_id: &str) {
     if let Some(cluster) = &ctx.cluster
         && let Err(error) = cluster.release_alias(alias, room_id).await
     {
@@ -3949,6 +3949,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/1500_appservice.sql"),
+            include_str!("../../shitpost-data/src/migrations/1510_appservice_ephemeral.sql"),
         ] {
             for statement in split_sql(migration) {
                 database

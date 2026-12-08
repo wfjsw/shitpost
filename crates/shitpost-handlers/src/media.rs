@@ -89,7 +89,12 @@ pub async fn get_config_authed(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
 /// implicit — this endpoint exists precisely to serve authenticated media).
 pub async fn get_content_authed(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _session = authed_session(ctx, &request).await?;
+    let raw = request.uri().clone();
+    let redirect = allow_redirect(raw.query().unwrap_or_default());
     let request = parse_request::<get_content_authed_api::v1::Request>(request, 2)?;
+    if redirect {
+        return redirect_to_download(&raw);
+    }
     serve_local_media(
         ctx,
         &request.server_name,
@@ -109,7 +114,12 @@ pub async fn get_content_override_name_authed(
     request: HttpRequest<Bytes>,
 ) -> Result<Response> {
     let _session = authed_session(ctx, &request).await?;
+    let raw = request.uri().clone();
+    let redirect = allow_redirect(raw.query().unwrap_or_default());
     let request = parse_request::<get_content_as_filename_authed_api::v1::Request>(request, 3)?;
+    if redirect {
+        return redirect_to_download(&raw);
+    }
     serve_local_media(
         ctx,
         &request.server_name,
@@ -248,9 +258,13 @@ pub async fn get_config(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 /// `authenticated` is a 404 here (MSC3916 frozen unauth access).
 #[allow(deprecated)]
 pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let raw = request.uri().clone();
     let request = parse_request::<get_content::v3::Request>(request, 2)?;
     if !request.allow_remote && request.server_name != ctx.config.server_name {
         return Err(media_missing());
+    }
+    if request.allow_redirect {
+        return redirect_to_download(&raw);
     }
     serve_local_media(
         ctx,
@@ -268,9 +282,13 @@ pub async fn get_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 /// Synapse: `rest/media/download_resource.py` with `file_name`.
 #[allow(deprecated)]
 pub async fn get_content_override_name(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
+    let raw = request.uri().clone();
     let request = parse_request::<get_content_as_filename::v3::Request>(request, 3)?;
     if !request.allow_remote && request.server_name != ctx.config.server_name {
         return Err(media_missing());
+    }
+    if request.allow_redirect {
+        return redirect_to_download(&raw);
     }
     serve_local_media(
         ctx,
@@ -482,7 +500,8 @@ async fn serve_local_media(
             )
         }
     };
-    respond_with_media(file.to_vec(), &media_type, upload_name.as_deref())
+    let inline = inline_safe(&media_type);
+    respond_with_media(file.to_vec(), &media_type, upload_name.as_deref(), inline)
 }
 
 /// Serve a stored or on-demand thumbnail (`getContentThumbnail*`).
@@ -556,7 +575,7 @@ async fn serve_thumbnail(
     if let Some(info) = picked {
         let key = store::thumbnail_key(media_id, info.width, info.height, &info.method);
         if let Some(bytes) = ctx.objects.get(&key).await? {
-            return respond_with_media(bytes.to_vec(), &info.thumbnail_type, None);
+            return respond_with_media(bytes.to_vec(), &info.thumbnail_type, None, true);
         }
         let path = storage::local_thumbnail_path(
             &ctx.config.media.media_store_path,
@@ -569,7 +588,7 @@ async fn serve_thumbnail(
         if let Some(bytes) = storage::read_file(&path)
             .map_err(|error| ApiError::internal_error(error.to_string()))?
         {
-            return respond_with_media(bytes, &info.thumbnail_type, None);
+            return respond_with_media(bytes, &info.thumbnail_type, None, true);
         }
         // Row without a file: fall through and regenerate, as Synapse does
         // after a partial disk cleanup.
@@ -626,7 +645,7 @@ async fn serve_thumbnail(
     .await
     .map_err(db_error)?;
 
-    respond_with_media(generated, &desired_type, None)
+    respond_with_media(generated, &desired_type, None, true)
 }
 
 /// Serve (and cache) a download from another server over federation.
@@ -647,10 +666,12 @@ async fn serve_remote_media(
     )
     .await?;
     let upload_name = name_override.map(str::to_owned).or(part.upload_name);
+    let inline = inline_safe(&part.content_type);
     respond_with_media(
         part.bytes.to_vec(),
         &part.content_type,
         upload_name.as_deref(),
+        inline,
     )
 }
 
@@ -684,7 +705,7 @@ async fn serve_remote_thumbnail(
         allow_authenticated,
     )
     .await?;
-    respond_with_media(part.bytes.to_vec(), &part.content_type, None)
+    respond_with_media(part.bytes.to_vec(), &part.content_type, None, true)
 }
 
 /// Synapse `get_local_media_info`: the metadata gate every serve path passes
@@ -1028,17 +1049,67 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Synapse `INLINE_CONTENT_TYPES` (`media/_base.py`): the media types a browser
+/// may display instead of downloading. Only the type and subtype matter; any
+/// parameters are ignored.
+fn inline_safe(media_type: &str) -> bool {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("image/")
+        || essence.starts_with("text/")
+        || essence.starts_with("audio/")
+        || essence.starts_with("video/")
+        || essence == "application/pdf"
+}
+
+/// `allow_redirect=true` from a raw query. ruma's authenticated-media request
+/// types predate the MSC3860 parameter, so it is read off the URI there.
+fn allow_redirect(query: &str) -> bool {
+    query.split('&').any(|pair| pair == "allow_redirect=true")
+}
+
+/// `allow_redirect=true` (MSC3860) answers before any bytes are read: a `307`
+/// back to the same download path with `allow_redirect=false`, so the client
+/// fetches the bytes itself.
+fn redirect_to_download(uri: &http::Uri) -> Result<Response> {
+    let mut pairs: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("allow_redirect="))
+        .collect();
+    pairs.push("allow_redirect=false");
+    let location = format!("{}?{}", uri.path(), pairs.join("&"));
+    http::Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, location)
+        .body(axum::body::Body::empty())
+        .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
 /// Serve bytes with Synapse's content headers: `Content-Type`,
 /// `Content-Disposition`, CORP, and the sandbox CSP
 /// (`_base.respond_with_responder` + `download_resource.py` headers).
+///
+/// `inline` is the disposition decision: thumbnails are always `inline`,
+/// downloads use [`inline_safe`] on their media type.
 #[allow(deprecated)]
 fn respond_with_media(
     file: Vec<u8>,
     media_type: &str,
     upload_name: Option<&str>,
+    inline: bool,
 ) -> Result<Response> {
-    let disposition = ContentDisposition::new(ContentDispositionType::Attachment)
-        .with_filename(upload_name.map(str::to_owned));
+    let disposition = ContentDisposition::new(if inline {
+        ContentDispositionType::Inline
+    } else {
+        ContentDispositionType::Attachment
+    })
+    .with_filename(upload_name.map(str::to_owned));
     let response = get_content::v3::Response::new(file, media_type.to_owned(), disposition);
     let response = response.try_into_http_response::<Vec<u8>>()?;
     Ok(with_media_headers(response).map(axum::body::Body::from))

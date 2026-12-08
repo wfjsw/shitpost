@@ -6,11 +6,11 @@
 //! `storage/databases/main/appservice.py` `create_appservice_txn` /
 //! `get_oldest_unsent_txn` / `complete_appservice_txn`.
 //!
-//! Only the event id list is persisted — Synapse's ephemeral / to-device /
-//! one-time-key / unused-fallback / device-list payloads are NOT carried (they
-//! are ephemeral and left empty on catch-up in Synapse too). Rows are deleted
-//! when the AS accepts the transaction; the lowest `txn_id` per `as_id` is the
-//! retry head.
+//! The event id list and — since `migrations/1510_appservice_ephemeral.sql` —
+//! the ephemeral EDU payload are persisted. Synapse's to-device /
+//! one-time-key / unused-fallback / device-list payloads are still not carried
+//! (left empty on catch-up in Synapse too). Rows are deleted when the AS
+//! accepts the transaction; the lowest `txn_id` per `as_id` is the retry head.
 //!
 //! Primary key: Synapse declares NO PRIMARY KEY — the natural key is the
 //! unique index `application_services_txns_as_id_txn_id_key (as_id, txn_id)`.
@@ -40,6 +40,8 @@ pub struct Model {
     pub txn_id: Idx,
     /// JSON array of event_id strings.
     pub event_ids: String,
+    /// JSON array of transaction `ephemeral` EDUs, NULL when none.
+    pub ephemeral: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, EnumIter, DeriveRelation)]
