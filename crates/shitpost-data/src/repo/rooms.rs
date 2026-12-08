@@ -995,6 +995,102 @@ pub async fn get_rooms_for_retention_period_in_range(
     Ok(out)
 }
 
+/// Delete the non-state events in `room_id` whose `origin_server_ts` is before
+/// `cutoff_ts`, together with their event-scoped rows. The caller supplies the
+/// cutoff from the live retention policy and runs the whole purge in one
+/// transaction.
+///
+/// Forward extremities (and the newest stored event, when a fixture has no
+/// extremity rows) are retained even when expired. This is the MSC1763
+/// exception which leaves a `prev_events` target for the next event. State
+/// events are deliberately not candidates: retention applies to timeline
+/// events, while current state must remain available for auth and visibility.
+///
+/// A temporary table keeps the candidate set fixed while the related rows are
+/// removed. In particular, deleting an event must not make a subsequent
+/// delete's `IN` subquery choose a different set of events.
+pub async fn purge_expired_events_for_room(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    cutoff_ts: i64,
+) -> Result<u64, DbErr> {
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "DROP TABLE IF EXISTS retention_events_to_purge",
+        [],
+    ))
+    .await?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "CREATE TEMPORARY TABLE retention_events_to_purge (event_id VARCHAR(255) NOT NULL PRIMARY KEY)",
+        [],
+    ))
+    .await?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "INSERT INTO retention_events_to_purge (event_id) \
+         SELECT e.event_id FROM events AS e \
+         WHERE e.room_id = ? AND e.state_key IS NULL \
+           AND e.origin_server_ts IS NOT NULL AND e.origin_server_ts < ? \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM event_forward_extremities AS f \
+               WHERE f.room_id = e.room_id AND f.event_id = e.event_id \
+           ) \
+           AND EXISTS ( \
+               SELECT 1 FROM events AS newer \
+               WHERE newer.room_id = e.room_id \
+                 AND newer.stream_ordering > e.stream_ordering \
+           )",
+        [v(room_id), Value::from(cutoff_ts)],
+    ))
+    .await?;
+
+    // The relation/redaction tables have references in both directions. Drop
+    // rows which either belong to a purged event or point at one; leaving the
+    // latter behind would retain an event id after its event row disappeared.
+    let statements = [
+        "DELETE FROM event_relations WHERE event_id IN (SELECT event_id FROM retention_events_to_purge) OR relates_to_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM redactions WHERE event_id IN (SELECT event_id FROM retention_events_to_purge) OR redacts IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_labels WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_search WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_txn_id_device_id WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_auth WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_forward_extremities WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM stream_ordering_to_exterm WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_to_state_groups WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_auth_chain_links \
+         WHERE origin_chain_id IN ( \
+             SELECT chain_id FROM event_auth_chains \
+             WHERE event_id IN (SELECT event_id FROM retention_events_to_purge) \
+         ) OR target_chain_id IN ( \
+             SELECT chain_id FROM event_auth_chains \
+             WHERE event_id IN (SELECT event_id FROM retention_events_to_purge) \
+         )",
+        "DELETE FROM event_auth_chains WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+        "DELETE FROM event_json WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+    ];
+    for sql in statements {
+        txn.execute_raw(crate::repo::sql_stmt(txn.get_database_backend(), sql, []))
+            .await?;
+    }
+
+    let deleted = txn
+        .execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "DELETE FROM events WHERE event_id IN (SELECT event_id FROM retention_events_to_purge)",
+            [],
+        ))
+        .await?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "DROP TABLE IF EXISTS retention_events_to_purge",
+        [],
+    ))
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
 // ---------------------------------------------------------------------------
 // room_stats_*
 // ---------------------------------------------------------------------------
@@ -3311,7 +3407,8 @@ mod tests {
                 room_id TEXT NOT NULL DEFAULT '',
                 type TEXT NOT NULL DEFAULT '',
                 state_key TEXT,
-                depth BIGINT NOT NULL DEFAULT 0
+                depth BIGINT NOT NULL DEFAULT 0,
+                origin_server_ts BIGINT
             )",
         )
         .await
@@ -3324,6 +3421,15 @@ mod tests {
         )
         .await
         .expect("event_json fixture");
+        for sql in [
+            "CREATE TABLE event_relations (event_id TEXT NOT NULL, relates_to_id TEXT NOT NULL, relation_type TEXT)",
+            "CREATE TABLE redactions (event_id TEXT NOT NULL, redacts TEXT NOT NULL)",
+            "CREATE TABLE event_labels (event_id TEXT NOT NULL, label TEXT NOT NULL)",
+            "CREATE TABLE event_search (event_id TEXT, room_id TEXT)",
+            "CREATE TABLE event_txn_id_device_id (event_id TEXT NOT NULL, room_id TEXT NOT NULL)",
+        ] {
+            db.execute_unprepared(sql).await.expect("event fixture");
+        }
         db.execute_unprepared(
             "CREATE TABLE event_to_state_groups (
                 event_id TEXT NOT NULL,
@@ -3580,6 +3686,64 @@ mod tests {
             .unwrap();
         let policy = get_retention_policy_for_room(&db, "!a:test").await.unwrap();
         assert_eq!(policy.min_lifetime, Some(1500));
+    }
+
+    #[tokio::test]
+    async fn purge_expired_events_deletes_non_state_rows_before_cutoff() {
+        let db = test_db().await;
+        insert_event(&db, "$old", "!a:test", "m.room.message", "", 1, 1).await;
+        insert_event(&db, "$latest", "!a:test", "m.room.message", "", 2, 2).await;
+        insert_event(&db, "$state", "!a:test", "m.room.topic", "", 3, 3).await;
+        db.execute_unprepared(
+            "UPDATE events SET state_key = NULL, origin_server_ts = 100 WHERE event_id = '$old'; \
+             UPDATE events SET state_key = NULL, origin_server_ts = 900 WHERE event_id = '$latest'; \
+             UPDATE events SET origin_server_ts = 100 WHERE event_id = '$state'",
+        )
+        .await
+        .unwrap();
+        for event_id in ["$old", "$latest", "$state"] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO event_json (event_id, json) VALUES ('{event_id}', '{{}}')"
+            ))
+            .await
+            .unwrap();
+        }
+        db.execute_unprepared(
+            "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+             VALUES ('$old', '$latest', 'm.thread')",
+        )
+        .await
+        .unwrap();
+
+        let txn = db.begin().await.unwrap();
+        let deleted = purge_expired_events_for_room(&txn, "!a:test", 500)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(deleted, 1);
+
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT event_id FROM events ORDER BY event_id",
+            ))
+            .await
+            .unwrap();
+        let ids: Vec<String> = rows
+            .into_iter()
+            .map(|row| row.try_get("", "event_id").unwrap())
+            .collect();
+        assert_eq!(ids, ["$latest", "$state"]);
+        for table in ["event_json", "event_relations"] {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    format!("SELECT event_id FROM {table} WHERE event_id = '$old'"),
+                ))
+                .await
+                .unwrap();
+            assert!(row.is_none(), "old event remained in {table}");
+        }
     }
 
     #[tokio::test]

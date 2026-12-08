@@ -55,7 +55,7 @@
    ],
    "extra_tables": [],
    "repo_module": "devices",
-   "notes": "device_lists_remote_* kept because the schema already lists them; NO CS path writes them and they stay empty (federation seam, not half-implemented: no readers pretend they work). dehydrated_devices and device_federation_* are BANNED and absent. device_lists_stream is the local device-list stream. delete_devices does not cascade; the handler opens the txn and calls keys+auth+to_device deletes."
+   "notes": "device_lists_remote_* are federation-written (remote /keys/query responses, inbound device-list changes) and read by POST /keys/query for remote users. dehydrated_devices and device_federation_* are BANNED and absent. device_lists_stream is the local device-list stream. delete_devices does not cascade; the handler opens the txn and calls keys+auth+to_device deletes."
   },
   {
    "name": "rooms",
@@ -101,7 +101,7 @@
     "event_labels"
    ],
    "repo_module": "events",
-   "notes": "stream_positions/instance_map MOVED to streams. ADDED the four contested tables (Synapse storage/databases/main/{events,relations,search}.py). events KEEPS rejection_reason (TEXT NULL) and outlier (BOOL NOT NULL DEFAULT false) - Synapse schema fidelity so stream.py's 'NOT outlier AND rejection_reason IS NULL' ports verbatim; local persist always writes false/NULL and never calls mark_event_rejected. The legacy rejections table is NOT created (events.rejection_reason is the single rejection store; Synapse delta 68/01 intent). event_search is written by the persist path (store_search_entries_txn cut) with dialect FTS: PG tsvector+GIN, SQLite fts4, MySQL LIKE over concatenated value."
+   "notes": "stream_positions/instance_map MOVED to streams. ADDED the four contested tables (Synapse storage/databases/main/{events,relations,search}.py). events KEEPS rejection_reason (TEXT NULL) and outlier (BOOL NOT NULL DEFAULT false) - Synapse schema fidelity so stream.py's 'NOT outlier AND rejection_reason IS NULL' ports verbatim. Accepted local persist writes false/NULL; local auth failures and inbound federation rejections go through persist_rejected_event_txn (outlier=true, rejection_reason set via mark_event_rejected_txn). The legacy rejections table is NOT created (events.rejection_reason is the single rejection store; Synapse delta 68/01 intent). event_search is written by the persist path (store_search_entries_txn cut) with dialect FTS: PG tsvector+GIN, SQLite fts4, MySQL LIKE over concatenated value."
   },
   {
    "name": "state",
@@ -146,7 +146,7 @@
    ],
    "extra_tables": [],
    "repo_module": "ephemeral",
-   "notes": "presence_stream is the durable presence stream; presence liveness is Redis TTL (hint only). Typing is NEVER SQL. receipts thread_id sentinel '' (NOT NULL) for unthreaded so UNIQUE is total on MySQL."
+   "notes": "presence_stream is the durable presence state (rows written by /sync and setPresence, carrying last_active_ts/last_user_sync_ts); Redis liveness is a TTL hint only. Typing is NEVER SQL. receipts thread_id sentinel '' (NOT NULL) for unthreaded so UNIQUE is total on MySQL."
   },
   {
    "name": "account_data",
@@ -204,7 +204,7 @@
    ],
    "extra_tables": [],
    "repo_module": "media",
-   "notes": "remote_media_cache* kept (already listed) but NEVER populated: remote mxc is a 404 M_NOT_FOUND seam, not a fake fetch. quarantined_media_changes carries the quarantined_media stream (StreamToken.quarantined_media_key). Url preview is real outbound HTTP via shitpost-http when url_preview_enabled."
+   "notes": "remote_media_cache* are populated by the signed federation download/thumbnail path and left cold only when the client passes allow_remote=false; a cold remote mxc then 404s locally. quarantined_media_changes carries the quarantined_media stream (StreamToken.quarantined_media_key). Url preview is real outbound HTTP via shitpost-http when url_preview_enabled."
   },
   {
    "name": "push",
@@ -808,7 +808,7 @@
    "group": "keys",
    "handler_fn": "query_keys",
    "synapse": "synapse/rest/client/keys.py:KeyQueryServlet + synapse/handlers/e2e_keys.py",
-   "notes": "Local users only; remote users return empty (federation seam)."
+   "notes": "Local devices from SQL; remote devices from device_lists_remote_cache after the federation key query, unknown users omitted."
   },
   {
    "op": "uploadCrossSigningSignatures",
@@ -878,7 +878,7 @@
    "group": "media",
    "handler_fn": "get_content_override_name_authed",
    "synapse": "synapse/rest/client/media.py + synapse/rest/media/download_resource.py",
-   "notes": "Same remote-media seam."
+   "notes": "Remote mxc fetched over signed federation download and cached, as getContentAuthed."
   },
   {
    "op": "getUrlPreviewAuthed",
@@ -913,7 +913,7 @@
    "group": "media",
    "handler_fn": "get_content",
    "synapse": "synapse/rest/media/download_resource.py",
-   "notes": "Remote-media seam as getContentAuthed."
+   "notes": "As getContentAuthed: remote mxc fetched over federation and cached."
   },
   {
    "op": "getContentOverrideName",
@@ -1004,7 +1004,7 @@
    "group": "moderation",
    "handler_fn": "report_event",
    "synapse": "synapse/rest/client/reporting.py:ReportEventRestServlet + synapse/handlers/reports.py",
-   "notes": "event_reports; rejected/outlier events are excluded (always-true filters, see events-rejection-outlier)."
+   "notes": "event_reports; rejected/outlier/soft-failed events are excluded (real outlier, rejection_reason and soft_failed predicates, see events-rejection-outlier)."
   },
   {
    "op": "reportUser",
@@ -1228,7 +1228,7 @@
    "group": "room-membership",
    "handler_fn": "join_room",
    "synapse": "synapse/rest/client/room.py:JoinRoomAliasServlet + synapse/handlers/room_member.py:update_membership",
-   "notes": "txnId; restricted-join authoriser injection per Synapse; third_party_signed is a federation SEAM (400 not supported)."
+   "notes": "txnId; restricted-join authoriser injection per Synapse; third_party_signed is redeemed via federation_third_party::redeem_signed_invite (live invite token, sender/mxid match, signature verify; M_EXPIRED/403 shapes)."
   },
   {
    "op": "knockRoom",
@@ -1249,7 +1249,7 @@
    "group": "room-membership",
    "handler_fn": "forget_room",
    "synapse": "synapse/rest/client/room.py:RoomForgetRestServlet + synapse/handlers/room_member.py",
-   "notes": "Sets room_memberships.forgotten; rooms_forgotten is NOT a table."
+   "notes": "Marks every room_memberships row for (user, room) forgotten=1; get_forgotten_rooms_for_user treats a room as forgotten only when every row is forgotten, and a later join inserts forgotten=0. rooms_forgotten is NOT a table."
   },
   {
    "op": "inviteUser",
@@ -1340,14 +1340,14 @@
    "group": "rooms",
    "handler_fn": "create_room",
    "synapse": "synapse/rest/client/room.py:RoomCreateRestServlet + synapse/handlers/room.py:RoomCreationHandler",
-   "notes": "room_version < 6 rejected (400 M_UNSUPPORTED_ROOM_VERSION). Presets/creation_content/power_level_content_override per Synapse."
+   "notes": "Versions 1-12 accepted; 1 resolves with the local state-res v1 resolver, 2+ with ruma v2. Unknown versions are 400 M_UNSUPPORTED_ROOM_VERSION. Presets/creation_content/power_level_content_override per Synapse."
   },
   {
    "op": "upgradeRoom",
    "group": "rooms",
    "handler_fn": "upgrade_room",
    "synapse": "synapse/rest/client/room_upgrade_rest_servlet.py + synapse/handlers/room.py",
-   "notes": "m.room.tombstone + old_room join via the persist pipeline; room_version allowlist 6+."
+   "notes": "m.room.tombstone + old_room join via the persist pipeline; room_version allowlist 1-12 (+ MSC4242)."
   },
   {
    "op": "setRoomStateWithKey",
@@ -1527,7 +1527,7 @@
   },
   {
    "id": "events-rejection-outlier",
-   "decision": "KEEP both columns on events: rejection_reason TEXT NULL, outlier BOOL NOT NULL DEFAULT false. SYNAPSE WINS over placement_notes' drop (tie-breaker rule 1). Consequence: timeline/state SQL ports verbatim ('NOT events.outlier AND events.rejection_reason IS NULL' as in storage/databases/main/stream.py). Local persist ALWAYS writes outlier=false, rejection_reason=NULL; mark_event_rejected is a repo seam that only writes events.rejection_reason and is never reached by local client or (banned) federation paths. The legacy rejections TABLE is dropped (single source of truth = events.rejection_reason; Synapse delta 68/01 intent) even though Synapse still writes it - get_rejection_reason has no CS caller. The events schema file and placement_notes are both amended to agree with this KEEP.",
+   "decision": "KEEP both columns on events: rejection_reason TEXT NULL, outlier BOOL NOT NULL DEFAULT false. SYNAPSE WINS over placement_notes' drop (tie-breaker rule 1). Consequence: timeline/state SQL ports verbatim ('NOT events.outlier AND events.rejection_reason IS NULL' as in storage/databases/main/stream.py). Accepted local persist writes outlier=false, rejection_reason=NULL; local auth failures (message.rs) and inbound federation rejections (federation.rs) persist the event as an outlier through persist_rejected_event_txn, which calls mark_event_rejected_txn. The legacy rejections TABLE is dropped (single source of truth = events.rejection_reason; Synapse delta 68/01 intent) even though Synapse still writes it - get_rejection_reason has no CS caller. The events schema file and placement_notes are both amended to agree with this KEEP.",
    "synapse_source": "storage/schema/main/full_schemas/72/full.sql.sqlite:9 CREATE TABLE events (... outlier BOOL NOT NULL ... rejection_reason TEXT DEFAULT NULL ...), storage/databases/main/stream.py:1788-1789 'AND NOT outlier ... AND rejection_reason IS NULL', storage/databases/main/events.py:_store_rejections_txn / events_worker.py:mark_event_rejected_txn, delta/68/01shard_account_data.sql intent"
   },
   {
@@ -1582,7 +1582,7 @@
   },
   {
    "id": "network-seams",
-   "decision": "Outbound network that is not federation is either real or an explicit seam with Synapse-shaped errors - never faked. (1) Identity-server 3pid lookup (inviteBy3PID, bind3PID IS bind): with no id_server configured return ApiError::bad_request(\"No identity server is configured\") (Synapse's 400). With one configured the lookup is a real HTTP call from the room-membership/account binary via shitpost-http. redeeming third_party_signed on join is FEDERATION -> ApiError::bad_request(\"third_party_signed is not supported\"). (2) Email/SMS requestToken*: no gateway configured -> ApiError::bad_request(\"No email server is configured\") / (\"No identity server is configured\") matching Synapse; threepid_validation_token rows are still the durable session. (3) URL preview: url_preview_enabled=false -> 404; enabled -> real HTTP fetch via shitpost-http, cached in local_media_repository_url_cache. (4) Remote media (mxc://otherServer/...): ApiError::not_found() with M_NOT_FOUND 'Remote media is not supported'; remote_media_cache* rows are never written. (5) SSO/CAS/SAML/OAuth stages: seam returns 400 'No SSO provider configured'; only password / m.login.token / guest / registration-token UIAA stages exist.",
+   "decision": "Outbound network that is not federation is either real or an explicit seam with Synapse-shaped errors - never faked. (1) Identity-server 3pid lookup (inviteBy3PID, bind3PID IS bind): with no id_server configured return ApiError::bad_request(\"No identity server is configured\") (Synapse's 400). With one configured the lookup is a real HTTP call from the room-membership/account binary via shitpost-http. redeeming third_party_signed on join is FEDERATION: federation_third_party::redeem_signed_invite checks the live invite token, sender/mxid and signatures. (2) Email/SMS requestToken*: no gateway configured -> ApiError::bad_request(\"No email server is configured\") / (\"No identity server is configured\") matching Synapse; threepid_validation_token rows are still the durable session. (3) URL preview: url_preview_enabled=false -> 404; enabled -> real HTTP fetch via shitpost-http, cached in local_media_repository_url_cache. (4) Remote media (mxc://otherServer/...): fetched over signed federation download/thumbnail and cached in remote_media_cache*; allow_remote=false on a cold cache is a local 404 M_NOT_FOUND with no remote call. (5) SSO/CAS/SAML/OAuth stages: seam returns 400 'No SSO provider configured'; only password / m.login.token / guest / registration-token UIAA stages exist.",
    "synapse_source": "handlers/identity.py (IdentityHandler lookup/bind/unbind, 'No identity server is configured'), handlers/send_email.py, rest/media/preview_url_resource.py, media/media_repository.py (allow_remote fetch), handlers/sso.py"
   },
   {
@@ -1592,7 +1592,7 @@
   },
   {
    "id": "overbuilt-surfaces",
-   "decision": "device_lists_remote_cache/extremities/resync and remote_media_cache/thumbnails are KEPT as empty schema (already listed by the design; the ban only forbids ADDING more) but have NO CS reader that pretends they work - remote paths return the seams in network-seams. application_services is KEPT with a pinned write path: idempotent config import at appservice-binary startup (not invented admin CRUD). worker_read_write_locks_mode and cache_invalidation_stream_by_instance are KEPT (streams domain): the former backs advisory RW locks, the latter feeds shitpost-ephemeral::Cache invalidation (memcached). receipts_graph is KEPT (threaded receipts graph, CS-visible via thread_id receipts). appservice complete_appservice_txn signature is (as_id, txn_id) and is NOT a copy of get_oldest_unsent_txn; appservice module paths are repo/appservice.rs (not persist_events.rs).",
+   "decision": "device_lists_remote_cache/extremities/resync and remote_media_cache/thumbnails are KEPT and federation-written/read: the remote /keys/query path fills the device caches (POST /keys/query reads them for remote users) and signed federation download/thumbnail fills the media caches (allow_remote=false still 404s locally on a cold cache). application_services is KEPT with a pinned write path: idempotent config import at appservice-binary startup (not invented admin CRUD). worker_read_write_locks_mode and cache_invalidation_stream_by_instance are KEPT (streams domain): the former backs advisory RW locks, the latter feeds shitpost-ephemeral::Cache invalidation (memcached). receipts_graph is KEPT (threaded receipts graph, CS-visible via thread_id receipts). appservice complete_appservice_txn signature is (as_id, txn_id) and is NOT a copy of get_oldest_unsent_txn; appservice module paths are repo/appservice.rs (not persist_events.rs).",
    "synapse_source": "storage/databases/main/devices.py (device_lists_remote_*), storage/databases/main/media_repository.py (remote media cache), synapse/config/appservice.py (YAML registry), storage/databases/main/cache.py (cache_invalidation_stream_by_instance), storage/databases/main/receipts.py (receipts_graph), storage/databases/main/appservice.py"
   }
  ],

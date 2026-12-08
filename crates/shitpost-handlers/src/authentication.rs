@@ -683,6 +683,9 @@ fn sso_providers(ctx: &Ctx) -> Vec<(String, String)> {
     if ctx.config.idp.is_saml_enabled() {
         providers.push((crate::idp::saml::IDP_ID.to_owned(), "SAML".to_owned()));
     }
+    if ctx.config.idp.is_cas_enabled() {
+        providers.push((crate::idp::cas::IDP_ID.to_owned(), "CAS".to_owned()));
+    }
     providers
 }
 
@@ -694,6 +697,7 @@ async fn begin_sso(ctx: &Ctx, idp_id: &str, redirect_url: &str) -> Result<String
         crate::idp::saml::IDP_ID => {
             crate::idp::saml::begin(ctx, crate::idp::saml::IDP_ID, redirect_url).await
         }
+        crate::idp::cas::IDP_ID => crate::idp::cas::begin(ctx, redirect_url).await,
         _ => Err(ApiError::not_found("Unknown SSO provider")),
     }
 }
@@ -815,6 +819,9 @@ pub async fn sso_callback(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
         }
         (&http::Method::GET, crate::idp::saml::IDP_ID) => {
             crate::idp::saml::complete(ctx, &crate::idp::saml::form_of(&request)).await?
+        }
+        (&http::Method::GET, crate::idp::cas::IDP_ID) => {
+            crate::idp::cas::complete(ctx, &crate::idp::cas::query_of(&request)).await?
         }
         (&http::Method::POST, crate::idp::oidc::IDP_ID) => {
             crate::idp::oidc::complete(ctx, &crate::idp::oidc::query_of(&request)).await?

@@ -4,6 +4,7 @@
 //! token leg; each module owns only its protocol. SCIM shares the mapping and
 //! the group tables. `docs/design/identity-federation.md` is the contract.
 
+pub mod cas;
 pub mod ldap;
 pub mod oidc;
 pub mod permissions;

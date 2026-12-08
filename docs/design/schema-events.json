@@ -84,7 +84,7 @@
      "name": "rejection_reason",
      "ty": "String",
      "nullable": true,
-     "notes": "Denormalized rejections.reason (delta 68/01). Non-null => event rejected. Synapse still dual-writes the rejections table (federation last_check); we keep only this column."
+     "notes": "Rejection reason (delta 68/01). Non-null => event rejected. Written by mark_event_rejected_txn from persist_rejected_event_txn (local auth failure / inbound federation rejection); accepted local persist stores NULL. No `rejections` table."
     }
    ],
    "uniques": [
@@ -287,7 +287,7 @@
   {
    "name": "persist_events_txn",
    "signature": "pub async fn persist_events_txn(txn: &DatabaseTransaction, events_and_contexts: &[(Event, EventContext)]) -> Result<(), DbErr>",
-   "purpose": "Atomic write of event_json + events rows and event_txn_id_device_id mappings. Caller opens the transaction (architecture: no hidden linearizer). Inserts rejection_reason at persist; does not write a rejections table.",
+   "purpose": "Atomic write of event_json + events rows and event_txn_id_device_id mappings for accepted events (outlier=false, rejection_reason=NULL). Caller opens the transaction (architecture: no hidden linearizer). Rejected events take persist_rejected_event_txn instead; neither writes a rejections table.",
    "notes": ""
   },
   {
@@ -344,7 +344,7 @@
   "worker_locks, background_updates — operational, not CS event domain"
  ],
  "open_questions": [
-  "Synapse dual-writes rejection_reason and a rejections table; get_event / get_event_id_for_timestamp still JOIN rejections. Design keeps only events.rejection_reason. Confirm nothing CS-visible needs rejections.last_check (it is a federation re-check cursor and was only written for mark_event_rejected of faster-join paths that are out of scope).",
+  "No `rejections` table: rejection lives only in `events.rejection_reason`, written by mark_event_rejected_txn. Synapse's rejections.last_check re-check cursor has no CS caller and is not carried; get_event does not JOIN it.",
   "stream_positions + instance_map are shared MultiWriter bookkeeping. They are included here as owner of stream_ordering. Confirm no other domain allocates stream ids independently of events.allocate_stream_ids_txn.",
   "Partial index event_contains_url_index has a WHERE clause (PG + SQLite). MySQL/MariaDB has no partial indexes: either drop the predicate (wider index) or skip. Not a CS-visible difference — call out at migration time.",
   "Postgres events.stream_ordering is a UNIQUE bigint (historically nullable); SQLite uses INTEGER PRIMARY KEY. Design forces NOT NULL + UNIQUE. No CS path needs a NULL stream_ordering.",

@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ruma::{OwnedRoomId, OwnedServerName};
+use ruma::{OwnedRoomId, OwnedServerName, UserId};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -24,6 +24,102 @@ use crate::types::Permission;
 
 /// The error type from [`Config::from_env`].
 pub type ConfigError = anyhow::Error;
+
+/// MSC4155's stable account-data type for one user's invite permissions.
+pub const INVITE_PERMISSION_CONFIG_TYPE: &str = "m.invite_permission_config";
+/// MSC4155's unstable account-data type, as used by Synapse.
+pub const MSC4155_INVITE_PERMISSION_CONFIG_TYPE: &str =
+    "org.matrix.msc4155.invite_permission_config";
+
+/// The action an invitee's configuration selects for an inviter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteRule {
+    Allow,
+    Ignore,
+    Block,
+}
+
+/// MSC4155 invite filtering from `m.invite_permission_config` account data.
+///
+/// Missing fields are empty lists, `enabled` defaults to true, and an invalid
+/// event (including a non-string list element) invalidates the whole config.
+/// Evaluation order is user allow/ignore/block, then server allow/ignore/block,
+/// with allow as the default when nothing matches.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct InviteRulesConfig {
+    pub enabled: bool,
+    pub allowed_users: Vec<String>,
+    pub ignored_users: Vec<String>,
+    pub blocked_users: Vec<String>,
+    pub allowed_servers: Vec<String>,
+    pub ignored_servers: Vec<String>,
+    pub blocked_servers: Vec<String>,
+}
+
+impl Default for InviteRulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_users: Vec::new(),
+            ignored_users: Vec::new(),
+            blocked_users: Vec::new(),
+            allowed_servers: Vec::new(),
+            ignored_servers: Vec::new(),
+            blocked_servers: Vec::new(),
+        }
+    }
+}
+
+impl InviteRulesConfig {
+    /// Parse account data, falling back to the allow-all config when absent or
+    /// invalid (Synapse's `AllowAllInviteRulesConfig` behaviour).
+    pub fn from_account_data(account_data: Option<&Value>) -> Self {
+        account_data
+            .and_then(|content| serde_json::from_value(content.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Get the rule for an inviter. Server globs see the hostname without a
+    /// port suffix, matching Matrix server-ACL glob semantics.
+    pub fn get_invite_rule(&self, inviter_user_id: &str) -> InviteRule {
+        if !self.enabled {
+            return InviteRule::Allow;
+        }
+        let Ok(inviter) = UserId::parse(inviter_user_id) else {
+            return InviteRule::Allow;
+        };
+
+        for (patterns, rule) in [
+            (&self.allowed_users, InviteRule::Allow),
+            (&self.ignored_users, InviteRule::Ignore),
+            (&self.blocked_users, InviteRule::Block),
+        ] {
+            if invite_glob_matches(patterns, inviter_user_id) {
+                return rule;
+            }
+        }
+
+        let server = inviter.server_name().host();
+        for (patterns, rule) in [
+            (&self.allowed_servers, InviteRule::Allow),
+            (&self.ignored_servers, InviteRule::Ignore),
+            (&self.blocked_servers, InviteRule::Block),
+        ] {
+            if invite_glob_matches(patterns, server) {
+                return rule;
+            }
+        }
+        InviteRule::Allow
+    }
+}
+
+/// Match MSC4155 globs, ignoring Synapse's empty and over-255-byte entries.
+fn invite_glob_matches(patterns: &[String], value: &str) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| !pattern.is_empty() && pattern.len() <= 255 && glob_matches(pattern, value))
+}
 
 /// Process-wide configuration.
 #[derive(Clone, Debug)]
@@ -86,6 +182,8 @@ pub struct Config {
     /// MSC4354 sticky events (default off): accept sticky durations and emit
     /// the sticky sync section.
     pub msc4354_enabled: bool,
+    /// MSC4155 per-user invite filtering (default off, as in Synapse).
+    pub msc4155_enabled: bool,
     /// Synapse `registration.require_auth_for_profile_requests`: profile
     /// reads require a token.
     pub require_auth_for_profile_requests: bool,
@@ -142,6 +240,7 @@ impl Default for Config {
             msc3848_enabled: false,
             msc4277_enabled: false,
             msc4354_enabled: false,
+            msc4155_enabled: false,
             require_auth_for_profile_requests: false,
             limit_profile_requests_to_users_who_share_rooms: false,
             forget_forced_on_leave: false,
@@ -205,6 +304,7 @@ impl Config {
             msc3848_enabled: optional_t("SHITPOST_MSC3848_ENABLED")?.unwrap_or(false),
             msc4277_enabled: optional_t("SHITPOST_MSC4277_ENABLED")?.unwrap_or(false),
             msc4354_enabled: optional_t("SHITPOST_MSC4354_ENABLED")?.unwrap_or(false),
+            msc4155_enabled: optional_t("SHITPOST_MSC4155_ENABLED")?.unwrap_or(false),
             require_auth_for_profile_requests: optional_t(
                 "SHITPOST_REQUIRE_AUTH_FOR_PROFILE_REQUESTS",
             )?
@@ -1418,6 +1518,9 @@ impl LdapConfig {
 pub struct IdpConfig {
     /// OIDC issuer URL. Discovery is fetched under it (cached in `Cache`).
     pub oidc_issuer: Option<String>,
+    /// CAS 2.0 server URL (without a trailing slash). CAS is disabled while
+    /// unset.
+    pub cas_server_url: Option<String>,
     /// SAML 2.0 IdP metadata URL. The SSO endpoint, entity id and signing
     /// certificates are read from it (cached in `Cache`). SAML is disabled
     /// while unset.
@@ -1457,6 +1560,7 @@ impl Default for IdpConfig {
     fn default() -> Self {
         Self {
             oidc_issuer: None,
+            cas_server_url: None,
             saml_metadata_url: None,
             saml_entity_id: None,
             saml_group_attribute: "groups".to_owned(),
@@ -1485,6 +1589,7 @@ impl IdpConfig {
         let default = Self::default();
         let config = Self {
             oidc_issuer: optional("SHITPOST_IDP_OIDC_ISSUER")?,
+            cas_server_url: optional("SHITPOST_IDP_CAS_SERVER_URL")?,
             saml_metadata_url: optional("SHITPOST_IDP_SAML_METADATA_URL")?,
             saml_entity_id: optional("SHITPOST_IDP_SAML_ENTITY_ID")?,
             saml_group_attribute: optional_with(
@@ -1537,9 +1642,14 @@ impl IdpConfig {
         self.saml_metadata_url.is_some()
     }
 
+    /// Whether CAS login is configured.
+    pub fn is_cas_enabled(&self) -> bool {
+        self.cas_server_url.is_some()
+    }
+
     /// Whether any SSO provider is configured.
     pub fn is_enabled(&self) -> bool {
-        self.is_oidc_enabled() || self.is_saml_enabled()
+        self.is_oidc_enabled() || self.is_saml_enabled() || self.is_cas_enabled()
     }
 
     /// The ACS URL for one provider id.
@@ -1588,6 +1698,11 @@ impl IdpConfig {
             if self.client_secret.is_empty() {
                 anyhow::bail!("SHITPOST_IDP_OIDC_CLIENT_SECRET is required when the issuer is set");
             }
+        }
+        if let Some(server) = self.cas_server_url.as_deref()
+            && !(server.starts_with("https://") || server.starts_with("http://"))
+        {
+            anyhow::bail!("SHITPOST_IDP_CAS_SERVER_URL must start with https:// or http://");
         }
         if let Some(metadata) = self.saml_metadata_url.as_deref() {
             if !(metadata.starts_with("https://") || metadata.starts_with("http://")) {
@@ -1719,6 +1834,107 @@ mod tests {
         assert!(!config.user_directory.search_all_users);
         assert!(!config.user_directory.show_locked_users);
         assert!(!config.user_directory.prefer_local_users);
+    }
+
+    #[test]
+    fn msc4155_invite_rules_follow_precedence_globs_and_default() {
+        let empty = InviteRulesConfig::from_account_data(None);
+        assert_eq!(
+            empty.get_invite_rule("@anyone:example.org"),
+            InviteRule::Allow
+        );
+        assert!(!Config::default().msc4155_enabled);
+
+        let rules = InviteRulesConfig::from_account_data(Some(&serde_json::json!({
+            "allowed_users": ["@good:bad.example", "@allowed:example.org"],
+            "ignored_users": ["@allowed:example.org", "@ignored:example.org"],
+            "blocked_users": [
+                "@allowed:example.org",
+                "@ignored:example.org",
+                "@blocked:example.org"
+            ],
+            "allowed_servers": ["good.example"],
+            "ignored_servers": ["good.example", "bad.example", "ignored.example"],
+            "blocked_servers": [
+                "good.example",
+                "bad.example",
+                "blocked.example",
+                "*.wild.example"
+            ]
+        })));
+        assert_eq!(
+            rules.get_invite_rule("@good:bad.example"),
+            InviteRule::Allow,
+            "an allowed user beats every later rule"
+        );
+        assert_eq!(
+            rules.get_invite_rule("@allowed:example.org"),
+            InviteRule::Allow
+        );
+        assert_eq!(
+            rules.get_invite_rule("@ignored:example.org"),
+            InviteRule::Ignore,
+            "ignore beats block at the user level"
+        );
+        assert_eq!(
+            rules.get_invite_rule("@blocked:example.org"),
+            InviteRule::Block
+        );
+        assert_eq!(
+            rules.get_invite_rule("@other:bad.example"),
+            InviteRule::Ignore,
+            "server ignore beats server block"
+        );
+        assert_eq!(
+            rules.get_invite_rule("@other:good.example"),
+            InviteRule::Allow
+        );
+        assert_eq!(
+            rules.get_invite_rule("@other:bad.example:8448"),
+            InviteRule::Ignore,
+            "server matching strips the port"
+        );
+        assert_eq!(
+            rules.get_invite_rule("@other:eu.wild.example"),
+            InviteRule::Block,
+            "server rules are globs"
+        );
+        assert_eq!(
+            rules.get_invite_rule("@other:unlisted.example"),
+            InviteRule::Allow
+        );
+
+        let disabled = InviteRulesConfig::from_account_data(Some(&serde_json::json!({
+            "enabled": false,
+            "blocked_servers": ["*"]
+        })));
+        assert_eq!(
+            disabled.get_invite_rule("@anyone:example.org"),
+            InviteRule::Allow
+        );
+    }
+
+    #[test]
+    fn invalid_msc4155_account_data_allows_all() {
+        let rules = InviteRulesConfig::from_account_data(Some(&serde_json::json!({
+            "blocked_users": ["@alice:example.org"],
+            "ignored_users": ["@alice:example.org", 42]
+        })));
+        assert_eq!(
+            rules.get_invite_rule("@alice:example.org"),
+            InviteRule::Allow,
+            "one malformed list invalidates the entire event"
+        );
+
+        let oversized = format!("@alice:example.org{}", "*".repeat(255));
+        let rules = InviteRulesConfig::from_account_data(Some(&serde_json::json!({
+            "blocked_users": [oversized]
+        })));
+        assert_eq!(
+            rules.get_invite_rule("@alice:example.org"),
+            InviteRule::Allow,
+            "Synapse ignores patterns over 255 bytes"
+        );
     }
 
     #[test]

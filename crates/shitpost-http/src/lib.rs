@@ -276,13 +276,13 @@ pub struct HttpGetOptions {
 impl HttpGetOptions {
     /// Synapse-shaped defaults: 60s to the response headers (`http/client.py`
     /// `request()`), 30s for the body (`get_file`), 10 MiB of body (its
-    /// `max_spider_size`), 5 redirects.
+    /// `max_spider_size`), and Twisted's 20 redirects.
     pub fn new(user_agent: impl Into<String>) -> Self {
         Self {
             timeout: Duration::from_secs(60),
             body_timeout: Duration::from_secs(30),
             max_body: 10 * 1024 * 1024,
-            max_redirects: 5,
+            max_redirects: 20,
             user_agent: user_agent.into(),
             extra_roots: Vec::new(),
         }
@@ -300,7 +300,7 @@ pub async fn http_get(url: &str, options: &HttpGetOptions) -> Result<HttpGet, Ht
     let mut current = url.to_owned();
     for _ in 0..=options.max_redirects {
         let response = get_once(&current, options).await?;
-        if (300..400).contains(&response.status) {
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .headers
                 .iter()
@@ -420,6 +420,24 @@ fn parse_target(url: &str) -> Result<Target, HttpGetError> {
         port,
         path: parts.request_target(),
     })
+}
+
+impl Target {
+    /// RFC 9112 §7.2 Host value: IPv6 literals retain their URI brackets,
+    /// including when a non-default port follows them.
+    fn host_header(&self) -> String {
+        let default_port = if self.tls { 443 } else { 80 };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
 }
 
 /// RFC 3986 §5.2 resolution of a redirect `Location` against the current URL:
@@ -620,12 +638,7 @@ async fn request_head(
         Conn::Plain(tcp)
     };
 
-    let default_port = if target.tls { 443 } else { 80 };
-    let host_header = if target.port == default_port {
-        target.host.clone()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
+    let host_header = target.host_header();
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\n\
          Connection: close\r\n\r\n",
@@ -1124,6 +1137,34 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn http_get_allows_twenty_redirects_but_not_twenty_one() {
+        let (addr, _origin) = spawn_http_origin().await;
+        let options = HttpGetOptions::new("test-fetch");
+        // Hop 1 through hop 20 each redirect; hop 21 is the final response.
+        let response = http_get(&format!("http://{addr}/chain/1"), &options)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        // Starting at hop 0 requires one more redirect than Synapse permits.
+        let error = http_get(&format!("http://{addr}/chain/0"), &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HttpGetError::TooManyRedirects));
+    }
+
+    #[test]
+    fn ipv6_host_headers_keep_their_brackets() {
+        for (url, expected) in [
+            ("http://[::1]/", "[::1]"),
+            ("http://[::1]:8080/", "[::1]:8080"),
+            ("https://[2001:db8::1]/", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:8443/", "[2001:db8::1]:8443"),
+        ] {
+            assert_eq!(parse_target(url).unwrap().host_header(), expected);
+        }
+    }
+
     #[test]
     fn redirect_locations_resolve_against_the_base_url() {
         assert_eq!(
@@ -1232,43 +1273,80 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle =
-            tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    tokio::spawn(async move {
-                        let mut head = Vec::new();
-                        let mut buf = [0u8; 1024];
-                        loop {
-                            let Ok(read) = stream.read(&mut buf).await else {
-                                return;
-                            };
-                            if read == 0 {
-                                return;
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..read]);
+                        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&head);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let chain_response;
+                    let response: &[u8] = if let Some(hop) = path.strip_prefix("/chain/") {
+                        let hop: usize = hop.parse().unwrap();
+                        if hop == 21 {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            chain_response = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: /chain/{}\r\nContent-Length: 0\r\n\r\n",
+                                hop + 1
+                            );
+                            chain_response.as_bytes()
+                        }
+                    } else {
+                        match path {
+                            "/redirect" => {
+                                b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
                             }
-                            head.extend_from_slice(&buf[..read]);
-                            if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                                break;
+                            "/moved" => {
+                                b"HTTP/1.1 301 Moved Permanently\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
                             }
-                        }
-                        let request = String::from_utf8_lossy(&head);
-                        let path = request.split_whitespace().nth(1).unwrap_or("/");
-                        let response: &[u8] = match path {
-                        "/redirect" => {
-                            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
-                        }
-                        "/final" => b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-                                     ETag: \"e1\"\r\nCache-Control: public, max-age=3600\r\n\
-                                     Content-Length: 5\r\n\r\nhello",
-                        "/loop" => {
-                            b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
-                        }
-                        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                            "/see-other" => {
+                                b"HTTP/1.1 303 See Other\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/temporary" => {
+                                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/permanent" => {
+                                b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/multiple-choices" => {
+                                b"HTTP/1.1 300 Multiple Choices\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/not-modified" => {
+                                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/use-proxy" => {
+                                b"HTTP/1.1 305 Use Proxy\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/nonstandard" => {
+                                b"HTTP/1.1 399 Nonstandard\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            "/final" => b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                                         ETag: \"e1\"\r\nCache-Control: public, max-age=3600\r\n\
+                                         Content-Length: 5\r\n\r\nhello",
+                            "/loop" => {
+                                b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
+                            }
+                            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                            }
                     };
-                        let _ = stream.write_all(response).await;
-                        let _ = stream.shutdown().await;
-                    });
-                }
-            });
+                    let _ = stream.write_all(response).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
         (addr, handle)
     }
 
@@ -1292,6 +1370,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, HttpGetError::TooManyRedirects));
+    }
+
+    #[tokio::test]
+    async fn http_get_only_follows_browser_redirect_statuses() {
+        let (addr, _origin) = spawn_http_origin().await;
+        let options = HttpGetOptions::new("test-fetch");
+        for path in [
+            "/moved",
+            "/redirect",
+            "/see-other",
+            "/temporary",
+            "/permanent",
+        ] {
+            let response = http_get(&format!("http://{addr}{path}"), &options)
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(response.body, b"hello", "{path}");
+        }
+        for (path, status) in [
+            ("/multiple-choices", 300),
+            ("/not-modified", 304),
+            ("/use-proxy", 305),
+            ("/nonstandard", 399),
+        ] {
+            let response = http_get(&format!("http://{addr}{path}"), &options)
+                .await
+                .unwrap();
+            assert_eq!(response.status, status, "{path}");
+            assert!(response.body.is_empty(), "{path}");
+        }
     }
 
     #[tokio::test]

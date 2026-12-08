@@ -604,7 +604,6 @@ async fn generate_sync_result(
     let typing = prepare_typing_window(ctx, since.map(|s| s.typing_key).unwrap_or(0)).await?;
     let mut now = now.clone();
     now.typing_key = typing.next_key;
-    let mut next_batch = now.encode(&instances).map_err(token_error)?;
 
     let (rooms, partial, unread_counts) = generate_rooms(
         ctx,
@@ -617,6 +616,12 @@ async fn generate_sync_result(
         use_state_after,
     )
     .await?;
+    let account_data =
+        generate_global_account_data(ctx, user_id, filter, since, full_state).await?;
+    let (presence, presence_key) =
+        generate_presence(ctx, user_id, filter, since, &now, full_state, &rooms).await?;
+    now.presence_key = presence_key;
+    let mut next_batch = now.encode(&instances).map_err(token_error)?;
     if partial {
         next_batch = match since {
             Some(since) => since.encode(&instances).map_err(token_error)?,
@@ -628,9 +633,6 @@ async fn generate_sync_result(
             }
         };
     }
-    let account_data =
-        generate_global_account_data(ctx, user_id, filter, since, full_state).await?;
-    let presence = generate_presence(ctx, user_id, filter, since, &now, full_state, &rooms).await?;
     let to_device = generate_to_device(ctx, user_id, device_id, since, &now).await?;
     let device_lists = generate_device_lists(ctx, user_id, since).await?;
 
@@ -1857,6 +1859,9 @@ fn stored_event_fields(event: &StoredEvent, labels: Vec<String>) -> filter::Even
     filter::EventMatchFields {
         sender: Some(inner.sender().to_string()),
         event_type: Some(inner.event_type().to_string()),
+        relation_type: content_json
+            .as_ref()
+            .and_then(filter::relation_type_from_content),
         room_id: Some(inner.room_id().to_string()),
         labels,
         has_url: content_json
@@ -2638,10 +2643,14 @@ async fn push_rules_document(ctx: &Ctx, user_id: &str) -> Result<Value> {
 /// presence of every user who shares a room with the requester (presence.py:
 /// 2157-2164) and `_filter_offline_presence_state` drops the offline ones
 /// (presence.py:2181-2183). An incremental sync instead fans out only the
-/// presence that moved in `(since.presence_key, now.presence_key]`
+/// presence that moved in `(since.presence_key, current_presence_token]`
 /// (Synapse `get_all_presence_updates`), filtered to the users who share a
 /// room with the requester — but the requester is NEVER dropped ("We always
-/// care about our own presence", presence.py:2089). Either way the result is
+/// care about our own presence", presence.py:2089). The upper bound is the
+/// actual current presence token, deliberately not the sync-wide `now` token:
+/// presence commits after that snapshot still belong in this response, and the
+/// response's presence slot advances to the token used for the read. Either
+/// way the result is
 /// extended with the CURRENT presence of everyone in a room the requester
 /// just joined and of every user who joined / was invited / knocked into one
 /// of the returned room entries (sync.py:2179-2190 + `calculate_user_changes`
@@ -2664,14 +2673,20 @@ async fn generate_presence(
     now: &StreamToken,
     full_state: bool,
     rooms: &Rooms,
-) -> Result<Presence> {
+) -> Result<(Presence, i64)> {
     let mut out = Presence::new();
     // sync.py:1767-1775: `include_presence_data = presence_enabled and not
     // filter_collection.blocks_all_presence()` — without it the presence
     // block stays empty.
     if !ctx.config.presence.enabled || presence_blocks_all(filter.presence_filter()) {
-        return Ok(out);
+        return Ok((out, now.presence_key));
     }
+    // PresenceEventSource.get_new_events reads through the current presence
+    // token, not the sync-wide snapshot (presence.py:2014-2016), and returns
+    // that token for `_generate_sync_entry_for_presence` to put in next_batch.
+    let max_token = shitpost_data::repo::ephemeral::get_current_presence_token(&ctx.database)
+        .await
+        .map_err(db)?;
     // sync.py:2158-2170: `presence_key = None; include_offline = False` unless
     // `since_token and not full_state`.
     let windowed = match since {
@@ -2684,7 +2699,7 @@ async fn generate_presence(
             let updates = shitpost_data::repo::ephemeral::get_presence_for_users_since(
                 &ctx.database,
                 presence_key,
-                now.presence_key,
+                max_token,
             )
             .await
             .map_err(db)?;
@@ -2872,7 +2887,7 @@ async fn generate_presence(
         ))?);
     }
     out.events = rendered;
-    Ok(out)
+    Ok((out, max_token))
 }
 
 /// Synapse `FilterCollection.blocks_all_presence` (api/filtering.py:281-285):
@@ -6178,7 +6193,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6310,7 +6325,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6379,7 +6394,7 @@ mod tests {
             room_key: RoomStreamToken::live(30),
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6575,7 +6590,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6603,6 +6618,93 @@ mod tests {
              newly_joined_rooms set (sync.py:2180-2183), so Bob's presence is \
              force-sent; got {senders:?}"
         );
+    }
+
+    /// A presence write after the sync-wide token was sampled culls the user's
+    /// earlier row. The presence read must extend through its own current token
+    /// so that row is not omitted, and next_batch must carry the same frontier.
+    #[tokio::test]
+    async fn presence_window_and_next_batch_use_actual_current_token() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$alice",
+            "join",
+            1,
+        )
+        .await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@bob:example.org",
+            "$bob",
+            "join",
+            2,
+        )
+        .await;
+
+        let ts = shitpost_data::repo::auth::now_ms();
+        let before = shitpost_core::types::UserPresenceState {
+            user_id: "@bob:example.org".to_owned(),
+            state: "online".to_owned(),
+            last_active_ts: ts - 2_000,
+            last_user_sync_ts: ts - 2_000,
+            status_msg: Some("before".to_owned()),
+            currently_active: true,
+        };
+        shitpost_data::repo::ephemeral::update_presence(&db, std::slice::from_ref(&before))
+            .await
+            .unwrap();
+
+        // The other stream slots stay fixed: only presence commits after this
+        // snapshot, replacing Bob's row at the old in-window position.
+        let now = current_stream_token(&ctx).await.unwrap();
+        let mut since = now.clone();
+        since.presence_key = 0;
+        let after = shitpost_core::types::UserPresenceState {
+            status_msg: Some("after".to_owned()),
+            last_active_ts: ts - 1_000,
+            last_user_sync_ts: ts - 1_000,
+            ..before
+        };
+        shitpost_data::repo::ephemeral::update_presence(&db, std::slice::from_ref(&after))
+            .await
+            .unwrap();
+        let current = shitpost_data::repo::ephemeral::get_current_presence_token(&db)
+            .await
+            .unwrap();
+        assert!(current > now.presence_key);
+
+        let (response, _) = generate_sync_result(
+            &ctx,
+            "@alice:example.org",
+            None,
+            &FilterCollection::new(FilterDefinition::default()),
+            Some(&since),
+            &now,
+            false,
+            false,
+        )
+        .await
+        .expect("sync result");
+        let instances = stream_instances(&ctx).await.unwrap();
+        let next = StreamToken::decode(&response.next_batch, &instances).unwrap();
+        assert_eq!(next.presence_key, current);
+
+        let bob = response
+            .presence
+            .events
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw.json().get()).unwrap())
+            .find(|value| value["sender"] == json!("@bob:example.org"))
+            .expect("the row written after the sync-wide snapshot is emitted");
+        assert_eq!(bob["content"]["status_msg"], json!("after"));
     }
 
     /// Synapse `PresenceEventSource.get_new_events` +
@@ -6673,7 +6775,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6759,7 +6861,7 @@ mod tests {
         };
 
         // Initial sync: no `since`.
-        let initial = generate_presence(
+        let (initial, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6784,7 +6886,7 @@ mod tests {
             room_key: RoomStreamToken::live(10),
             ..Default::default()
         };
-        let full = generate_presence(
+        let (full, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -6880,7 +6982,7 @@ mod tests {
                 .collect()
         };
 
-        let not_bob = generate_presence(
+        let (not_bob, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "presence": { "not_senders": ["@bob:example.org"] } })),
@@ -6898,7 +7000,7 @@ mod tests {
              api/filtering.py:384-390)"
         );
 
-        let blocked = generate_presence(
+        let (blocked, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "presence": { "types": [] } })),
@@ -6927,7 +7029,7 @@ mod tests {
         // `"m.presence"` and `presence_matches` would KEEP both EDUs.
         // Revert the short-circuit at the top of `generate_presence` and this
         // assertion fails; the `types: []` case above stays green.
-        let star_blocked = generate_presence(
+        let (star_blocked, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &filter_for(json!({ "presence": { "not_types": ["*"] } })),
@@ -6984,7 +7086,7 @@ mod tests {
             ..Default::default()
         };
         // `since = None`: the snapshot (`from_key is None`) branch.
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -7158,7 +7260,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),
@@ -11340,7 +11442,7 @@ mod tests {
             presence_key: now_token,
             ..Default::default()
         };
-        let presence = generate_presence(
+        let (presence, _) = generate_presence(
             &ctx,
             "@alice:example.org",
             &FilterCollection::new(FilterDefinition::default()),

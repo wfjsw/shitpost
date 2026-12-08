@@ -236,6 +236,36 @@ fn event_json(event: &StoredEvent) -> Result<Value> {
     message::wire_stored(event, &Default::default())
 }
 
+/// MSC2815's opt-in flag, which ruma's request types do not model yet.
+pub(crate) fn include_unredacted_content(request: &HttpRequest<Bytes>) -> bool {
+    query_param(request, "include_unredacted_content") == Some("true")
+}
+
+/// Restore the original content of a redacted event from its stored PDU.
+/// An event already held in unredacted form needs no database lookup.
+pub(crate) async fn restore_unredacted_content(
+    ctx: &Ctx,
+    event: &StoredEvent,
+    value: &mut Value,
+) -> Result<()> {
+    if !event.event.is_redacted() {
+        return Ok(());
+    }
+    let event_id = event.event.event_id();
+    let Some(body) = shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
+        .await
+        .map_err(db)?
+    else {
+        return Ok(());
+    };
+    let original: Value = serde_json::from_str(&body)
+        .map_err(|error| ApiError::internal_error(format!("event_json {event_id}: {error}")))?;
+    if let Some(content) = original.get("content") {
+        value["content"] = content.clone();
+    }
+    Ok(())
+}
+
 /// The `unsigned` additions the read side contributes (Synapse's
 /// `unsigned_additions`): `age`, `prev_content`, `m.relations` bundles, and
 /// `redacted_because` for an event already stored in its censored form.
@@ -501,36 +531,40 @@ async fn serialize_events<T>(
     ctx: &Ctx,
     user_id: &str,
     events: &[StoredEvent],
+    include_unredacted_content: bool,
 ) -> Result<Vec<Raw<T>>> {
     let extras = unsigned_extras(ctx, user_id, events).await?;
-    events
-        .iter()
-        .map(|event| {
-            let extra = extras
-                .get(event.event.event_id().as_str())
-                .cloned()
-                .unwrap_or_default();
-            let mut value = message::wire_stored(event, &extra)?;
-            // MSC4140: a delayed event SHOULD NOT carry
-            // `unsigned.transaction_id`; its txn id is the delay id's twin.
-            if extra.contains_key("delay_id")
-                && let Some(unsigned) = value.get_mut("unsigned").and_then(Value::as_object_mut)
-            {
-                unsigned.remove("transaction_id");
-            }
-            let raw = serde_json::value::to_raw_value(&value)
-                .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
-            Ok(Raw::<serde_json::Value>::from_json(raw).cast_unchecked())
-        })
-        .collect()
+    let mut serialized = Vec::with_capacity(events.len());
+    for event in events {
+        let extra = extras
+            .get(event.event.event_id().as_str())
+            .cloned()
+            .unwrap_or_default();
+        let mut value = message::wire_stored(event, &extra)?;
+        if include_unredacted_content {
+            restore_unredacted_content(ctx, event, &mut value).await?;
+        }
+        // MSC4140: a delayed event SHOULD NOT carry
+        // `unsigned.transaction_id`; its txn id is the delay id's twin.
+        if extra.contains_key("delay_id")
+            && let Some(unsigned) = value.get_mut("unsigned").and_then(Value::as_object_mut)
+        {
+            unsigned.remove("transaction_id");
+        }
+        let raw = serde_json::value::to_raw_value(&value)
+            .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
+        serialized.push(Raw::<serde_json::Value>::from_json(raw).cast_unchecked());
+    }
+    Ok(serialized)
 }
 
 async fn serialize_state_events(
     ctx: &Ctx,
     user_id: &str,
     events: &[StoredEvent],
+    include_unredacted_content: bool,
 ) -> Result<Vec<Raw<ruma::events::AnyStateEvent>>> {
-    serialize_events(ctx, user_id, events).await
+    serialize_events(ctx, user_id, events, include_unredacted_content).await
 }
 
 /// Drop the events `user_id` may not see in `room_id`.
@@ -1086,7 +1120,7 @@ async fn relate_page(
         member_event_id.as_deref(),
     )
     .await?;
-    let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered).await?;
+    let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered, false).await?;
 
     let mut response = get_relating_events::v1::Response::new(chunk);
     // The fixed bound the recursive query walks (Synapse relations.py:166).
@@ -1191,7 +1225,7 @@ pub async fn get_thread_roots(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     )
     .await?;
 
-    let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered).await?;
+    let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered, false).await?;
     let mut response = get_threads::v1::Response::new(chunk);
     response.next_batch =
         next_batch.map(|token| shitpost_data::repo::threads::format_threads_next_batch(&token));
@@ -1463,6 +1497,7 @@ pub async fn delete_room_tag(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 /// synapse/handlers/room.py:RoomContextHandler.get_event_context.
 pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
+    let include_unredacted_content = include_unredacted_content(&request);
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
     let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
@@ -1589,14 +1624,37 @@ pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     let mut response = get_context::v3::Response::new();
     response.start = Some(encode_page_token(ctx, &room_token_from_bound(start_bound), None).await?);
     response.end = Some(encode_page_token(ctx, &room_token_from_bound(end_bound), None).await?);
-    response.events_before = serialize_events(ctx, session.user_id.as_str(), &before).await?;
+    response.events_before = serialize_events(
+        ctx,
+        session.user_id.as_str(),
+        &before,
+        include_unredacted_content,
+    )
+    .await?;
     response.event = Some(
-        serialize_events(ctx, session.user_id.as_str(), std::slice::from_ref(&target))
-            .await?
-            .remove(0),
+        serialize_events(
+            ctx,
+            session.user_id.as_str(),
+            std::slice::from_ref(&target),
+            include_unredacted_content,
+        )
+        .await?
+        .remove(0),
     );
-    response.events_after = serialize_events(ctx, session.user_id.as_str(), &after).await?;
-    response.state = serialize_state_events(ctx, session.user_id.as_str(), &state).await?;
+    response.events_after = serialize_events(
+        ctx,
+        session.user_id.as_str(),
+        &after,
+        include_unredacted_content,
+    )
+    .await?;
+    response.state = serialize_state_events(
+        ctx,
+        session.user_id.as_str(),
+        &state,
+        include_unredacted_content,
+    )
+    .await?;
     respond(response)
 }
 
@@ -1648,6 +1706,7 @@ async fn state_for_event(
 /// synapse/handlers/pagination.py:get_messages (minus federation backfill).
 pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
+    let include_unredacted_content = include_unredacted_content(&request);
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
     let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
@@ -1778,7 +1837,13 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
     response.start = encode_page_token(ctx, &room_from, Some(&from_token)).await?;
     response.end =
         Some(encode_page_token(ctx, &room_token_from_bound(next_key), Some(&from_token)).await?);
-    response.chunk = serialize_events(ctx, session.user_id.as_str(), &filtered).await?;
+    response.chunk = serialize_events(
+        ctx,
+        session.user_id.as_str(),
+        &filtered,
+        include_unredacted_content,
+    )
+    .await?;
 
     // `state` is only populated for lazy-loading filters (Synapse
     // pagination.py:714-730): the member events of the senders on the page.
@@ -1807,7 +1872,13 @@ pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         .map_err(db)?;
         let ids: Vec<String> = state_ids.values().map(|id| id.to_string()).collect();
         let state = fetch_events(ctx, &ids).await?;
-        response.state = serialize_state_events(ctx, session.user_id.as_str(), &state).await?;
+        response.state = serialize_state_events(
+            ctx,
+            session.user_id.as_str(),
+            &state,
+            include_unredacted_content,
+        )
+        .await?;
     }
     // ruma's `Response` has no `limited` field; build the JSON explicitly.
     let mut body = json!({
@@ -1929,7 +2000,7 @@ pub async fn room_initial_sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     };
 
     let chunk: Vec<Raw<ruma::events::AnyTimelineEvent>> =
-        serialize_events(ctx, session.user_id.as_str(), &messages).await?;
+        serialize_events(ctx, session.user_id.as_str(), &messages, false).await?;
     let mut result = json!({
         "room_id": room_id,
         "messages": {
@@ -1937,7 +2008,7 @@ pub async fn room_initial_sync(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
             "start": encode_page_token(ctx, &room_token_from_bound(start_bound), None).await?,
             "end": encode_page_token(ctx, &room_token_from_bound(end_bound), None).await?,
         },
-        "state": serialize_state_events(ctx, session.user_id.as_str(), &state).await?,
+        "state": serialize_state_events(ctx, session.user_id.as_str(), &state, false).await?,
         "presence": presence,
         "receipts": receipts,
     });
@@ -2791,6 +2862,33 @@ mod tests {
         }
     }
 
+    /// Mark an event redacted while retaining its original content in the raw
+    /// PDU, as Synapse does before redaction retention censors `event_json`.
+    async fn mark_redacted_preserving_event_json(db: &DatabaseConnection, event_id: &str) {
+        let body = shitpost_data::repo::events::get_event_json(db, event_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut value: Value = serde_json::from_str(&body).unwrap();
+        value["unsigned"] = json!({
+            "redacted_because": {
+                "type": "m.room.redaction",
+                "content": {"reason": "moderation"},
+                "redacts": event_id,
+                "event_id": "$redaction",
+                "room_id": value["room_id"].clone(),
+                "origin_server_ts": 2000,
+                "sender": "@alice:example.org",
+            }
+        });
+        db.execute_unprepared(&format!(
+            "UPDATE event_json SET json = '{}' WHERE event_id = '{event_id}'",
+            value.to_string().replace('\'', "''")
+        ))
+        .await
+        .expect("redacted event_json");
+    }
+
     /// MSC1763 retention: non-state events older than a live `max_lifetime`
     /// are dropped on read; state events are exempt. The check runs even for
     /// `always_include` ids, as in Synapse `_check_filter_send_to_client`.
@@ -3404,6 +3502,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_include_unredacted_content_only_when_requested() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        mark_redacted_preserving_event_json(&ctx.database, "$m2").await;
+
+        for (suffix, expected_body) in [
+            ("", None),
+            ("&include_unredacted_content=false", None),
+            ("&include_unredacted_content=true", Some("message 2")),
+        ] {
+            let response = get_room_events(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    &format!(
+                        "/_matrix/client/v3/rooms/!room:example.org/messages?dir=b&limit=10{suffix}"
+                    ),
+                    Some("alice-token"),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            let body = body_json(response).await;
+            let event = body["chunk"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["event_id"] == "$m2")
+                .expect("redacted message in chunk");
+            assert_eq!(
+                event["content"].get("body").and_then(Value::as_str),
+                expected_body,
+                "query suffix {suffix}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn get_room_events_accepts_a_full_stream_token() {
         let ctx = test_ctx(test_db().await).await;
         standard_seed(&ctx.database).await;
@@ -3717,6 +3854,39 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn context_includes_unredacted_content_only_when_requested() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        mark_redacted_preserving_event_json(&ctx.database, "$m2").await;
+
+        for (suffix, expected_body) in [
+            ("", None),
+            ("&include_unredacted_content=true", Some("message 2")),
+        ] {
+            let response = get_event_context(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    &format!(
+                        "/_matrix/client/v3/rooms/!room:example.org/context/$m2?limit=4{suffix}"
+                    ),
+                    Some("alice-token"),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            let body = body_json(response).await;
+            assert_eq!(body["event"]["event_id"], "$m2");
+            assert_eq!(
+                body["event"]["content"].get("body").and_then(Value::as_str),
+                expected_body,
+                "query suffix {suffix}"
+            );
+        }
     }
 
     #[tokio::test]

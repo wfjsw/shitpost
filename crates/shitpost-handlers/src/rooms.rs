@@ -262,6 +262,7 @@ async fn resolve_summary_room_id(
 /// synapse/handlers/events.py:EventHandler.get_event.
 pub async fn get_one_room_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
+    let include_unredacted_content = crate::room_events::include_unredacted_content(&request);
     let request = parse_request::<ruma::api::client::room::get_room_event::v3::Request>(
         request,
         "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
@@ -299,7 +300,10 @@ pub async fn get_one_room_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
     };
     let _ = (membership, member_event_id);
 
-    let json = crate::message::wire_stored(&event, &Default::default())?;
+    let mut json = crate::message::wire_stored(&event, &Default::default())?;
+    if include_unredacted_content {
+        crate::room_events::restore_unredacted_content(ctx, &event, &mut json).await?;
+    }
     let raw = serde_json::value::to_raw_value(&json)
         .map_err(|error| ApiError::internal_error(format!("event raw: {error}")))?;
     respond(ruma::api::client::room::get_room_event::v3::Response::new(
@@ -671,9 +675,10 @@ pub async fn set_room_state_with_key(ctx: &Ctx, request: HttpRequest<Bytes>) -> 
 /// `POST /_matrix/client/v3/createRoom` — createRoom
 ///
 /// Synapse: rest/client/room.py:RoomCreateRestServlet +
-/// handlers/room.py:RoomCreationHandler.create_room. Room versions below 6
-/// are refused (`M_UNSUPPORTED_ROOM_VERSION`): ruma's state res implements the
-/// v6+ rule sets only (docs/design/algo-event-persist.json).
+/// handlers/room.py:RoomCreationHandler.create_room. Unknown or disabled
+/// versions are refused (`M_UNSUPPORTED_ROOM_VERSION`); the allowlist is
+/// versions 1–12 (+ the experimental MSC4242 gate). Version 1 resolves with
+/// the local v1 resolver, 2+ with ruma's v2 (docs/design/algo-event-persist.json).
 pub async fn create_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     crate::idp::permissions::require(ctx, session.user_id.as_str(), Permission::CreateRooms)
@@ -1182,8 +1187,8 @@ fn state_event_from_json(value: &Value) -> Result<message::NewRoomEvent> {
     })
 }
 
-/// Room versions below 6 (and unknown ones) are refused: state res v1 is not
-/// implemented (docs/design/algo-event-persist.json). The allowlist is
+/// Unknown and unrecognised room versions are refused. Version 1 runs the
+/// local state-resolution v1 resolver; 2+ run ruma's v2. The allowlist is
 /// [`crate::discovery::AVAILABLE_ROOM_VERSIONS`] — the same set
 /// `getCapabilities` advertises, so the two cannot drift apart.
 fn validate_new_room_version(room_version: &str) -> Result<()> {
@@ -5081,6 +5086,103 @@ mod tests {
         .await
         .expect_err("private summary");
         assert_eq!(errcode_of(&error), "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn one_room_event_includes_unredacted_content_only_when_requested() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org", "10").await;
+        seed_event(
+            &db,
+            "$join",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            1,
+        )
+        .await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        seed_event(
+            &db,
+            "$message",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.message",
+            None,
+            json!({"msgtype": "m.text", "body": "before redaction"}),
+            2,
+        )
+        .await;
+        seed_state_snapshot(
+            &db,
+            1,
+            "!room:example.org",
+            "$message",
+            &[("m.room.member", "@alice:example.org", "$join")],
+        )
+        .await;
+
+        let body = shitpost_data::repo::events::get_event_json(&db, "$message")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut value: Value = serde_json::from_str(&body).unwrap();
+        value["unsigned"] = json!({
+            "redacted_because": {
+                "type": "m.room.redaction",
+                "content": {"reason": "moderation"},
+                "redacts": "$message",
+                "event_id": "$redaction",
+                "room_id": "!room:example.org",
+                "origin_server_ts": 2000,
+                "sender": "@alice:example.org",
+            }
+        });
+        db.execute_unprepared(&format!(
+            "UPDATE event_json SET json = '{}' WHERE event_id = '$message'",
+            value.to_string().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+
+        for (suffix, expected_body) in [
+            ("", None),
+            ("&include_unredacted_content=false", None),
+            ("&include_unredacted_content=true", Some("before redaction")),
+        ] {
+            let response = get_one_room_event(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    &format!(
+                        "/_matrix/client/v3/rooms/!room:example.org/event/$message?x=1{suffix}"
+                    ),
+                    Some("alice-token"),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            let body = body_json(response).await;
+            assert_eq!(body["event_id"], "$message");
+            assert_eq!(
+                body["content"].get("body").and_then(Value::as_str),
+                expected_body,
+                "query suffix {suffix}"
+            );
+        }
     }
 
     /// An unknown room is summarized from its server over the federation

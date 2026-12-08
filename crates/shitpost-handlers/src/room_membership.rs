@@ -27,6 +27,7 @@ use ruma::api::error::ErrorKind;
 use ruma::api::{IncomingRequestExt, OutgoingResponseExt};
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId};
 use serde_json::{Value, json};
+use shitpost_core::config::{InviteRule, InviteRulesConfig};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
 use shitpost_data::sea_orm::TransactionTrait;
@@ -221,6 +222,33 @@ impl MembershipRequest {
     }
 }
 
+/// Evaluate one invite against the invitee's MSC4155 account data. The stable
+/// type wins when both names are present; the unstable name keeps Synapse
+/// compatibility. A disabled experiment is the old allow-all behaviour.
+pub(crate) async fn invite_rule_for(ctx: &Ctx, invitee: &str, inviter: &str) -> Result<InviteRule> {
+    if !ctx.config.msc4155_enabled {
+        return Ok(InviteRule::Allow);
+    }
+    let account_data = shitpost_data::repo::account_data::get_global_account_data_by_type_for_user(
+        &ctx.database,
+        invitee,
+        shitpost_core::config::INVITE_PERMISSION_CONFIG_TYPE,
+    )
+    .await
+    .map_err(db)?;
+    let account_data = match account_data {
+        Some(content) => Some(content),
+        None => shitpost_data::repo::account_data::get_global_account_data_by_type_for_user(
+            &ctx.database,
+            invitee,
+            shitpost_core::config::MSC4155_INVITE_PERMISSION_CONFIG_TYPE,
+        )
+        .await
+        .map_err(db)?,
+    };
+    Ok(InviteRulesConfig::from_account_data(account_data.as_ref()).get_invite_rule(inviter))
+}
+
 /// Synapse `update_membership` + `update_membership_locked` +
 /// `_local_membership_update`, plus the remote `make_*` / `send_*` branch for
 /// a room this server is not resident in.
@@ -342,6 +370,21 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
             StatusCode::FORBIDDEN,
             "M_USER_SUSPENDED",
             "Knocking on rooms while account is suspended is not allowed.",
+        ));
+    }
+
+    // MSC4155: a blocked invite is rejected before any membership event or
+    // federation request is written. Server admins bypass invite filtering;
+    // ignored invites persist normally and are suppressed during push evaluation.
+    if membership == "invite"
+        && invite_rule_for(ctx, &request.target, &request.requester).await? == InviteRule::Block
+        && !shitpost_data::repo::accounts::is_server_admin(&ctx.database, &request.requester)
+            .await?
+    {
+        return Err(custom_code_error(
+            StatusCode::FORBIDDEN,
+            "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED",
+            "You are not permitted to invite this user.",
         ));
     }
 
@@ -2101,6 +2144,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
+            include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1300_push.sql"),
@@ -2856,6 +2900,113 @@ mod tests {
             .unwrap()?;
         let event: Value = serde_json::from_str(&body).unwrap();
         event.get("content").cloned()
+    }
+
+    #[tokio::test]
+    async fn msc4155_blocks_invites_and_allow_rules_take_precedence() {
+        let db = test_db().await;
+        let (mut ctx, _signer) = test_ctx(db).await;
+        ctx.config.msc4155_enabled = true;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        seed_user(&ctx.database, "@bob:example.org", "bob").await;
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &ctx.database,
+            "@bob:example.org",
+            shitpost_core::config::MSC4155_INVITE_PERMISSION_CONFIG_TYPE,
+            &json!({"blocked_users": ["@alice:example.org"]}),
+        )
+        .await
+        .unwrap();
+        let room = create_local_room(&ctx, "alice").await;
+
+        let error = invite_user(&ctx, invite_http(&room, "alice", "@bob:example.org"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0.status_code, StatusCode::FORBIDDEN);
+        let ruma::api::error::ErrorBody::Json(body) = &error.0.body else {
+            panic!("expected a JSON Matrix error: {error:?}");
+        };
+        assert_eq!(body["errcode"], "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED");
+        assert!(
+            member_content(&ctx, &room, "@bob:example.org")
+                .await
+                .is_none()
+        );
+
+        // Stable account data takes precedence over the unstable alias. Its
+        // user allow rule beats both the user and server block rules.
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &ctx.database,
+            "@bob:example.org",
+            shitpost_core::config::INVITE_PERMISSION_CONFIG_TYPE,
+            &json!({
+                "allowed_users": ["@alice:example.org"],
+                "blocked_users": ["@alice:example.org"],
+                "blocked_servers": ["*"]
+            }),
+        )
+        .await
+        .unwrap();
+        let response = invite_user(&ctx, invite_http(&room, "alice", "@bob:example.org"))
+            .await
+            .expect("allowed invite");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            member_content(&ctx, &room, "@bob:example.org")
+                .await
+                .unwrap()["membership"],
+            "invite"
+        );
+    }
+
+    #[tokio::test]
+    async fn msc4155_server_switch_and_content_toggle_allow_invites() {
+        let db = test_db().await;
+        let (mut ctx, _signer) = test_ctx(db).await;
+        seed_user(&ctx.database, "@alice:example.org", "alice").await;
+        seed_user(&ctx.database, "@bob:example.org", "bob").await;
+        seed_user(&ctx.database, "@carol:example.org", "carol").await;
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &ctx.database,
+            "@bob:example.org",
+            shitpost_core::config::MSC4155_INVITE_PERMISSION_CONFIG_TYPE,
+            &json!({"blocked_servers": ["*"]}),
+        )
+        .await
+        .unwrap();
+        shitpost_data::repo::account_data::add_account_data_for_user(
+            &ctx.database,
+            "@carol:example.org",
+            shitpost_core::config::INVITE_PERMISSION_CONFIG_TYPE,
+            &json!({
+                "enabled": false,
+                "blocked_users": ["@alice:example.org"]
+            }),
+        )
+        .await
+        .unwrap();
+        let room = create_local_room(&ctx, "alice").await;
+
+        // The process switch defaults off, preserving AllowAll behaviour.
+        invite_user(&ctx, invite_http(&room, "alice", "@bob:example.org"))
+            .await
+            .expect("MSC4155 disabled");
+        ctx.config.msc4155_enabled = true;
+        invite_user(&ctx, invite_http(&room, "alice", "@carol:example.org"))
+            .await
+            .expect("account-data toggle disabled");
+        assert_eq!(
+            member_content(&ctx, &room, "@bob:example.org")
+                .await
+                .unwrap()["membership"],
+            "invite"
+        );
+        assert_eq!(
+            member_content(&ctx, &room, "@carol:example.org")
+                .await
+                .unwrap()["membership"],
+            "invite"
+        );
     }
 
     /// A remote AS user that the service says does not exist fails the invite

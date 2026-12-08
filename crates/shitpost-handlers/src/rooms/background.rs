@@ -1,4 +1,5 @@
-//! The rooms binary's long-lived loops: the room-stats write-through consumer.
+//! The rooms binary's long-lived loops: the room-stats write-through consumer
+//! and the MSC1763 retention purge.
 //!
 //! Synapse `handlers/stats.py:StatsHandler._unsafe_process` (+ `_handle_deltas`,
 //! derived from `UserDirectoryHandler`): a background consumer over
@@ -6,6 +7,12 @@
 //! `room_stats_current` (member / state counters) and `room_stats_state`
 //! (name, topic, join rules, …). Room summaries and public-room listings join
 //! those tables; without this consumer they are empty forever.
+//!
+//! The retention loop reads the live `room_retention` policy and physically
+//! deletes expired non-state events and their event-scoped rows. Its daily
+//! `worker_locks` pass complements (rather than replaces) the immediate
+//! max-lifetime filtering in `visibility.rs`; `min_lifetime` remains a lower
+//! bound on purge age and forward extremities survive to keep the DAG usable.
 //!
 //! The stateless contract applies to loops as well as handlers. The cursor is
 //! durable: `room_stats_earliest_token` under [`rooms::STATS_CURSOR_KEY`]
@@ -44,16 +51,38 @@ const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const LOCK_NAME: &str = "room_stats";
 const LOCK_KEY: &str = "";
 
+/// Retention uses its own lease so a long purge does not block the stats fold.
+const RETENTION_LOCK_NAME: &str = "room_retention";
+const RETENTION_LOCK_KEY: &str = "";
+/// Synapse's default retention purge job runs daily. A missed run is harmless:
+/// the next pass reads the live policy and the same expired candidates again.
+const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Synapse `StorageControllers.get_current_state_deltas` clips each window at
 /// 100 rows (`storage/controllers/state.py:664`).
 const BATCH_LIMIT: usize = 100;
 
-/// Run the room-stats consumer until the process is killed.
+/// Run the room-stats consumer and retention purge until the process is killed.
 ///
 /// Never returns except on a programming fault; per-pass failures are logged
-/// and retried after [`POLL_INTERVAL`].
+/// and retried after each loop's poll interval.
 pub async fn run(database: DatabaseConnection, server_name: String) {
     let instance_name = instance_name();
+    let retention_database = database.clone();
+    let retention_instance = instance_name.clone();
+    tokio::spawn(async move {
+        loop {
+            match process_retention_pass(&retention_database, &retention_instance).await {
+                Ok(0) => {}
+                Ok(purged) => tracing::info!(purged, "room retention purge finished a pass"),
+                Err(error) => {
+                    tracing::warn!(%error, "room retention purge pass failed; will retry");
+                }
+            }
+            tokio::time::sleep(RETENTION_POLL_INTERVAL).await;
+        }
+    });
+
     tracing::info!(instance = %instance_name, "room stats consumer starting");
     loop {
         match process_pass(&database, &instance_name, &server_name).await {
@@ -103,6 +132,78 @@ pub async fn process_pass(
     let _ = streams::worker_locks::release_lock(&txn, LOCK_NAME, LOCK_KEY, &token)
         .await
         .map_err(db_err);
+    txn.commit().await.map_err(db_err)?;
+    result
+}
+
+/// Run one MSC1763 purge pass over every room with a live `max_lifetime`.
+/// `min_lifetime` is also applied to the candidate cutoff: normally
+/// `max_lifetime >= min_lifetime`, but taking the greater of the two preserves
+/// the minimum guarantee for a malformed or server-capped policy too.
+///
+/// The advisory lease is only a scheduler. Each room is purged in its own
+/// transaction, so a crash leaves completed rooms purged and the remaining
+/// rooms for the next pass.
+pub async fn process_retention_pass(
+    database: &DatabaseConnection,
+    instance_name: &str,
+) -> Result<usize> {
+    process_retention_pass_at(database, instance_name, now_ms()).await
+}
+
+/// Deterministic clock seam for the retention worker's targeted tests.
+async fn process_retention_pass_at(
+    database: &DatabaseConnection,
+    instance_name: &str,
+    now: i64,
+) -> Result<usize> {
+    let token = lock_token();
+    let txn = database.begin().await.map_err(db_err)?;
+    let acquired = streams::worker_locks::try_acquire_lock(
+        &txn,
+        RETENTION_LOCK_NAME,
+        RETENTION_LOCK_KEY,
+        instance_name,
+        &token,
+        now_ms(),
+    )
+    .await
+    .map_err(db_err)?;
+    txn.commit().await.map_err(db_err)?;
+    if !acquired {
+        return Ok(0);
+    }
+
+    let result = async {
+        let policies = rooms::get_rooms_for_retention_period_in_range(database, None, None, false)
+            .await
+            .map_err(db_err)?;
+        let mut purged = 0usize;
+        for (room_id, policy) in policies {
+            let Some(max_lifetime) = policy.max_lifetime else {
+                continue;
+            };
+            let min_lifetime = policy.min_lifetime.unwrap_or(max_lifetime);
+            let cutoff_ts = now.saturating_sub(max_lifetime.max(min_lifetime));
+            let txn = database.begin().await.map_err(db_err)?;
+            let count = rooms::purge_expired_events_for_room(&txn, &room_id, cutoff_ts)
+                .await
+                .map_err(db_err)?;
+            txn.commit().await.map_err(db_err)?;
+            purged += count as usize;
+            if count > 0 {
+                tracing::info!(%room_id, count, "purged expired room events");
+            }
+        }
+        Ok(purged)
+    }
+    .await;
+
+    let txn = database.begin().await.map_err(db_err)?;
+    let _ =
+        streams::worker_locks::release_lock(&txn, RETENTION_LOCK_NAME, RETENTION_LOCK_KEY, &token)
+            .await
+            .map_err(db_err);
     txn.commit().await.map_err(db_err)?;
     result
 }
@@ -553,11 +654,40 @@ mod tests {
         content: Value,
         stream: i64,
     ) {
+        seed_event_at(
+            db,
+            event_id,
+            room_id,
+            event_type,
+            Some(state_key),
+            content,
+            0,
+            stream,
+        )
+        .await;
+    }
+
+    /// Event fixture with the nullable state key and wall-clock timestamp that
+    /// retention uses. Non-state events omit `state_key` in both stored forms.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_event_at(
+        db: &DatabaseConnection,
+        event_id: &str,
+        room_id: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        origin_server_ts: i64,
+        stream: i64,
+    ) {
+        let state_key_sql = state_key
+            .map(|key| format!("'{key}'"))
+            .unwrap_or_else(|| "NULL".to_owned());
         db.execute_unprepared(&format!(
             "INSERT INTO events (event_id, type, state_key, room_id, topological_ordering, \
              stream_ordering, origin_server_ts, sender, depth) \
-             VALUES ('{event_id}', '{event_type}', '{state_key}', '{room_id}', {stream}, \
-             {stream}, 0, '@alice:example.org', {stream})"
+             VALUES ('{event_id}', '{event_type}', {state_key_sql}, '{room_id}', {stream}, \
+             {stream}, {origin_server_ts}, '@alice:example.org', {stream})"
         ))
         .await
         .expect("events row");
@@ -566,8 +696,10 @@ mod tests {
         json.insert("room_id".to_owned(), json!(room_id));
         json.insert("sender".to_owned(), json!("@alice:example.org"));
         json.insert("type".to_owned(), json!(event_type));
-        json.insert("state_key".to_owned(), json!(state_key));
-        json.insert("origin_server_ts".to_owned(), json!(0));
+        if let Some(state_key) = state_key {
+            json.insert("state_key".to_owned(), json!(state_key));
+        }
+        json.insert("origin_server_ts".to_owned(), json!(origin_server_ts));
         json.insert("content".to_owned(), content);
         db.execute_unprepared(&format!(
             "INSERT INTO event_json (event_id, room_id, internal_metadata, json) \
@@ -600,6 +732,35 @@ mod tests {
         ))
         .await
         .expect("delta row");
+    }
+
+    async fn row_exists(db: &DatabaseConnection, table: &str, event_id: &str) -> bool {
+        db.query_one_raw(shitpost_data::repo::sql_stmt(
+            db.get_database_backend(),
+            format!("SELECT event_id FROM {table} WHERE event_id = ?"),
+            [shitpost_data::sea_orm::Value::from(event_id)],
+        ))
+        .await
+        .expect("event row lookup")
+        .is_some()
+    }
+
+    async fn set_live_retention(
+        db: &DatabaseConnection,
+        room_id: &str,
+        event_id: &str,
+        min_lifetime: Option<i64>,
+        max_lifetime: Option<i64>,
+    ) {
+        rooms::upsert_room_retention(db, room_id, event_id, min_lifetime, max_lifetime)
+            .await
+            .expect("retention row");
+        db.execute_unprepared(&format!(
+            "INSERT INTO current_state_events (event_id, room_id, type, state_key) \
+             VALUES ('{event_id}', '{room_id}', 'm.room.retention', '')"
+        ))
+        .await
+        .expect("live retention state");
     }
 
     async fn stats_current(
@@ -645,6 +806,124 @@ mod tests {
             .await
             .unwrap();
         row.map(|row| row.try_get("", "join_rules").unwrap())
+    }
+
+    /// MSC1763 purge is physical deletion, not just client visibility: an
+    /// expired non-state event and its JSON disappear, while unexpired events,
+    /// state events and the DAG's forward tip survive. A second pass is a
+    /// no-op, so the worker can safely retry after a crash.
+    #[tokio::test]
+    async fn retention_purges_expired_events_and_preserves_live_dag_rows() {
+        let db = test_db().await;
+        let room_id = "!retention:example.org";
+        let now = 1_000_000_000i64;
+        set_live_retention(&db, room_id, "$ret", Some(1_000), Some(5_000)).await;
+
+        for (event_id, state_key, timestamp, stream) in [
+            ("$expired", None, now - 6_000, 1),
+            ("$unexpired", None, now - 1_000, 2),
+            ("$old-state", Some(""), now - 20_000, 3),
+            ("$expired-tip", None, now - 20_000, 4),
+        ] {
+            seed_event_at(
+                &db,
+                event_id,
+                room_id,
+                if state_key.is_some() {
+                    "m.room.topic"
+                } else {
+                    "m.room.message"
+                },
+                state_key,
+                json!({"body": "x"}),
+                timestamp,
+                stream,
+            )
+            .await;
+        }
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_forward_extremities (event_id, room_id) \
+             VALUES ('$expired-tip', '{room_id}')"
+        ))
+        .await
+        .expect("forward tip");
+        db.execute_unprepared(
+            "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+             VALUES ('$expired', '$unexpired', 'm.thread')",
+        )
+        .await
+        .expect("relation to purge");
+
+        let purged = process_retention_pass_at(&db, "test-retention", now)
+            .await
+            .expect("retention pass");
+        assert_eq!(purged, 1);
+        assert!(!row_exists(&db, "events", "$expired").await);
+        assert!(!row_exists(&db, "event_json", "$expired").await);
+        assert!(!row_exists(&db, "event_relations", "$expired").await);
+        for event_id in ["$unexpired", "$old-state", "$expired-tip"] {
+            assert!(row_exists(&db, "events", event_id).await, "{event_id}");
+            assert!(row_exists(&db, "event_json", event_id).await, "{event_id}");
+        }
+        assert_eq!(
+            process_retention_pass_at(&db, "test-retention", now)
+                .await
+                .expect("idempotent retry"),
+            0
+        );
+    }
+
+    /// The minimum lifetime is a lower bound on purge age even if a stored or
+    /// capped policy has `max_lifetime < min_lifetime`. A min-only policy does
+    /// not by itself require any event to be deleted.
+    #[tokio::test]
+    async fn retention_respects_min_lifetime_when_choosing_candidates() {
+        let db = test_db().await;
+        let room_id = "!minimum:example.org";
+        let now = 1_000_000_000i64;
+        set_live_retention(&db, room_id, "$ret-min", Some(10_000), Some(5_000)).await;
+        for (event_id, timestamp, stream) in [
+            ("$protected", now - 7_000, 1),
+            ("$past-minimum", now - 11_000, 2),
+            ("$latest", now, 3),
+        ] {
+            seed_event_at(
+                &db,
+                event_id,
+                room_id,
+                "m.room.message",
+                None,
+                json!({"body": "x"}),
+                timestamp,
+                stream,
+            )
+            .await;
+        }
+
+        let min_only_room = "!min-only:example.org";
+        set_live_retention(&db, min_only_room, "$ret-only", Some(1_000), None).await;
+        for (event_id, stream) in [("$ancient", 4), ("$min-only-latest", 5)] {
+            seed_event_at(
+                &db,
+                event_id,
+                min_only_room,
+                "m.room.message",
+                None,
+                json!({"body": "x"}),
+                0,
+                stream,
+            )
+            .await;
+        }
+
+        let purged = process_retention_pass_at(&db, "test-retention", now)
+            .await
+            .expect("retention pass");
+        assert_eq!(purged, 1);
+        assert!(row_exists(&db, "events", "$protected").await);
+        assert!(!row_exists(&db, "events", "$past-minimum").await);
+        assert!(row_exists(&db, "events", "$latest").await);
+        assert!(row_exists(&db, "events", "$ancient").await);
     }
 
     /// The consumer folds `current_state_delta_stream` into `room_stats_*`

@@ -102,9 +102,13 @@ functions; unit tests cover the tokenizer (`_tokenize_query` /
 **Decision:** Apply placement_notes ownership to every table list; there is now
 exactly one CREATE TABLE per name (impl-plan `domains[].tables` is the
 authoritative complete list, 110 unique names). Collisions closed as listed under
-missing-tables. `rooms_forgotten` remains a non-table (`room_memberships.forgotten`
-column). `presence` as a table remains a non-table (`presence_stream` is the
-durable form). `event_push_actions_staging` is present in exactly one list (push).
+missing-tables. `rooms_forgotten` remains a non-table: `forget` marks every
+`room_memberships` row for the pair `forgotten = 1` and a later join inserts
+`forgotten = 0`; `get_forgotten_rooms_for_user` only reports a room when every
+row is forgotten. `presence` as a table remains a non-table: `presence_stream`
+is the durable state (rows written by `/sync` and `setPresence`), Redis
+liveness only a TTL hint. `event_push_actions_staging` is present in exactly
+one list (push).
 
 **Synapse source:** storage/schema/main/full_schemas/72/full.sql.sqlite (one
 CREATE per table); placement.json placement_notes section 1.
@@ -121,9 +125,12 @@ in placement.json migration_blocks (0100..1700).
 `outlier BOOL NOT NULL DEFAULT false`. SYNAPSE WINS over placement_notes' DROP
 (tie-breaker rule 1: the design and Synapse disagree, Synapse has both, and
 `stream.py` filters on both in CS-visible queries). The schema file and the
-placement notes are both amended to this KEEP so they agree. Local persist ALWAYS
-writes `outlier = false`, `rejection_reason = NULL`; nothing local ever calls
-`mark_event_rejected`. The legacy `rejections` **table** is still dropped
+placement notes are both amended to this KEEP so they agree. Accepted local
+persist writes `outlier = false`, `rejection_reason = NULL`; a local auth
+failure (`message.rs`) or an inbound federation rejection (`federation.rs`)
+persists the event as an outlier through `persist_rejected_event_txn`, which
+calls `mark_event_rejected_txn` with the failure reason. The legacy `rejections`
+**table** is still dropped
 (`events.rejection_reason` is the single rejection store; Synapse's delta 68/01
 intent; `get_rejection_reason` has no CS caller) — that is the only place we
 depart from Synapse's current schema, and it removes a twin source of truth
@@ -141,9 +148,10 @@ delta/68/01 intent (rejection_reason supersedes rejections).
 **Consequence:** events entity keeps both columns with Synapse defaults; every
 timeline/state SQL port keeps its `NOT outlier AND rejection_reason IS NULL`
 predicate verbatim (cheap, and future-proof); repo/events.rs exposes
-`mark_event_rejected` as a never-called seam that writes only the column; no
-`rejections` entity; event_contains_url_index keeps its `WHERE ... NOT outlier`
-predicate on PG/SQLite.
+`mark_event_rejected` as the writer of the column, called only by
+`persist_rejected_event_txn`; no `rejections` entity;
+event_contains_url_index keeps its `WHERE ... NOT outlier` predicate on
+PG/SQLite.
 
 ---
 
@@ -521,9 +529,9 @@ synapse/config/appservice.py (YAML registry); storage/databases/main/cache.py
 (cache_invalidation_stream_by_instance); storage/databases/main/receipts.py
 (receipts_graph); storage/databases/main/appservice.py (txn send/complete).
 
-**Consequence:** entity stubs exist for the kept tables with empty/no-op repos
-documented as federation seams; appservice background sender uses the corrected
-signatures; no `device_federation_*`, no `remote_media_cache` writes anywhere.
+**Consequence:** the remote device and media caches are written by federation
+and read by `/keys/query` and remote media requests; appservice background
+sender uses the corrected signatures; no `device_federation_*` tables.
 
 ---
 

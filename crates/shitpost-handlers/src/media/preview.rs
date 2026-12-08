@@ -6,7 +6,11 @@
 //! correctness). `url_preview_enabled = false` is a 404 seam
 //! (docs/design/RESOLVED.md network-seams), never a crawler.
 
+use std::borrow::Cow;
+
 use axum::response::Response;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::Encoding;
 use http::StatusCode;
 use ruma::MilliSecondsSinceUnixEpoch;
 use ruma::api::OutgoingResponseExt;
@@ -120,7 +124,7 @@ async fn preview(ctx: &Ctx, url: &str, ts: i64) -> Result<String> {
         store_preview(ctx, url, &fetched, &og, now_ms()).await?;
         og
     } else if is_html(&fetched.content_type) {
-        let og = parse_og(&fetched.body);
+        let og = parse_og(&fetched.body, &fetched.content_type);
         store_preview(ctx, url, &fetched, &og, now_ms()).await?;
         og
     } else {
@@ -301,11 +305,86 @@ fn is_previewable(content_type: &str) -> bool {
             .starts_with("application/json")
 }
 
+/// The encoding declared by a `Content-Type`-style value, if its `charset`
+/// parameter names an Encoding Standard encoding.
+fn content_type_encoding(content_type: &str) -> Option<&'static Encoding> {
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            return None;
+        }
+        let value = value.trim();
+        let label = value
+            .strip_prefix('"')
+            .and_then(|label| label.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|label| label.strip_suffix('\''))
+            })
+            .unwrap_or(value);
+        Encoding::for_label(label.trim().as_bytes())
+    })
+}
+
+/// Find an HTML meta encoding declaration in the first 1024 bytes, as in the
+/// HTML encoding sniffing algorithm. Both `<meta charset>` and the legacy
+/// `http-equiv="Content-Type"` form are accepted.
+fn meta_encoding(body: &[u8]) -> Option<&'static Encoding> {
+    // ASCII markup survives every ASCII-compatible legacy encoding. Mapping
+    // bytes directly to chars keeps offsets intact without decoding the body
+    // prematurely as UTF-8.
+    let text: String = body[..body.len().min(1024)]
+        .iter()
+        .map(|&byte| char::from(byte))
+        .collect();
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find("<meta") {
+        let start = search_from + found;
+        let end = lower[start..]
+            .find('>')
+            .map(|offset| start + offset)
+            .unwrap_or(lower.len());
+        let tag = &text[start..end];
+        if let Some(label) = html_attr(tag, "charset")
+            && let Some(encoding) = Encoding::for_label(label.trim().as_bytes())
+        {
+            return Some(encoding);
+        }
+        if html_attr(tag, "http-equiv")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("content-type"))
+            && let Some(content) = html_attr(tag, "content")
+            && let Some(encoding) = content_type_encoding(&content)
+        {
+            return Some(encoding);
+        }
+        search_from = (end + 1).min(lower.len());
+    }
+    None
+}
+
+/// Decode HTML using the same precedence as a browser: BOM, transport
+/// `Content-Type`, in-document meta declaration, then statistical detection.
+/// UTF-8 is allowed as a detector result for unlabelled modern pages.
+fn decode_html<'a>(body: &'a [u8], content_type: &str) -> Cow<'a, str> {
+    let encoding = Encoding::for_bom(body)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| content_type_encoding(content_type))
+        .or_else(|| meta_encoding(body))
+        .unwrap_or_else(|| {
+            let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+            detector.feed(body, true);
+            detector.guess(None, Utf8Detection::Allow)
+        });
+    encoding.decode(body).0
+}
+
 /// Synapse `parse_html_to_open_graph`, reduced to what the spec's `og:*` map
 /// needs: `meta[property]` / `meta[name]` pairs plus `<title>`. Values longer
 /// than the caps are dropped, matching Synapse's pruning.
-fn parse_og(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
+fn parse_og(body: &[u8], content_type: &str) -> String {
+    let text = decode_html(body, content_type);
     let lower = text.to_lowercase();
     let mut og = serde_json::Map::new();
 
@@ -388,7 +467,8 @@ mod tests {
             <meta property="og:description" content="World" />
             <title>Fallback</title>
         </head></html>"#;
-        let og: JsonValue = serde_json::from_str(&parse_og(html)).unwrap();
+        let og: JsonValue =
+            serde_json::from_str(&parse_og(html, "text/html; charset=utf-8")).unwrap();
         assert_eq!(og["og:title"], "Hello");
         assert_eq!(og["og:description"], "World");
     }
@@ -397,8 +477,49 @@ mod tests {
     fn overlong_og_values_are_pruned() {
         let long = "x".repeat(OG_TAG_VALUE_MAXLEN + 1);
         let html = format!("<meta property=\"og:title\" content=\"{long}\" />");
-        let og: JsonValue = serde_json::from_str(&parse_og(html.as_bytes())).unwrap();
+        let og: JsonValue = serde_json::from_str(&parse_og(html.as_bytes(), "text/html")).unwrap();
         assert!(og.get("og:title").is_none());
+    }
+
+    #[test]
+    fn content_type_charset_overrides_the_meta_declaration() {
+        let body = b"<meta charset=\"utf-8\">\
+                     <meta property=\"og:title\" content=\"Caf\xe9\">";
+        let og: JsonValue =
+            serde_json::from_str(&parse_og(body, "text/html; CHARSET=\"windows-1252\"")).unwrap();
+        assert_eq!(og["og:title"], "Café");
+    }
+
+    #[test]
+    fn both_meta_charset_forms_decode_legacy_html() {
+        let declarations: [&[u8]; 2] = [
+            b"<meta charset=\"windows-1252\">",
+            b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\">",
+        ];
+        for declaration in declarations {
+            let mut body = declaration.to_vec();
+            body.extend_from_slice(b"<meta property=\"og:title\" content=\"Caf\xe9\">");
+            let og: JsonValue = serde_json::from_str(&parse_og(&body, "text/html")).unwrap();
+            assert_eq!(og["og:title"], "Café");
+        }
+    }
+
+    #[test]
+    fn bom_takes_precedence_over_content_type_charset() {
+        let body = b"\xef\xbb\xbf<title>Caf\xc3\xa9</title>";
+        let og: JsonValue =
+            serde_json::from_str(&parse_og(body, "text/html; charset=windows-1252")).unwrap();
+        assert_eq!(og["og:title"], "Café");
+    }
+
+    #[test]
+    fn unlabelled_legacy_html_uses_the_charset_detector() {
+        let title =
+            "日本語のタイトルです。文字コードを自動検出するための、十分に長い日本語の文章です。";
+        let html = format!("<title>{title}</title>");
+        let (body, _, _) = encoding_rs::SHIFT_JIS.encode(&html);
+        let og: JsonValue = serde_json::from_str(&parse_og(body.as_ref(), "text/html")).unwrap();
+        assert_eq!(og["og:title"], title);
     }
 
     /// Content-Type dispatch is case-insensitive (Synapse lowercases in
@@ -579,7 +700,8 @@ mod tests {
         let addr = origin(response.into_bytes()).await;
         let fetched = fetch(&format!("http://{addr}/x")).await.unwrap();
         assert!(is_html(&fetched.content_type), "{}", fetched.content_type);
-        let og: JsonValue = serde_json::from_str(&parse_og(&fetched.body)).unwrap();
+        let og: JsonValue =
+            serde_json::from_str(&parse_og(&fetched.body, &fetched.content_type)).unwrap();
         assert_eq!(og["og:title"], "Hi");
     }
 

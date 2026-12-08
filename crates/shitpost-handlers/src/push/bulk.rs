@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use shitpost_core::config::InviteRule;
 use shitpost_core::types::{EventBase, StateMap, UnpersistedEventContext};
 use shitpost_core::{ApiError, Result};
 
@@ -116,15 +117,17 @@ async fn candidates_for_event(ctx: &Ctx, event: &EventBase) -> Result<Vec<String
             local_users.push(target.clone());
         }
         // An invite may push the invitee even though they are not in the room
-        // yet (Synapse's `Membership.INVITE` branch). The invite-rule gate is
-        // `AllowAllInviteRulesConfig` in Synapse's default config (MSC4155 /
-        // MSC4380 are experimental account-data rules — the seam); a blocked
-        // invite would evaluate nobody at all.
-        if event.content.get("membership") == Some(&json_str("invite"))
-            && is_local(ctx, &target)
-            && !local_users.contains(&target)
-        {
-            local_users.push(target);
+        // yet (Synapse's `Membership.INVITE` branch). MSC4155 blocked or
+        // ignored invites evaluate nobody at all.
+        if event.content.get("membership") == Some(&json_str("invite")) && is_local(ctx, &target) {
+            if crate::room_membership::invite_rule_for(ctx, &target, &event.sender).await?
+                != InviteRule::Allow
+            {
+                return Ok(Vec::new());
+            }
+            if !local_users.contains(&target) {
+                local_users.push(target);
+            }
         }
     } else {
         local_users = shitpost_data::repo::rooms::get_local_users_in_room(db, &event.room_id)
@@ -1001,5 +1004,38 @@ mod tests {
             .await
             .unwrap();
         assert!(evaluated.user_actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn msc4155_filtered_invites_evaluate_no_push_candidates() {
+        let mut ctx = test_ctx().await;
+        ctx.config.msc4155_enabled = true;
+        let invite = event(
+            "m.room.member",
+            Some("@carol:example.org"),
+            json!({"membership": "invite"}),
+        );
+        let context = UnpersistedEventContext {
+            state_group: None,
+            state_before: Default::default(),
+            app_service_requests: Vec::new(),
+        };
+
+        for field in ["ignored_users", "blocked_users"] {
+            shitpost_data::repo::account_data::add_account_data_for_user(
+                &ctx.database,
+                "@carol:example.org",
+                shitpost_core::config::INVITE_PERMISSION_CONFIG_TYPE,
+                &json!({(field): ["@alice:example.org"]}),
+            )
+            .await
+            .unwrap();
+            let evaluated = evaluate_for_event(&ctx, &invite, &context).await.unwrap();
+            assert!(
+                evaluated.user_actions.is_empty(),
+                "{field} must suppress invite push: {:?}",
+                evaluated.user_actions
+            );
+        }
     }
 }

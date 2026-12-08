@@ -3,9 +3,10 @@
 //! Synapse: `visibility.py` + `handlers/filtering.py`, the
 //! `filter_events_for_client` / `filter_and_transform_events_for_client` cut.
 //! Used by sync, room-events (context/messages/threads/initialSync), search,
-//! and the push bulk evaluator. Soft-fail, `policy_server_spammy`, and
-//! outliers are dropped entirely (see `docs/design/placement.json`
-//! placement_notes).
+//! and the push bulk evaluator. Outliers, rejected events and soft-failed
+//! events are stored in `events`; callers select them out with the `outlier`,
+//! `rejection_reason IS NULL` and `soft_failed` predicates, and this gate
+//! only sees the rows they pass in.
 //!
 //! The gate is per-event and pure over the events handed in: it reads the
 //! state *at each event* (history visibility and the requester's membership)

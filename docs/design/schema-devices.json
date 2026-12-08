@@ -139,7 +139,7 @@
   },
   {
    "name": "device_lists_remote_cache",
-   "purpose": "Cache of a remote user's device list as last seen (device_keys-shaped JSON per device). CS-reachable via POST /keys/query for remote users (queryDevices → remote cache lookup). Without federation the table stays empty; the seam is real rather than half-present.",
+   "purpose": "Cache of a remote user's device list as last seen (device_keys-shaped JSON per device). Filled by federation: the outbound key query caches each response (keys.rs) and inbound device-list stream updates refresh one entry (federation.rs). CS-reachable via POST /keys/query for remote users (queryDevices → remote cache lookup).",
    "columns": [
     {
      "name": "user_id",
@@ -344,7 +344,7 @@
   "device_inbox — to-device message table; the to_device domain, not devices."
  ],
  "open_questions": [
-  "device_lists_remote_* only ever holds remote-user data. Federation is out of scope, so nothing writes these rows today; they are carried because the domain names them and CS POST /keys/query is specified to work against remote users' cached keys via the remote cache. If the parent design decides remote key-query is fully severed at the API, these three tables can be dropped together.",
+  "device_lists_remote_* only ever holds remote-user data. Federation is in scope and writes these rows: the remote /keys/query path caches responses and inbound device-list changes refresh an entry. POST /keys/query reads the cache for remote users; device_lists_remote_extremeties bounds validity and device_lists_remote_resync marks known-stale entries.",
   "Cascade on device delete: Synapse's storage.delete_devices also wipes e2e_device_keys_json / e2e_one_time_keys_json / e2e_fallback_keys_json (and dehydrated_devices) inside one txn. Those tables belong to the e2e domain; this domain's delete_devices only deletes from devices. Handlers must open the transaction and call both sides.",
   "devices.last_seen / ip / user_agent are maintained from user_ips (delta 56 background update _devices_last_seen_update). Synapse's CS response last_seen_* is merged from user_ips via get_last_client_ip_by_device. The columns are kept because they are written and used (device expiry reads devices.last_seen); the user_ips table itself is not in this domain.",
   "instance_name is nullable TEXT (ALTER TABLE in delta 85/02). Writers must always populate it on insert; nullability is for historical rows and matches Synapse.",

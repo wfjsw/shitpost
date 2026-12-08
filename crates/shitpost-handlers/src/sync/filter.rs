@@ -219,6 +219,65 @@ impl LabelRule {
     }
 }
 
+/// MSC3874 `rel_types` / `not_rel_types` (Synapse `Filter.rel_types` /
+/// `Filter.not_rel_types`). ruma's filter types do not model either spelling,
+/// so the rule is lifted from the raw JSON alongside [`LabelRule`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RelationTypeRule {
+    /// Keep only events with one of these relation types. `None` is
+    /// unrestricted; an explicit empty list matches nothing.
+    rel_types: Option<Vec<String>>,
+    /// Drop events with any of these relation types, taking precedence over
+    /// the allowlist. Events without a relation match no denylist entry.
+    not_rel_types: Vec<String>,
+}
+
+impl RelationTypeRule {
+    fn from_value(value: &serde_json::Value) -> Self {
+        let string_list = |key: &str| -> Option<Vec<String>> {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+        };
+        // Matrix's stable names and Synapse's MSC3874-gated unstable names
+        // have identical matching semantics. Prefer the stable spelling when
+        // a client supplies both.
+        let rel_types =
+            string_list("rel_types").or_else(|| string_list("org.matrix.msc3874.rel_types"));
+        let not_rel_types = string_list("not_rel_types")
+            .or_else(|| string_list("org.matrix.msc3874.not_rel_types"))
+            .unwrap_or_default();
+        Self {
+            rel_types,
+            not_rel_types,
+        }
+    }
+
+    /// Synapse `Filter._check_fields`' exact `rel_types` / `not_rel_types`
+    /// matchers (api/filtering.py:423, 446-456).
+    fn matches(&self, relation_type: Option<&str>) -> bool {
+        if self
+            .not_rel_types
+            .iter()
+            .any(|disallowed| Some(disallowed.as_str()) == relation_type)
+        {
+            return false;
+        }
+        self.rel_types.as_deref().is_none_or(|allowed| {
+            allowed
+                .iter()
+                .any(|allowed| Some(allowed.as_str()) == relation_type)
+        })
+    }
+}
+
 /// Synapse `Filter.filters_all_types` (api/filtering.py:362-363): an empty
 /// `types` allowlist, or a `*` in `not_types` (`not_types` entries are plain
 /// strings — no id format — so `"*"` is reachable here, unlike `not_senders` /
@@ -268,6 +327,14 @@ pub fn type_matches(filter_value: &str, event_type: &str) -> bool {
     }
 }
 
+/// Synapse `relation_from_event`: a relation has both a string `rel_type` and
+/// a parent `event_id` (events/__init__.py:118-146).
+pub(crate) fn relation_type_from_content(content: &serde_json::Value) -> Option<String> {
+    let relation = content.get("m.relates_to")?;
+    relation.get("event_id")?.as_str()?;
+    relation.get("rel_type")?.as_str().map(str::to_owned)
+}
+
 /// The fields Synapse `Filter._check` reads off one event
 /// (api/filtering.py:386-432), pre-extracted so the one
 /// [`FilterCollection::event_matches`] helper can run over a persisted
@@ -280,6 +347,8 @@ pub struct EventMatchFields {
     /// `event["type"]` (api/filtering.py:405). `None` matches no `types`
     /// entry (`_matches_wildcard` on a non-string falls through to `==`).
     pub event_type: Option<String>,
+    /// `content["m.relates_to"]["rel_type"]` for a valid relation.
+    pub relation_type: Option<String>,
     /// `event["room_id"]` (api/filtering.py:404) as the matcher sees it: EDUs
     /// carry it at filter time (Synapse strips it AFTER
     /// `filter_room_ephemeral`, handlers/sync.py:2847-2857), while room
@@ -323,6 +392,7 @@ impl EventMatchFields {
         Self {
             sender,
             event_type: string_at(event.get("type")),
+            relation_type: content.and_then(relation_type_from_content),
             room_id: string_at(event.get("room_id")),
             labels,
             has_url: content
@@ -345,6 +415,9 @@ pub struct FilterCollection {
     /// `org.matrix.labels` / `org.matrix.not_labels` off each section's own
     /// JSON, so `room.state` labels never leak into the timeline filter.
     room_sections: [LabelRule; 4],
+    /// MSC3874 relation-type rules, independent for each room section just
+    /// like [`Self::room_sections`].
+    room_relation_types: [RelationTypeRule; 4],
     /// MSC3440 `related_by_senders` / `related_by_rel_types` of the timeline
     /// section (ruma's `RoomEventFilter` drops them). Empty is no
     /// restriction; both are matched together through
@@ -369,6 +442,8 @@ pub struct FilterCollection {
     account_data_url_filter: Option<ruma::api::client::filter::UrlFilter>,
     /// MSC2326 labels of the top-level `account_data` filter.
     account_data_labels: LabelRule,
+    /// MSC3874 relation types of the top-level `account_data` filter.
+    account_data_relation_types: RelationTypeRule,
     /// Synapse `filter_timeline_limit`: the ceiling every decoded timeline
     /// limit is clamped to. Carried per collection so
     /// [`FilterCollection::new`] keeps working without a `Ctx`.
@@ -395,6 +470,7 @@ impl FilterCollection {
     ) -> Self {
         let room = raw.get("room");
         let mut room_sections = std::array::from_fn(|_| LabelRule::default());
+        let mut room_relation_types = std::array::from_fn(|_| RelationTypeRule::default());
         for section in FilterSection::ALL {
             let value = room
                 .and_then(|room| room.get(section.key()))
@@ -402,6 +478,7 @@ impl FilterCollection {
                 .unwrap_or_else(|| json!({}));
             let (labels, not_labels) = labels_from_value(&value);
             room_sections[section.index()] = LabelRule { labels, not_labels };
+            room_relation_types[section.index()] = RelationTypeRule::from_value(&value);
         }
         let unstable_unread_thread_notifications = room
             .and_then(|room| room.get(FilterSection::Timeline.key()))
@@ -436,6 +513,7 @@ impl FilterCollection {
         Self {
             definition,
             room_sections,
+            room_relation_types,
             related_by_senders,
             related_by_rel_types,
             unstable_unread_thread_notifications,
@@ -454,6 +532,7 @@ impl FilterCollection {
                 labels: account_data_labels,
                 not_labels: account_data_not_labels,
             },
+            account_data_relation_types: RelationTypeRule::from_value(&account_data),
             timeline_limit_cap,
         }
     }
@@ -670,16 +749,16 @@ impl FilterCollection {
     /// (api/filtering.py:342-347). `types` goes through [`type_matches`]
     /// (`_matches_wildcard`, api/filtering.py:532-537).
     ///
-    /// `rel_types` / `not_rel_types` are NOT modelled (ruma's
-    /// `RoomEventFilter` drops them and Synapse only ever sets `rel_type`
-    /// from a real `EventBase`, api/filtering.py:406-408), so that matcher
-    /// cannot fire here.
+    /// MSC3874 `rel_types` / `not_rel_types` are lifted from the raw JSON and
+    /// matched exactly against [`EventMatchFields::relation_type`]. An
+    /// allowlist rejects events without a relation; a denylist does not.
     pub fn event_matches(&self, section: FilterSection, fields: &EventMatchFields) -> bool {
         let filter = self.room_section_filter(section);
         let room_filter = self.room_filter();
         let EventMatchFields {
             sender,
             event_type,
+            relation_type,
             room_id,
             labels,
             has_url,
@@ -761,6 +840,11 @@ impl FilterCollection {
             return false;
         }
 
+        // MSC3874 relation types (api/filtering.py:423, 446-456).
+        if !self.room_relation_types[section.index()].matches(relation_type.as_deref()) {
+            return false;
+        }
+
         // contains_url (api/filtering.py:428-434).
         if let Some(url_filter) = filter.url_filter {
             let wants_url = match url_filter {
@@ -837,10 +921,9 @@ impl FilterCollection {
     /// `senders` / `types` matchers: `senders` is exact against
     /// `sender` (falling back to `content.user_id`,
     /// [`EventMatchFields::from_json`]) and `types` goes through
-    /// [`type_matches`] (`_matches_wildcard`). ruma's `Filter` models only
-    /// these four knobs, so the dict path's `rooms` / `labels` /
-    /// `contains_url` matchers are not expressible here (the same gap as
-    /// `presence`'s unmodelled `limit`).
+    /// [`type_matches`] (`_matches_wildcard`). The extension knobs ruma's
+    /// `Filter` drops (`rooms`, `labels`, `rel_types` and `contains_url`) are
+    /// lifted from the raw JSON just like the room-section filters.
     pub fn global_account_data_matches(&self, fields: &EventMatchFields) -> bool {
         let filter = self.account_data_filter();
         // senders (api/filtering.py:418) — exact match; `None` matches no
@@ -896,6 +979,12 @@ impl FilterCollection {
             return false;
         }
         if !self.account_data_labels.matches(&fields.labels) {
+            return false;
+        }
+        if !self
+            .account_data_relation_types
+            .matches(fields.relation_type.as_deref())
+        {
             return false;
         }
         if let Some(url_filter) = self.account_data_url_filter {
@@ -1340,6 +1429,103 @@ mod tests {
             "room": { "ephemeral": { "not_senders": ["@alice:example.org"] } }
         }))
         .expect("valid user id");
+    }
+
+    fn collection_from_raw(raw: serde_json::Value) -> FilterCollection {
+        FilterCollection::from_raw(serde_json::from_value(raw.clone()).unwrap(), &raw)
+    }
+
+    fn event_with_relation(relation_type: &str) -> EventMatchFields {
+        EventMatchFields::from_json(&json!({
+            "type": "m.room.message",
+            "content": {
+                "m.relates_to": {
+                    "rel_type": relation_type,
+                    "event_id": "$parent:example.org",
+                }
+            },
+        }))
+    }
+
+    fn event_without_relation() -> EventMatchFields {
+        EventMatchFields::from_json(&json!({
+            "type": "m.room.message",
+            "content": { "body": "unrelated" },
+        }))
+    }
+
+    #[test]
+    fn relation_type_filters_include_and_exclude_room_section_events() {
+        for key in ["rel_types", "org.matrix.msc3874.rel_types"] {
+            for section in FilterSection::ALL {
+                let collection = collection_from_raw(json!({
+                    "room": { (section.key()): { (key): ["m.annotation"] } }
+                }));
+                assert!(
+                    collection.event_matches(section, &event_with_relation("m.annotation")),
+                    "{key} keeps a matching relation in {section:?}"
+                );
+                assert!(
+                    !collection.event_matches(section, &event_with_relation("m.thread")),
+                    "{key} drops another relation in {section:?}"
+                );
+                assert!(
+                    !collection.event_matches(section, &event_without_relation()),
+                    "{key} drops an unrelated event in {section:?}"
+                );
+            }
+        }
+
+        // The denylist wins when a relation appears in both lists.
+        let collection = collection_from_raw(json!({
+            "room": { "timeline": {
+                "rel_types": ["m.annotation", "m.thread"],
+                "not_rel_types": ["m.thread"],
+            } }
+        }));
+        assert!(collection.event_matches(
+            FilterSection::Timeline,
+            &event_with_relation("m.annotation")
+        ));
+        assert!(
+            !collection.event_matches(FilterSection::Timeline, &event_with_relation("m.thread"))
+        );
+        assert!(!collection.event_matches(FilterSection::Timeline, &event_without_relation()));
+
+        // An exclusion-only filter keeps events without a relation.
+        let collection = collection_from_raw(json!({
+            "room": { "timeline": {
+                "org.matrix.msc3874.not_rel_types": ["m.thread"]
+            } }
+        }));
+        assert!(collection.event_matches(
+            FilterSection::Timeline,
+            &event_with_relation("m.annotation")
+        ));
+        assert!(
+            !collection.event_matches(FilterSection::Timeline, &event_with_relation("m.thread"))
+        );
+        assert!(collection.event_matches(FilterSection::Timeline, &event_without_relation()));
+    }
+
+    #[test]
+    fn global_account_data_uses_relation_type_filters() {
+        let collection = collection_from_raw(json!({
+            "account_data": {
+                "rel_types": ["m.annotation", "m.thread"],
+                "not_rel_types": ["m.thread"],
+            }
+        }));
+        assert!(collection.global_account_data_matches(&event_with_relation("m.annotation")));
+        assert!(!collection.global_account_data_matches(&event_with_relation("m.thread")));
+        assert!(!collection.global_account_data_matches(&event_without_relation()));
+
+        let collection = collection_from_raw(json!({
+            "account_data": { "not_rel_types": ["m.thread"] }
+        }));
+        assert!(collection.global_account_data_matches(&event_with_relation("m.annotation")));
+        assert!(!collection.global_account_data_matches(&event_with_relation("m.thread")));
+        assert!(collection.global_account_data_matches(&event_without_relation()));
     }
 
     #[test]
