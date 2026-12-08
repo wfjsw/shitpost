@@ -871,7 +871,7 @@
    "group": "media",
    "handler_fn": "get_content_authed",
    "synapse": "synapse/rest/client/media.py + synapse/rest/media/download_resource.py + synapse/media/media_repository.py",
-   "notes": "Remote mxc is a SEAM: 404 M_NOT_FOUND 'remote media is not supported'; remote_media_cache stays empty."
+   "notes": "Remote mxc is fetched over signed federation download/thumbnail, negotiated by Accept, cached in remote_media_cache and purged by lifetime."
   },
   {
    "op": "getContentOverrideNameAuthed",

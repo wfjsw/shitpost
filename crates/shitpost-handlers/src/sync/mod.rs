@@ -2273,6 +2273,12 @@ async fn generate_room_ephemeral(
     now: &StreamToken,
     typing_reset: bool,
 ) -> Result<Ephemeral> {
+    // Synapse `_generate_room_entry`: an ephemeral block whose section
+    // filter drops everything is not fetched at all (the
+    // `blocks_all_room_ephemeral` short-circuit).
+    if filter.blocks_all_room_ephemeral() {
+        return Ok(Ephemeral::new());
+    }
     let mut events: Vec<Raw<ruma::events::AnySyncEphemeralRoomEvent>> = Vec::new();
 
     if ctx.temp.is_available() {
@@ -2363,6 +2369,11 @@ async fn generate_room_account_data(
     since: Option<&StreamToken>,
     now: &StreamToken,
 ) -> Result<RoomAccountData> {
+    // Same short-circuit as ephemeral (Synapse
+    // `blocks_all_room_account_data`).
+    if filter.blocks_all_room_account_data() {
+        return Ok(RoomAccountData::new());
+    }
     let from = since.map(|s| s.account_data_key).unwrap_or(0);
     let mut events: Vec<Raw<ruma::events::AnyRoomAccountDataEvent>> = Vec::new();
 

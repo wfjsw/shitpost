@@ -224,20 +224,37 @@ impl LabelRule {
 /// strings — no id format — so `"*"` is reachable here, unlike `not_senders` /
 /// `not_rooms` which Synapse's `check_valid_filter` 400s).
 fn filters_all_types(filter: &ruma::api::client::filter::Filter) -> bool {
-    filter.types.as_deref().is_some_and(<[_]>::is_empty)
-        || filter.not_types.iter().any(|ty| ty == "*")
+    filters_all_types_of(filter.types.as_deref(), &filter.not_types)
+}
+
+/// Typed core of [`filters_all_types`], also used by the room section
+/// predicates whose fields are `RoomEventFilter`s rather than `Filter`s.
+fn filters_all_types_of(types: Option<&[String]>, not_types: &[String]) -> bool {
+    types.is_some_and(<[_]>::is_empty) || not_types.iter().any(|ty| ty == "*")
 }
 
 /// Synapse `Filter.filters_all_senders` (api/filtering.py:365-366).
 fn filters_all_senders(filter: &ruma::api::client::filter::Filter) -> bool {
-    filter.senders.as_deref().is_some_and(<[_]>::is_empty)
-        || filter.not_senders.iter().any(|s| s.as_str() == "*")
+    filters_all_senders_of(filter.senders.as_deref(), &filter.not_senders)
+}
+
+fn filters_all_senders_of(
+    senders: Option<&[ruma::OwnedUserId]>,
+    not_senders: &[ruma::OwnedUserId],
+) -> bool {
+    senders.is_some_and(<[_]>::is_empty) || not_senders.iter().any(|s| s.as_str() == "*")
 }
 
 /// Synapse `Filter.filters_all_rooms` (api/filtering.py:368-369).
 fn filters_all_rooms(filter: &RoomFilter) -> bool {
-    filter.rooms.as_deref().is_some_and(<[_]>::is_empty)
-        || filter.not_rooms.iter().any(|r| r.as_str() == "*")
+    filters_all_rooms_of(filter.rooms.as_deref(), &filter.not_rooms)
+}
+
+fn filters_all_rooms_of(
+    rooms: Option<&[ruma::OwnedRoomId]>,
+    not_rooms: &[ruma::OwnedRoomId],
+) -> bool {
+    rooms.is_some_and(<[_]>::is_empty) || not_rooms.iter().any(|r| r.as_str() == "*")
 }
 
 /// Synapse `_matches_wildcard` (api/filtering.py:532-537) — the matcher both
@@ -766,6 +783,27 @@ impl FilterCollection {
         &self.definition.account_data
     }
 
+    fn blocks_all_room_section(filter: &ruma::api::client::filter::RoomEventFilter) -> bool {
+        filters_all_types_of(filter.types.as_deref(), &filter.not_types)
+            || filters_all_senders_of(filter.senders.as_deref(), &filter.not_senders)
+            || filters_all_rooms_of(filter.rooms.as_deref(), &filter.not_rooms)
+    }
+
+    /// Synapse `FilterCollection.blocks_all_room_ephemeral`
+    /// (api/filtering.py:294-300): the section filters every EDU by type,
+    /// sender or room. The caller emits an empty block without reading
+    /// typing, receipts or the room id.
+    pub fn blocks_all_room_ephemeral(&self) -> bool {
+        Self::blocks_all_room_section(&self.room_filter().ephemeral)
+    }
+
+    /// Synapse `FilterCollection.blocks_all_room_account_data`
+    /// (api/filtering.py:302-308), same shape as
+    /// [`Self::blocks_all_room_ephemeral`].
+    pub fn blocks_all_room_account_data(&self) -> bool {
+        Self::blocks_all_room_section(&self.room_filter().account_data)
+    }
+
     /// Synapse `FilterCollection.blocks_all_global_account_data`
     /// (api/filtering.py:287-292): `filters_all_types() or
     /// filters_all_senders()` on the `account_data` filter
@@ -1051,6 +1089,47 @@ mod tests {
         let capped =
             FilterCollection::from_raw_with_cap(FilterDefinition::default(), &json!({}), 4);
         assert_eq!(capped.timeline_limit(), 4);
+    }
+
+    #[test]
+    fn room_section_block_predicates_cover_every_blocking_spelling() {
+        let filter = |section: &str, body: serde_json::Value| {
+            let mut room = serde_json::Map::new();
+            room.insert(section.to_owned(), body);
+            let raw = json!({ "room": room });
+            let definition: FilterDefinition = serde_json::from_value(raw.clone()).unwrap();
+            FilterCollection::from_raw(definition, &raw)
+        };
+        for section in ["ephemeral", "account_data"] {
+            for body in [
+                json!({ "types": [] }),
+                json!({ "senders": [] }),
+                json!({ "rooms": [] }),
+                // `not_senders` / `not_rooms` contain IDs, so `"*"` is not
+                // reachable through the decoder there (check_valid_filter
+                // rejects it before sync). `not_types` is plain strings.
+                json!({ "not_types": ["*"] }),
+            ] {
+                let collection = filter(section, body.clone());
+                assert!(
+                    if section == "ephemeral" {
+                        collection.blocks_all_room_ephemeral()
+                    } else {
+                        collection.blocks_all_room_account_data()
+                    },
+                    "{section} must be blocked by {body}"
+                );
+            }
+            let collection = filter(section, json!({ "types": ["m.receipt"] }));
+            assert!(
+                !(if section == "ephemeral" {
+                    collection.blocks_all_room_ephemeral()
+                } else {
+                    collection.blocks_all_room_account_data()
+                }),
+                "{section} with a narrowing allowlist is not blocked"
+            );
+        }
     }
 
     /// MSC3773's unstable filter spelling means the same as the stable field,

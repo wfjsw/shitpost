@@ -472,6 +472,7 @@ async fn serve_local_media(
             server_name.as_str(),
             media_id,
             name_override,
+            accept,
             timeout,
             allow_authenticated,
         )
@@ -690,6 +691,7 @@ async fn serve_remote_media(
     server_name: &str,
     media_id: &str,
     name_override: Option<&str>,
+    accept: Option<&str>,
     timeout: Duration,
     allow_authenticated: bool,
 ) -> Result<Response> {
@@ -697,18 +699,25 @@ async fn serve_remote_media(
         ctx,
         server_name,
         media_id,
+        accept,
         timeout,
         allow_authenticated,
     )
     .await?;
     let upload_name = name_override.map(str::to_owned).or(part.upload_name);
-    let inline = inline_safe(&part.content_type);
-    respond_with_media(
+    let served_type = negotiated_type(accept, &part.content_type)
+        .ok_or_else(|| not_acceptable(&part.content_type))?;
+    let inline = inline_safe(&served_type);
+    let mut response = respond_with_media(
         part.bytes.to_vec(),
-        &part.content_type,
+        &served_type,
         upload_name.as_deref(),
         inline,
-    )
+    )?;
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    Ok(response)
 }
 
 /// Serve (and cache) a thumbnail from another server over federation.
@@ -764,7 +773,7 @@ async fn local_media_info(
     // federation fetch paths (`serve_remote_media` / `serve_remote_thumbnail`)
     // before getting here.
     if server_name != ctx.config.server_name {
-        return Err(ApiError::not_found("Remote media is not supported"));
+        return Err(ApiError::not_found("Not local media"));
     }
 
     let wait_until = now_ms() + i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);

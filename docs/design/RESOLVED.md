@@ -500,11 +500,11 @@ lock" failure mode cannot commit twice.
 
 ### overbuilt-surfaces
 
-**Decision:** `device_lists_remote_cache/extremities/resync` and
-`remote_media_cache/thumbnails` are **kept as empty schema** (they are already in
-the design's table lists; the ban only forbids ADDING more) but have **no CS
-reader that pretends they work** — remote paths return the network-seams errors
-above. `application_services` is kept with a pinned write path: idempotent config
+**Decision:** `device_lists_remote_cache/extremities/resync` are real remote
+key caches. `remote_media_cache/thumbnails` back signed federation media
+downloads and thumbnails, including multipart Accept negotiation, quarantine,
+authenticated-media gating and lifetime purging. `application_services` is kept
+with a pinned write path: idempotent config
 import at appservice-binary startup (Synapse's YAML registry mirrored into SQL);
 CS handlers only read. `worker_read_write_locks_mode` and
 `cache_invalidation_stream_by_instance` are kept (streams domain): the former

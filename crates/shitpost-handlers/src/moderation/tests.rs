@@ -499,6 +499,53 @@ async fn report_event_snapshots_the_raw_body() {
     );
 }
 
+/// MSC4277: hidden subjects are success and the legacy score is ignored.
+#[tokio::test]
+async fn msc4277_hides_unknown_subjects_and_ignores_score() {
+    let mut ctx = test_ctx().await;
+    ctx.config.msc4277_enabled = true;
+    seed_user(&ctx, "@alice:example.org", "alice-token").await;
+    seed_room(&ctx, "!room:example.org").await;
+    seed_event(&ctx, "!room:example.org", "$evt").await;
+    seed_membership(&ctx, "!room:example.org", "@alice:example.org", "join").await;
+
+    // A non-integer score is ignored when the knob is on.
+    assert_eq!(
+        report_event_status(&ctx, json!({"reason": "x", "score": "not-an-int"}))
+            .await
+            .unwrap(),
+        StatusCode::OK
+    );
+
+    for event_id in ["$evt", "$missing"] {
+        let response = report_event(
+            &ctx,
+            request(
+                http::Method::POST,
+                &format!("/_matrix/client/v3/rooms/!room:example.org/report/{event_id}"),
+                Some("alice-token"),
+                Some(json!({"reason": "x"})),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let response = report_room(
+        &ctx,
+        request(
+            http::Method::POST,
+            "/_matrix/client/v3/rooms/!missing:example.org/report",
+            Some("alice-token"),
+            Some(json!({"reason": "x"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 // ---------------------------------------------------------------------------
 // reportRoom
 // ---------------------------------------------------------------------------
@@ -632,8 +679,8 @@ async fn report_user_bounds_and_hides_the_target() {
         "Reason must be less than 1000 characters"
     );
 
-    // A remote target is accepted without disclosure; an unknown LOCAL target
-    // is the spec's 404. Neither files a row.
+    // A remote target and an unknown LOCAL target are both accepted without
+    // disclosure (Synapse returns 200 for the latter). Neither files a row.
     let response = report_user(
         &ctx,
         request(
@@ -647,7 +694,7 @@ async fn report_user_bounds_and_hides_the_target() {
     .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let error = report_user(
+    let response = report_user(
         &ctx,
         request(
             http::Method::POST,
@@ -657,9 +704,8 @@ async fn report_user_bounds_and_hides_the_target() {
         ),
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
-    assert_eq!(error.errcode().as_str(), "M_NOT_FOUND");
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         shitpost_data::entity::user_reports::Entity::find()
             .all(&ctx.database)

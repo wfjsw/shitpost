@@ -533,9 +533,9 @@ pub async fn get_who_is(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
 /// Synapse: `rest/client/reporting.py:ReportRoomRestServlet` +
 /// `storage/databases/main/room.py:add_room_report`. `reason` is required and
 /// must be a string; an unknown room is `404 M_NOT_FOUND "Room does not
-/// exist"` (msc4277 anti-enumeration is a config knob we do not have, so
-/// Synapse's default applies). No rate limit here — Synapse only rate limits
-/// user reports (`rc_reports`).
+/// exist"`, or a silent 200 under MSC4277 anti-enumeration
+/// (`experimental.msc4277_enabled`). No rate limit here — Synapse only rate
+/// limits user reports (`rc_reports`).
 pub async fn report_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = require_session(ctx, &request).await?;
     let body = body_object(&request)?;
@@ -547,6 +547,9 @@ pub async fn report_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         .await
         .map_err(db_err)?;
     if room.is_none() {
+        if ctx.config.msc4277_enabled {
+            return respond(report_room::v3::Response::new());
+        }
         return Err(ApiError::not_found("Room does not exist"));
     }
 
@@ -580,13 +583,17 @@ pub async fn report_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
 /// Redacted events are reportable: Synapse's `show_redacted=False` is
 /// `EventRedactBehaviour.redact`, which returns the redacted form rather than
 /// `None`.
+///
+/// MSC4277 (`experimental.msc4277_enabled`): a missing/invisible event is a
+/// silent 200 and the legacy `score` type check is skipped.
 pub async fn report_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = require_session(ctx, &request).await?;
     let body = body_object(&request)?;
     let reason = optional_reason(&body)?;
     // Synapse `type(body.get("score", 0)) is not int` — `null`, strings,
     // floats, and booleans all fail.
-    if let Some(score) = body.get("score")
+    if !ctx.config.msc4277_enabled
+        && let Some(score) = body.get("score")
         && !(score.is_i64() || score.is_u64())
     {
         return Err(ApiError::bad_json("Param 'score' must be an integer"));
@@ -611,6 +618,9 @@ pub async fn report_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     .await
     .map_err(db_err)?;
     if !reportable || !joined {
+        if ctx.config.msc4277_enabled {
+            return respond(report_content::v3::Response::new());
+        }
         return Err(ApiError::not_found(
             "Unable to report event: it does not exist or you aren't able to see it.",
         ));
@@ -662,7 +672,8 @@ pub async fn report_user(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
         .await?
         .is_none()
     {
-        return Err(ApiError::not_found("The user was not found."));
+        // Synapse always hides a local missing user, independent of MSC4277.
+        return respond(report_user::v3::Response::new());
     }
 
     let txn = ctx.database.begin().await.map_err(db_err)?;

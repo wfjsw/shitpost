@@ -2777,6 +2777,134 @@ mod tests {
         }
     }
 
+    /// MSC1763 retention: non-state events older than a live `max_lifetime`
+    /// are dropped on read; state events are exempt. The check runs even for
+    /// `always_include` ids, as in Synapse `_check_filter_send_to_client`.
+    #[tokio::test]
+    async fn retention_hides_expired_non_state_events() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        seed_event(
+            &db,
+            "$hv",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.history_visibility",
+            Some(""),
+            json!({"history_visibility": "world_readable"}),
+            now - 10_000,
+            1,
+            1,
+        )
+        .await;
+        seed_event(
+            &db,
+            "$ret",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.retention",
+            Some(""),
+            json!({"max_lifetime": 1_000}),
+            now - 10_000,
+            2,
+            2,
+        )
+        .await;
+        for (event_id, event_type, state_key, content, ts, topo, stream) in [
+            (
+                "$old",
+                "m.room.message",
+                None,
+                json!({"body": "x", "msgtype": "m.text"}),
+                now - 5_000,
+                3,
+                3,
+            ),
+            (
+                "$new",
+                "m.room.message",
+                None,
+                json!({"body": "x", "msgtype": "m.text"}),
+                now,
+                4,
+                4,
+            ),
+            (
+                "$oldstate",
+                "m.room.topic",
+                Some(""),
+                json!({"topic": "x"}),
+                now - 5_000,
+                5,
+                5,
+            ),
+        ] {
+            seed_event(
+                &db,
+                event_id,
+                "!room:example.org",
+                "@alice:example.org",
+                event_type,
+                state_key,
+                content,
+                ts,
+                topo,
+                stream,
+            )
+            .await;
+        }
+
+        db.execute_unprepared(
+            "INSERT INTO state_groups (id, room_id, event_id)              VALUES (1, '!room:example.org', '$hv');              INSERT INTO state_groups_state (state_group, room_id, type, state_key, event_id)              VALUES (1, '!room:example.org', 'm.room.history_visibility', '', '$hv'),                     (1, '!room:example.org', 'm.room.retention', '', '$ret');              INSERT INTO event_to_state_groups (event_id, state_group)              VALUES ('$old', 1), ('$new', 1), ('$oldstate', 1);              INSERT INTO room_retention (room_id, event_id, max_lifetime)              VALUES ('!room:example.org', '$ret', 1000)",
+        )
+        .await
+        .unwrap();
+
+        let fetch = |event_id: &'static str| {
+            let db = db.clone();
+            async move {
+                shitpost_data::repo::events::get_event(&db, event_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let kept = visibility::filter_events_for_client(
+            &ctx,
+            "@alice:example.org",
+            vec![
+                fetch("$old").await,
+                fetch("$new").await,
+                fetch("$oldstate").await,
+            ],
+            false,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = kept
+            .iter()
+            .map(|event| event.event.event_id().as_str())
+            .collect();
+        assert_eq!(ids, ["$new", "$oldstate"]);
+    }
+
     fn request(
         method: http::Method,
         uri: &str,

@@ -154,7 +154,8 @@ pub async fn thumbnail_part(
     let method = parse_method(method)?;
 
     // Synapse requests `image/webp` for animated thumbnails and `image/png`
-    // otherwise (the Accept-header negotiation is a TODO there too).
+    // otherwise. Download Accept is forwarded from the client; thumbnails keep
+    // this fixed preference.
     let desired_type = if animated { "image/webp" } else { "image/png" };
 
     let info = match local_media_info(ctx, media_id, timeout_ms).await {
@@ -729,7 +730,9 @@ pub(crate) fn signer(ctx: &Ctx) -> Result<&dyn FederationSigner> {
 
 /// The suffix and Accept header of a federation media request.
 enum Fetch<'a> {
-    Download,
+    Download {
+        accept: Option<&'a str>,
+    },
     Thumbnail {
         width: u32,
         height: u32,
@@ -741,7 +744,7 @@ enum Fetch<'a> {
 impl Fetch<'_> {
     fn uri(&self, media_id: &str, timeout_ms: u64) -> String {
         match self {
-            Self::Download => {
+            Self::Download { .. } => {
                 format!("/_matrix/federation/v1/media/download/{media_id}?timeout_ms={timeout_ms}")
             }
             Self::Thumbnail {
@@ -761,13 +764,18 @@ impl Fetch<'_> {
         }
     }
 
-    fn accept(&self) -> &'static str {
+    fn accept(&self) -> String {
         match self {
-            Self::Download => "multipart/mixed, application/octet-stream;q=0.9, */*;q=0.1",
+            Self::Download { accept } => match accept.map(str::trim).filter(|a| !a.is_empty()) {
+                Some(accept) => format!("{accept}, multipart/mixed;q=0.9"),
+                None => "multipart/mixed, application/octet-stream;q=0.9, */*;q=0.1".to_owned(),
+            },
             Self::Thumbnail { animated: true, .. } => {
-                "multipart/mixed, image/webp, image/png;q=0.9, image/*;q=0.8"
+                "multipart/mixed, image/webp, image/png;q=0.9, image/*;q=0.8".to_owned()
             }
-            Self::Thumbnail { .. } => "multipart/mixed, image/png, image/webp;q=0.9, image/*;q=0.8",
+            Self::Thumbnail { .. } => {
+                "multipart/mixed, image/png, image/webp;q=0.9, image/*;q=0.8".to_owned()
+            }
         }
     }
 }
@@ -777,13 +785,26 @@ pub(crate) async fn remote_download(
     ctx: &Ctx,
     origin: &str,
     media_id: &str,
+    accept: Option<&str>,
     timeout: Duration,
     authenticated: bool,
 ) -> Result<RemotePart> {
+    let ranges = accept_ranges(accept);
     if let Some(part) = cached_media(ctx, origin, media_id, authenticated).await? {
-        return Ok(part);
+        let serves = ranges.is_empty()
+            || acceptable(&ranges, &part.content_type)
+            || acceptable(&ranges, "application/octet-stream");
+        if serves {
+            return Ok(part);
+        }
     }
-    let part = fetch(ctx, origin, media_id, Fetch::Download, timeout).await?;
+    let part = fetch(ctx, origin, media_id, Fetch::Download { accept }, timeout).await?;
+    if !ranges.is_empty()
+        && !acceptable(&ranges, &part.content_type)
+        && !acceptable(&ranges, "application/octet-stream")
+    {
+        return Err(not_acceptable(&part.content_type));
+    }
     store_media(ctx, origin, media_id, &part, authenticated).await?;
     Ok(part)
 }
@@ -805,7 +826,7 @@ pub(crate) async fn remote_thumbnail(
 ) -> Result<RemotePart> {
     let desired_type = if animated { "image/webp" } else { "image/png" };
 
-    let _media = remote_download(ctx, origin, media_id, timeout, authenticated).await?;
+    let _media = remote_download(ctx, origin, media_id, None, timeout, authenticated).await?;
     if let Some(part) = cached_thumbnail(
         ctx,
         origin,
@@ -984,6 +1005,16 @@ async fn purge(ctx: &Ctx, row: &media_repo::RemoteMediaRow) -> Result<()> {
         .map_err(db_error)
 }
 
+/// `406` — the client's `Accept` allows neither the fetched representation
+/// nor a raw-octet relabel.
+fn not_acceptable(media_type: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_ACCEPTABLE,
+        ErrorKind::Unknown,
+        format!("Cannot serve {media_type}"),
+    )
+}
+
 /// Check the size limit, returning the stored length.
 fn check_size(ctx: &Ctx, part: &RemotePart) -> Result<i32> {
     if u64::try_from(part.bytes.len()).unwrap_or(u64::MAX) > ctx.config.media.max_upload_size {
@@ -1069,8 +1100,9 @@ async fn fetch_remote(
         .unwrap_or(MAXIMUM_ALLOWED_MAX_TIMEOUT_MS)
         .min(MAXIMUM_ALLOWED_MAX_TIMEOUT_MS);
     let uri = spec.uri(media_id, wait);
+    let accept = spec.accept();
     let (status, body) = verifier(ctx)?
-        .signed_get(signer(ctx)?, origin, &uri, Some(spec.accept()))
+        .signed_get(signer(ctx)?, origin, &uri, Some(&accept))
         .await
         .map_err(|error| bad_gateway(error.to_string()))?;
 
@@ -1080,7 +1112,7 @@ async fn fetch_remote(
         } else {
             "https"
         };
-        parse_response(ctx, &format!("{scheme}://{origin}/"), &body, spec.accept()).await
+        parse_response(ctx, &format!("{scheme}://{origin}/"), &body, &accept).await
     } else {
         Err(status_error(status))
     }

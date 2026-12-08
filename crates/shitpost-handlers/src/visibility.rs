@@ -15,7 +15,8 @@
 //! including the boundary rule that keeps a history-visibility change event
 //! itself visible under the least restrictive of the old and new values.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shitpost_core::Result;
 use shitpost_core::types::{StateFilter, StoredEvent};
@@ -67,6 +68,10 @@ pub async fn filter_and_transform_events_for_client(
             .into_iter()
             .collect();
 
+    // Synapse reads the live room policy once per room in the batch
+    // (`retention_policies` in `filter_events_for_client`).
+    let mut retention: HashMap<String, Option<i64>> = HashMap::new();
+    let now = now_ms();
     let mut out = Vec::with_capacity(events.len());
     for event in events {
         let json = match crate::message::wire_stored(&event, &Default::default()) {
@@ -87,6 +92,32 @@ pub async fn filter_and_transform_events_for_client(
         }
         if event_type == "m.room.aliases" {
             continue;
+        }
+        // Synapse `_check_filter_send_to_client` (visibility.py:631-641):
+        // retention applies only to non-state events, compares the wall clock
+        // against the live max_lifetime, and runs before always_include.
+        if !is_state {
+            let room_id = event.event.room_id();
+            let max_lifetime = match retention.get(room_id.as_str()) {
+                Some(max) => *max,
+                None => {
+                    let max = shitpost_data::repo::rooms::get_retention_policy_for_room(
+                        &ctx.database,
+                        room_id.as_str(),
+                    )
+                    .await
+                    .map_err(db)?
+                    .max_lifetime;
+                    retention.insert(room_id.as_str().to_owned(), max);
+                    max
+                }
+            };
+            if let Some(max_lifetime) = max_lifetime
+                && crate::event_auth::millis_as_i64(event.event.origin_server_ts())
+                    < now.saturating_sub(max_lifetime)
+            {
+                continue;
+            }
         }
 
         if always_include_ids.contains(event.event.event_id().as_str()) {
@@ -364,6 +395,13 @@ async fn prev_content_field(ctx: &Ctx, event: &StoredEvent, field: &str) -> Resu
         .and_then(|c| c.get(field))
         .and_then(|v| v.as_str())
         .map(str::to_owned))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 fn db(error: shitpost_data::sea_orm::DbErr) -> shitpost_core::ApiError {

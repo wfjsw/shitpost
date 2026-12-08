@@ -528,7 +528,7 @@
   }
  ],
  "dropped": [
-  "Federation-only remote-media machinery: no device_federation_*, no PDU persist from remote, no soft-fail, no outliers, no faster-joins/partial_state_*, no un_partial_stated_*, no timeline_gaps, no msc4242_*, no delayed_events, no sliding_sync_*, no thread_subscriptions, no dehydrated_devices. remote_media_cache is kept only because CS getContent/getContentThumbnail address mxc://<otherServer>/<id> with allow_remote; the fetch-from-origin path is a seam left open rather than faked.",
+  "Federation-only remote-media machinery: no device_federation_*, no PDU persist from remote, no soft-fail, no outliers, no faster-joins/partial_state_*, no un_partial_stated_*, no timeline_gaps, no msc4242_*, no delayed_events, no sliding_sync_*, no thread_subscriptions, no dehydrated_devices. remote_media_cache backs CS getContent/getContentThumbnail for mxc://<otherServer>/<id>: signed federation fetch, multipart negotiation, quarantine, lifetime purge.",
   "Out-of-scope table families the hard rules forbid: sliding_sync_*, delayed_events, thread_subscriptions, dehydrated_devices — not designed here, not half-present.",
   "Synapse's media blob filesystem layout (synapse/media/filepath.py, media_storage.py, storage_provider.py) is not a SQL table. Content bytes and thumbnails live on the media store; SQL only holds metadata. local media filesystem_id is the media_id (Synapse); remote cache has an explicit filesystem_id column. Noted rather than invented as a table.",
   "Synapse admin-only media listing (get_local_media_by_user_paginate / MediaSortOrder, get_local_media_ids, delete_old_local_media / delete_old_remote_media, quarantine_media_ids_in_room, quarantine_media_by_id, quarantine_media_ids_by_user, get_media_uploaded_size_for_user admin wrappers) is not a CS op in the 166. The repository surface carries the quarantine writers the stream needs and the upload-limit reader; admin pagination is omitted.",
@@ -541,7 +541,7 @@
  ],
  "open_questions": [
   "Does the CS-visible upload path (create_or_update_content hash-quarantine) need to append quarantined_media_changes, or only set quarantined_by? Synapse issue #19672 notes hash-quarantine may skip the stream (synapse/storage/databases/main/room.py _insert_quarantine_changes_txn). For /sync next_batch correctness the stream should be written on every quarantine transition; confirm with the stream-token owner.",
-  "Remote media fetch: CS getContent with a non-local serverName must populate remote_media_cache. Federation is out of scope, so the origin-fetch call is a seam. allow_remote=false must still 404 locally when the cache is cold — no remote call.",
+  "Remote media fetch: CS getContent with a non-local serverName populates remote_media_cache over signed federation download/thumbnail. allow_remote=false must still 404 locally when the cache is cold — no remote call.",
   "MySQL/MariaDB has no partial indexes. Confirm the SeaORM migration strategy (full index vs. omit) so local_media_repository_url_idx and local_media_repository_sha256 behave the same on all three backends.",
   "quarantined_media_changes.stream_id is PRIMARY KEY alone (Synapse) while instance_name is also stored. Confirm this matches the MultiWriterIdGenerator contract (globally unique stream ids from a shared sequence) or that the unique key should be (stream_id, instance_name).",
   "etag is stored on local_media_repository_url_cache and never read. Either start selecting it in get_url_cache or drop the column in a later cleanup; kept now because the write path sets it.",

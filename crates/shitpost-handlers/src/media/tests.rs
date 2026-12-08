@@ -535,6 +535,67 @@ async fn remote_media_is_fetched_and_cached() {
 }
 
 #[tokio::test]
+async fn remote_media_forwards_accept_and_negotiates_the_cached_type() {
+    let mock = spawn_media("download", 200, multipart("image/png", b"png", None)).await;
+    let root = temp_root();
+    let ctx = federation_ctx(root.clone()).await;
+    let server: ruma::OwnedServerName = mock.addr.parse().unwrap();
+
+    let response = serve_local_media(
+        &ctx,
+        &server,
+        "aabbccddeeff0011223344",
+        None,
+        Some("image/png"),
+        Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(response.headers()[header::VARY], "Accept");
+    assert!(
+        mock.accepts.lock().unwrap()[0].starts_with("image/png"),
+        "the client's Accept must lead the federation request"
+    );
+
+    // The octet relabel keeps bytes that are not one of the client's types.
+    let response = serve_local_media(
+        &ctx,
+        &server,
+        "aabbccddeeff0011223344",
+        None,
+        Some("application/octet-stream"),
+        Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+
+    // A cached PNG cannot satisfy text/html, even after the refetch.
+    let error = serve_local_media(
+        &ctx,
+        &server,
+        "aabbccddeeff0011223344",
+        None,
+        Some("text/html"),
+        Duration::from_secs(5),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0.status_code, StatusCode::NOT_ACCEPTABLE);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn remote_media_maps_upstream_errors() {
     let root = temp_root();
     let ctx = federation_ctx(root.clone()).await;
