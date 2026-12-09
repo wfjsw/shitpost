@@ -168,6 +168,8 @@ if ! compose up -d --no-build; then
     # them pointing at the previous addresses.
     compose up -d --no-build >/dev/null 2>&1 || true
     compose restart nginx ingress b-ingress c-ingress c-nginx >/dev/null 2>&1 || true
+    # A failed one-shot stays `Exited`; recreate it after replication is ready.
+    compose up -d --no-build --force-recreate seed seed-b >/dev/null 2>&1 || true
     if compose up -d --no-build; then
         ok "compose up (retry)"
     else

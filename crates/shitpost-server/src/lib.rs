@@ -183,6 +183,15 @@ async fn token_target(cluster: &shitpost_cluster::Cluster, token: &str) -> Optio
 }
 
 /// Redirect a request still addressed to a drained old home.
+fn internal_hop(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-shitpost-hop")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u8>().ok())
+        .is_some_and(|hop| hop > 0)
+        && headers.contains_key("x-shitpost-assertion")
+}
+
 async fn stale_user_redirect(
     axum::extract::State(ctx): axum::extract::State<std::sync::Arc<Ctx>>,
     request: axum::extract::Request,
@@ -267,7 +276,7 @@ async fn stale_user_redirect(
     {
         target = Some(placement.region);
     }
-    let is_hop = parts.headers.contains_key("x-shitpost-hop");
+    let is_hop = internal_hop(&parts.headers);
     let request = axum::extract::Request::from_parts(parts, body);
     let Some(target) = (if is_hop { None } else { target }) else {
         return next.run(request).await;
@@ -331,6 +340,17 @@ mod tests {
         assert!(!is_length_limit(&axum::Error::new(std::io::Error::other(
             "connection reset"
         ))));
+    }
+
+    #[test]
+    fn internal_hop_requires_positive_hop_and_assertion() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-shitpost-hop", "0".parse().unwrap());
+        assert!(!internal_hop(&headers));
+        headers.insert("x-shitpost-hop", "1".parse().unwrap());
+        assert!(!internal_hop(&headers));
+        headers.insert("x-shitpost-assertion", "signed".parse().unwrap());
+        assert!(internal_hop(&headers));
     }
 
     #[test]

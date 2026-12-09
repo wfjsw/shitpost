@@ -464,41 +464,59 @@ pub async fn run(ctx: Arc<Ctx>) {
     else {
         return;
     };
+    let Some(cluster) = ctx.cluster.as_ref() else {
+        return;
+    };
     let target = self_region(&ctx).unwrap_or_default().to_owned();
     let mut failures = 0u32;
     let mut source_seen_healthy = false;
+    let mut source_down_since: Option<tokio::time::Instant> = None;
     let started = tokio::time::Instant::now();
     loop {
-        let source_healthy = match ctx.cluster.as_ref() {
-            Some(cluster) => cluster
-                .healthy_regions()
-                .await
-                .iter()
-                .any(|region| region == &source),
-            None => false,
-        };
-        if source_healthy {
-            source_seen_healthy = true;
-            if let Ok(status) = target_status(&ctx, &source).await {
-                LAST_HEALTHY_RPO_MS
-                    .store(status["rpo_ms"].as_i64().unwrap_or(0), Ordering::Relaxed);
+        // Use the directory result, not the config fallback: a fallback full
+        // list would mark a not-yet-started source healthy, then its later
+        // disappearance could promote the standby while the primary is still
+        // coming up.
+        let source_healthy = match cluster.directory().healthy_regions().await {
+            Ok(regions) => Some(regions.iter().any(|region| region == &source)),
+            Err(error) => {
+                tracing::debug!(%error, %source, "region health read");
+                None
             }
-        }
-        if source_seen_healthy
-            && !source_healthy
-            && started.elapsed() >= std::time::Duration::from_secs(30)
-        {
-            match promote(&ctx, &source, &target, false).await {
-                Ok(_) => failures = 0,
-                Err(error) => {
-                    failures = failures.saturating_add(1);
-                    if failures == 1 || failures.is_multiple_of(30) {
-                        tracing::warn!(%error, %source, %target, "region promotion retry");
-                    }
+        };
+        match source_healthy {
+            Some(true) => {
+                source_seen_healthy = true;
+                source_down_since = None;
+                if let Ok(status) = target_status(&ctx, &source).await {
+                    LAST_HEALTHY_RPO_MS
+                        .store(status["rpo_ms"].as_i64().unwrap_or(0), Ordering::Relaxed);
                 }
             }
-        } else {
-            failures = 0;
+            Some(false)
+                if source_seen_healthy
+                    && started.elapsed() >= std::time::Duration::from_secs(30) =>
+            {
+                let down_since = *source_down_since.get_or_insert_with(tokio::time::Instant::now);
+                if down_since.elapsed() >= std::time::Duration::from_secs(10) {
+                    match promote(&ctx, &source, &target, false).await {
+                        Ok(_) => failures = 0,
+                        Err(error) => {
+                            failures = failures.saturating_add(1);
+                            if failures == 1 || failures.is_multiple_of(30) {
+                                tracing::warn!(%error, %source, %target, "region promotion retry");
+                            }
+                        }
+                    }
+                } else {
+                    failures = 0;
+                }
+            }
+            Some(false) => {
+                source_down_since = None;
+                failures = 0;
+            }
+            None => failures = 0,
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }

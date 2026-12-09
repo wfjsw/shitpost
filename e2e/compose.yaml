@@ -890,6 +890,7 @@ services:
             sleep 2
           done
           test -f /var/lib/postgresql/data/PG_VERSION
+          test -f /var/lib/postgresql/data/standby.signal || exit 1
           echo "primary_conninfo = 'host=postgres port=5432 user=shitpost password=shitpost application_name=standby_c'" \
             >> /var/lib/postgresql/data/postgresql.auto.conf
         fi
@@ -928,6 +929,11 @@ services:
       - -c
       - |
         set -e
+        trap 'code=$?; if [ "$code" -ne 0 ]; then psql -c "ALTER SYSTEM RESET synchronous_standby_names" || true; psql -c "SELECT pg_reload_conf();" || true; fi' EXIT
+        if [ "$(psql -h postgres-c -U shitpost -d shitpost -tAc 'SELECT pg_is_in_recovery()')" = "f" ] && \
+           [ "$(psql -h postgres-c -U shitpost -d shitpost -tAc 'SELECT pg_last_wal_receive_lsn() IS NOT NULL')" = "t" ]; then
+          exit 0
+        fi
         for i in $(seq 1 60); do
           count=$(psql -tAc "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'standby_c' AND state = 'streaming'")
           [ "$$count" = "1" ] && break
@@ -1044,24 +1050,8 @@ services:
 
   c-ingress:
     image: nginx:alpine
-    restart: "no"
+    restart: on-failure
     depends_on:
-      account: {condition: service_healthy}
-      appservice: {condition: service_healthy}
-      authentication: {condition: service_healthy}
-      directory: {condition: service_healthy}
-      discovery: {condition: service_healthy}
-      keys: {condition: service_healthy}
-      media: {condition: service_healthy}
-      moderation: {condition: service_healthy}
-      profile: {condition: service_healthy}
-      push: {condition: service_healthy}
-      room-events: {condition: service_healthy}
-      room-membership: {condition: service_healthy}
-      rooms: {condition: service_healthy}
-      sync: {condition: service_healthy}
-      third-party: {condition: service_healthy}
-      voip: {condition: service_healthy}
       c-authentication: {condition: service_healthy}
       c-directory: {condition: service_healthy}
       c-room-events: {condition: service_healthy}
