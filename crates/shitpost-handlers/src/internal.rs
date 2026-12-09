@@ -388,6 +388,65 @@ pub(crate) async fn call_search_room(
         .map_err(|error| ApiError::internal_error(format!("search fan-in JSON: {error}")))
 }
 
+/// Fetch push actions for one user from a room placement.
+///
+/// The directory serves the receiving endpoint; notification fan-in is not yet
+/// wired to it, so keep it buildable until that caller lands.
+#[allow(dead_code)]
+pub(crate) async fn call_push_actions(
+    ctx: &Ctx,
+    region: &str,
+    user_id: &str,
+    session: &Session,
+    since: i64,
+) -> Result<serde_json::Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let encoded =
+        percent_encoding::utf8_percent_encode(user_id, percent_encoding::NON_ALPHANUMERIC);
+    let uri = format!("/_internal/push_actions/{encoded}");
+    let body = serde_json::to_vec(&serde_json::json!({"since": since}))
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let assertion = assertion(
+        ctx,
+        session,
+        AssertionTarget::new(user_id, 0, region),
+        &Method::POST,
+        &uri,
+        &body,
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{uri}", base.trim_end_matches('/')))
+        .header(ASSERTION, assertion)
+        .header(FENCE, "0")
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("push fan-in: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "push fan-in {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("push fan-in JSON: {error}")))
+}
+
 /// Fetch wakeup positions for one room from its placement. Returns the newest
 /// position, if any.
 pub(crate) async fn call_wakeups(

@@ -373,8 +373,8 @@ the owning home (cached briefly). A media row follows the uploader on user
 migration like other private state.
 
 Search is a per-region OpenSearch index owned by the placement; a search query
-fans out to the homes of the user's joined rooms. A global index is a later
-optimisation, not a dependency.
+fans out to the homes of the user's joined rooms. A global index is not
+required; the per-region fan-out is authoritative.
 
 ## Geo-discovery and routing
 
@@ -612,7 +612,8 @@ drills exercise the failure paths those rules observe.
 ## Phases
 
 0. **Seams, one region** — done: node_id/region config, etcd schema, signer
-   trait and file backend, token prefixing, public base URL. Still one shard.
+   trait and file backend, token prefixing, public base URL. This phase ran on
+   one shard before regions were enabled.
 1. **Two regions, C/S only** — done: placement, edge proxy, health map, user
    homes, room placements, sync fan-out, membership projection and object store.
 2. **User migration** — done: state machine, queue/replay, fences, operator
@@ -625,8 +626,9 @@ drills exercise the failure paths those rules observe.
 4. **Room placement migration** — done: fenced start/copy/switch/finish/
    rollback, id-remapping internal snapshot, state/signature verification and
    `history_gap`; see `adr-room-migration.md`.
-5. **Failure hardening** — `/metrics` on edge/directory, region and
-   directory-outage drills, plus physical-replica promotion with RPO gating.
+5. **Failure hardening** — done: `/metrics` and alert rules on edge/directory,
+   region, directory-outage and etcd-quorum drills, plus physical-replica
+   promotion with RPO gating and an explicit failback path.
 
 ## Rejected alternatives
 
@@ -650,12 +652,22 @@ drills exercise the failure paths those rules observe.
 - **A per-region signing key on each node.** The domain has one key document;
   a signer backend is the single holder.
 
-## Open questions
+## Limits and defaults
 
-- Region set stability and rebalancing weights (jump hash vs explicit table).
-- Health hysteresis thresholds and probe sources beyond leases.
-- Room export page size and migration concurrency limits.
-- etcd member placement across regions and quorum size.
-- Key-document cache TTL versus rotation window.
-- Additional standby targets, failback automation and cross-region RPO targets.
-- Maximum region count and cross-region latency budget.
+These are the current, tested values rather than open questions; change them
+with an ADR when a real workload needs more.
+
+- The region set is explicit configuration, normally three to five regions, one
+  etcd member per region. Placement uses the hash row fallback; no jump-hash
+  rebalance pass exists.
+- Edges probe every 2 s and demote after three failures; promotion needs eight
+  successes, with a 30 s opinion TTL across observers.
+- A room copy is one repeatable-read whole-room snapshot. One move per room is
+  active at a time; there is no global migration concurrency knob yet.
+- Federation key cache entries cap at 48 h, negative lookups back off to 1 h,
+  stale docs are rejected after 7 days and old signing keys remain valid for
+  10 min.
+- One standby target is configured; failback is manual after rebuilding the old
+  primary as a replica. The default RPO gate is 1 s.
+- The local region wins routing unless another healthy region is 50% and 10 ms
+  closer. Five regions is the supported operating size.

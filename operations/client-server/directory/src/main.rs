@@ -1278,6 +1278,75 @@ async fn internal_push_rules(
     }
 }
 
+async fn internal_push_actions(
+    State(state): State<ServiceState>,
+    Path(user_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(error) => return fed_err(shitpost_core::ApiError::internal_error(error.to_string())),
+    };
+    let request = http::Request::from_parts(parts, body);
+    let Some(session) = (match shitpost_handlers::internal::session(state.ctx(), &request).await {
+        Ok(session) => session,
+        Err(error) => return fed_err(error),
+    }) else {
+        return fed_err(shitpost_core::ApiError::unknown_token(false));
+    };
+    if session.user_id.as_str() != user_id {
+        return fed_err(shitpost_core::ApiError::unknown_token(false));
+    }
+    let body: serde_json::Value = if request.body().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(request.body()) {
+            Ok(body) => body,
+            Err(error) => return fed_err(shitpost_core::ApiError::bad_json(error.to_string())),
+        }
+    };
+    let since = body["since"].as_i64().unwrap_or(0);
+    let rows = match shitpost_data::repo::push::get_push_actions_for_user(
+        &state.ctx().database,
+        &user_id,
+        None,
+        500,
+        false,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return fed_err(shitpost_core::ApiError::internal_error(error.to_string())),
+    };
+    let mut actions = Vec::new();
+    for row in rows {
+        if row.stream_ordering <= since {
+            continue;
+        }
+        let Some(stored) =
+            (match shitpost_data::repo::events::get_event(&state.ctx().database, &row.event_id)
+                .await
+            {
+                Ok(stored) => stored,
+                Err(error) => {
+                    return fed_err(shitpost_core::ApiError::internal_error(error.to_string()));
+                }
+            })
+        else {
+            continue;
+        };
+        let event = match shitpost_handlers::message::wire_stored(&stored, &Default::default()) {
+            Ok(event) => event,
+            Err(error) => {
+                return fed_err(shitpost_core::ApiError::internal_error(error.to_string()));
+            }
+        };
+        actions.push(serde_json::json!({"action": row, "event": event}));
+    }
+    Json(serde_json::json!({"actions": actions})).into_response()
+}
+
 // END HAND helpers2
 
 async fn run() -> anyhow::Result<()> {
@@ -1331,6 +1400,10 @@ fn router() -> Router<ServiceState> {
             post(internal_region_promotion),
         )
         .route("/_internal/push_rules/{user_id}", post(internal_push_rules))
+        .route(
+            "/_internal/push_actions/{user_id}",
+            post(internal_push_actions),
+        )
         .route(
             "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
             get(federation_make_join),

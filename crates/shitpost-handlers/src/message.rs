@@ -1854,10 +1854,7 @@ pub(crate) fn wire_json(
 /// Client-format JSON for one stored event: the caller's extras plus the
 /// stored `unsigned.replaces_state`. The field lives beside the parsed event
 /// because ruma's unsigned types drop it for `m.room.member`.
-pub(crate) fn wire_stored(
-    event: &StoredEvent,
-    extras: &UnsignedExtras,
-) -> Result<serde_json::Value> {
+pub fn wire_stored(event: &StoredEvent, extras: &UnsignedExtras) -> Result<serde_json::Value> {
     let mut extras = extras.clone();
     if let Some(replaces_state) = &event.replaces_state {
         extras

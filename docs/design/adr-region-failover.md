@@ -1,7 +1,7 @@
 # ADR: Region standby and promotion
 
-Status: accepted. A promoted region is a real physical replica, not an empty
-placement target.
+Status: accepted and implemented. A promoted region is a real physical
+replica, not an empty placement target.
 
 ## Context
 
@@ -65,12 +65,13 @@ More complexity than the single-writer semantics require.
   settles stale data.
 - The old writer may return with a lower fence and get 409, but its database is
   stale and must be rebuilt before failback.
-- Directory leadership remains orthogonal: etcd today, or a leaderless store
-  with conditional writes later. Both need the same placement CAS and journal.
+- Directory leadership remains orthogonal; the current etcd directory carries
+  the placement CAS and journal. A leaderless store would need the same
+  conditional writes.
 
 ## Verification
 
 The e2e starts a third region as a `pg_basebackup` physical replica, stops the
-source Postgres, waits for automatic `done`, then checks the old token and room
-message, a new room write, and the measured RPO. Existing CS, federation,
+source edge, ingress and Postgres, waits for automatic `done`, then checks the
+old token and room message, a new room write, and the measured RPO. Existing CS, federation,
 migration and quorum drills continue to run.
