@@ -14,6 +14,8 @@ use crate::Ctx;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const BATCH: usize = 50;
+const CLAIM: u64 = 200;
+const LEASE_MS: i64 = 120_000;
 const MAX_ATTEMPTS: i32 = 10;
 
 fn now_ms() -> i64 {
@@ -53,6 +55,7 @@ async fn retire_or_fail(
         crate::metrics::outbox_failed();
     }
     if delivered || row.attempts >= MAX_ATTEMPTS {
+        tracing::info!(id = %row.id, %row.attempts, %delivered, "outbox retire");
         let _ = shitpost_data::repo::federation_outbox::delete(
             &ctx.database,
             &row.destination,
@@ -65,6 +68,7 @@ async fn retire_or_fail(
             &row.destination,
             &row.id,
             row.attempts,
+            row.lease,
         )
         .await;
     }
@@ -78,9 +82,10 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
         return Ok(());
     };
     let region = cluster.self_region();
-    let rows = shitpost_data::repo::federation_outbox::claim(&ctx.database, region, 200)
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let rows =
+        shitpost_data::repo::federation_outbox::claim(&ctx.database, region, CLAIM, LEASE_MS)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
     let mut by_destination: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for row in rows {
         by_destination
@@ -91,6 +96,7 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| ctx.http.clone());
     let verifier = FederationVerifier::new(
@@ -101,31 +107,92 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
         cluster.config().federation_insecure,
     );
     for (destination, mut rows) in by_destination {
-        rows.truncate(BATCH);
-        let mut pending = vec![rows];
-        while let Some(rows) = pending.pop() {
+        if !cluster.config().federation_allowed(&destination) {
+            tracing::debug!(%destination, "outbound destination not allowlisted");
+            for chunk in rows.chunks_mut(BATCH) {
+                if let Err(error) =
+                    shitpost_data::repo::federation_outbox::renew(&ctx.database, chunk, LEASE_MS)
+                        .await
+                {
+                    tracing::warn!(%error, %destination, "renew allowlist lease");
+                }
+            }
+            continue;
+        }
+        let mut pending = rows
+            .chunks(BATCH)
+            .map(|chunk| chunk.to_vec())
+            .collect::<Vec<_>>();
+        while let Some(mut rows) = pending.pop() {
             if rows.is_empty() {
                 continue;
             }
-            let mut pdus = Vec::with_capacity(rows.len());
-            let mut edus = Vec::new();
-            for row in &rows {
-                let Ok(payload) = serde_json::from_str::<Value>(&row.payload_json) else {
-                    continue;
-                };
-                match row.kind.as_str() {
-                    "pdu" => pdus.push(payload),
-                    "edu" => {
-                        if let Some(edu_type) = &row.edu_type {
-                            edus.push(json!({"edu_type": edu_type, "content": payload}));
-                        }
-                    }
-                    _ => {}
+            if let Err(error) =
+                shitpost_data::repo::federation_outbox::renew(&ctx.database, &mut rows, LEASE_MS)
+                    .await
+            {
+                tracing::warn!(%error, %destination, "renew outbound lease");
+            }
+            for chunk in &mut pending {
+                if let Err(error) =
+                    shitpost_data::repo::federation_outbox::renew(&ctx.database, chunk, LEASE_MS)
+                        .await
+                {
+                    tracing::warn!(%error, %destination, "renew pending lease");
                 }
             }
-            if pdus.is_empty() && edus.is_empty() {
+            let mut pdus = Vec::with_capacity(rows.len());
+            let mut edus = Vec::new();
+            let mut valid = Vec::with_capacity(rows.len());
+            for row in rows.drain(..) {
+                let payload = match serde_json::from_str::<Value>(&row.payload_json) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::warn!(%error, id = %row.id, "malformed outbox payload");
+                        let _ = shitpost_data::repo::federation_outbox::delete(
+                            &ctx.database,
+                            &row.destination,
+                            &row.id,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                match row.kind.as_str() {
+                    "pdu" => {
+                        pdus.push(payload);
+                        valid.push(row);
+                    }
+                    "edu" => match &row.edu_type {
+                        Some(edu_type) => {
+                            edus.push(json!({"edu_type": edu_type, "content": payload}));
+                            valid.push(row);
+                        }
+                        None => {
+                            tracing::warn!(id = %row.id, "outbox edu missing type");
+                            let _ = shitpost_data::repo::federation_outbox::delete(
+                                &ctx.database,
+                                &row.destination,
+                                &row.id,
+                            )
+                            .await;
+                        }
+                    },
+                    _ => {
+                        tracing::warn!(id = %row.id, kind = %row.kind, "unknown outbox kind");
+                        let _ = shitpost_data::repo::federation_outbox::delete(
+                            &ctx.database,
+                            &row.destination,
+                            &row.id,
+                        )
+                        .await;
+                    }
+                }
+            }
+            if valid.is_empty() {
                 continue;
             }
+            let mut rows = valid;
             let transaction = format!("{}-{}", now_ms(), random_token());
             let uri = format!("/_matrix/federation/v1/send/{transaction}");
             let content = json!({
@@ -163,6 +230,32 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
             };
+            let resolved = reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned));
+            match resolved {
+                Some(host) if cluster.config().federation_allowed(&host) => {}
+                Some(host) => {
+                    tracing::debug!(%destination, %host, "resolved route not allowlisted");
+                    if let Err(error) = shitpost_data::repo::federation_outbox::renew(
+                        &ctx.database,
+                        &mut rows,
+                        LEASE_MS,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, %destination, "renew resolved lease");
+                    }
+                    continue;
+                }
+                None => {
+                    tracing::warn!(%destination, url = %url, "resolved route has no host");
+                    for row in &rows {
+                        retire_or_fail(ctx, row, false).await;
+                    }
+                    continue;
+                }
+            }
             let body = match serde_json::to_vec(&content) {
                 Ok(body) => body,
                 Err(error) => {
@@ -175,9 +268,32 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
             };
             match verifier.put(&url, &header, body).await {
                 Ok((status, bytes)) if (200..300).contains(&status) => {
-                    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                    let value = match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::warn!(%status, %error, %destination, "outbound success body");
+                            for row in &rows {
+                                retire_or_fail(ctx, row, false).await;
+                            }
+                            continue;
+                        }
+                    };
+                    let results = value.get("pdus").and_then(Value::as_object);
+                    let Some(results) = results else {
+                        tracing::warn!(%status, %destination, "outbound success missing pdus");
+                        for row in &rows {
+                            retire_or_fail(ctx, row, false).await;
+                        }
+                        continue;
+                    };
                     for row in &rows {
-                        let failed = value["pdus"][&row.id]["error"].is_string();
+                        let failed = match row.kind.as_str() {
+                            "pdu" => results
+                                .get(&row.id)
+                                .map(|result| result.get("error").is_some())
+                                .unwrap_or(true),
+                            _ => false,
+                        };
                         retire_or_fail(ctx, row, !failed).await;
                     }
                 }
@@ -188,7 +304,7 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     pending.push(right);
                 }
                 Ok((status, bytes)) => {
-                    tracing::warn!(%status, %destination, body = %String::from_utf8_lossy(&bytes), "outbound transaction rejected");
+                    tracing::warn!(%status, %destination, body = %String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]), "outbound transaction rejected");
                     for row in &rows {
                         retire_or_fail(ctx, row, false).await;
                     }

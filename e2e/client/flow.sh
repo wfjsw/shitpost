@@ -546,6 +546,114 @@ done
 [ "$status" = "200" ] && [ -n "$seen" ] && ok "outbound event reached remote" \
     || no "outbound event ($status, seen ${seen:-no})"
 
+SPLIT_A="split-a-$(date +%s%N)"
+SPLIT_B="split-b-$(date +%s%N)"
+split_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .split_413)
+status_a=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/split-a" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$SPLIT_A\",\"test_split\":1}")
+status_b=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/split-b" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$SPLIT_B\",\"test_split\":1}")
+seen=""
+for _ in $(seq 1 40); do
+    count=$(curl -sS --max-time 2 "$REMOTE/received" | jq --arg a "$SPLIT_A" --arg b "$SPLIT_B" \
+        '[.pdus[] | select(.content.body == $a or .content.body == $b)] | length')
+    [ "$count" = "2" ] && { seen=1; break; }
+    sleep 0.5
+done
+split_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .split_413)
+[ "$status_a" = "200" ] && [ "$status_b" = "200" ] && [ -n "$seen" ] \
+    && [ "${split_after:-0}" -gt "${split_before:-0}" ] \
+    && ok "outbound 413 splits and drains" || no "outbound split ($status_a/$status_b, got ${count:-0}, 413 ${split_before:-0}->${split_after:-0})"
+
+RETRY_PDU="retry-pdu-$(date +%s%N)"
+attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/retry-pdu" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_PDU\",\"test_pdu_error\":2}")
+seen=""
+attempts_after="$attempts_before"
+for _ in $(seq 1 40); do
+    if [ -z "$seen" ] && curl -sS --max-time 2 "$REMOTE/received" | jq -e --arg body "$RETRY_PDU" \
+        '.pdus[] | select(.content.body == $body)' >/dev/null; then
+        seen=1
+    fi
+    attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+    [ -n "$seen" ] && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 2 )) ] && break
+    sleep 0.5
+done
+[ "$status" = "200" ] && [ -n "$seen" ] \
+    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 2 )) ] \
+    && ok "per-PDU error retried" \
+    || no "per-PDU retry ($status, seen ${seen:-no}, attempts ${attempts_before:-0}->${attempts_after:-0})"
+
+RETRY_500="retry-500-$(date +%s%N)"
+attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/retry-500" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_500\",\"test_500\":1}")
+seen=""
+for _ in $(seq 1 40); do
+    if curl -sS --max-time 2 "$REMOTE/received" | jq -e --arg body "$RETRY_500" \
+        '.pdus[] | select(.content.body == $body)' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+[ "$status" = "200" ] && [ -n "$seen" ] \
+    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 1 )) ] \
+    && ok "transient 500 retried" \
+    || no "500 retry ($status, seen ${seen:-no}, attempts ${attempts_before:-0}->${attempts_after:-0})"
+
+RETRY_MALFORMED="retry-malformed-$(date +%s%N)"
+attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/retry-malformed" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_MALFORMED\",\"test_malformed_200\":1}")
+seen=""
+for _ in $(seq 1 40); do
+    if curl -sS --max-time 2 "$REMOTE/received" | jq -e --arg body "$RETRY_MALFORMED" \
+        '.pdus[] | select(.content.body == $body)' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+[ "$status" = "200" ] && [ -n "$seen" ] \
+    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 1 )) ] \
+    && ok "malformed 2xx retried" \
+    || no "malformed 200 retry ($status, seen ${seen:-no}, attempts ${attempts_before:-0}->${attempts_after:-0})"
+
+RETRY_MISSING="retry-missing-$(date +%s%N)"
+attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/retry-missing" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_MISSING\",\"test_missing_pdu\":1}")
+seen=""
+for _ in $(seq 1 40); do
+    if curl -sS --max-time 2 "$REMOTE/received" | jq -e --arg body "$RETRY_MISSING" \
+        '.pdus[] | select(.content.body == $body)' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+[ "$status" = "200" ] && [ -n "$seen" ] \
+    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 1 )) ] \
+    && ok "missing PDU entry retried" \
+    || no "missing PDU retry ($status, seen ${seen:-no}, attempts ${attempts_before:-0}->${attempts_after:-0})"
+
 ALICE_DEVICE=$(json /tmp/alice.login.json .device_id)
 POKE=$(jq -cn --arg user "@alice:example.org" --arg device "$ALICE_DEVICE" \
     '{device_keys:{user_id:$user,device_id:$device,algorithms:["m.olm.v1.curve25519-aes-sha2"],keys:{},signatures:{}}}')

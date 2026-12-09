@@ -159,6 +159,7 @@ pub async fn remote_destinations_for_user(
     .await
 }
 
+#[derive(Clone)]
 pub struct OutboxRow {
     pub id: String,
     pub destination: String,
@@ -167,6 +168,7 @@ pub struct OutboxRow {
     pub edu_type: Option<String>,
     pub payload_json: String,
     pub attempts: i32,
+    pub lease: i64,
 }
 
 pub async fn due(
@@ -193,9 +195,37 @@ pub async fn due(
             edu_type: row.try_get_by_index(4)?,
             payload_json: row.try_get_by_index(5)?,
             attempts: row.try_get_by_index(6)?,
+            lease: 0,
         });
     }
     Ok(out)
+}
+
+pub async fn renew(
+    db: &DatabaseConnection,
+    rows: &mut [OutboxRow],
+    lease_ms: i64,
+) -> Result<(), DbErr> {
+    let lease = now_ms() + lease_ms;
+    for row in rows.iter_mut() {
+        let result = db
+            .execute_raw(sql_stmt(
+                db.get_database_backend(),
+                "UPDATE federation_outbox SET next_attempt_ts = ? \
+                 WHERE destination = ? AND id = ? AND next_attempt_ts = ?",
+                vec![
+                    lease.into(),
+                    row.destination.clone().into(),
+                    row.id.clone().into(),
+                    row.lease.into(),
+                ],
+            ))
+            .await?;
+        if result.rows_affected() == 1 {
+            row.lease = lease;
+        }
+    }
+    Ok(())
 }
 
 /// Claim due rows for a lease window. Concurrent senders skip each other's
@@ -204,6 +234,7 @@ pub async fn claim(
     db: &DatabaseConnection,
     region: &str,
     limit: u64,
+    lease_ms: i64,
 ) -> Result<Vec<OutboxRow>, DbErr> {
     let txn = db.begin().await?;
     let backend = db.get_database_backend();
@@ -217,17 +248,18 @@ pub async fn claim(
          FROM federation_outbox WHERE region = ? AND next_attempt_ts <= ? \
          ORDER BY next_attempt_ts, created_ts LIMIT ?{suffix}"
     );
+    let cutoff = now_ms();
     let rows = txn
         .query_all_raw(sql_stmt(
             backend,
             &sql,
-            vec![region.into(), now_ms().into(), (limit as i64).into()],
+            vec![region.into(), cutoff.into(), (limit as i64).into()],
         ))
         .await?;
     let mut out = Vec::with_capacity(rows.len());
-    let lease = now_ms() + 30_000;
+    let lease = now_ms() + lease_ms;
     for row in rows {
-        let row = OutboxRow {
+        let mut row = OutboxRow {
             id: row.try_get_by_index(0)?,
             destination: row.try_get_by_index(1)?,
             kind: row.try_get_by_index(2)?,
@@ -235,18 +267,25 @@ pub async fn claim(
             edu_type: row.try_get_by_index(4)?,
             payload_json: row.try_get_by_index(5)?,
             attempts: row.try_get_by_index(6)?,
+            lease,
         };
-        txn.execute_raw(sql_stmt(
-            backend,
-            "UPDATE federation_outbox SET next_attempt_ts = ? WHERE destination = ? AND id = ?",
-            vec![
-                lease.into(),
-                row.destination.clone().into(),
-                row.id.clone().into(),
-            ],
-        ))
-        .await?;
-        out.push(row);
+        let result = txn
+            .execute_raw(sql_stmt(
+                backend,
+                "UPDATE federation_outbox SET next_attempt_ts = ? \
+                 WHERE destination = ? AND id = ? AND next_attempt_ts <= ?",
+                vec![
+                    lease.into(),
+                    row.destination.clone().into(),
+                    row.id.clone().into(),
+                    cutoff.into(),
+                ],
+            ))
+            .await?;
+        if result.rows_affected() == 1 {
+            row.lease = lease;
+            out.push(row);
+        }
     }
     txn.commit().await?;
     Ok(out)
@@ -267,19 +306,144 @@ pub async fn fail(
     destination: &str,
     id: &str,
     attempts: i32,
+    lease: i64,
 ) -> Result<(), DbErr> {
-    let delay = (5_000i64 * 2i64.pow(attempts.clamp(0, 12) as u32)).min(3_600_000);
+    let base = (5_000i64 * 2i64.pow(attempts.clamp(0, 12) as u32)).min(3_600_000);
+    let jitter = (id.bytes().fold(0u32, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as u32)
+    }) % 1_000) as i64;
+    let delay = base.saturating_add(jitter);
     db.execute_raw(sql_stmt(
         db.get_database_backend(),
         "UPDATE federation_outbox SET attempts = ?, next_attempt_ts = ? \
-         WHERE destination = ? AND id = ?",
+         WHERE destination = ? AND id = ? AND next_attempt_ts = ?",
         vec![
             (attempts + 1).into(),
             (now_ms() + delay).into(),
             destination.into(),
             id.into(),
+            lease.into(),
         ],
     ))
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    use serde_json::json;
+
+    use super::*;
+
+    async fn db() -> DatabaseConnection {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        let sql = include_str!("../migrations/2200_federation_outbox.sql")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in sql.split(';') {
+            if !statement.trim().is_empty() {
+                db.execute_unprepared(statement).await.unwrap();
+            }
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn enqueue_keeps_pdu_body_and_keys_by_event_id() {
+        let db = db().await;
+        enqueue_event(
+            &db,
+            "a",
+            "$event",
+            "!room",
+            r#"{"type":"m.room.message","hashes":{"sha256":"x"}}"#,
+            &["dest".into()],
+        )
+        .await
+        .unwrap();
+        let rows = claim(&db, "a", 10, 60_000).await.unwrap();
+        let payload: Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(rows[0].id, "$event");
+        assert!(payload.get("event_id").is_none());
+        assert_eq!(payload["hashes"]["sha256"], "x");
+    }
+
+    #[tokio::test]
+    async fn claim_honours_region_and_lease() {
+        let db = db().await;
+        enqueue_event(&db, "a", "e1", "!r", "{}", &["dest".into()])
+            .await
+            .unwrap();
+        enqueue_event(&db, "b", "e2", "!r", "{}", &["dest".into()])
+            .await
+            .unwrap();
+        let rows = claim(&db, "a", 10, 60_000).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "e1");
+        assert!(due(&db, "a", 10).await.unwrap().is_empty());
+        db.execute_unprepared(
+            "UPDATE federation_outbox SET next_attempt_ts = 0 WHERE region = 'a'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(due(&db, "a", 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn renew_extends_lease() {
+        let db = db().await;
+        enqueue_event(&db, "a", "e1", "!r", "{}", &["dest".into()])
+            .await
+            .unwrap();
+        let rows = claim(&db, "a", 10, 10).await.unwrap();
+        let mut rows = rows;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(due(&db, "a", 10).await.unwrap().len(), 1);
+        renew(&db, &mut rows, 60_000).await.unwrap();
+        assert!(due(&db, "a", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failure_backs_off_and_caps() {
+        let db = db().await;
+        enqueue_edu(&db, "a", "dest", "edu1", "m.test", &json!({}))
+            .await
+            .unwrap();
+        let started = now_ms();
+        db.execute_unprepared("UPDATE federation_outbox SET next_attempt_ts = 0")
+            .await
+            .unwrap();
+        fail(&db, "dest", "edu1", 0, 0).await.unwrap();
+        let row = db
+            .query_one_raw(sql_stmt(
+                db.get_database_backend(),
+                "SELECT attempts, next_attempt_ts FROM federation_outbox",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<i32>(0).unwrap(), 1);
+        assert!(row.try_get_by_index::<i64>(1).unwrap() > started + 4_000);
+
+        db.execute_unprepared("UPDATE federation_outbox SET next_attempt_ts = 0")
+            .await
+            .unwrap();
+        fail(&db, "dest", "edu1", 20, 0).await.unwrap();
+        let row = db
+            .query_one_raw(sql_stmt(
+                db.get_database_backend(),
+                "SELECT next_attempt_ts FROM federation_outbox",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.try_get_by_index::<i64>(0).unwrap() <= now_ms() + 3_601_000);
+    }
 }

@@ -1015,6 +1015,11 @@ fn mint_event_id(
 }
 
 pub fn reference_hash_for_pdu(pdu: &Value, rules: &RoomVersionRules) -> Result<String> {
+    // Event ids are a hash of the event without the self-referential id field.
+    let mut pdu = pdu.clone();
+    if let Some(object) = pdu.as_object_mut() {
+        object.remove("event_id");
+    }
     // MSC4242: a create's room id is its event id, so the create must not
     // carry a `room_id` at all (version 12 tolerates a matching one).
     if pdu.get("type").and_then(Value::as_str) == Some("m.room.create")

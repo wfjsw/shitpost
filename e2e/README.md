@@ -79,10 +79,9 @@ Migrations are mounted read-only from
 
 ## Deliberately out of scope
 
-- Federation (no remote servers; invites must be local).
 - TLS termination (plain HTTP through nginx).
+- A real second shitpost region; the remote is a Python fake.
 - Email/SMS gateways, TURN, push gateways.
-- Federation and TLS termination.
 - Multi-node scheduling: one container per service group in each of the two
   fixed test regions; the edges remain the only external hops.
 

@@ -10,6 +10,35 @@ use std::path::PathBuf;
 
 use ruma::ServerName;
 
+const DEFAULT_SERVER_PORT: u16 = 8448;
+
+fn server_parts(server: &str) -> (&str, u16) {
+    let server = server.trim_end_matches('.');
+    if let Some(rest) = server.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(DEFAULT_SERVER_PORT);
+        return (host, port);
+    }
+    if let Some((host, port)) = server.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port.parse()
+    {
+        return (host, port);
+    }
+    (server, DEFAULT_SERVER_PORT)
+}
+
+fn server_matches(pattern: &str, server: &str) -> bool {
+    let (pattern_host, pattern_port) = server_parts(pattern);
+    let (server_host, server_port) = server_parts(server);
+    pattern_host.eq_ignore_ascii_case(server_host) && pattern_port == server_port
+}
+
 /// How federation signatures are produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignerKind {
@@ -199,7 +228,7 @@ impl ClusterConfig {
             || self
                 .federation_allowlist
                 .iter()
-                .any(|server| server.eq_ignore_ascii_case(origin))
+                .any(|server| server_matches(server, origin))
     }
 
     fn validate(&mut self) -> anyhow::Result<()> {
@@ -366,7 +395,13 @@ mod tests {
         config.federation_allowlist = vec!["EXAMPLE.ORG".into()];
         assert!(config.federation_allowed("example.org"));
         assert!(config.federation_allowed("Example.Org"));
+        assert!(config.federation_allowed("example.org."));
+        assert!(config.federation_allowed("example.org:8448"));
+        assert!(!config.federation_allowed("example.org:8449"));
         assert!(!config.federation_allowed("other.example"));
+        config.federation_allowlist = vec!["example.org:8449".into()];
+        assert!(config.federation_allowed("example.org:8449"));
+        assert!(!config.federation_allowed("example.org"));
         config.federation_allowlist.clear();
         assert!(config.federation_allowed("anything.example"));
     }

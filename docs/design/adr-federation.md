@@ -111,15 +111,21 @@ cluster-aware service with a `Ctx`), reached through a new ingress location.
 Local events are signed and content-hashed before persist, so the stored and
 federated PDU are identical. Writes that must leave the server append a
 `federation_outbox` row on the owning shard in the same transaction. Rows are
-claimed with a 30 s lease, batched per destination, signed at send time with
-`origin=server_name` and the remote `destination`, and resolved with
-well-known/SRV. A `200` retires only PDUs whose response entry has no `error`;
-400/413 batches split in half; other failures back off exponentially, capped
-at ten attempts. Only the placement drains room rows; user-shard rows are
-device-list pokes. Device key changes and deletions poke every remote server
-sharing a room with the user; inbound pokes update the remote device cache and
-drop older stream ids. The outbox is at-least-once and duplicates are harmless
-by event id.
+claimed with a 120 s lease and processed in 50-row chunks per destination. The
+whole claimed set is renewed with each chunk, and failure/renewal writes are
+conditional on the lease, so a slow destination cannot let unrelated chunks
+expire. The sender checks the allowlist before resolving and again on the
+resolved host; redirects are not followed. Each chunk is signed at send time
+with `origin=server_name` and the remote `destination`, then resolved with
+well-known/SRV. A `2xx` retires only PDUs whose response carries an entry
+without `error`; a missing entry, unparseable body or missing `pdus` object is
+a failure. 400/413 batches split in half; other failures back off
+exponentially with per-row jitter, capped at ten attempts. A destination
+blocked only by the allowlist is deferred without spending an attempt. Only
+the placement drains room rows; user-shard rows are device-list pokes. Device
+key changes and deletions poke every remote server sharing a room with the
+user; inbound pokes update the remote device cache and drop older stream ids.
+The outbox is at-least-once and duplicates are harmless by event id.
 
 ## Consequences
 

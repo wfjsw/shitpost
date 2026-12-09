@@ -27,6 +27,21 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+REFERENCE_KEYS = (
+    "type", "room_id", "sender", "state_key", "content", "hashes", "depth",
+    "prev_events", "auth_events", "prev_state_events", "origin_server_ts", "redacts",
+)
+
+
+def reference_id(pdu):
+    redacted = {}
+    for key in REFERENCE_KEYS:
+        if key in pdu:
+            redacted[key] = {} if key == "content" else pdu[key]
+    digest = hashlib.sha256(canonical(redacted)).digest()
+    return "$" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def sign(value):
     import tempfile
     with tempfile.NamedTemporaryFile(delete=False) as data:
@@ -51,6 +66,8 @@ DOCUMENT["signatures"] = {NAME: {KEY_ID: sign(DOCUMENT)}}
 
 RECEIVED = []
 RECEIVED_EDUS = []
+ATTEMPTS = {}
+SPLIT_413 = 0
 OUR_KEY = None
 
 
@@ -129,6 +146,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"pdus": RECEIVED})
         elif parsed.path == "/received/edus":
             self.send_json(200, {"edus": RECEIVED_EDUS})
+        elif parsed.path == "/attempts":
+            self.send_json(200, {
+                "total": sum(ATTEMPTS.values()),
+                "split_413": SPLIT_413,
+            })
         elif parsed.path == "/_matrix/federation/v1/query/profile":
             user = query.get("user_id", [""])[0]
             field = query.get("field", [None])[0]
@@ -206,15 +228,45 @@ class Handler(BaseHTTPRequestHandler):
             ) if match else False
             if not ok:
                 return self.send_json(401, {"errcode": "M_UNAUTHORIZED"})
+            pdus = value.get("pdus", [])
+            if len(pdus) > 1 and any(
+                pdu.get("content", {}).get("test_split") for pdu in pdus
+            ):
+                global SPLIT_413
+                SPLIT_413 += 1
+                return self.send_json(413, {"errcode": "M_TOO_LARGE"})
             results = {}
-            for pdu in value.get("pdus", []):
+            for pdu in pdus:
                 if not pdu.get("hashes", {}).get("sha256") or not pdu.get("signatures", {}).get("example.org"):
                     return self.send_json(400, {"errcode": "M_BAD_JSON"})
                 base = {k: v for k, v in pdu.items() if k not in ("hashes", "signatures", "unsigned")}
                 digest = base64.b64encode(hashlib.sha256(canonical(base)).digest()).decode().rstrip("=")
                 if digest != pdu["hashes"]["sha256"]:
                     return self.send_json(400, {"errcode": "M_BAD_JSON"})
-                results[pdu.get("event_id", "")] = {}
+                event_id = reference_id(pdu)
+                content = pdu.get("content", {})
+                if content.get("test_500"):
+                    failures = ATTEMPTS.get(event_id, 0)
+                    if failures < int(content["test_500"]):
+                        ATTEMPTS[event_id] = failures + 1
+                        return self.send_json(500, {"errcode": "M_UNKNOWN"})
+                if content.get("test_pdu_error"):
+                    failures = ATTEMPTS.get(event_id, 0)
+                    if failures < int(content["test_pdu_error"]):
+                        ATTEMPTS[event_id] = failures + 1
+                        results[event_id] = {"error": "M_UNKNOWN"}
+                        continue
+                if content.get("test_malformed_200"):
+                    failures = ATTEMPTS.get(event_id, 0)
+                    if failures < int(content["test_malformed_200"]):
+                        ATTEMPTS[event_id] = failures + 1
+                        return self.send_json(200, {})
+                if content.get("test_missing_pdu"):
+                    failures = ATTEMPTS.get(event_id, 0)
+                    if failures < int(content["test_missing_pdu"]):
+                        ATTEMPTS[event_id] = failures + 1
+                        return self.send_json(200, {"pdus": {}})
+                results[event_id] = {}
             RECEIVED.extend(value.get("pdus", []))
             RECEIVED_EDUS.extend(value.get("edus", []))
             return self.send_json(200, {"pdus": results})
