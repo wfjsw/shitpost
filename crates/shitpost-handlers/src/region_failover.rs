@@ -15,7 +15,9 @@ use std::sync::{
     atomic::{AtomicI64, Ordering},
 };
 
-static LAST_HEALTHY_RPO_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_HEALTHY_RPO_MS: AtomicI64 = AtomicI64::new(i64::MAX);
+static LAST_HEALTHY_RPO_AT: AtomicI64 = AtomicI64::new(0);
+const RPO_SAMPLE_MAX_AGE_MS: i64 = 60_000;
 
 use crate::Ctx;
 use crate::internal::{ASSERTION, AssertionTarget, FENCE, HOP, REGION, assertion, session};
@@ -139,6 +141,14 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
     }))
 }
 
+fn rpo_sample_is_fresh(sampled_at: i64, now: i64) -> bool {
+    sampled_at > 0 && now.saturating_sub(sampled_at) <= RPO_SAMPLE_MAX_AGE_MS
+}
+
+fn rpo_within_budget(rpo_ms: i64, max_rpo_ms: i64) -> bool {
+    rpo_ms <= max_rpo_ms
+}
+
 pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
     let cluster = ctx
         .cluster
@@ -166,6 +176,23 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
     let active = journal
         .as_ref()
         .is_some_and(|journal| matches!(journal["state"].as_str(), Some("promoting" | "done")));
+    let source_healthy = cluster
+        .healthy_regions()
+        .await
+        .iter()
+        .any(|region| region == source);
+    if !source_healthy && !active {
+        let sampled_at = LAST_HEALTHY_RPO_AT.load(Ordering::Relaxed);
+        if !rpo_sample_is_fresh(sampled_at, shitpost_data::repo::auth::now_ms()) {
+            return Err(conflict("No fresh replica RPO sample."));
+        }
+        status["rpo_ms"] = json!(LAST_HEALTHY_RPO_MS.load(Ordering::Relaxed));
+    } else if active
+        && let Some(journal) = &journal
+        && journal["rpo_ms"].is_number()
+    {
+        status["rpo_ms"] = journal["rpo_ms"].clone();
+    }
     if !status["in_recovery"].as_bool().unwrap_or(false) && !active {
         return Err(conflict("Target is not a physical replica."));
     }
@@ -176,7 +203,7 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
         return Err(conflict("Replica has not replayed all received WAL."));
     }
     let rpo = status["rpo_ms"].as_i64().unwrap_or(i64::MAX);
-    if rpo > status["max_rpo_ms"].as_i64().unwrap_or(1000) {
+    if !rpo_within_budget(rpo, status["max_rpo_ms"].as_i64().unwrap_or(1000)) {
         return Err(conflict("Replica RPO exceeds the promotion budget."));
     }
     Ok(status)
@@ -491,6 +518,8 @@ pub async fn run(ctx: Arc<Ctx>) {
                 if let Ok(status) = target_status(&ctx, &source).await {
                     LAST_HEALTHY_RPO_MS
                         .store(status["rpo_ms"].as_i64().unwrap_or(0), Ordering::Relaxed);
+                    LAST_HEALTHY_RPO_AT
+                        .store(shitpost_data::repo::auth::now_ms(), Ordering::Relaxed);
                 }
             }
             Some(false)
@@ -519,5 +548,21 @@ pub async fn run(ctx: Arc<Ctx>) {
             None => failures = 0,
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpo_sample_requires_recent_known_timestamp() {
+        let now = 1_000_000;
+        assert!(!rpo_sample_is_fresh(0, now));
+        assert!(!rpo_sample_is_fresh(now - RPO_SAMPLE_MAX_AGE_MS - 1, now));
+        assert!(rpo_sample_is_fresh(now - RPO_SAMPLE_MAX_AGE_MS, now));
+        assert!(rpo_sample_is_fresh(now, now));
+        assert!(!rpo_within_budget(1_001, 1_000));
+        assert!(rpo_within_budget(1_000, 1_000));
     }
 }

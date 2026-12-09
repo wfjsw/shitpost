@@ -365,7 +365,7 @@ pub mod stream_positions {
                      SELECT instance_id, instance_name FROM instance_map \
                      UNION \
                      SELECT instance_id, instance_name FROM instance_map_aliases \
-                 ) WHERE instance_name = ? ORDER BY instance_id LIMIT 1",
+                 ) AS m WHERE m.instance_name = ? ORDER BY m.instance_id LIMIT 1",
                 vec![instance_name.into()],
             ))
             .await?;
@@ -388,7 +388,7 @@ pub mod stream_positions {
                      SELECT instance_id, instance_name FROM instance_map \
                      UNION \
                      SELECT instance_id, instance_name FROM instance_map_aliases \
-                 ) WHERE instance_id = ?",
+                 ) AS m WHERE m.instance_id = ?",
                 vec![instance_id.into()],
             ))
             .await?

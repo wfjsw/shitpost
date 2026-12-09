@@ -131,6 +131,15 @@ pub async fn in_recovery(ctx: &Ctx) -> Result<bool> {
         .unwrap_or(false))
 }
 
+async fn record_writer_id(ctx: &Ctx, name: &str, id: i64) {
+    if let Err(error) =
+        shitpost_data::repo::streams::stream_positions::record_instance(&ctx.database, name, id)
+            .await
+    {
+        tracing::warn!(%error, %name, %id, "record writer id");
+    }
+}
+
 /// The stream-writer map tokens encode against. Local names are allocated in
 /// the directory first, so every region agrees on one id per writer.
 pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamInstances> {
@@ -151,13 +160,7 @@ pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamI
         match cluster.ensure_stream_instance(&name, id as u64).await {
             Ok(directory_id) => {
                 if instances.id_for(&name) != Some(directory_id as i64) {
-                    shitpost_data::repo::streams::stream_positions::record_instance(
-                        &ctx.database,
-                        &name,
-                        directory_id as i64,
-                    )
-                    .await
-                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                    record_writer_id(ctx, &name, directory_id as i64).await;
                 }
                 instances.insert(name, directory_id as i64);
             }
@@ -174,13 +177,7 @@ pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamI
         match cluster.stream_instance(&name).await {
             Ok(id) => {
                 if instances.id_for(&name) != Some(id as i64) {
-                    shitpost_data::repo::streams::stream_positions::record_instance(
-                        &ctx.database,
-                        &name,
-                        id as i64,
-                    )
-                    .await
-                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                    record_writer_id(ctx, &name, id as i64).await;
                 }
                 instances.insert(name, id as i64);
             }
@@ -206,13 +203,7 @@ pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamI
         Ok(rows) => {
             for (id, name) in rows {
                 if instances.id_for(&name) != Some(id as i64) {
-                    shitpost_data::repo::streams::stream_positions::record_instance(
-                        &ctx.database,
-                        &name,
-                        id as i64,
-                    )
-                    .await
-                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                    record_writer_id(ctx, &name, id as i64).await;
                 }
                 instances.insert(name, id as i64);
             }

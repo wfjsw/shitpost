@@ -51,7 +51,8 @@ complete through v1.19, with RPO-gated physical-replica promotion.
   and S2S snapshots are verification/repair only.
 - **Physical-replica failover.** `SHITPOST_CLUSTER_STANDBY_REGION` excludes a
   read-only target from new placements. `SHITPOST_CLUSTER_STANDBY_FOR` names
-  its source. Once the source is unhealthy and replay lag is within
+  its source and is required whenever the target is configured, on every
+  clustered service. Once the source is unhealthy and replay lag is within
   `SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS`, a fenced promotion moves user, room
   and media placements to `draining`, calls `pg_promote`, rewrites token
   indices, then settles them. Mid-move placements fail closed.

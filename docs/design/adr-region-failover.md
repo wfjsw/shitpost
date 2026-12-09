@@ -19,10 +19,14 @@ writer per placement.
 
 - Configure a physical PostgreSQL replica with `SHITPOST_CLUSTER_STANDBY_FOR`.
   Publish the target with `SHITPOST_CLUSTER_STANDBY_REGION` so new placements
-  avoid it until promotion finishes.
-- Require `pg_stat_wal_receiver.replay_lag` at or below
-  `SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS` before promotion. Refuse promotion if
-  the target is not in recovery unless resuming an existing journal.
+  avoid it until promotion finishes. Setting a target requires an explicit
+  source on every clustered service.
+- Sample primary-flush versus standby receive/replay LSN lag while the source
+  is healthy, and require a recent sample at or below
+  `SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS` before promotion. At promotion require
+  non-null receive/replay LSNs with receive equal to replay; a dead source may
+  no longer have a live WAL-receiver row. Refuse promotion if the target is not
+  in recovery unless resuming an existing journal.
 - On source ill health, write `/promotions/<source>` as `promoting`, move every
   source user/room/media placement to `draining(target)` with a fence CAS, call
   `pg_promote`, rewrite token-region indices, then settle placements and mark

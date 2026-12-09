@@ -519,34 +519,28 @@ pub async fn get_appservice_user(
     request: &HttpRequest<Bytes>,
     token: &str,
 ) -> Result<Option<Session>> {
-    let service = if let Some(cluster) = &ctx.cluster {
-        let directory = cluster
-            .appservice_for_token(&shitpost_cluster::token::hash(token))
-            .await;
-        match directory {
-            Ok(Some(value)) => repo::appservice::service_from_value(&value).ok().or(
-                repo::appservice::get_app_service_by_token(&ctx.database, token)
-                    .await
-                    .map_err(db_err)?,
-            ),
-            Ok(None) => repo::appservice::get_app_service_by_token(&ctx.database, token)
+    let service = repo::appservice::get_app_service_by_token(&ctx.database, token)
+        .await
+        .map_err(db_err)?;
+    let service = match service {
+        Some(service) => Some(service),
+        None => match &ctx.cluster {
+            Some(cluster) => match cluster
+                .appservice_for_token(&shitpost_cluster::token::hash(token))
                 .await
-                .map_err(db_err)?,
-            Err(error) => {
-                // A normal user access token must not depend on the
-                // appservice directory being writable/readable. The SQL
-                // registry is the same one imported at service startup and
-                // also covers AS tokens during a directory outage.
-                tracing::warn!(%error, "appservice token directory unavailable; using SQL registry");
-                repo::appservice::get_app_service_by_token(&ctx.database, token)
-                    .await
-                    .map_err(db_err)?
-            }
-        }
-    } else {
-        repo::appservice::get_app_service_by_token(&ctx.database, token)
-            .await
-            .map_err(db_err)?
+            {
+                Ok(Some(value)) => repo::appservice::service_from_value(&value).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    // A normal user access token must not depend on the
+                    // appservice directory being readable. Unknown SQL
+                    // tokens simply fall through to the access-token lookup.
+                    tracing::warn!(%error, "appservice token directory unavailable");
+                    None
+                }
+            },
+            None => None,
+        },
     };
     let Some(service) = service else {
         return Ok(None);

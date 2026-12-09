@@ -343,6 +343,13 @@ mod tests {
     }
 
     #[test]
+    fn oversize_bodies_are_reported_as_m_too_large() {
+        let error = request_body_too_large(1024);
+        assert_eq!(error.0.status_code, http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.errcode().as_str(), "M_TOO_LARGE");
+    }
+
+    #[test]
     fn internal_hop_requires_positive_hop_and_assertion() {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-shitpost-hop", "0".parse().unwrap());
@@ -353,10 +360,4 @@ mod tests {
         assert!(internal_hop(&headers));
     }
 
-    #[test]
-    fn oversize_bodies_are_reported_as_m_too_large() {
-        let error = request_body_too_large(1024);
-        assert_eq!(error.0.status_code, http::StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(error.errcode().as_str(), "M_TOO_LARGE");
-    }
 }

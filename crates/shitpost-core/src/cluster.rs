@@ -292,6 +292,9 @@ impl ClusterConfig {
                 anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION has no URL for {target}");
             }
         }
+        if self.standby_region.is_some() && self.standby_for.is_none() {
+            anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION requires SHITPOST_CLUSTER_STANDBY_FOR");
+        }
         for (name, value) in [
             (
                 "SHITPOST_CLUSTER_CLIENT_BASE_URL_TEMPLATE",
@@ -434,6 +437,16 @@ mod tests {
         config.standby_for = Some("fra1".into());
         config.standby_region = Some("c".into());
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn standby_target_requires_source() {
+        let mut config = config();
+        config
+            .region_urls
+            .insert("c".into(), "https://c.invalid".into());
+        config.standby_region = Some("c".into());
+        assert!(config.validate().is_err());
     }
 
     #[test]

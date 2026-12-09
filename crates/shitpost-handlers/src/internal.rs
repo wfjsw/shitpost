@@ -962,11 +962,14 @@ pub async fn session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<S
                     ));
                 }
                 Ok(_) => {}
-                Err(error) => {
+                Err(error) if read_request(request.method()) => {
                     // Quorum loss also prevents placement CAS writes. The
                     // edge's signed fence is therefore safe to serve from its
                     // bounded stale cache instead of failing the whole hop.
                     tracing::warn!(%error, %room_id, "placement directory unavailable; using asserted fence");
+                }
+                Err(error) => {
+                    return Err(ApiError::internal_error(error.to_string()));
                 }
             }
         }
@@ -1014,6 +1017,10 @@ fn hop_name(name: &http::HeaderName) -> bool {
     )
 }
 
+fn read_request(method: &Method) -> bool {
+    matches!(method, &Method::GET | &Method::HEAD)
+}
+
 fn forward_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
@@ -1047,19 +1054,21 @@ pub async fn maybe_forward(
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(0)
         == 0;
+    let read = read_request(request.method());
     let placement = match cluster.ensure_room(&room_id).await {
         Ok(placement) => placement,
         Err(error)
-            if request
-                .headers()
-                .get(REGION)
-                .and_then(|value| value.to_str().ok())
-                == Some(cluster.self_region()) =>
+            if read
+                && request
+                    .headers()
+                    .get(REGION)
+                    .and_then(|value| value.to_str().ok())
+                    == Some(cluster.self_region()) =>
         {
             tracing::warn!(%error, %room_id, "placement lookup unavailable; using edge region and fence");
             return Ok(None);
         }
-        Err(error) if !fresh && request.headers().contains_key(ASSERTION) => {
+        Err(error) if read && !fresh && request.headers().contains_key(ASSERTION) => {
             // The edge already chose this region from its stale cache. Let
             // `internal::session` authenticate the assertion and its fence;
             // placement CAS is closed while the directory has no quorum.
@@ -1201,6 +1210,15 @@ mod tests {
     use shitpost_core::cluster::{SignerConfig, SignerKind};
     use shitpost_core::config::ClusterConfig;
     use shitpost_data::sea_orm::ConnectionTrait;
+
+    #[test]
+    fn outage_fallback_only_serves_reads() {
+        assert!(read_request(&Method::GET));
+        assert!(read_request(&Method::HEAD));
+        assert!(!read_request(&Method::PUT));
+        assert!(!read_request(&Method::POST));
+        assert!(!read_request(&Method::DELETE));
+    }
 
     fn split_sql(sql: &str) -> Vec<String> {
         let mut stripped = String::new();
