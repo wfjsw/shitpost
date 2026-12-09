@@ -988,6 +988,31 @@ impl FederationVerifier {
         required: &str,
         rules: &RoomVersionRules,
     ) -> Result<(), VerifyError> {
+        self.verify_event_inner(event, required, rules, None).await
+    }
+
+    /// Verify a PDU using an already-built key document for the local server.
+    /// Other required domains (notably a v1/v2 event-ID domain) still use the
+    /// normal remote key cache.
+    pub async fn verify_event_with_local_doc(
+        &self,
+        event: &Value,
+        required: &str,
+        rules: &RoomVersionRules,
+        local_server: &str,
+        local_doc: &Value,
+    ) -> Result<(), VerifyError> {
+        self.verify_event_inner(event, required, rules, Some((local_server, local_doc)))
+            .await
+    }
+
+    async fn verify_event_inner(
+        &self,
+        event: &Value,
+        required: &str,
+        rules: &RoomVersionRules,
+        local: Option<(&str, &Value)>,
+    ) -> Result<(), VerifyError> {
         let signatures = event["signatures"]
             .as_object()
             .ok_or_else(|| VerifyError::Malformed("PDU without signatures".into()))?;
@@ -1033,11 +1058,16 @@ impl FederationVerifier {
                     "PDU signature from {required_server}"
                 )));
             };
-            let mut doc = self.keys(required_server, None).await?;
+            let local_doc =
+                local.and_then(|(server, doc)| (server == required_server).then_some(doc));
+            let mut doc = match local_doc {
+                Some(doc) => std::borrow::Cow::Borrowed(doc),
+                None => std::borrow::Cow::Owned(self.keys(required_server, None).await?),
+            };
             let mut verified = verify_pdu_with_doc(&doc, keys, event_ts, rules, &payloads);
-            if !verified {
+            if !verified && local_doc.is_none() {
                 // The origin may have rotated after our cache was written.
-                doc = self.keys_with(required_server, None, true).await?;
+                doc = std::borrow::Cow::Owned(self.keys_with(required_server, None, true).await?);
                 verified = verify_pdu_with_doc(&doc, keys, event_ts, rules, &payloads);
             }
             if !verified {
@@ -1712,6 +1742,39 @@ mod tests {
                 .verify_event(&hashed, &sender, &RoomVersionRules::V3)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_document_verifies_event_without_key_fetch() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let doc = current_doc("ed25519:1", &signing, now_ms() + 3_600_000);
+        let checker = verifier("", Vec::new());
+        let mut value = event("$abc", "example.org", now_ms());
+        sign_for(&mut value, "example.org", "ed25519:1", &signing);
+
+        checker
+            .verify_event_with_local_doc(
+                &value,
+                "example.org",
+                &RoomVersionRules::V3,
+                "example.org",
+                &doc,
+            )
+            .await
+            .unwrap();
+        value["signatures"]["example.org"]["ed25519:1"] = json!("bad");
+        assert!(
+            checker
+                .verify_event_with_local_doc(
+                    &value,
+                    "example.org",
+                    &RoomVersionRules::V3,
+                    "example.org",
+                    &doc,
+                )
+                .await
+                .is_err()
         );
     }
 

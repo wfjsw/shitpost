@@ -51,6 +51,22 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-send -w '%{http_code}' \
     -X PUT "$A/_matrix/client/v3/rooms/$R/send/m.room.message/one" -H "$UAUTH" \
     -H 'Content-Type: application/json' -d '{"msgtype":"m.text","body":"before move"}')
 [ "$status" = "200" ] || { no "seed message ($status: $(cat /tmp/ra-send))"; exit 1; }
+EVENT=$(jq -r .event_id /tmp/ra-send)
+E=$(printf %s "$EVENT" | jq -sRr @uri)
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-report -w '%{http_code}' \
+    -X POST "$A/_matrix/client/v3/rooms/$R/report/$E" -H "$UAUTH" \
+    -H 'Content-Type: application/json' -d '{"reason":"before move"}')
+[ "$status" = "200" ] && ok "seed event report" || no "seed report ($status: $(cat /tmp/ra-report))"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-receipt -w '%{http_code}' \
+    -X POST "$A/_matrix/client/v3/rooms/$R/receipt/m.read/$E" -H "$UAUTH" \
+    -H 'Content-Type: application/json' -d '{}')
+[ "$status" = "200" ] && ok "seed read receipt" || no "seed receipt ($status: $(cat /tmp/ra-receipt))"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-thread-sub -w '%{http_code}' \
+    -X PUT "$A/_matrix/client/v1/rooms/$R/thread/$E/subscription" -H "$UAUTH" \
+    -H 'Content-Type: application/json' -d '{}')
+[ "$status" = "200" ] && ok "seed thread subscription" \
+    || no "seed thread subscription ($status: $(cat /tmp/ra-thread-sub))"
 
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-move -w '%{http_code}' \
     -X POST "$A/_shitpost/admin/rooms/$R/move" -H "$AUTH" -H 'Content-Type: application/json' \
@@ -66,9 +82,42 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-msg -w '%{http_code}' \
 [ "$status" = "200" ] && jq -e '.chunk[] | select(.content.body == "before move")' /tmp/ra-msg >/dev/null \
     && ok "room readable before switch" || no "pre-switch read ($status)"
 
+psql "$PGA" -v ON_ERROR_STOP=1 \
+    -c "BEGIN; LOCK TABLE events IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3); COMMIT;" \
+    > /tmp/ra-lock 2>&1 &
+LOCK_PID=$!
+n=0
+while [ "$n" -lt 100 ] && ! grep -q 'LOCK TABLE' /tmp/ra-lock 2>/dev/null; do
+    n=$((n + 1))
+    sleep 0.05
+done
+: > /tmp/ra-race-ok
+rm -f /tmp/ra-switch-done
+(
+    i=0
+    while [ "$i" -lt 200 ] && [ ! -f /tmp/ra-switch-done ]; do
+        i=$((i + 1))
+        code=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-race-last -w '%{http_code}' \
+            -X PUT "$A/_matrix/client/v3/rooms/$R/send/m.room.message/race-$i" -H "$UAUTH" \
+            -H 'Content-Type: application/json' -d "{\"msgtype\":\"m.text\",\"body\":\"race-$i\"}")
+        [ "$code" = "200" ] && echo "race-$i" >> /tmp/ra-race-ok
+    done
+) &
+RACE_PID=$!
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-switch -w '%{http_code}' \
     -X POST "$A/_shitpost/admin/rooms/$R/move/switch" -H "$AUTH")
-[ "$status" = "200" ] && ok "room switch" || no "room switch ($status: $(cat /tmp/ra-switch 2>/dev/null))"
+touch /tmp/ra-switch-done
+wait "$RACE_PID"
+wait "$LOCK_PID"
+LOCK_STATUS=$?
+[ "$LOCK_STATUS" -eq 0 ] && ok "source write window locked" \
+    || no "source write window lock ($LOCK_STATUS: $(cat /tmp/ra-lock))"
+[ "$status" = "200" ] && ok "room switch" || no "room switch ($status: $(cat /tmp/ra-switch))"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-status -w '%{http_code}' \
+    "$A/_shitpost/admin/rooms/$R/move?region=local" -H "$AUTH")
+GAP=$(jq -r .history_gap /tmp/ra-status)
+[ "$status" = "200" ] && [ "$GAP" = "true" ] && ok "switch race records history gap" \
+    || no "switch race gap ($status, gap $GAP: $(cat /tmp/ra-status))"
 
 sleep 6
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-msg2 -w '%{http_code}' \
@@ -91,6 +140,29 @@ LEFT=$(psql "$PGA" -tAc "SELECT COUNT(*) FROM events WHERE room_id = '$ROOM'")
 RIGHT=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM events WHERE room_id = '$ROOM'")
 [ "$LEFT" = "0" ] && [ "$RIGHT" -gt 0 ] && ok "source rows GC'd" \
     || no "source rows (source $LEFT, target $RIGHT)"
+
+RACE_SENT=$(wc -l < /tmp/ra-race-ok | tr -d ' ')
+RACE_COPIED=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM event_json WHERE room_id = '$ROOM' AND json::jsonb->'content'->>'body' LIKE 'race-%'" | tr -d ' ')
+[ "$RACE_SENT" -gt 0 ] && [ "$RACE_COPIED" = "$RACE_SENT" ] && ok "switch race writes repaired" \
+    || no "switch race writes (sent $RACE_SENT, target $RACE_COPIED)"
+REPORTS=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM event_reports WHERE room_id = '$ROOM'")
+RECEIPTS=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM receipts_linearized WHERE room_id = '$ROOM'")
+[ "$REPORTS" = "1" ] && [ "$RECEIPTS" -ge 1 ] && ok "reports and receipts move" \
+    || no "report/receipt rows (reports $REPORTS, receipts $RECEIPTS)"
+SUBSCRIPTIONS=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM thread_subscriptions WHERE room_id = '$ROOM' AND subscribed = 1")
+[ "$SUBSCRIPTIONS" = "1" ] && ok "thread subscription moves" \
+    || no "thread subscription rows ($SUBSCRIPTIONS)"
+SEARCH_ROWS=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM event_search WHERE room_id = '$ROOM'")
+SEARCH_BAD=$(psql "$PGB" -tAc "SELECT COUNT(*) FROM event_search s WHERE room_id = '$ROOM' AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = s.event_id AND e.stream_ordering = s.stream_ordering)")
+[ "$SEARCH_ROWS" -gt 0 ] && [ "$SEARCH_BAD" = "0" ] && ok "search stream IDs remapped" \
+    || no "search stream IDs (rows $SEARCH_ROWS, stale $SEARCH_BAD)"
+ORDER_OK=$(psql "$PGB" -tAc "SELECT (SELECT e.stream_ordering FROM events e JOIN event_json j ON j.event_id = e.event_id WHERE e.room_id = '$ROOM' AND j.json::jsonb->'content'->>'body' = 'before move') < (SELECT e.stream_ordering FROM events e JOIN event_json j ON j.event_id = e.event_id WHERE e.room_id = '$ROOM' AND j.json::jsonb->'content'->>'body' = 'after move')")
+[ "$ORDER_OK" = "t" ] && ok "event stream order preserved" || no "event stream order ($ORDER_OK)"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/ra-status-finished -w '%{http_code}' \
+    "$A/_shitpost/admin/rooms/$R/move?region=local" -H "$AUTH")
+GAP=$(jq -r .history_gap /tmp/ra-status-finished)
+[ "$status" = "200" ] && [ "$GAP" = "false" ] && ok "finish clears repaired gap" \
+    || no "finished gap ($status, gap $GAP)"
 
 # Rollback path: copy, then roll back before switch.
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/rb-room -w '%{http_code}' \

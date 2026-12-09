@@ -482,38 +482,44 @@ the current placement; S2S is verification/repair, and the only bootstrap if
 the old placement is lost.
 
 State machine: `settled → moving → copying → draining → settled(new)`;
-re-running a move is allowed, and a rollback after `draining` returns it to
-the source. Events are immutable and already signed by their origins, so a copy never
-re-signs an event except for local events created after the switch.
+re-running a move is allowed, and rollback is before the switch. Events are
+immutable and already signed by their origins, so a copy never re-signs an
+event except for local events created after the switch.
 
 1. Directory sets `moving` and bumps the fence. The old placement keeps
-   serving C/S and S2S; every write appends to a delta outbox.
-2. Export, in a repeatable-read transaction: room row/version, every event,
-   current state, extremities, auth chains, room stats, federation outbox and
-   stream positions. Internal page API, not SQL access; one snapshot per move
-   so pages cannot mix generations.
-3. Import and verify: recompute event hashes/IDs, verify every origin
-   signature, take `state_ids` at the latest event from the old placement or a
-   resident and compare the state set; repair missing prev/auth events with
-   `get_missing_events`/`state`/`event_auth`/`backfill`. Record any irreparable
-   history gap in room metadata. The gap is repairable through the internal
-   repair route: `state_ids`/`state`/`event_auth` from a resident, then
-   backfill, without claiming completeness until the missing set closes.
-4. Replay the outbox, compare the switch CAS on the observed fence, set the
-   directory pointer, bump the fence, state `draining`. The old placement
-   proxies C/S and forwards any S2S that still arrives; remote servers never
-   change their target because only the domain is federated. Finish is
-   idempotent, so a retried switch does not double-bump.
-5. Drain, then GC the old copy. The GC skips any placement in `moving` or
-   `draining`.
+   serving C/S and S2S. No second delta queue is required: repeated copies and
+   the final switch snapshot observe those writes directly.
+2. Export, in a repeatable-read transaction: room row/version, every event in
+   source stream order, current state, extremities, auth chains, room stats,
+   placement-owned push/report/thread projections, federation outbox and
+   stream positions. Internal snapshot API, not SQL access; one snapshot
+   generation per dump so rows cannot mix generations.
+3. Import and verify: recompute event hashes/IDs, verify every local and remote
+   origin signature, take `state_ids` at the latest event from the old
+   placement or a resident and compare the state set; repair missing prev/auth
+   events with `get_missing_events`/`state`/`event_auth`/`backfill`. Record any
+   irreparable history gap in room metadata. The gap is repairable through the
+   internal repair route: `state_ids`/`state`/`event_auth` from a resident,
+   then backfill, without claiming completeness until the missing set closes.
+4. Restore the final snapshot, compare the switch CAS on the observed fence,
+   set the directory pointer, bump the fence, state `draining`. Compare the
+   source stream watermark across the final copy; a change records
+   `history_gap`. The old placement proxies C/S and forwards any S2S that
+   still arrives; remote servers never change their target because only the
+   domain is federated. Switch is idempotent, so a retry does not double-bump.
+5. Keep both copies in `done` as an operator-held drain window. Before
+   `finish`, merge a fresh source snapshot if a gap was recorded; existing
+   target rows win so post-switch writes survive. Settle the target, then GC
+   the old copy with the idempotent source-row delete. Placement GC skips any
+   placement in `moving` or `draining`.
 
-Rollback before step 4 clears the target and bumps the fence again; rollback
-after a partial done transition re-opens the source with the incremented
-fence. If the old placement is lost, bootstrap from a resident via `state_ids`/`state`/
-`event_auth` plus backfill: current state and auth chain are exact where a
-resident has them, history may be partial, and the gap is recorded rather than
-claimed complete. Room placement moves are load/rebalance/operator-driven, not
-a consequence of user migration.
+Rollback before step 4 clears the target and bumps the fence again. After the
+switch, finish the move (or start a new move back) rather than rewriting target
+history with a rollback. If the old placement is lost, bootstrap from a
+resident via `state_ids`/`state`/`event_auth` plus backfill: current state and
+auth chain are exact where a resident has them, history may be partial, and
+the gap is recorded rather than claimed complete. Room placement moves are
+load/rebalance/operator-driven, not a consequence of user migration.
 
 ## Failure modes
 

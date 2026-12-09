@@ -597,6 +597,17 @@ async fn verify_snapshot(
         cluster.config().federation_allowlist.clone(),
         cluster.config().federation_insecure,
     );
+    let signer = ctx
+        .signer
+        .as_deref()
+        .ok_or_else(|| ApiError::internal_error("no federation signer"))?;
+    let local_doc = shitpost_cluster::key_document(
+        signer,
+        ctx.config.server_name.as_str(),
+        repo::auth::now_ms() + 300_000,
+    )
+    .await
+    .map_err(|error| ApiError::internal_error(error.to_string()))?;
     let events = snapshot["tables"]["events"]
         .as_array()
         .cloned()
@@ -637,22 +648,18 @@ async fn verify_snapshot(
             .unwrap_or("")
             .parse()
             .map_err(|error: ruma::IdParseError| ApiError::internal_error(error.to_string()))?;
-        if sender.server_name() == ctx.config.server_name {
-            // Local signatures use the domain key; discovery would resolve
-            // example.org again and stall on a hermetic network.
-            if pdu["signatures"].is_null() {
-                return Err(ApiError::internal_error(format!(
-                    "local event {event_id} has no signature"
-                )));
-            }
-        } else {
-            verifier
-                .verify_event(&pdu, sender.server_name().as_str(), &rules)
-                .await
-                .map_err(|error| {
-                    ApiError::internal_error(format!("signature {event_id}: {error:?}"))
-                })?;
-        }
+        verifier
+            .verify_event_with_local_doc(
+                &pdu,
+                sender.server_name().as_str(),
+                &rules,
+                ctx.config.server_name.as_str(),
+                &local_doc,
+            )
+            .await
+            .map_err(|error| {
+                ApiError::internal_error(format!("signature {event_id}: {error:?}"))
+            })?;
     }
     let state = snapshot["state_ids"]
         .as_array()
