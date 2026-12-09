@@ -164,14 +164,14 @@ fn rpo_within_budget(rpo_ms: i64, max_rpo_ms: i64) -> bool {
     rpo_ms <= max_rpo_ms
 }
 
-fn sampled_rpo_ms(status: &Value) -> i64 {
+fn sampled_rpo_ms(status: &Value) -> Option<i64> {
     if status["in_recovery"].as_bool().unwrap_or(false)
         && status["streamed"].as_bool().unwrap_or(false)
         && status["receiver_present"].as_bool().unwrap_or(false)
     {
-        status["rpo_ms"].as_i64().unwrap_or(i64::MAX)
+        Some(status["rpo_ms"].as_i64().unwrap_or(i64::MAX))
     } else {
-        i64::MAX
+        None
     }
 }
 
@@ -536,8 +536,10 @@ pub async fn run(ctx: Arc<Ctx>) {
             Some(true) => {
                 source_seen_healthy = true;
                 source_down_since = None;
-                if let Ok(status) = target_status(&ctx, &source).await {
-                    LAST_HEALTHY_RPO_MS.store(sampled_rpo_ms(&status), Ordering::Relaxed);
+                if let Ok(status) = target_status(&ctx, &source).await
+                    && let Some(rpo_ms) = sampled_rpo_ms(&status)
+                {
+                    LAST_HEALTHY_RPO_MS.store(rpo_ms, Ordering::Relaxed);
                     LAST_HEALTHY_RPO_AT
                         .store(shitpost_data::repo::auth::now_ms(), Ordering::Relaxed);
                 }
@@ -594,16 +596,16 @@ mod tests {
             "receiver_present": true,
             "rpo_ms": 0
         });
-        assert_eq!(sampled_rpo_ms(&valid), 0);
+        assert_eq!(sampled_rpo_ms(&valid), Some(0));
         let mut missing_receiver = valid.clone();
         missing_receiver["receiver_present"] = json!(false);
-        assert_eq!(sampled_rpo_ms(&missing_receiver), i64::MAX);
+        assert_eq!(sampled_rpo_ms(&missing_receiver), None);
         let mut null_rpo = valid.clone();
         null_rpo["rpo_ms"] = Value::Null;
-        assert_eq!(sampled_rpo_ms(&null_rpo), i64::MAX);
+        assert_eq!(sampled_rpo_ms(&null_rpo), Some(i64::MAX));
         let mut primary = valid;
         primary["in_recovery"] = json!(false);
-        assert_eq!(sampled_rpo_ms(&primary), i64::MAX);
+        assert_eq!(sampled_rpo_ms(&primary), None);
     }
 
     #[test]
