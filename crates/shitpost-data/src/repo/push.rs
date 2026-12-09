@@ -156,7 +156,7 @@ pub fn kind_for_priority_class(priority_class: i16) -> Option<&'static str> {
 }
 
 /// One `push_rules` row in evaluation order (before base-rule merge).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PushRuleRow {
     pub rule_id: String,
     pub priority_class: i16,

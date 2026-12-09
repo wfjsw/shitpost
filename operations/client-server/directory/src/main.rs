@@ -1207,6 +1207,32 @@ async fn internal_region_promotion(
     }
 }
 
+async fn internal_push_rules(
+    State(state): State<ServiceState>,
+    Path(user_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(error) => return fed_err(shitpost_core::ApiError::internal_error(error.to_string())),
+    };
+    let request = http::Request::from_parts(parts, body);
+    let Some(session) = (match shitpost_handlers::internal::session(state.ctx(), &request).await {
+        Ok(session) => session,
+        Err(error) => return fed_err(error),
+    }) else {
+        return fed_err(shitpost_core::ApiError::unknown_token(false));
+    };
+    if session.user_id.as_str() != user_id {
+        return fed_err(shitpost_core::ApiError::unknown_token(false));
+    }
+    match shitpost_handlers::push::bulk::local_rule_state(state.ctx(), &user_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
 // END HAND helpers2
 
 async fn run() -> anyhow::Result<()> {
@@ -1259,6 +1285,7 @@ fn router() -> Router<ServiceState> {
             "/_internal/promotion/{source}/{action}",
             post(internal_region_promotion),
         )
+        .route("/_internal/push_rules/{user_id}", post(internal_push_rules))
         .route(
             "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
             get(federation_make_join),

@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::{Request as HttpRequest, StatusCode};
 use ruma::api::client::alias::{create_alias, delete_alias, get_alias};
@@ -2647,15 +2647,22 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
 
     let mut local_rooms = Vec::new();
     let mut remote_rooms = Vec::new();
+    let mut failed_rooms = Vec::new();
     for room_id in room_ids {
         let placement = match &ctx.cluster {
-            Some(cluster) => cluster
-                .directory()
-                .get_room(&room_id)
-                .await
-                .map_err(|error| ApiError::internal_error(error.to_string()))?,
+            Some(cluster) => match cluster.directory().get_room(&room_id).await {
+                Ok(placement) => placement,
+                Err(error) => {
+                    tracing::warn!(%error, %room_id, "search placement lookup");
+                    failed_rooms.push(room_id.clone());
+                    None
+                }
+            },
             None => None,
         };
+        if placement.is_none() {
+            failed_rooms.push(room_id.clone());
+        }
         match placement {
             Some(placement)
                 if ctx
@@ -2734,10 +2741,16 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
                             )?;
                         }
                     }
-                    Err(error) => tracing::warn!(%error, %room_id, "remote search JSON"),
+                    Err(error) => {
+                        tracing::warn!(%error, %room_id, "remote search JSON");
+                        failed_rooms.push(room_id.clone());
+                    }
                 }
             }
-            Err(error) => tracing::warn!(%error, %room_id, "remote search"),
+            Err(error) => {
+                tracing::warn!(%error, %room_id, "remote search");
+                failed_rooms.push(room_id.clone());
+            }
         }
     }
     if !local_rooms.is_empty() {
@@ -2927,9 +2940,14 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
     let mut categories = search_events::v3::ResultCategories::new();
     categories.room_events = room_events;
     let response = search_events::v3::Response::new(categories);
-    Ok(response
-        .try_into_http_response::<Vec<u8>>()?
-        .map(axum::body::Body::from))
+    let mut value = json!({
+        "search_categories": serde_json::to_value(response.search_categories)
+            .map_err(|error| ApiError::internal_error(error.to_string()))?,
+    });
+    value["search_categories"]["room_events"]["org.shitpost.partial"] =
+        json!(!failed_rooms.is_empty());
+    value["search_categories"]["room_events"]["org.shitpost.failed_rooms"] = json!(failed_rooms);
+    Ok(axum::Json(value).into_response())
 }
 
 /// Internal fan-in: run one room search on this placement.
@@ -2951,13 +2969,13 @@ pub async fn internal_search_room(
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("Room not found"))?;
-    if let Some(fence) = request
+    let fence = request
         .headers()
         .get(crate::internal::FENCE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i64>().ok())
-        && fence < placement.fence
-    {
+        .ok_or_else(|| ApiError::internal_error("missing placement fence"))?;
+    if fence < placement.fence {
         return Err(ApiError::internal_error("stale placement fence"));
     }
     let body: JsonValue = serde_json::from_slice(request.body())

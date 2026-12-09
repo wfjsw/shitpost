@@ -18,5 +18,7 @@ async fn run() -> anyhow::Result<()> {
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
+    tokio::spawn(shitpost_handlers::push::delivery::run(state.shared()));
+    tokio::spawn(shitpost_handlers::push::rotate::run(state.shared()));
     OperationServer::new(SERVICE).serve(state, routes()).await
 }

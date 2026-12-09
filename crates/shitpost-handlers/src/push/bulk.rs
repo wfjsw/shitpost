@@ -14,9 +14,10 @@
 
 use std::collections::HashMap;
 
+use http::Method;
 use serde_json::{Value, json};
 use shitpost_core::config::InviteRule;
-use shitpost_core::types::{EventBase, StateMap, UnpersistedEventContext};
+use shitpost_core::types::{EventBase, Session, StateMap, UnpersistedEventContext};
 use shitpost_core::{ApiError, Result};
 
 use crate::Ctx;
@@ -155,6 +156,74 @@ fn is_local(ctx: &Ctx, user_id: &str) -> bool {
         .is_some_and(|(_, server)| server == ctx.config.server_name.as_str())
 }
 
+pub async fn local_rule_state(ctx: &Ctx, user_id: &str) -> Result<Value> {
+    let rows = shitpost_data::repo::push::get_push_rules_rows_for_user(&ctx.database, user_id)
+        .await
+        .map_err(db_err)?;
+    let enabled =
+        shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
+            .await
+            .map_err(db_err)?;
+    let msc4306 = crate::experimental_features::enabled(
+        &ctx.database,
+        user_id,
+        "org.matrix.msc4306",
+        ctx.config.msc4306_enabled,
+    )
+    .await?;
+    Ok(json!({
+        "rules": rows,
+        "enabled": enabled,
+        "msc4306": msc4306,
+    }))
+}
+
+async fn remote_rule_state(ctx: &Ctx, user_id: &str, home: &str) -> Result<Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(home)
+        .ok_or_else(|| ApiError::internal_error("unknown user home"))?;
+    let encoded =
+        percent_encoding::utf8_percent_encode(user_id, percent_encoding::NON_ALPHANUMERIC);
+    let uri = format!("/_internal/push_rules/{encoded}");
+    let user = user_id
+        .parse()
+        .map_err(|_| ApiError::internal_error("user id"))?;
+    let session = Session::user(user, "".into());
+    let body = b"{}".to_vec();
+    let header = crate::internal::assertion(
+        ctx,
+        &session,
+        crate::internal::AssertionTarget::new(user_id, 0, home),
+        &Method::POST,
+        &uri,
+        &body,
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{uri}", base.trim_end_matches('/')))
+        .header(crate::internal::ASSERTION, header)
+        .header(crate::internal::FENCE, "0")
+        .header(crate::internal::REGION, cluster.self_region())
+        .header(crate::internal::HOP, "1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("push rules: {error}")))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiError::internal_error(format!("push rules: {text}")));
+    }
+    serde_json::from_str(&text).map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
 /// The user's merged rules in evaluation order (Synapse
 /// `bulk_get_push_rules` + `FilteredPushRules`; one query pair per user is
 /// the same set, and `merged_rules` is the shared merge with the base rules).
@@ -164,20 +233,25 @@ async fn rules_by_user(
 ) -> Result<HashMap<String, (Vec<(Rule, bool)>, bool)>> {
     let mut out = HashMap::with_capacity(user_ids.len());
     for user_id in user_ids {
-        let rows = shitpost_data::repo::push::get_push_rules_rows_for_user(&ctx.database, user_id)
-            .await
-            .map_err(db_err)?;
-        let enabled =
-            shitpost_data::repo::push::get_push_rules_enabled_for_user(&ctx.database, user_id)
+        let home = match ctx.cluster.as_ref() {
+            Some(cluster) => cluster
+                .user_home(user_id)
                 .await
-                .map_err(db_err)?;
-        let msc4306 = crate::experimental_features::enabled(
-            &ctx.database,
-            user_id,
-            "org.matrix.msc4306",
-            ctx.config.msc4306_enabled,
-        )
-        .await?;
+                .map_err(|error| ApiError::internal_error(error.to_string()))?
+                .filter(|placement| placement.region != cluster.self_region())
+                .map(|placement| placement.region),
+            None => None,
+        };
+        let state = match home {
+            Some(home) => remote_rule_state(ctx, user_id, &home).await?,
+            None => local_rule_state(ctx, user_id).await?,
+        };
+        let rows: Vec<shitpost_data::repo::push::PushRuleRow> =
+            serde_json::from_value(state["rules"].clone())
+                .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let enabled: HashMap<String, bool> = serde_json::from_value(state["enabled"].clone())
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let msc4306 = state["msc4306"].as_bool().unwrap_or(false);
         out.insert(
             user_id.clone(),
             (base_rules::merged_rules(&rows, &enabled, msc4306), msc4306),

@@ -35,6 +35,7 @@ use shitpost_data::sea_orm::{DbErr, TransactionTrait};
 use crate::Ctx;
 use crate::auth::login as credentials;
 use crate::message::wire_stored;
+use std::sync::Arc;
 
 /// How often the loop wakes up and re-reads the pushers. The timer is a wake
 /// hint only — the cursor and `failing_since` are the correctness-bearing
@@ -58,7 +59,7 @@ const ACTION_BATCH: i64 = 20;
 const LOCK_NAME: &str = "pusher_delivery";
 
 /// The loop: sleep, sweep, repeat. Started from the push binary's `main()`.
-pub async fn run(ctx: Ctx) {
+pub async fn run(ctx: Arc<Ctx>) {
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
         if let Err(error) = run_once(&ctx).await {

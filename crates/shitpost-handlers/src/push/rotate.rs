@@ -27,6 +27,7 @@ use shitpost_data::sea_orm::{DbErr, TransactionTrait};
 
 use crate::Ctx;
 use crate::auth::login as credentials;
+use std::sync::Arc;
 
 /// Synapse's rotation period (`looping_call(self._rotate_notifs, 30s)`).
 pub const ROTATE_INTERVAL: Duration = Duration::from_secs(30);
@@ -37,7 +38,7 @@ const RECEIPT_BATCH: i64 = 100;
 const LOCK_NAME: &str = "rotate_notifs";
 
 /// The loop: sleep, sweep, repeat. Started from the push binary's `main()`.
-pub async fn run(ctx: Ctx) {
+pub async fn run(ctx: Arc<Ctx>) {
     loop {
         tokio::time::sleep(ROTATE_INTERVAL).await;
         if let Err(error) = run_once(&ctx).await {

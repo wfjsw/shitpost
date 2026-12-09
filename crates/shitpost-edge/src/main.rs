@@ -596,9 +596,14 @@ fn room_from_send(body: &[u8]) -> Option<String> {
 }
 
 async fn writable_region(edge: &Edge) -> String {
-    edge.cluster
-        .healthy_regions()
-        .await
+    let healthy = edge.cluster.healthy_regions().await;
+    if healthy
+        .iter()
+        .any(|region| region == edge.cluster.self_region())
+    {
+        return edge.cluster.self_region().to_owned();
+    }
+    healthy
         .into_iter()
         .next()
         .unwrap_or_else(|| edge.health.nearest())

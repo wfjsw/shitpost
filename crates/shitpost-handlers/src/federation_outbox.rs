@@ -115,14 +115,19 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
         if !cluster.config().federation_allowed(&destination) {
             tracing::debug!(%destination, "outbound destination not allowlisted");
             for chunk in rows.chunks_mut(BATCH) {
-                for _ in chunk.iter() {
+                for row in chunk.iter() {
                     crate::metrics::outbox_failed();
-                }
-                if let Err(error) =
-                    shitpost_data::repo::federation_outbox::renew(&ctx.database, chunk, LEASE_MS)
-                        .await
-                {
-                    tracing::warn!(%error, %destination, "renew allowlist lease");
+                    if let Err(error) = shitpost_data::repo::federation_outbox::fail(
+                        &ctx.database,
+                        &destination,
+                        &row.id,
+                        row.attempts,
+                        row.lease,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, %destination, "retry allowlist row");
+                    }
                 }
             }
             continue;

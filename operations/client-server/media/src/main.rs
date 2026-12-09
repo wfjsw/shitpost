@@ -16,6 +16,7 @@ async fn run() -> anyhow::Result<()> {
     shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_MEDIA_BIND", "127.0.0.1:18006")?;
     let database = shitpost_data::connect_from_env().await?;
+    let _background = shitpost_handlers::media::background::start(config.clone(), database.clone());
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
     OperationServer::new(SERVICE).serve(state, routes()).await

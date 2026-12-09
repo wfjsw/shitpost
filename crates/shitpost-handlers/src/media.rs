@@ -235,6 +235,7 @@ pub async fn create_content(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
     )
     .await
     .map_err(db_error)?;
+    update_media_placement(ctx, &media_id).await?;
 
     let unused_expires_at = now_ms() + unused_ms;
     let mut response = create_mxc_uri::v1::Response::new(mxc_uri(ctx, &media_id)?);
@@ -759,6 +760,29 @@ async fn serve_remote_thumbnail(
     Ok(response)
 }
 
+/// An indexed media row is served by its placement owner. Unindexed legacy
+/// rows remain readable, but a stale region never answers a moved row.
+pub(crate) async fn require_media_home(ctx: &Ctx, media_id: &str) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(());
+    };
+    let placement = cluster
+        .directory()
+        .get_media(media_id)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    if let Some(placement) = placement
+        && placement.region != cluster.self_region()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ruma::api::error::ErrorKind::Unknown,
+            "stale media placement",
+        ));
+    }
+    Ok(())
+}
+
 /// Synapse `get_local_media_info`: the metadata gate every serve path passes
 /// through. Unknown, quarantined, and expired-without-content rows are 404;
 /// a still-pending row waits up to `timeout` and then answers
@@ -775,6 +799,7 @@ async fn local_media_info(
     if server_name != ctx.config.server_name {
         return Err(ApiError::not_found("Not local media"));
     }
+    require_media_home(ctx, media_id).await?;
 
     let wait_until = now_ms() + i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
     let cap = i64::try_from(Duration::from_millis(MAXIMUM_ALLOWED_MAX_TIMEOUT_MS).as_millis())
@@ -891,6 +916,44 @@ async fn store_content(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn update_media_placement(ctx: &Ctx, media_id: &str) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(());
+    };
+    let placement = match cluster
+        .directory()
+        .get_media(media_id)
+        .await
+        .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?
+    {
+        Some(placement) => placement,
+        None => cluster
+            .directory()
+            .create_media(media_id, cluster.self_region())
+            .await
+            .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?,
+    };
+    let updated = cluster
+        .directory()
+        .update_media(
+            media_id,
+            placement.fence,
+            cluster.self_region(),
+            shitpost_cluster::directory::PlacementState::Settled,
+        )
+        .await
+        .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?;
+    if updated.region != cluster.self_region() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ruma::api::error::ErrorKind::Unknown,
+            "stale media placement",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn store_content_in(
     ctx: &Ctx,
     txn: &impl ConnectionTrait,
@@ -961,12 +1024,7 @@ async fn store_content_in(
         Some(id) => id.to_owned(),
         None => random_media_id(),
     };
-    if let Some(cluster) = &ctx.cluster {
-        cluster
-            .place_media(&media_id, cluster.self_region())
-            .await
-            .map_err(|error| ApiError::internal_error(format!("media directory: {error}")))?;
-    }
+    update_media_placement(ctx, &media_id).await?;
 
     // Bytes first: a crash between object and row leaves an orphan the next
     // upload or GC replaces, not a row without bytes.
