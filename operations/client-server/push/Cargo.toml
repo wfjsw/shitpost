@@ -22,6 +22,7 @@ title = "Matrix Client-Server Push Rules API"
 operations = 9
 
 [dependencies]
+shitpost-handlers.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

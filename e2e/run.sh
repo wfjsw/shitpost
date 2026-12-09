@@ -355,7 +355,7 @@ status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
     -d '{"msgtype":"m.text","body":"before failover"}')
 [ "$status" = "200" ] && ok "standby source message" || no "standby source message ($status)"
 
-compose stop postgres >/dev/null 2>&1
+compose stop postgres edge ingress >/dev/null 2>&1
 for _ in $(seq 1 90); do
     promotion_state=$(docker exec shitpost-e2e-etcd-1 etcdctl get /promotions/local \
         | tail -1 | jq -r .state 2>/dev/null || true)
@@ -381,7 +381,7 @@ NEW_REGION=$(docker exec shitpost-e2e-etcd-1 etcdctl get \
     "/placements/room/$(jq -r .room_id /tmp/failover-new-room)" | tail -1 | jq -r .region)
 [ "$status" = "200" ] && [ "$NEW_REGION" = "c" ] && ok "promoted region accepts writes" \
     || no "standby write ($status, region $NEW_REGION: $(cat /tmp/failover-new-room))"
-compose start postgres >/dev/null 2>&1
+compose start postgres edge ingress >/dev/null 2>&1
 
 if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"

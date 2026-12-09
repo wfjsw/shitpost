@@ -104,7 +104,19 @@ impl HealthMap {
     /// probe is more than 50% (and 10 ms) faster; ties stay local. Falls back
     /// to the local region if every probe is down.
     pub fn nearest(&self) -> String {
+        self.nearest_filtered(None)
+    }
+
+    /// Nearest healthy region among `allowed`; the local region wins unless
+    /// another allowed probe is more than 50% (and 10 ms) faster.
+    pub fn nearest_among(&self, allowed: &[String]) -> String {
+        self.nearest_filtered(Some(allowed))
+    }
+
+    fn nearest_filtered(&self, allowed: Option<&[String]>) -> String {
         let regions = self.regions.read().unwrap();
+        let permitted =
+            |name: &str| allowed.is_none_or(|list| list.iter().any(|item| item == name));
         let latency = |region: &Region| {
             region
                 .nodes
@@ -115,8 +127,8 @@ impl HealthMap {
         };
         let best = regions
             .iter()
-            .filter(|(_, region)| region.healthy)
-            .filter_map(|(name, region)| latency(region).map(|latency| (name, latency)))
+            .filter(|(name, region)| region.healthy && permitted(name.as_str()))
+            .map(|(name, region)| (name, latency(region).unwrap_or(0)))
             .min_by_key(|(region, latency)| (*latency, *region != &self.self_region))
             .map(|(region, latency)| (region.clone(), latency));
         let Some((best_region, best_latency)) = best else {
@@ -124,8 +136,8 @@ impl HealthMap {
         };
         let Some(local) = regions
             .get(&self.self_region)
-            .filter(|region| region.healthy)
-            .and_then(latency)
+            .filter(|region| region.healthy && permitted(self.self_region.as_str()))
+            .map(|region| latency(region).unwrap_or(0))
         else {
             return best_region;
         };
@@ -272,6 +284,20 @@ mod tests {
         );
         assert_eq!(map.nearest(), "fra1");
         assert_eq!(map.healthy().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn nearest_among_skips_excluded_regions() {
+        let map = HealthMap::new(
+            "fra1".into(),
+            "n1".into(),
+            BTreeMap::from([
+                ("fra1".into(), "http://127.0.0.1:1".into()),
+                ("iad1".into(), "http://127.0.0.1:2".into()),
+            ]),
+        );
+        assert_eq!(map.nearest_among(&["fra1".into(), "iad1".into()]), "fra1");
+        assert_eq!(map.nearest_among(&["iad1".into()]), "iad1");
     }
 
     #[tokio::test]
