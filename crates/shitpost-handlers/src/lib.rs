@@ -52,6 +52,7 @@ pub mod metrics;
 pub mod moderation;
 pub mod profile;
 pub mod push;
+pub mod region_failover;
 pub mod room_events;
 pub mod room_membership;
 pub mod room_migration;

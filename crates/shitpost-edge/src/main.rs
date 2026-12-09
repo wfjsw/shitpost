@@ -595,6 +595,15 @@ fn room_from_send(body: &[u8]) -> Option<String> {
         .find_map(|pdu| pdu["room_id"].as_str().map(str::to_owned))
 }
 
+async fn writable_region(edge: &Edge) -> String {
+    edge.cluster
+        .healthy_regions()
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| edge.health.nearest())
+}
+
 async fn route(
     edge: &Edge,
     headers: &HeaderMap,
@@ -672,7 +681,7 @@ async fn route(
     if let Some(placement) = placement {
         return (placement.region, Some(placement.fence));
     }
-    (edge.health.nearest(), None)
+    (writable_region(edge).await, None)
 }
 
 fn replay_mint(method: &str, path: &str) -> bool {
@@ -858,7 +867,7 @@ async fn fanout_onbind(edge: &Edge, parts: &http::request::Parts, bytes: &Bytes)
         if any_room {
             return matrix_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Unknown region");
         }
-        regions.insert(edge.health.nearest());
+        regions.insert(writable_region(edge).await);
     }
     let mut failure = None;
     for region in regions {
@@ -1298,7 +1307,10 @@ async fn federation_proxy(edge: Arc<Edge>, parts: http::request::Parts, body: Bo
     } else {
         None
     };
-    let region = region.unwrap_or_else(|| edge.health.nearest());
+    let region = match region {
+        Some(region) => region,
+        None => writable_region(&edge).await,
+    };
     forward_federation(
         &edge,
         &region,

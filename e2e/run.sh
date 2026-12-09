@@ -5,7 +5,7 @@ set -uo pipefail
 
 # Two runs share the compose project, so one run's failover drill stops the
 # other's target containers mid-request. Serialize them.
-exec 9>/tmp/shitpost-e2e.lock
+exec 9>"${SHITPOST_E2E_LOCK:-/tmp/shitpost-e2e.lock}"
 flock 9
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,6 +27,7 @@ export DOCKER_BUILDKIT=0
 
 PROJECT=shitpost-e2e
 COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml)
+compose() { "${COMPOSE[@]}" "$@" 9>&-; }
 FAIL=0
 
 ok() { echo "PASS: $1"; }
@@ -36,14 +37,14 @@ teardown() {
     trap - EXIT INT TERM
     if [ "${SHITPOST_E2E_KEEP:-0}" = "1" ]; then
         echo "--- teardown: KEEP=1, stack left running ---"
-        "${COMPOSE[@]}" --profile client ps
+        compose --profile client ps
         return 0
     fi
     echo "--- teardown: down -v --remove-orphans --rmi local ---"
     for container in $(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" --filter "name=shitpost-e2e-"); do
         docker rm -f "$container" >/dev/null 2>&1 || true
     done
-    "${COMPOSE[@]}" --profile client --profile migration down -v --remove-orphans --rmi local || true
+    compose --profile client --profile migration down -v --remove-orphans --rmi local || true
     docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
 
     echo "--- residue: project containers ---"
@@ -120,7 +121,7 @@ down_flags=(-v --remove-orphans)
 if [ "${SHITPOST_E2E_NO_BUILD:-0}" != "1" ]; then
     down_flags+=(--rmi local)
 fi
-"${COMPOSE[@]}" --profile client --profile migration down "${down_flags[@]}" 2>/dev/null || true
+compose --profile client --profile migration down "${down_flags[@]}" 2>/dev/null || true
 docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
 # `down -v` can race an exiting migrate container on some Docker versions;
 # remove the named volumes again and wait until they are really gone.
@@ -142,9 +143,9 @@ if [ "${SHITPOST_E2E_NO_BUILD:-0}" = "1" ]; then
         no "image missing (rebuild the debug image first)"
         exit 1
     fi
-    "${COMPOSE[@]}" --profile client --profile migration build client migration-client remote 2>&1 | tail -3
+    compose --profile client --profile migration build client migration-client remote 2>&1 | tail -3
 else
-    "${COMPOSE[@]}" --profile client --profile migration build 2>&1 | tee "$build_log"
+    compose --profile client --profile migration build 2>&1 | tee "$build_log"
     build_rc=${PIPESTATUS[0]}
     if [ "$build_rc" -eq 0 ]; then
         ok "image build"
@@ -157,9 +158,9 @@ else
 fi
 
 echo "--- up ---"
-if ! "${COMPOSE[@]}" up -d --no-build; then
+if ! compose up -d --no-build; then
     echo "--- retry compose up ---"
-    if "${COMPOSE[@]}" up -d --no-build; then
+    if compose up -d --no-build; then
         ok "compose up (retry)"
     else
         no "compose up"
@@ -183,7 +184,7 @@ if [ "$code" = "200" ]; then
     ok "GET /versions via nginx"
 else
     no "GET /versions via nginx (last status: ${code:-none})"
-    "${COMPOSE[@]}" logs --no-color --tail 100 || true
+    compose logs --no-color --tail 100 || true
 fi
 
 if [ "$code" = "200" ]; then
@@ -199,7 +200,7 @@ if [ "$code" = "200" ]; then
     else
         no "CS flow (exit $flow_rc)"
         echo "--- project state after flow ---"
-        "${COMPOSE[@]}" ps -a || true
+        compose ps -a || true
         echo "--- last client output ---"
         tail -60 "$flow_log"
     fi
@@ -259,13 +260,13 @@ status=$(curl -sS --max-time 5 -o /tmp/metrics -w '%{http_code}' http://127.0.0.
     && ok "metrics exposed" || no "metrics ($status)"
 
 echo "--- failover drill ---"
-"${COMPOSE[@]}" stop b-edge b-directory >/dev/null 2>&1
+compose stop b-edge b-directory >/dev/null 2>&1
 code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 \
     http://127.0.0.1:18081/_matrix/federation/v1/version || true)
 [ "$code" = "502" ] && ok "down target federation fails" || no "down target federation ($code)"
 status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
 [ "$status" = "200" ] && ok "local region stays up" || no "local region during outage ($status)"
-"${COMPOSE[@]}" start b-edge b-directory >/dev/null 2>&1
+compose start b-edge b-directory >/dev/null 2>&1
 for _ in $(seq 1 60); do
     edge_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
     directory_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-directory-1 2>/dev/null || true)
@@ -297,7 +298,7 @@ status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
 
 # One etcd member is a one-node quorum. Wait past the placement cache's fresh
 # window so the read must use its bounded stale value, not a directory hit.
-"${COMPOSE[@]}" stop etcd >/dev/null 2>&1
+compose stop etcd >/dev/null 2>&1
 sleep 6
 status=$(curl -sS --max-time 15 -o /tmp/etcd-read -w '%{http_code}' \
     "http://127.0.0.1:18080/_matrix/client/v3/rooms/$ETCD_ROOM_URI/messages?dir=b&limit=1" \
@@ -312,7 +313,7 @@ status=$(curl -sS --max-time 15 -o /tmp/etcd-create-quorum -w '%{http_code}' \
     || no "quorum placement create ($status: $(cat /tmp/etcd-create-quorum))"
 status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
 [ "$status" = "200" ] && ok "local versions serve without etcd" || no "etcd loss ($status)"
-"${COMPOSE[@]}" start etcd >/dev/null 2>&1
+compose start etcd >/dev/null 2>&1
 for _ in $(seq 1 30); do
     etcd_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-etcd-1 2>/dev/null || true)
     [ "$etcd_health" = "healthy" ] && break
@@ -324,6 +325,63 @@ status=$(curl -sS --max-time 15 -o /tmp/etcd-create-reconnect -w '%{http_code}' 
     -d '{"preset":"public_chat"}' || true)
 [ "$status" = "200" ] && jq -e '.room_id' /tmp/etcd-create-reconnect >/dev/null \
     && ok "placement writes reconnect" || no "etcd reconnect create ($status: $(cat /tmp/etcd-create-reconnect))"
+
+echo "--- standby promotion drill ---"
+for _ in $(seq 1 60); do
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 \
+        http://127.0.0.1:18082/_matrix/client/versions || true)
+    [ "$code" = "200" ] && break
+    sleep 1
+done
+[ "$code" = "200" ] && ok "standby region ready" || no "standby readiness ($code)"
+
+FAILOVER_PLACEMENT=""
+for _ in 1 2 3 4 5; do
+    status=$(curl -sS --max-time 10 -o /tmp/failover-room -w '%{http_code}' \
+        -X POST http://127.0.0.1:18080/_matrix/client/v3/createRoom \
+        -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+        -d '{"preset":"public_chat"}')
+    FAILOVER_ROOM=$(jq -r .room_id /tmp/failover-room)
+    FAILOVER_PLACEMENT=$(docker exec shitpost-e2e-etcd-1 etcdctl get \
+        "/placements/room/$FAILOVER_ROOM" | tail -1 | jq -r .region)
+    [ "$FAILOVER_PLACEMENT" = "local" ] && break
+done
+[ "$status" = "200" ] && [ "$FAILOVER_PLACEMENT" = "local" ] && ok "standby source room created" \
+    || no "standby source room ($status, placement $FAILOVER_PLACEMENT)"
+FAILOVER_ROOM_URI=$(printf %s "$FAILOVER_ROOM" | jq -sRr @uri)
+status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X PUT "http://127.0.0.1:18080/_matrix/client/v3/rooms/$FAILOVER_ROOM_URI/send/m.room.message/failover" \
+    -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"msgtype":"m.text","body":"before failover"}')
+[ "$status" = "200" ] && ok "standby source message" || no "standby source message ($status)"
+
+compose stop postgres >/dev/null 2>&1
+for _ in $(seq 1 90); do
+    promotion_state=$(docker exec shitpost-e2e-etcd-1 etcdctl get /promotions/local \
+        | tail -1 | jq -r .state 2>/dev/null || true)
+    [ "$promotion_state" = "done" ] && break
+    sleep 1
+done
+[ "$promotion_state" = "done" ] && ok "automatic region promotion" \
+    || no "automatic promotion ($promotion_state)"
+RPO=$(docker exec shitpost-e2e-etcd-1 etcdctl get /promotions/local \
+    | tail -1 | jq -r .rpo_ms 2>/dev/null || echo 999999)
+[ "$RPO" -le 1000 ] && ok "promotion RPO bounded" || no "promotion RPO ($RPO)"
+status=$(curl -sS --max-time 15 -o /tmp/failover-read -w '%{http_code}' \
+    "http://127.0.0.1:18082/_matrix/client/v3/rooms/$FAILOVER_ROOM_URI/messages?dir=b&limit=10" \
+    -H "Authorization: Bearer $ETCD_TOKEN" || true)
+[ "$status" = "200" ] && jq -e '.chunk[] | select(.content.body == "before failover")' \
+    /tmp/failover-read >/dev/null && ok "replicated token and room read" \
+    || no "standby room read ($status: $(cat /tmp/failover-read))"
+status=$(curl -sS --max-time 15 -o /tmp/failover-new-room -w '%{http_code}' \
+    -X POST http://127.0.0.1:18082/_matrix/client/v3/createRoom \
+    -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"preset":"public_chat"}' || true)
+NEW_REGION=$(docker exec shitpost-e2e-etcd-1 etcdctl get \
+    "/placements/room/$(jq -r .room_id /tmp/failover-new-room)" | tail -1 | jq -r .region)
+[ "$status" = "200" ] && [ "$NEW_REGION" = "c" ] && ok "promoted region accepts writes" \
+    || no "standby write ($status, region $NEW_REGION: $(cat /tmp/failover-new-room))"
+compose start postgres >/dev/null 2>&1
 
 if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"

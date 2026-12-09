@@ -16,6 +16,7 @@ use crate::EtcdConfig;
 const USER_PREFIX: &str = "/placements/user/";
 const ROOM_PREFIX: &str = "/placements/room/";
 const TOKEN_PREFIX: &str = "/tokens/";
+const PROMOTION_PREFIX: &str = "/promotions/";
 const HEALTH_PREFIX: &str = "/health/region/";
 const ALIAS_PREFIX: &str = "/aliases/";
 const STREAM_PREFIX: &str = "/stream-instances/";
@@ -146,6 +147,9 @@ pub trait Directory: Send + Sync {
     async fn set_token_region(&self, token_hash: &str, region: &str) -> Result<()>;
     async fn get_token_region(&self, token_hash: &str) -> Result<Option<String>>;
     async fn token_region(&self, token_hash: &str) -> Result<Option<String>>;
+    async fn list_token_regions(&self) -> Result<Vec<(String, String)>>;
+    async fn get_promotion(&self, source: &str) -> Result<Option<Value>>;
+    async fn put_promotion(&self, source: &str, value: Value) -> Result<()>;
     async fn healthy_regions(&self) -> Result<Vec<String>>;
     async fn put_health(&self, region: &str, node: &str, healthy: bool) -> Result<()>;
     async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()>;
@@ -672,6 +676,39 @@ impl Directory for EtcdDirectory {
             .and_then(|value| String::from_utf8(value).ok()))
     }
 
+    async fn list_token_regions(&self) -> Result<Vec<(String, String)>> {
+        let mut rows = Vec::new();
+        for (key, value) in self.range(TOKEN_PREFIX, true).await? {
+            let Ok(key) = String::from_utf8(key) else {
+                continue;
+            };
+            let Some(token_hash) = key.strip_prefix(TOKEN_PREFIX) else {
+                continue;
+            };
+            let Ok(region) = String::from_utf8(value) else {
+                continue;
+            };
+            rows.push((token_hash.to_owned(), region));
+        }
+        Ok(rows)
+    }
+
+    async fn get_promotion(&self, source: &str) -> Result<Option<Value>> {
+        Ok(self
+            .get(&format!("{PROMOTION_PREFIX}{source}"))
+            .await?
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?)
+    }
+
+    async fn put_promotion(&self, source: &str, value: Value) -> Result<()> {
+        self.put(
+            &format!("{PROMOTION_PREFIX}{source}"),
+            &serde_json::to_vec(&value)?,
+        )
+        .await
+    }
+
     async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()> {
         let (prefix, _, _) = cache_class(server);
         let key = format!("{prefix}{server}");
@@ -1194,6 +1231,7 @@ pub struct MemoryDirectory {
     users: Mutex<BTreeMap<String, Placement>>,
     rooms: Mutex<BTreeMap<String, Placement>>,
     tokens: Mutex<BTreeMap<String, String>>,
+    promotions: Mutex<BTreeMap<String, Value>>,
     health: Mutex<BTreeMap<(String, String), bool>>,
     aliases: Mutex<BTreeMap<String, String>>,
     streams: Mutex<BTreeMap<String, u64>>,
@@ -1539,6 +1577,28 @@ impl Directory for MemoryDirectory {
         Ok(self.tokens.lock().unwrap().get(token_hash).cloned())
     }
 
+    async fn list_token_regions(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(token_hash, region)| (token_hash.clone(), region.clone()))
+            .collect())
+    }
+
+    async fn get_promotion(&self, source: &str) -> Result<Option<Value>> {
+        Ok(self.promotions.lock().unwrap().get(source).cloned())
+    }
+
+    async fn put_promotion(&self, source: &str, value: Value) -> Result<()> {
+        self.promotions
+            .lock()
+            .unwrap()
+            .insert(source.to_owned(), value);
+        Ok(())
+    }
+
     async fn healthy_regions(&self) -> Result<Vec<String>> {
         let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
         for ((region, _), healthy) in self.health.lock().unwrap().iter() {
@@ -1781,6 +1841,50 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn promotion_documents_round_trip_and_replace() {
+        let directory = MemoryDirectory::default();
+        assert_eq!(directory.get_promotion("fra1").await.unwrap(), None);
+
+        let original = json!({"state": "copying", "fence": 7});
+        directory
+            .put_promotion("fra1", original.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            directory.get_promotion("fra1").await.unwrap(),
+            Some(original)
+        );
+        assert_eq!(directory.get_promotion("iad1").await.unwrap(), None);
+
+        let replacement = json!({"state": "promoted", "fence": 8});
+        directory
+            .put_promotion("fra1", replacement.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            directory.get_promotion("fra1").await.unwrap(),
+            Some(replacement)
+        );
+    }
+
+    #[tokio::test]
+    async fn promotion_token_regions_include_current_mappings() {
+        let directory = MemoryDirectory::default();
+        assert!(directory.list_token_regions().await.unwrap().is_empty());
+        directory.set_token_region("hash-b", "iad1").await.unwrap();
+        directory.set_token_region("hash-a", "fra1").await.unwrap();
+        directory.set_token_region("hash-b", "fra2").await.unwrap();
+
+        assert_eq!(
+            directory.list_token_regions().await.unwrap(),
+            vec![
+                ("hash-a".to_owned(), "fra1".to_owned()),
+                ("hash-b".to_owned(), "fra2".to_owned()),
+            ]
         );
     }
 

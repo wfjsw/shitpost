@@ -100,6 +100,10 @@ pub fn routes() -> Router<ServiceState> {
             put(add_member).delete(remove_member),
         )
         .route("/_shitpost/admin/reports", get(reports))
+        .route(
+            "/_shitpost/admin/regions/{region}/promote",
+            get(region_promotion_status).post(region_promote),
+        )
         .route("/_shitpost/admin/media", get(media_list))
         .route("/_shitpost/admin/media/{mediaId}", put(media_change))
         .route(
@@ -230,6 +234,62 @@ async fn remove_member(
         Err(error) => return error_response(error),
     };
     match member_change(state.ctx(), &request, &path, false).await {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn region_promotion_status(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let source = path
+            .get("region")
+            .ok_or_else(|| ApiError::invalid_param("missing region"))?;
+        shitpost_handlers::region_failover::status(state.ctx(), source).await
+    }
+    .await
+    {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn region_promote(
+    State(state): State<ServiceState>,
+    Path(path): Path<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (state, request) = match collect(state, request).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    match async {
+        admin(state.ctx(), &request).await?;
+        let source = path
+            .get("region")
+            .ok_or_else(|| ApiError::invalid_param("missing region"))?;
+        let body: JsonValue = if request.body().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(request.body())
+                .map_err(|error| ApiError::bad_json(error.to_string()))?
+        };
+        let target = body["target"]
+            .as_str()
+            .ok_or_else(|| ApiError::invalid_param("missing target"))?;
+        let force = body["force"].as_bool().unwrap_or(false);
+        shitpost_handlers::region_failover::promote(state.ctx(), source, target, force).await
+    }
+    .await
+    {
         Ok(body) => json_response(StatusCode::OK, &body),
         Err(error) => error_response(error),
     }

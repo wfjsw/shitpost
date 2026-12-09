@@ -61,17 +61,18 @@ registration without verification, short healthcheck timeouts, and
 
 - `Dockerfile` — `rust:1-slim-bookworm` builder → `debian:bookworm-slim`
   runtime, one image with the service binaries and the edge.
-- `compose.yaml` — region A and region B (separate Postgres), redis:7, etcd,
-  one-shot migrations, service containers behind per-region ingresses, both
-  edges, an external front, and on-demand CS/migration clients.
+- `compose.yaml` — region A and region B (separate Postgres), region C as A's
+  physical replica, redis:7, etcd, one-shot migrations, service containers
+  behind per-region ingresses, all edges, an external front, and on-demand
+  CS/migration clients.
 - `nginx/entrypoint.sh` — rewrites every `127.0.0.1:180NN` upstream in the
   generated config to the owning compose service name.
 - `nginx/front.conf` — sends every external request to the edge.
 - `client/flow.sh` — curl + jq CS assertions.
 - `client/migration.sh` — two-region queue/copy/switch/drain/rollback
   assertions; run via `docker run` on the compose network.
-- `run.sh` — gate, cleanup, region failover and etcd quorum-loss/reconnect
-  drills.
+- `run.sh` — gate, cleanup, region failover, physical-replica promotion and
+  etcd quorum-loss/reconnect drills.
 
 Migrations are mounted read-only from
 `crates/shitpost-data/src/migrations` and applied in filename order with

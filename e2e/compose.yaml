@@ -15,7 +15,8 @@ x-service-env: &service-env
   SHITPOST_CLUSTER_REGION: local
   SHITPOST_CLUSTER_NODE_ID: local-node
   SHITPOST_CLUSTER_ETCD_ENDPOINTS: http://etcd:2379
-  SHITPOST_CLUSTER_REGION_URLS: local=http://ingress:8080,b=http://b-ingress:8080
+  SHITPOST_CLUSTER_REGION_URLS: local=http://ingress:8080,b=http://b-ingress:8080,c=http://c-ingress:8080
+  SHITPOST_CLUSTER_STANDBY_REGION: c
   SHITPOST_FEDERATION_SIGNER: file
   SHITPOST_FEDERATION_SIGNER_FILE: /key.pem
   SHITPOST_FEDERATION_SIGNER_KEY_ID: "1"
@@ -50,10 +51,19 @@ services:
   postgres:
     image: postgres:16
     restart: "no"
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
     environment:
       POSTGRES_USER: shitpost
       POSTGRES_PASSWORD: shitpost
       POSTGRES_DB: shitpost
+      PGPASSWORD: shitpost
     healthcheck:
       test: ["CMD-SHELL", "psql -U shitpost -d shitpost -c 'SELECT 1' >/dev/null"]
       interval: 2s
@@ -61,6 +71,7 @@ services:
       retries: 30
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./postgres-primary.sh:/docker-entrypoint-initdb.d/00-replication.sh:ro
 
   redis:
     image: redis:7
@@ -455,6 +466,7 @@ services:
       POSTGRES_USER: shitpost
       POSTGRES_PASSWORD: shitpost
       POSTGRES_DB: shitpost
+      PGPASSWORD: shitpost
     healthcheck:
       test: ["CMD-SHELL", "psql -U shitpost -d shitpost -c 'SELECT 1' >/dev/null"]
       interval: 2s
@@ -837,6 +849,240 @@ services:
       timeout: 3s
       retries: 30
 
+  replica-c-init:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - pgdata-c:/var/lib/postgresql/data
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+          for _ in $(seq 1 60); do
+            PGPASSWORD=shitpost psql -h postgres -U shitpost -d postgres -c 'SELECT 1' >/dev/null && break
+            sleep 1
+          done
+          for _ in $(seq 1 30); do
+            if PGPASSWORD=shitpost psql -h postgres -U shitpost -d postgres -tAc \
+              "SELECT 1 FROM pg_replication_slots WHERE slot_name = 'standby_c'" | grep -q 1; then
+              break
+            fi
+            PGPASSWORD=shitpost psql -h postgres -U shitpost -d postgres -c \
+              "SELECT pg_create_physical_replication_slot('standby_c')" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          for _ in $(seq 1 10); do
+            rm -rf /var/lib/postgresql/data/*
+            PGPASSWORD=shitpost pg_basebackup -h postgres -U shitpost \
+              -D /var/lib/postgresql/data -R -X stream -c fast -S standby_c && break
+            sleep 2
+          done
+          test -f /var/lib/postgresql/data/PG_VERSION
+          echo "primary_conninfo = 'host=postgres port=5432 user=shitpost password=shitpost application_name=standby_c'" \
+            >> /var/lib/postgresql/data/postgresql.auto.conf
+        fi
+
+  postgres-c:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      replica-c-init: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_USER: shitpost
+      POSTGRES_PASSWORD: shitpost
+      POSTGRES_DB: shitpost
+      PGPASSWORD: shitpost
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U shitpost -d shitpost -c 'SELECT 1' >/dev/null"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - pgdata-c:/var/lib/postgresql/data
+
+  replication-c-ready:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+      postgres-c: {condition: service_healthy}
+    environment:
+      PGHOST: postgres
+      PGUSER: shitpost
+      PGPASSWORD: shitpost
+      PGDATABASE: postgres
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        for i in $(seq 1 90); do
+          count=$(psql -tAc "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'standby_c' AND state = 'streaming'")
+          [ "$$count" = "1" ] && exit 0
+          sleep 1
+        done
+        exit 1
+
+  c-directory:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-directory"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18003
+    depends_on:
+      etcd: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18003/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-authentication:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-authentication"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18002
+    depends_on:
+      etcd: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18002/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-room-events:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-room-events"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18010
+    depends_on:
+      etcd: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18010/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-rooms:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-rooms"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18012
+    depends_on:
+      etcd: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18012/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-sync:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-client-server-sync"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18013
+    depends_on:
+      etcd: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18013/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-ingress:
+    image: nginx:alpine
+    restart: "no"
+    depends_on:
+      c-authentication: {condition: service_healthy}
+      c-directory: {condition: service_healthy}
+      c-room-events: {condition: service_healthy}
+      c-rooms: {condition: service_healthy}
+      c-sync: {condition: service_healthy}
+    volumes:
+      - ../operations/client-server/nginx.conf:/etc/nginx/template.conf:ro
+      - ./nginx/entrypoint-c.sh:/entrypoint.sh:ro
+      - ../webui:/srv/webui:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_matrix/client/versions"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-edge:
+    <<: *service
+    command: ["/usr/local/bin/shitpost-edge"]
+    environment:
+      <<: *service-env
+      SHITPOST_CLUSTER_REGION: c
+      SHITPOST_CLUSTER_NODE_ID: c-node
+      SHITPOST_CLUSTER_STANDBY_FOR: local
+      SHITPOST_DATABASE_URL: postgres://shitpost:shitpost@postgres-c:5432/shitpost
+      SHITPOST_BIND: 0.0.0.0:18016
+    depends_on:
+      etcd: {condition: service_healthy}
+      c-ingress: {condition: service_healthy}
+      replication-c-ready: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 2 http://127.0.0.1:18016/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  c-nginx:
+    image: nginx:alpine
+    restart: "no"
+    depends_on:
+      c-edge: {condition: service_healthy}
+    ports: ["127.0.0.1:18082:8080"]
+    volumes:
+      - ./nginx/front.conf:/etc/nginx/front.conf:ro
+      - ./nginx/entrypoint-c-front.sh:/entrypoint-front.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint-front.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_matrix/client/versions"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   migration-client:
     build:
       context: client
@@ -855,6 +1101,7 @@ services:
 
 volumes:
   pgdata-b:
+  pgdata-c:
 
   pgdata:
   media:

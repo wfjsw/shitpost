@@ -1098,6 +1098,13 @@ async fn federation_invite(
     }
 }
 
+async fn health(State(state): State<ServiceState>) -> Response {
+    match state.ctx().database.execute_unprepared("SELECT 1").await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+    }
+}
+
 async fn metrics(State(state): State<ServiceState>) -> Response {
     let region = state
         .ctx()
@@ -1171,6 +1178,35 @@ async fn internal_room_import(
     }
 }
 
+async fn internal_region_promotion(
+    State(state): State<ServiceState>,
+    Path((source, action)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(error) => return fed_err(shitpost_core::ApiError::internal_error(error.to_string())),
+    };
+    let request = http::Request::from_parts(parts, body);
+    let _body =
+        match shitpost_handlers::region_failover::internal(state.ctx(), request, &source).await {
+            Ok(body) => body,
+            Err(error) => return fed_err(error),
+        };
+    let result = match action.as_str() {
+        "prepare" => shitpost_handlers::region_failover::target_prepare(state.ctx(), &source).await,
+        "promote" => shitpost_handlers::region_failover::target_promote(state.ctx(), &source).await,
+        _ => Err(shitpost_core::ApiError::not_found(
+            "Unknown promotion action",
+        )),
+    };
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fed_err(error),
+    }
+}
+
 // END HAND helpers2
 
 async fn run() -> anyhow::Result<()> {
@@ -1183,6 +1219,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(shitpost_handlers::cluster_gc::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::federation_outbox::spawn(state.shared()));
     tokio::spawn(shitpost_handlers::delayed_events::spawn(state.shared()));
+    tokio::spawn(shitpost_handlers::region_failover::run(state.shared()));
     tokio::spawn(shitpost_handlers::auth::reaper::spawn(
         state.ctx().database.clone(),
         state.ctx().cluster.clone(),
@@ -1208,6 +1245,7 @@ fn router() -> Router<ServiceState> {
             "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}/{action}",
             post(delayed_update),
         )
+        .route("/ready", get(health))
         .route("/metrics", get(metrics))
         .route(
             "/_internal/search/room/{room_id}",
@@ -1216,6 +1254,10 @@ fn router() -> Router<ServiceState> {
         .route(
             "/_internal/room-import/{room_id}/{action}",
             post(internal_room_import),
+        )
+        .route(
+            "/_internal/promotion/{source}/{action}",
+            post(internal_region_promotion),
         )
         .route(
             "/_matrix/federation/v1/make_join/{room_id}/{user_id}",

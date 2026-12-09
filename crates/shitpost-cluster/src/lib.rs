@@ -95,6 +95,19 @@ impl Cluster {
         if healthy.is_empty() {
             healthy.extend(self.config.region_urls.keys().cloned());
         }
+        if let Some(target) = &self.config.standby_region {
+            let source = self.config.standby_for.as_deref().unwrap_or("local");
+            let done = self
+                .directory
+                .get_promotion(source)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|journal| journal["state"].as_str() == Some("done"));
+            if !done {
+                healthy.retain(|region| region != target);
+            }
+        }
         healthy
     }
 

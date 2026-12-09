@@ -1,0 +1,465 @@
+//! Physical-replica standby and fenced region promotion.
+//!
+//! The target owns the replica. Promotion moves placements to `draining` before
+//! `pg_promote`, rewrites token indices, then settles them. The directory
+//! journal makes every step retryable without double-bumping target rows.
+
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use shitpost_cluster::directory::{Placement, PlacementKind, PlacementState};
+use shitpost_core::types::Session;
+use shitpost_core::{ApiError, Result};
+use shitpost_data::sea_orm::{ConnectionTrait, DbBackend};
+use std::sync::Arc;
+
+use crate::Ctx;
+use crate::internal::{ASSERTION, AssertionTarget, FENCE, HOP, REGION, assertion, session};
+
+fn db(error: shitpost_data::sea_orm::DbErr) -> ApiError {
+    ApiError::internal_error(error.to_string())
+}
+
+fn conflict(message: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        ruma::api::error::ErrorKind::Unknown,
+        message,
+    )
+}
+
+fn self_region(ctx: &Ctx) -> Result<&str> {
+    ctx.cluster
+        .as_ref()
+        .map(|cluster| cluster.self_region())
+        .ok_or_else(|| ApiError::internal_error("no cluster"))
+}
+
+fn target_base(ctx: &Ctx, region: &str) -> Result<String> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    cluster
+        .region_urls()
+        .get(region)
+        .cloned()
+        .ok_or_else(|| ApiError::invalid_param("Unknown target region."))
+}
+
+async fn call_target(
+    ctx: &Ctx,
+    region: &str,
+    source: &str,
+    action: &str,
+    body: &Value,
+) -> Result<Value> {
+    let base = target_base(ctx, region)?;
+    let encoded = percent_encoding::utf8_percent_encode(source, percent_encoding::NON_ALPHANUMERIC);
+    let uri = format!("/_internal/promotion/{encoded}/{action}");
+    let body =
+        serde_json::to_vec(body).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let user = format!("@admin:{}", ctx.config.server_name)
+        .parse()
+        .map_err(|_| ApiError::internal_error("admin id"))?;
+    let session = Session::user(user, "".into());
+    let header = assertion(
+        ctx,
+        &session,
+        AssertionTarget::new(source, 0, region),
+        &Method::POST,
+        &uri,
+        &body,
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{uri}", base.trim_end_matches('/')))
+        .header(ASSERTION, header)
+        .header(FENCE, "0")
+        .header(REGION, self_region(ctx)?)
+        .header(HOP, "1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("region promotion: {error}")))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiError::new(
+            status,
+            ruma::api::error::ErrorKind::Unknown,
+            format!("region promotion {action}: {text}"),
+        ));
+    }
+    serde_json::from_str(&text).map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
+async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
+    let row = ctx
+        .database
+        .query_one_raw(shitpost_data::repo::sql_stmt(
+            DbBackend::Postgres,
+            "SELECT pg_is_in_recovery(), \
+             COALESCE(pg_last_wal_replay_lsn()::text, ''), \
+             COALESCE((SELECT EXTRACT(EPOCH FROM (now() - latest_end_time)) * 1000 \
+                       FROM pg_stat_wal_receiver), 0)::float8",
+            Vec::new(),
+        ))
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::internal_error("replica status returned no row"))?;
+    let in_recovery: bool = row.try_get_by_index(0).map_err(db)?;
+    let replay_lsn: String = row.try_get_by_index(1).map_err(db)?;
+    let rpo_ms: f64 = row.try_get_by_index(2).map_err(db)?;
+    let max_rpo_ms = ctx
+        .cluster
+        .as_ref()
+        .map(|cluster| cluster.config().failover_max_rpo_ms)
+        .unwrap_or(1000);
+    Ok(json!({
+        "source": source,
+        "target": self_region(ctx)?,
+        "in_recovery": in_recovery,
+        "replay_lsn": replay_lsn,
+        "rpo_ms": rpo_ms as i64,
+        "max_rpo_ms": max_rpo_ms,
+    }))
+}
+
+pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    if cluster.config().standby_for.as_deref() != Some(source) {
+        return Err(ApiError::invalid_param(
+            "Region is not this standby's source.",
+        ));
+    }
+    let status = target_status(ctx, source).await?;
+    let journal = cluster
+        .directory()
+        .get_promotion(source)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let active = journal
+        .as_ref()
+        .is_some_and(|journal| matches!(journal["state"].as_str(), Some("promoting" | "done")));
+    if !status["in_recovery"].as_bool().unwrap_or(false) && !active {
+        return Err(conflict("Target is not a physical replica."));
+    }
+    let rpo = status["rpo_ms"].as_i64().unwrap_or(i64::MAX);
+    if rpo > status["max_rpo_ms"].as_i64().unwrap_or(1000) {
+        return Err(conflict("Replica RPO exceeds the promotion budget."));
+    }
+    Ok(status)
+}
+
+pub async fn target_promote(ctx: &Ctx, source: &str) -> Result<Value> {
+    let status = target_prepare(ctx, source).await?;
+    if status["in_recovery"].as_bool().unwrap_or(false) {
+        ctx.database
+            .execute_unprepared("SELECT pg_promote()")
+            .await
+            .map_err(db)?;
+    }
+    let mut status = target_status(ctx, source).await?;
+    if status["in_recovery"].as_bool().unwrap_or(true) {
+        return Err(ApiError::internal_error(
+            "pg_promote left the target in recovery",
+        ));
+    }
+    status["promoted"] = json!(true);
+    Ok(status)
+}
+
+async fn move_one(
+    ctx: &Ctx,
+    kind: PlacementKind,
+    id: &str,
+    placement: &Placement,
+    target: &str,
+    state: PlacementState,
+    media: bool,
+) -> Result<()> {
+    if placement.region == target && placement.state == state {
+        return Ok(());
+    }
+    let cluster = ctx.cluster.as_ref().unwrap();
+    let updated = if media {
+        cluster
+            .directory()
+            .update_media(id, placement.fence, target, state)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?
+    } else {
+        cluster
+            .directory()
+            .update_placement(kind, id, placement.fence, target, state)
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?
+    };
+    if updated.region != target || updated.state != state || updated.fence < placement.fence {
+        return Err(conflict("Placement changed during promotion."));
+    }
+    Ok(())
+}
+
+async fn move_placements(
+    ctx: &Ctx,
+    source: &str,
+    target: &str,
+    state: PlacementState,
+) -> Result<(usize, usize, usize)> {
+    let cluster = ctx.cluster.as_ref().unwrap();
+    let users = cluster
+        .directory()
+        .list_user_placements()
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let rooms = cluster
+        .directory()
+        .list_room_placements()
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let media = cluster
+        .directory()
+        .list_media_placements()
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    for (_, placement) in users.iter().chain(rooms.iter()).chain(media.iter()) {
+        if placement.region == source
+            && !matches!(
+                placement.state,
+                PlacementState::Settled | PlacementState::Draining
+            )
+        {
+            return Err(conflict("A user or room move is already running."));
+        }
+    }
+    let mut counts = (0, 0, 0);
+    for (id, placement) in &users {
+        if placement.region == source {
+            move_one(
+                ctx,
+                PlacementKind::User,
+                id,
+                placement,
+                target,
+                state,
+                false,
+            )
+            .await?;
+            counts.0 += 1;
+        }
+    }
+    for (id, placement) in &rooms {
+        if placement.region == source {
+            move_one(
+                ctx,
+                PlacementKind::Room,
+                id,
+                placement,
+                target,
+                state,
+                false,
+            )
+            .await?;
+            counts.1 += 1;
+        }
+    }
+    for (id, placement) in &media {
+        if placement.region == source {
+            move_one(ctx, PlacementKind::Room, id, placement, target, state, true).await?;
+            counts.2 += 1;
+        }
+    }
+    Ok(counts)
+}
+
+pub async fn status(ctx: &Ctx, source: &str) -> Result<Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let journal = cluster
+        .directory()
+        .get_promotion(source)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(journal.unwrap_or_else(|| {
+        json!({
+            "source": source,
+            "target": cluster.config().standby_for,
+            "state": "idle",
+        })
+    }))
+}
+
+pub async fn promote(ctx: &Ctx, source: &str, target: &str, force: bool) -> Result<Value> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    if source == target {
+        return Err(ApiError::invalid_param(
+            "Promotion target is the source region.",
+        ));
+    }
+    let _ = target_base(ctx, target)?;
+    if let Some(journal) = cluster
+        .directory()
+        .get_promotion(source)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+    {
+        if journal["target"].as_str() != Some(target) {
+            return Err(conflict(
+                "A promotion is already running for another target.",
+            ));
+        }
+        if journal["state"].as_str() == Some("done") {
+            let mut value = journal;
+            value["idempotent"] = json!(true);
+            return Ok(value);
+        }
+        if journal["state"].as_str() != Some("promoting") {
+            return Err(conflict("Promotion is not active."));
+        }
+    }
+    if !force
+        && cluster
+            .healthy_regions()
+            .await
+            .iter()
+            .any(|region| region == source)
+    {
+        return Err(conflict("Source region is still healthy."));
+    }
+    let prepared = call_target(ctx, target, source, "prepare", &json!({})).await?;
+    let rpo_ms = prepared["rpo_ms"].as_i64().unwrap_or(i64::MAX);
+    cluster
+        .directory()
+        .put_promotion(
+            source,
+            json!({
+                "source": source,
+                "target": target,
+                "state": "promoting",
+                "rpo_ms": rpo_ms,
+                "updated_at": shitpost_data::repo::auth::now_ms(),
+            }),
+        )
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+
+    let result: Result<Value> = async {
+        let (users, rooms, media) =
+            move_placements(ctx, source, target, PlacementState::Draining).await?;
+        let promoted = call_target(ctx, target, source, "promote", &json!({})).await?;
+        let mut tokens = 0;
+        for (hash, region) in cluster
+            .directory()
+            .list_token_regions()
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?
+        {
+            if region == source {
+                cluster
+                    .directory()
+                    .set_token_region(&hash, target)
+                    .await
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                tokens += 1;
+            }
+        }
+        move_placements(ctx, target, target, PlacementState::Settled).await?;
+        let value = json!({
+            "source": source,
+            "target": target,
+            "state": "done",
+            "rpo_ms": rpo_ms,
+            "users": users,
+            "rooms": rooms,
+            "media": media,
+            "tokens": tokens,
+            "replay_lsn": promoted["replay_lsn"],
+            "updated_at": shitpost_data::repo::auth::now_ms(),
+        });
+        cluster
+            .directory()
+            .put_promotion(source, value.clone())
+            .await
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        Ok(value)
+    }
+    .await;
+    if let Err(error) = &result {
+        let _ = cluster
+            .directory()
+            .put_promotion(
+                source,
+                json!({
+                    "source": source,
+                    "target": target,
+                    "state": "promoting",
+                    "rpo_ms": rpo_ms,
+                    "error": error.to_string(),
+                    "updated_at": shitpost_data::repo::auth::now_ms(),
+                }),
+            )
+            .await;
+    }
+    result
+}
+
+pub async fn internal(
+    ctx: &Ctx,
+    request: http::Request<bytes::Bytes>,
+    _source: &str,
+) -> Result<Value> {
+    let Some(_session) = session(ctx, &request).await? else {
+        return Err(ApiError::unknown_token(false));
+    };
+    if request.body().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(request.body()).map_err(|error| ApiError::bad_json(error.to_string()))
+}
+
+pub async fn run(ctx: Arc<Ctx>) {
+    let Some(source) = ctx
+        .cluster
+        .as_ref()
+        .and_then(|cluster| cluster.config().standby_for.clone())
+    else {
+        return;
+    };
+    let target = self_region(&ctx).unwrap_or_default().to_owned();
+    let mut failures = 0u32;
+    loop {
+        let source_healthy = match ctx.cluster.as_ref() {
+            Some(cluster) => cluster
+                .healthy_regions()
+                .await
+                .iter()
+                .any(|region| region == &source),
+            None => false,
+        };
+        if !source_healthy {
+            match promote(&ctx, &source, &target, false).await {
+                Ok(_) => failures = 0,
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    if failures == 1 || failures.is_multiple_of(30) {
+                        tracing::warn!(%error, %source, %target, "region promotion retry");
+                    }
+                }
+            }
+        } else {
+            failures = 0;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}

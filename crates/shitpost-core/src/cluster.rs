@@ -104,6 +104,12 @@ pub struct ClusterConfig {
     pub federation_rate_limit_per_min: u32,
     /// Use `http://` for testing (production is `https://`).
     pub federation_insecure: bool,
+    /// Source region whose physical PostgreSQL replica runs in this region.
+    pub standby_for: Option<String>,
+    /// Standby target excluded from new placements until its journal is done.
+    pub standby_region: Option<String>,
+    /// Maximum replay lag allowed before a fenced promotion.
+    pub failover_max_rpo_ms: u64,
     pub signer: SignerConfig,
 }
 
@@ -173,7 +179,16 @@ impl ClusterConfig {
                 .transpose()?
                 .unwrap_or(600),
             federation_insecure: parse_bool("SHITPOST_FEDERATION_INSECURE")?,
+            standby_for: optional("SHITPOST_CLUSTER_STANDBY_FOR")?,
             standby_region: optional("SHITPOST_CLUSTER_STANDBY_REGION")?,
+            failover_max_rpo_ms: optional("SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS")?
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        anyhow::anyhow!("SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS: {value}")
+                    })
+                })
+                .transpose()?
+                .unwrap_or(1000),
             signer: SignerConfig {
                 kind: optional("SHITPOST_FEDERATION_SIGNER")?
                     .map(|value| SignerKind::parse(&value))
@@ -258,12 +273,20 @@ impl ClusterConfig {
         if !self.region_urls.contains_key(&region) {
             anyhow::bail!("SHITPOST_CLUSTER_REGION_URLS has no entry for {region}");
         }
+        if let Some(source) = &self.standby_for {
+            if !valid_region(source) {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_FOR: invalid region {source}");
+            }
+            if source == &region {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_FOR must name another region");
+            }
+            if !self.region_urls.contains_key(source) {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_FOR has no URL for {source}");
+            }
+        }
         if let Some(target) = &self.standby_region {
             if !valid_region(target) {
                 anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION: invalid region {target}");
-            }
-            if target == &region {
-                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION must name another region");
             }
             if !self.region_urls.contains_key(target) {
                 anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION has no URL for {target}");
@@ -399,6 +422,18 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn standby_region_may_be_the_own_region() {
+        let mut config = config();
+        config.region = Some("c".into());
+        config
+            .region_urls
+            .insert("c".into(), "https://c.invalid".into());
+        config.standby_for = Some("fra1".into());
+        config.standby_region = Some("c".into());
+        assert!(config.validate().is_ok());
     }
 
     #[test]

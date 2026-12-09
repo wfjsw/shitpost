@@ -10,7 +10,7 @@ accounts are homed locally; room creation, invite, join and upgrade record a
 placement. Sync fan-out and the membership projection, global
 registration/appservice tables, media object storage, the outbound federation
 queue, user migration and room copy/import are in the tree. Federation is
-complete through v1.19, with no standby/promotion in v1.
+complete through v1.19, with RPO-gated physical-replica promotion.
 
 ## Decision summary
 
@@ -49,8 +49,12 @@ complete through v1.19, with no standby/promotion in v1.
   effect of user migration. A room copy is authoritative local state: the
   spec has no complete-room export, so the old placement is copied internally
   and S2S snapshots are verification/repair only.
-- **v1 has no region failover.** A dead home/placement region stays down until
-  it returns; synchronous standby and promotion are a v2 hardening step.
+- **Physical-replica failover.** `SHITPOST_CLUSTER_STANDBY_REGION` excludes a
+  read-only target from new placements. `SHITPOST_CLUSTER_STANDBY_FOR` names
+  its source. Once the source is unhealthy and replay lag is within
+  `SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS`, a fenced promotion moves user, room
+  and media placements to `draining`, calls `pg_promote`, rewrites token
+  indices, then settles them. Mid-move placements fail closed.
 - `/well-known` steers to the nearest **healthy** region with hysteresis; if
   none is healthy it returns the nearest and lets recovery catch up.
 - Clients keep their base URL; the old region proxies forever after a move.
@@ -209,11 +213,12 @@ no application data, separate blast radius. Writes are CAS on the fence. Keys:
 - `/tokens/<token_hash>` → region for legacy tokens
 - `/stream-instances/<name>` → id (CAS allocation)
 - `/media/<media_id>` → `{region, fence}` (download routing/quarantine)
-- `/health/region/<region>`, `/health/node/<node>` → leases, TTL 10 s
+- `/health/region/<region>/<observer>` → leases, TTL 10 s
+- `/promotions/<source>` → `{target,state,rpo_ms,error,updated_at}`
 
 Edges and region ingress watch health keys and keep an active-probe opinion.
-A region is demoted only after three failed probes in 30 s and promoted after
-15 s of success; the current region is preferred while healthy (hysteresis).
+A region is demoted after three failed 2 s probes and promoted after eight
+successes; the current region is preferred while healthy (hysteresis).
 
 Every write request carries the fence it observed. The target rejects a write
 whose fence is below its row (stale edge) with a cluster-private namespaced
@@ -527,15 +532,16 @@ load/rebalance/operator-driven, not a consequence of user migration.
 | --- | --- |
 | one node down | region rendezvous remaps its users/rooms to healthy nodes; same shard |
 | directory quorum unavailable | reads use the bounded placement cache while fresh, then its stale value; newly placed writes fail closed |
-| user home / room placement region down | requests fail `502 M_UNKNOWN` until the region returns; no standby/promotion in v1. The e2e stops the target edge/directory and asserts the other region plus recovery |
+| user home / room placement region down | static health becomes `503`; after hysteresis an RPO-gated promotion moves placements to the configured physical replica and rewrites token indices. Without a standby, requests fail `502 M_UNKNOWN` until the region returns |
 | region partition from directory | minority region serves local traffic but cannot write placements; majority continues; no fence takeover in v1 |
 | edge down | well-known/TTL and DNS shift traffic; in-flight requests and clients/remotes with a cached edge fail until retry |
 | object store unavailable | media requests fail; event traffic continues |
 
-v1 treats a region outage as an outage: users and placements there stay down
-until the region returns, and nothing pretends otherwise. v2 adds synchronous
-standby shards, fenced promotion and a measured RPO; the directory and fence
-shape already allow it.
+Without a configured standby, a region outage remains an outage. With one,
+the target is a physical PostgreSQL replica: placement fences stop the old
+writer, replay lag bounds RPO, and the promotion journal resumes partial
+transitions. The old primary must be rebuilt as a replica before failback;
+there is no mythical lossless rollback to stale rows.
 
 ## Security
 
@@ -544,9 +550,9 @@ shape already allow it.
   assertion bound to that request and user. `X-Forwarded-For` never decides
   authorization.
 - Token prefix is a hint; only the token row decides identity.
-- Fences stop a partitioned old home from committing after a move (and from v2,
-  a failover). Health lease writes are fenced and only transitions are
-  persisted, so an expired lease cannot be revived by a stale owner.
+- Fences stop a partitioned old home from committing after a move (and after a
+  failover). Health leases expire after 10 s; placement changes, not probe
+  cadence, use CAS so an expired owner cannot revive an old placement.
 - The federation identity is one key set for the domain behind the signer;
   `/key/v2/server` is served identically by every edge (multiple hosts for one
   name is permitted but not discussed by the spec). `valid_until_ts` is capped
@@ -606,8 +612,8 @@ shape already allow it.
 4. **Room placement migration** — done: fenced start/copy/switch/finish/
    rollback, id-remapping internal snapshot, state/signature verification and
    `history_gap`; see `adr-room-migration.md`.
-5. **Failure hardening** — done for v1: `/metrics` on edge/directory, region
-   and directory-outage drills; v2 synchronous failover remains out of scope.
+5. **Failure hardening** — `/metrics` on edge/directory, region and
+   directory-outage drills, plus physical-replica promotion with RPO gating.
 
 ## Rejected alternatives
 
@@ -638,5 +644,5 @@ shape already allow it.
 - Room export page size and migration concurrency limits.
 - etcd member placement across regions and quorum size.
 - Key-document cache TTL versus rotation window.
-- v2 failover topology and RPO target.
+- Additional standby targets, failback automation and cross-region RPO targets.
 - Maximum region count and cross-region latency budget.
