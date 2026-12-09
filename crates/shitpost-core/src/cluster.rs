@@ -451,6 +451,18 @@ mod tests {
     }
 
     #[test]
+    fn self_standby_requires_other_source() {
+        let mut config = config();
+        config.region = Some("c".into());
+        config
+            .region_urls
+            .insert("c".into(), "https://c.invalid".into());
+        config.standby_for = Some("c".into());
+        config.standby_region = Some("c".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn standby_target_requires_source() {
         let mut config = config();
         config

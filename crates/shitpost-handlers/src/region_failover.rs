@@ -102,7 +102,19 @@ async fn call_target(
     serde_json::from_str(&text).map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
+fn is_standby_target(config: &shitpost_core::config::ClusterConfig, region: &str) -> bool {
+    config.standby_region.as_deref() == Some(region)
+}
+
 async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
+    let target = self_region(ctx)?;
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    if !is_standby_target(cluster.config(), target) {
+        return Err(ApiError::invalid_param("Region is not the standby target."));
+    }
     let row = ctx
         .database
         .query_one_raw(shitpost_data::repo::sql_stmt(
@@ -111,9 +123,10 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
              COALESCE(pg_last_wal_replay_lsn()::text, ''), \
              pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn(), \
              pg_last_wal_receive_lsn() IS NOT NULL, \
+             (SELECT EXISTS (SELECT 1 FROM pg_stat_wal_receiver)), \
              CASE WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0 \
-                  ELSE COALESCE((SELECT EXTRACT(EPOCH FROM (now() - latest_end_time)) * 1000 \
-                                  FROM pg_stat_wal_receiver), 0)::float8 END",
+                  ELSE (SELECT EXTRACT(EPOCH FROM (now() - latest_end_time)) * 1000 \
+                        FROM pg_stat_wal_receiver)::float8 END",
             Vec::new(),
         ))
         .await
@@ -123,7 +136,8 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
     let replay_lsn: String = row.try_get_by_index(1).map_err(db)?;
     let caught_up: Option<bool> = row.try_get_by_index(2).map_err(db)?;
     let streamed: bool = row.try_get_by_index(3).map_err(db)?;
-    let rpo_ms: f64 = row.try_get_by_index(4).map_err(db)?;
+    let receiver_present: bool = row.try_get_by_index(4).map_err(db)?;
+    let rpo_ms: Option<f64> = row.try_get_by_index(5).map_err(db)?;
     let max_rpo_ms = ctx
         .cluster
         .as_ref()
@@ -131,12 +145,13 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
         .unwrap_or(1000);
     Ok(json!({
         "source": source,
-        "target": self_region(ctx)?,
+        "target": target,
         "in_recovery": in_recovery,
         "caught_up": caught_up.unwrap_or(false),
         "streamed": streamed,
+        "receiver_present": receiver_present,
         "replay_lsn": replay_lsn,
-        "rpo_ms": rpo_ms as i64,
+        "rpo_ms": rpo_ms.map_or(i64::MAX, |value| value as i64),
         "max_rpo_ms": max_rpo_ms,
     }))
 }
@@ -147,6 +162,17 @@ fn rpo_sample_is_fresh(sampled_at: i64, now: i64) -> bool {
 
 fn rpo_within_budget(rpo_ms: i64, max_rpo_ms: i64) -> bool {
     rpo_ms <= max_rpo_ms
+}
+
+fn sampled_rpo_ms(status: &Value) -> i64 {
+    if status["in_recovery"].as_bool().unwrap_or(false)
+        && status["streamed"].as_bool().unwrap_or(false)
+        && status["receiver_present"].as_bool().unwrap_or(false)
+    {
+        status["rpo_ms"].as_i64().unwrap_or(i64::MAX)
+    } else {
+        i64::MAX
+    }
 }
 
 pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
@@ -160,14 +186,6 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
         ));
     }
     let mut status = target_status(ctx, source).await?;
-    if !cluster
-        .healthy_regions()
-        .await
-        .iter()
-        .any(|region| region == source)
-    {
-        status["rpo_ms"] = json!(LAST_HEALTHY_RPO_MS.load(Ordering::Relaxed));
-    }
     let journal = cluster
         .directory()
         .get_promotion(source)
@@ -495,6 +513,9 @@ pub async fn run(ctx: Arc<Ctx>) {
         return;
     };
     let target = self_region(&ctx).unwrap_or_default().to_owned();
+    if !is_standby_target(cluster.config(), &target) {
+        return;
+    }
     let mut failures = 0u32;
     let mut source_seen_healthy = false;
     let mut source_down_since: Option<tokio::time::Instant> = None;
@@ -516,8 +537,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                 source_seen_healthy = true;
                 source_down_since = None;
                 if let Ok(status) = target_status(&ctx, &source).await {
-                    LAST_HEALTHY_RPO_MS
-                        .store(status["rpo_ms"].as_i64().unwrap_or(0), Ordering::Relaxed);
+                    LAST_HEALTHY_RPO_MS.store(sampled_rpo_ms(&status), Ordering::Relaxed);
                     LAST_HEALTHY_RPO_AT
                         .store(shitpost_data::repo::auth::now_ms(), Ordering::Relaxed);
                 }
@@ -564,5 +584,37 @@ mod tests {
         assert!(rpo_sample_is_fresh(now, now));
         assert!(!rpo_within_budget(1_001, 1_000));
         assert!(rpo_within_budget(1_000, 1_000));
+    }
+
+    #[test]
+    fn sampler_rejects_missing_receiver_and_null_rpo() {
+        let valid = json!({
+            "in_recovery": true,
+            "streamed": true,
+            "receiver_present": true,
+            "rpo_ms": 0
+        });
+        assert_eq!(sampled_rpo_ms(&valid), 0);
+        let mut missing_receiver = valid.clone();
+        missing_receiver["receiver_present"] = json!(false);
+        assert_eq!(sampled_rpo_ms(&missing_receiver), i64::MAX);
+        let mut null_rpo = valid.clone();
+        null_rpo["rpo_ms"] = Value::Null;
+        assert_eq!(sampled_rpo_ms(&null_rpo), i64::MAX);
+        let mut primary = valid;
+        primary["in_recovery"] = json!(false);
+        assert_eq!(sampled_rpo_ms(&primary), i64::MAX);
+    }
+
+    #[test]
+    fn only_standby_region_is_a_monitor_target() {
+        let mut config = shitpost_core::config::ClusterConfig {
+            standby_region: Some("c".into()),
+            ..Default::default()
+        };
+        assert!(is_standby_target(&config, "c"));
+        assert!(!is_standby_target(&config, "local"));
+        config.standby_region = None;
+        assert!(!is_standby_target(&config, "c"));
     }
 }

@@ -20,9 +20,11 @@ writer per placement.
 - Configure a physical PostgreSQL replica with `SHITPOST_CLUSTER_STANDBY_FOR`.
   Publish the target with `SHITPOST_CLUSTER_STANDBY_REGION` so new placements
   avoid it until promotion finishes. Setting a target requires an explicit
-  source on every clustered service.
+  source on every clustered service. Only a service in the target region runs
+  the monitor or accepts target promotion operations.
 - Sample primary-flush versus standby receive/replay LSN lag while the source
-  is healthy, and require a recent sample at or below
+  is healthy and a WAL-receiver row is present. Missing receiver/LSN state is
+  unknown, never zero. Require a recent sample at or below
   `SHITPOST_CLUSTER_FAILOVER_MAX_RPO_MS` before promotion. At promotion require
   non-null receive/replay LSNs with receive equal to replay; a dead source may
   no longer have a live WAL-receiver row. Refuse promotion if the target is not
