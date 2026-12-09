@@ -70,7 +70,8 @@ registration without verification, short healthcheck timeouts, and
 - `client/flow.sh` — curl + jq CS assertions.
 - `client/migration.sh` — two-region queue/copy/switch/drain/rollback
   assertions; run via `docker run` on the compose network.
-- `run.sh` — gate + cleanup.
+- `run.sh` — gate, cleanup, region failover and etcd quorum-loss/reconnect
+  drills.
 
 Migrations are mounted read-only from
 `crates/shitpost-data/src/migrations` and applied in filename order with

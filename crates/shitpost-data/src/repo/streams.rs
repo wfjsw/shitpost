@@ -307,6 +307,53 @@ pub mod stream_positions {
             .ok_or_else(|| DbErr::RecordNotFound(format!("instance_map: {instance_name}")))
     }
 
+    /// Record a directory-assigned writer ID for use when the directory is
+    /// temporarily unavailable. Keep an older SQL ID as a decoding alias when
+    /// it differs, and reject an ID already owned by another writer.
+    pub async fn record_instance(
+        db: &impl ConnectionTrait,
+        instance_name: &str,
+        instance_id: i64,
+    ) -> Result<(), DbErr> {
+        match db.get_database_backend() {
+            DatabaseBackend::MySql => {
+                db.execute_raw(stmt(
+                    db,
+                    "INSERT INTO instance_map_aliases (instance_id, instance_name) VALUES (?, ?) \
+                     ON DUPLICATE KEY UPDATE instance_name = instance_name",
+                    vec![instance_id.into(), instance_name.into()],
+                ))
+                .await?;
+            }
+            _ => {
+                db.execute_raw(stmt(
+                    db,
+                    "INSERT INTO instance_map_aliases (instance_id, instance_name) VALUES (?, ?) \
+                     ON CONFLICT (instance_id) DO NOTHING",
+                    vec![instance_id.into(), instance_name.into()],
+                ))
+                .await?;
+            }
+        }
+        let row = db
+            .query_one_raw(stmt(
+                db,
+                "SELECT instance_name FROM instance_map_aliases WHERE instance_id = ?",
+                vec![instance_id.into()],
+            ))
+            .await?;
+        let actual = row
+            .map(|row| row.try_get_by_index::<String>(0))
+            .transpose()?
+            .unwrap_or_default();
+        if actual != instance_name {
+            return Err(DbErr::Custom(format!(
+                "instance id {instance_id} belongs to {actual}, not {instance_name}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn select_id_for_name(
         db: &impl ConnectionTrait,
         instance_name: &str,
@@ -314,7 +361,11 @@ pub mod stream_positions {
         let row = db
             .query_one_raw(stmt(
                 db,
-                "SELECT instance_id FROM instance_map WHERE instance_name = ?",
+                "SELECT instance_id FROM ( \
+                     SELECT instance_id, instance_name FROM instance_map \
+                     UNION \
+                     SELECT instance_id, instance_name FROM instance_map_aliases \
+                 ) WHERE instance_name = ? ORDER BY instance_id LIMIT 1",
                 vec![instance_name.into()],
             ))
             .await?;
@@ -333,7 +384,11 @@ pub mod stream_positions {
         let row = db
             .query_one_raw(stmt(
                 db,
-                "SELECT instance_name FROM instance_map WHERE instance_id = ?",
+                "SELECT instance_name FROM ( \
+                     SELECT instance_id, instance_name FROM instance_map \
+                     UNION \
+                     SELECT instance_id, instance_name FROM instance_map_aliases \
+                 ) WHERE instance_id = ?",
                 vec![instance_id.into()],
             ))
             .await?
@@ -365,7 +420,10 @@ pub mod stream_positions {
         let rows = db
             .query_all_raw(stmt(
                 db,
-                "SELECT instance_id, instance_name FROM instance_map ORDER BY instance_id ASC",
+                "SELECT instance_id, instance_name FROM instance_map \
+                 UNION \
+                 SELECT instance_id, instance_name FROM instance_map_aliases \
+                 ORDER BY instance_id ASC",
                 vec![],
             ))
             .await?;
@@ -1307,7 +1365,9 @@ mod tests {
         let sql = concat!(
             include_str!("../migrations/0700_streams.sql"),
             "\n",
-            include_str!("../migrations/1900_membership_projection.sql")
+            include_str!("../migrations/1900_membership_projection.sql"),
+            "\n",
+            include_str!("../migrations/3100_instance_aliases.sql")
         );
         let body: String = sql
             .lines()
@@ -1327,6 +1387,34 @@ mod tests {
 
     fn keys(v: &[&str]) -> Option<Vec<String>> {
         Some(v.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[tokio::test]
+    async fn record_instance_preserves_aliases_and_checks_id_ownership() {
+        let db = test_db().await;
+        stream_positions::record_instance(&db, "master", 7)
+            .await
+            .unwrap();
+        stream_positions::record_instance(&db, "master", 9)
+            .await
+            .unwrap();
+        stream_positions::record_instance(&db, "master", 9)
+            .await
+            .unwrap();
+        let mut ids = stream_positions::get_all_instances(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, name)| name == "master")
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, [7, 9]);
+        assert!(
+            stream_positions::record_instance(&db, "other", 9)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

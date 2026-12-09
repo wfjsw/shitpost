@@ -520,19 +520,28 @@ pub async fn get_appservice_user(
     token: &str,
 ) -> Result<Option<Session>> {
     let service = if let Some(cluster) = &ctx.cluster {
-        match cluster
+        let directory = cluster
             .appservice_for_token(&shitpost_cluster::token::hash(token))
-            .await
-            .map_err(|error| ApiError::internal_error(format!("appservice directory: {error}")))?
-        {
-            Some(value) => repo::appservice::service_from_value(&value).ok().or(
+            .await;
+        match directory {
+            Ok(Some(value)) => repo::appservice::service_from_value(&value).ok().or(
                 repo::appservice::get_app_service_by_token(&ctx.database, token)
                     .await
                     .map_err(db_err)?,
             ),
-            None => repo::appservice::get_app_service_by_token(&ctx.database, token)
+            Ok(None) => repo::appservice::get_app_service_by_token(&ctx.database, token)
                 .await
                 .map_err(db_err)?,
+            Err(error) => {
+                // A normal user access token must not depend on the
+                // appservice directory being writable/readable. The SQL
+                // registry is the same one imported at service startup and
+                // also covers AS tokens during a directory outage.
+                tracing::warn!(%error, "appservice token directory unavailable; using SQL registry");
+                repo::appservice::get_app_service_by_token(&ctx.database, token)
+                    .await
+                    .map_err(db_err)?
+            }
         }
     } else {
         repo::appservice::get_app_service_by_token(&ctx.database, token)
@@ -643,7 +652,7 @@ pub async fn authenticate_route(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Resu
     if let Some(session) = crate::internal::session(ctx, request).await? {
         return Ok(session);
     }
-    authenticate_with(
+    let session = authenticate_with(
         ctx,
         request,
         AuthOptions {
@@ -652,7 +661,8 @@ pub async fn authenticate_route(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Resu
             allow_locked: false,
         },
     )
-    .await
+    .await?;
+    Ok(session)
 }
 
 /// [`authenticate`] for endpoints Synapse runs with

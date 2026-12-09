@@ -822,19 +822,23 @@ pub async fn session(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Option<S
         if room_id != claims.room {
             return Err(ApiError::unknown_token(false));
         }
-        if let Some(cluster) = &ctx.cluster
-            && let Some(placement) = cluster
-                .directory()
-                .get_room(&room_id)
-                .await
-                .map_err(|e| ApiError::internal_error(e.to_string()))?
-            && claims.fence < placement.fence
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                ruma::api::error::ErrorKind::Unknown,
-                "stale placement fence",
-            ));
+        if let Some(cluster) = &ctx.cluster {
+            match cluster.directory().get_room(&room_id).await {
+                Ok(Some(placement)) if claims.fence < placement.fence => {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        ruma::api::error::ErrorKind::Unknown,
+                        "stale placement fence",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // Quorum loss also prevents placement CAS writes. The
+                    // edge's signed fence is therefore safe to serve from its
+                    // bounded stale cache instead of failing the whole hop.
+                    tracing::warn!(%error, %room_id, "placement directory unavailable; using asserted fence");
+                }
+            }
         }
     }
     Ok(Some(Session {
@@ -905,10 +909,6 @@ pub async fn maybe_forward(
     let Some(room_id) = room_from_endpoint(endpoint, request.uri().path()) else {
         return Ok(None);
     };
-    let placement = cluster
-        .ensure_room(&room_id)
-        .await
-        .map_err(|e| ApiError::internal_error(e.to_string()))?;
     let observed = header_i64(request.headers())?;
     let fresh = request
         .headers()
@@ -917,6 +917,27 @@ pub async fn maybe_forward(
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(0)
         == 0;
+    let placement = match cluster.ensure_room(&room_id).await {
+        Ok(placement) => placement,
+        Err(error)
+            if request
+                .headers()
+                .get(REGION)
+                .and_then(|value| value.to_str().ok())
+                == Some(cluster.self_region()) =>
+        {
+            tracing::warn!(%error, %room_id, "placement lookup unavailable; using edge region and fence");
+            return Ok(None);
+        }
+        Err(error) if !fresh && request.headers().contains_key(ASSERTION) => {
+            // The edge already chose this region from its stale cache. Let
+            // `internal::session` authenticate the assertion and its fence;
+            // placement CAS is closed while the directory has no quorum.
+            tracing::warn!(%error, %room_id, "placement lookup unavailable on internal hop");
+            return Ok(None);
+        }
+        Err(error) => return Err(ApiError::internal_error(error.to_string())),
+    };
 
     if fresh {
         if placement.region == cluster.self_region() {

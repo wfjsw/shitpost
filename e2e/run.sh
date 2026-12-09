@@ -275,7 +275,41 @@ done
 code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
     http://127.0.0.1:18081/_matrix/federation/v1/version || true)
 [ "$code" = "200" ] && ok "target recovers" || no "target recovery ($code)"
+status=$(curl -sS --max-time 10 -o /tmp/etcd-admin-login -w '%{http_code}' \
+    -X POST http://127.0.0.1:18080/_matrix/client/v3/login \
+    -H 'Content-Type: application/json' \
+    -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"@admin:example.org"},"password":"admin-pass"}')
+ETCD_TOKEN=$(jq -r .access_token /tmp/etcd-admin-login)
+[ "$status" = "200" ] && [ "$ETCD_TOKEN" != "null" ] && ok "etcd drill login" \
+    || no "etcd drill login ($status)"
+status=$(curl -sS --max-time 10 -o /tmp/etcd-room -w '%{http_code}' \
+    -X POST http://127.0.0.1:18080/_matrix/client/v3/createRoom \
+    -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"preset":"public_chat"}')
+ETCD_ROOM=$(jq -r .room_id /tmp/etcd-room)
+ETCD_ROOM_URI=$(printf %s "$ETCD_ROOM" | jq -sRr @uri)
+[ "$status" = "200" ] && [ "$ETCD_ROOM" != "null" ] && ok "etcd drill room" \
+    || no "etcd drill room ($status)"
+status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:18080/_matrix/client/v3/rooms/$ETCD_ROOM_URI/messages?dir=b&limit=1" \
+    -H "Authorization: Bearer $ETCD_TOKEN")
+[ "$status" = "200" ] && ok "etcd room cache primed" || no "etcd cache prime ($status)"
+
+# One etcd member is a one-node quorum. Wait past the placement cache's fresh
+# window so the read must use its bounded stale value, not a directory hit.
 "${COMPOSE[@]}" stop etcd >/dev/null 2>&1
+sleep 6
+status=$(curl -sS --max-time 15 -o /tmp/etcd-read -w '%{http_code}' \
+    "http://127.0.0.1:18080/_matrix/client/v3/rooms/$ETCD_ROOM_URI/messages?dir=b&limit=1" \
+    -H "Authorization: Bearer $ETCD_TOKEN" || true)
+[ "$status" = "200" ] && ok "stale placement survives quorum loss" \
+    || no "quorum cached read ($status: $(cat /tmp/etcd-read))"
+status=$(curl -sS --max-time 15 -o /tmp/etcd-create-quorum -w '%{http_code}' \
+    -X POST http://127.0.0.1:18080/_matrix/client/v3/createRoom \
+    -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"preset":"public_chat"}' || true)
+[ "$status" = "500" ] && ok "new placement fails closed without quorum" \
+    || no "quorum placement create ($status: $(cat /tmp/etcd-create-quorum))"
 status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/_matrix/client/versions)
 [ "$status" = "200" ] && ok "local versions serve without etcd" || no "etcd loss ($status)"
 "${COMPOSE[@]}" start etcd >/dev/null 2>&1
@@ -284,6 +318,12 @@ for _ in $(seq 1 30); do
     [ "$etcd_health" = "healthy" ] && break
     sleep 1
 done
+status=$(curl -sS --max-time 15 -o /tmp/etcd-create-reconnect -w '%{http_code}' \
+    -X POST http://127.0.0.1:18080/_matrix/client/v3/createRoom \
+    -H "Authorization: Bearer $ETCD_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"preset":"public_chat"}' || true)
+[ "$status" = "200" ] && jq -e '.room_id' /tmp/etcd-create-reconnect >/dev/null \
+    && ok "placement writes reconnect" || no "etcd reconnect create ($status: $(cat /tmp/etcd-create-reconnect))"
 
 if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"

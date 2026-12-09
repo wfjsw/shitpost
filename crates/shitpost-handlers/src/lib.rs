@@ -129,29 +129,78 @@ pub(crate) async fn stream_instances(ctx: &Ctx) -> Result<shitpost_core::StreamI
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
     for (id, name) in legacy {
-        let id = cluster
-            .ensure_stream_instance(&name, id as u64)
-            .await
-            .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?;
-        instances.insert(name, id as i64);
+        match cluster.ensure_stream_instance(&name, id as u64).await {
+            Ok(directory_id) => {
+                if instances.id_for(&name) != Some(directory_id as i64) {
+                    shitpost_data::repo::streams::stream_positions::record_instance(
+                        &ctx.database,
+                        &name,
+                        directory_id as i64,
+                    )
+                    .await
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                }
+                instances.insert(name, directory_id as i64);
+            }
+            Err(error) => {
+                tracing::warn!(%error, %name, "stream directory unavailable; using SQL writer id");
+                instances.insert(name, id);
+            }
+        }
     }
     let names = shitpost_data::repo::streams::stream_positions::get_instance_names(&ctx.database)
         .await
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
     for name in names {
-        let id = cluster
-            .stream_instance(&name)
-            .await
-            .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?;
-        instances.insert(name, id as i64);
+        match cluster.stream_instance(&name).await {
+            Ok(id) => {
+                if instances.id_for(&name) != Some(id as i64) {
+                    shitpost_data::repo::streams::stream_positions::record_instance(
+                        &ctx.database,
+                        &name,
+                        id as i64,
+                    )
+                    .await
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                }
+                instances.insert(name, id as i64);
+            }
+            Err(error) if instances.id_for(&name).is_some() => {
+                tracing::warn!(%error, %name, "stream directory unavailable; using cached SQL writer id");
+            }
+            Err(error) => {
+                let id = shitpost_data::repo::streams::stream_positions::get_id_for_instance(
+                    &ctx.database,
+                    &name,
+                )
+                .await
+                .map_err(|db_error| {
+                    ApiError::internal_error(format!(
+                        "stream directory: {error}; SQL instance map: {db_error}"
+                    ))
+                })?;
+                instances.insert(name, id);
+            }
+        }
     }
-    for (id, name) in cluster
-        .directory()
-        .list_stream_instances()
-        .await
-        .map_err(|error| ApiError::internal_error(format!("stream directory: {error}")))?
-    {
-        instances.insert(name, id as i64);
+    match cluster.directory().list_stream_instances().await {
+        Ok(rows) => {
+            for (id, name) in rows {
+                if instances.id_for(&name) != Some(id as i64) {
+                    shitpost_data::repo::streams::stream_positions::record_instance(
+                        &ctx.database,
+                        &name,
+                        id as i64,
+                    )
+                    .await
+                    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+                }
+                instances.insert(name, id as i64);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "stream instance directory unavailable; using SQL writers");
+        }
     }
     Ok(instances)
 }
