@@ -2,11 +2,12 @@
 //!
 //! Synapse cut: `rest/client/thirdparty.py` (servlet) ->
 //! `handlers/appservice.py` (`query_3pe` / `get_3pe_protocols`) ->
-//! `appservice/api.py` (the HS -> AS HTTP API). The CS operations hold no
-//! protocol logic of their own: which protocols exist is the AS registry
+//! `appservice/api.py` (the HS -> AS HTTP API). Synapse's CS operations hold
+//! no protocol logic of their own. Protocols come from the AS registry
 //! (`application_services.protocols`, the SQL mirror of Synapse's YAML
-//! `protocols:` list), and every answer is fetched from the application
-//! services that registered the protocol.
+//! `protocols:` list) plus the generic built-in schemas below. An AS
+//! declaration takes precedence over the built-in of the same name; metadata
+//! is fetched from every declaring application service.
 //!
 //! Synapse semantics carried here:
 //!
@@ -56,7 +57,10 @@
 //! is `shitpost-ephemeral::Cache` (Synapse's `ResponseCache` on
 //! `ApplicationServiceApi`). Nothing is remembered in the handler.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use axum::response::Response;
 use bytes::Bytes;
@@ -70,7 +74,10 @@ use ruma::{
         },
         error::ErrorKind,
     },
-    thirdparty::{Location, Protocol, User},
+    thirdparty::{
+        FieldTypeInit, Location, Protocol, ProtocolInit, ProtocolInstance, ProtocolInstanceInit,
+        User,
+    },
 };
 use shitpost_core::{ApiError, Result, types::ApplicationService};
 use shitpost_data::repo::appservice as appservice_repo;
@@ -148,9 +155,8 @@ pub async fn query_location_by_protocol(
 
 /// `GET /_matrix/client/v3/thirdparty/protocols` — getProtocols
 ///
-/// Every protocol any registered AS declares, with the merged metadata each
-/// one publishes (Synapse `ThirdPartyProtocolsServlet` ->
-/// `get_3pe_protocols`).
+/// Every built-in protocol and every protocol a registered AS declares, with
+/// AS metadata taking precedence over a built-in of the same name.
 pub async fn get_protocols(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     require_caller(ctx, &request).await?;
     let (parts, body) = request.into_parts();
@@ -166,9 +172,9 @@ pub async fn get_protocols(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Res
 
 /// `GET /_matrix/client/v3/thirdparty/protocol/{protocol}` — getProtocolMetadata
 ///
-/// One protocol's metadata, or `404 M_NOT_FOUND "Unknown protocol"` when no
-/// registered AS both declares it and answers (Synapse's `{"error": "Unknown
-/// protocol"}` with the spec's errcode).
+/// One protocol's metadata, or `404 M_NOT_FOUND "Unknown protocol"` when it
+/// is neither built in nor answered by a registered AS which declares it
+/// (Synapse's `{"error": "Unknown protocol"}` with the spec's errcode).
 pub async fn get_protocol_metadata(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     require_caller(ctx, &request).await?;
     let protocol_arg = path_arg(&request)?;
@@ -234,6 +240,253 @@ pub async fn query_user_by_protocol(ctx: &Ctx, request: HttpRequest<Bytes>) -> R
 }
 
 // ---------------------------------------------------------------------------
+// Built-in protocol data — offline defaults when no AS declares a protocol
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum BuiltinFormat {
+    Irc,
+    Slack,
+    Gitter,
+    Discord,
+}
+
+struct BuiltinProtocol {
+    name: &'static str,
+    format: BuiltinFormat,
+    metadata: Protocol,
+}
+
+/// Generic protocol schemas and Matrix ID conventions for bridges which do
+/// not need to be contacted to canonicalise an already fully-qualified ID.
+/// An AS declaration for the same protocol always takes precedence.
+fn builtin_protocols() -> [BuiltinProtocol; 4] {
+    fn metadata(
+        user_fields: &[&str],
+        location_fields: &[&str],
+        field_types: &[(&str, &str, &str)],
+        instances: Vec<ProtocolInstance>,
+    ) -> Protocol {
+        ProtocolInit {
+            user_fields: user_fields
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect(),
+            location_fields: location_fields
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect(),
+            icon: String::new(),
+            field_types: field_types
+                .iter()
+                .map(|(name, regexp, placeholder)| {
+                    (
+                        (*name).to_owned(),
+                        FieldTypeInit {
+                            regexp: (*regexp).to_owned(),
+                            placeholder: (*placeholder).to_owned(),
+                        }
+                        .into(),
+                    )
+                })
+                .collect(),
+            instances,
+        }
+        .into()
+    }
+
+    let mut gitter = ProtocolInstance::from(ProtocolInstanceInit {
+        desc: "Gitter".to_owned(),
+        fields: BTreeMap::new(),
+        network_id: "gitter".to_owned(),
+    });
+    gitter.instance_id = Some("gitter|gitter".to_owned());
+
+    [
+        BuiltinProtocol {
+            name: "irc",
+            format: BuiltinFormat::Irc,
+            metadata: metadata(
+                &["domain", "nick"],
+                &["domain", "channel"],
+                &[
+                    ("domain", r"[a-z0-9-_]+(\.[a-z0-9-_]+)*", "irc.example.org"),
+                    ("nick", r"[^#\s]+", "SomeNick"),
+                    ("channel", r"#[^\s]+", "#channel"),
+                ],
+                Vec::new(),
+            ),
+        },
+        BuiltinProtocol {
+            name: "slack",
+            format: BuiltinFormat::Slack,
+            metadata: metadata(
+                &["team_domain", "user_id"],
+                &["team_domain", "channel"],
+                &[
+                    (
+                        "team_domain",
+                        r"[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*",
+                        "example.slack.com",
+                    ),
+                    ("user_id", r"[A-Za-z0-9]+", "U12345678"),
+                    ("channel", r"#?[a-z0-9][a-z0-9_-]*", "#general"),
+                ],
+                Vec::new(),
+            ),
+        },
+        BuiltinProtocol {
+            name: "gitter",
+            format: BuiltinFormat::Gitter,
+            metadata: metadata(
+                &["username"],
+                &["room"],
+                &[
+                    ("username", r"@?[a-zA-Z0-9-]+", "@username"),
+                    ("room", r"[a-zA-Z0-9-]+(/[^\s]+)", "my-org/chat"),
+                ],
+                vec![gitter],
+            ),
+        },
+        BuiltinProtocol {
+            name: "discord",
+            format: BuiltinFormat::Discord,
+            metadata: metadata(
+                &["user_id"],
+                &["guild_id", "channel_id"],
+                &[
+                    ("user_id", r"[0-9]+", "123456789012345678"),
+                    ("guild_id", r"[0-9]+", "123456789012345678"),
+                    ("channel_id", r"[0-9]+", "123456789012345678"),
+                ],
+                Vec::new(),
+            ),
+        },
+    ]
+}
+
+/// Select and copy just the fields which identify one built-in entity. Empty
+/// values do not identify anything and produce the same empty result as an AS.
+fn builtin_fields(
+    fields: &BTreeMap<String, String>,
+    names: &[&str],
+) -> Option<BTreeMap<String, String>> {
+    let mut selected = BTreeMap::new();
+    for name in names {
+        let value = fields.get(*name)?;
+        if value.is_empty() {
+            return None;
+        }
+        selected.insert((*name).to_owned(), value.clone());
+    }
+    Some(selected)
+}
+
+impl BuiltinProtocol {
+    /// Canonicalise a third-party entity into the conventional Matrix ID for
+    /// its protocol. `None` is an empty lookup, not a server error.
+    fn lookup(
+        &self,
+        kind: &str,
+        fields: &BTreeMap<String, String>,
+        server_name: &str,
+    ) -> Option<serde_json::Value> {
+        match (self.format, kind) {
+            (BuiltinFormat::Irc, KIND_USER) => {
+                let mut fields = builtin_fields(fields, &["domain", "nick"])?;
+                let domain = fields["domain"].to_ascii_lowercase();
+                let nick = fields["nick"].to_ascii_lowercase();
+                fields.insert("domain".to_owned(), domain.clone());
+                fields.insert("nick".to_owned(), nick.clone());
+                let userid = format!("@{domain}_{nick}:{server_name}").try_into().ok()?;
+                serde_json::to_value(User::new(userid, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Irc, KIND_LOCATION) => {
+                let mut fields = builtin_fields(fields, &["domain", "channel"])?;
+                let domain = fields["domain"].to_ascii_lowercase();
+                let channel = fields["channel"].to_ascii_lowercase();
+                fields.insert("domain".to_owned(), domain.clone());
+                fields.insert("channel".to_owned(), channel.clone());
+                let alias = format!("#irc_{domain}_{channel}:{server_name}")
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(Location::new(alias, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Slack, KIND_USER) => {
+                let mut fields = builtin_fields(fields, &["team_domain", "user_id"])?;
+                let team = fields["team_domain"].to_ascii_lowercase();
+                let user_id = fields["user_id"].to_ascii_uppercase();
+                fields.insert("team_domain".to_owned(), team.clone());
+                fields.insert("user_id".to_owned(), user_id.clone());
+                let userid = format!("@slack_{team}_{user_id}:{server_name}")
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(User::new(userid, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Slack, KIND_LOCATION) => {
+                let mut fields = builtin_fields(fields, &["team_domain", "channel"])?;
+                let team = fields["team_domain"].to_ascii_lowercase();
+                let channel = fields["channel"]
+                    .strip_prefix('#')
+                    .unwrap_or(&fields["channel"])
+                    .to_ascii_lowercase();
+                if channel.is_empty() {
+                    return None;
+                }
+                fields.insert("team_domain".to_owned(), team.clone());
+                fields.insert("channel".to_owned(), channel.clone());
+                let alias = format!("#slack_{team}_{channel}:{server_name}")
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(Location::new(alias, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Gitter, KIND_USER) => {
+                let mut fields = builtin_fields(fields, &["username"])?;
+                let username = fields["username"]
+                    .strip_prefix('@')
+                    .unwrap_or(&fields["username"])
+                    .to_ascii_lowercase();
+                if username.is_empty() {
+                    return None;
+                }
+                fields.insert("username".to_owned(), username.clone());
+                let userid = format!("@_gitter_{username}:{server_name}")
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(User::new(userid, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Gitter, KIND_LOCATION) => {
+                let mut fields = builtin_fields(fields, &["room"])?;
+                let room = fields["room"].to_ascii_lowercase();
+                fields.insert("room".to_owned(), room.clone());
+                let alias = format!("#gitter_{}:{server_name}", room.replacen('/', "=2F", 1))
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(Location::new(alias, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Discord, KIND_USER) => {
+                let fields = builtin_fields(fields, &["user_id"])?;
+                let userid = format!("@_discord_{}:{server_name}", fields["user_id"])
+                    .try_into()
+                    .ok()?;
+                serde_json::to_value(User::new(userid, self.name.to_owned(), fields)).ok()
+            }
+            (BuiltinFormat::Discord, KIND_LOCATION) => {
+                let fields = builtin_fields(fields, &["guild_id", "channel_id"])?;
+                let alias = format!(
+                    "#_discord_{}_{}:{server_name}",
+                    fields["guild_id"], fields["channel_id"]
+                )
+                .try_into()
+                .ok()?;
+                serde_json::to_value(Location::new(alias, self.name.to_owned(), fields)).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 3PE core — Synapse handlers/appservice.py
 // ---------------------------------------------------------------------------
 
@@ -263,6 +516,17 @@ async fn query_3pe(
         .iter()
         .filter(|service| appservice_repo::is_interested_in_protocol(service, protocol))
         .collect();
+
+    // No AS declaration means no network access is needed for a built-in.
+    // Once an AS declares the protocol its answer (including an empty or
+    // failed one) is authoritative; never append a synthetic duplicate.
+    if interested.is_empty() {
+        let result = builtin_protocols()
+            .into_iter()
+            .find(|builtin| builtin.name == protocol)
+            .and_then(|builtin| builtin.lookup(kind, fields, ctx.config.server_name.as_str()));
+        return Ok(result.into_iter().collect());
+    }
 
     // Start every request before awaiting any: Synapse's `DeferredList`
     // fan-out.
@@ -300,8 +564,9 @@ async fn query_3pe(
 
 /// Synapse `ApplicationServicesHandler.get_3pe_protocols`.
 ///
-/// Protocol names come from the AS registry (config-defined); metadata comes
-/// from the ASes themselves and is merged per protocol (`_merge_instances`).
+/// Protocol names come from the AS registry (config-defined) and the built-in
+/// schemas. Metadata comes from the ASes themselves and is merged per protocol
+/// (`_merge_instances`); declaring an AS suppresses the built-in fallback.
 async fn get_3pe_protocols(
     ctx: &Ctx,
     only_protocol: Option<&str>,
@@ -311,6 +576,7 @@ async fn get_3pe_protocols(
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
 
     let mut by_protocol: BTreeMap<String, Vec<Protocol>> = BTreeMap::new();
+    let mut as_declared = BTreeSet::new();
     for service in &services {
         let Some(names) = service
             .protocols
@@ -326,6 +592,7 @@ async fn get_3pe_protocols(
             if only_protocol.is_some_and(|only| only != name) {
                 continue;
             }
+            as_declared.insert(name.to_owned());
             // A URL-less AS contributes nothing (module doc).
             if let Some(info) = as_get_3pe_protocol(ctx, service, name).await {
                 by_protocol.entry(name.to_owned()).or_default().push(info);
@@ -333,10 +600,21 @@ async fn get_3pe_protocols(
         }
     }
 
-    Ok(by_protocol
+    let mut protocols: BTreeMap<String, Protocol> = by_protocol
         .into_iter()
         .filter_map(|(name, infos)| merge_protocol_infos(infos).map(|merged| (name, merged)))
-        .collect())
+        .collect();
+    for builtin in builtin_protocols() {
+        if only_protocol.is_some_and(|only| only != builtin.name) {
+            continue;
+        }
+        // Registration, not metadata reachability, determines precedence: a
+        // declared but unavailable AS must not silently reveal the built-in.
+        if !as_declared.contains(builtin.name) {
+            protocols.insert(builtin.name.to_owned(), builtin.metadata);
+        }
+    }
+    Ok(protocols)
 }
 
 /// Synapse `_merge_instances`: the first AS's fields win, every AS's
@@ -983,7 +1261,7 @@ mod tests {
     }"#;
 
     #[tokio::test]
-    async fn get_protocols_lists_nothing_without_appservices() {
+    async fn get_protocols_lists_builtins_without_appservices() {
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         let ctx = test_ctx(db).await;
@@ -994,7 +1272,210 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!({}));
+        let body = json_body(response).await;
+        let names: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["discord", "gitter", "irc", "slack"]);
+
+        assert_eq!(
+            body["irc"]["user_fields"],
+            serde_json::json!(["domain", "nick"])
+        );
+        assert_eq!(
+            body["irc"]["location_fields"],
+            serde_json::json!(["domain", "channel"])
+        );
+        assert_eq!(
+            body["slack"]["user_fields"],
+            serde_json::json!(["team_domain", "user_id"])
+        );
+        assert_eq!(
+            body["slack"]["location_fields"],
+            serde_json::json!(["team_domain", "channel"])
+        );
+        assert_eq!(
+            body["gitter"]["user_fields"],
+            serde_json::json!(["username"])
+        );
+        assert_eq!(
+            body["gitter"]["location_fields"],
+            serde_json::json!(["room"])
+        );
+        assert_eq!(
+            body["discord"]["user_fields"],
+            serde_json::json!(["user_id"])
+        );
+        assert_eq!(
+            body["discord"]["location_fields"],
+            serde_json::json!(["guild_id", "channel_id"])
+        );
+        assert_eq!(
+            body["irc"]["field_types"]["channel"]["placeholder"],
+            "#channel"
+        );
+        assert_eq!(
+            body["slack"]["field_types"]["channel"]["placeholder"],
+            "#general"
+        );
+        assert_eq!(
+            body["gitter"]["field_types"]["room"]["placeholder"],
+            "my-org/chat"
+        );
+        assert_eq!(
+            body["discord"]["field_types"]["channel_id"]["placeholder"],
+            "123456789012345678"
+        );
+        assert_eq!(
+            body["gitter"]["instances"][0]["instance_id"],
+            "gitter|gitter"
+        );
+
+        // getProtocolMetadata is the same built-in object, without an AS
+        // request or a dependency on the all-protocols response shape.
+        for name in names {
+            let response = get_protocol_metadata(
+                &ctx,
+                get_request(
+                    &format!("/_matrix/client/v3/thirdparty/protocol/{name}"),
+                    Some(TOKEN),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            assert_eq!(json_body(response).await, body[name]);
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_lookups_synthesize_exact_matrix_ids_without_as_requests() {
+        let db = test_db().await;
+        seed_user(&db, USER, TOKEN).await;
+        let fake_as = spawn_fake_as(r#"{"instances": []}"#);
+        // A registered AS with no protocols proves neither metadata nor
+        // entity lookups need to contact an unrelated application service.
+        seed_as(&db, "unused-as", Some(&fake_as.url), "[]").await;
+        let ctx = test_ctx(db).await;
+
+        let response = get_protocols(
+            &ctx,
+            get_request("/_matrix/client/v3/thirdparty/protocols", Some(TOKEN)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        let cases = [
+            (
+                "irc",
+                "domain=irc.libera.chat&nick=SomeNick",
+                serde_json::json!({
+                    "userid": "@irc.libera.chat_somenick:example.org",
+                    "protocol": "irc",
+                    "fields": {"domain": "irc.libera.chat", "nick": "somenick"}
+                }),
+                "domain=irc.libera.chat&channel=%23Rust",
+                serde_json::json!({
+                    "alias": "#irc_irc.libera.chat_#rust:example.org",
+                    "protocol": "irc",
+                    "fields": {"domain": "irc.libera.chat", "channel": "#rust"}
+                }),
+            ),
+            (
+                "slack",
+                "team_domain=Example&user_id=u123",
+                serde_json::json!({
+                    "userid": "@slack_example_U123:example.org",
+                    "protocol": "slack",
+                    "fields": {"team_domain": "example", "user_id": "U123"}
+                }),
+                "team_domain=Example&channel=%23General",
+                serde_json::json!({
+                    "alias": "#slack_example_general:example.org",
+                    "protocol": "slack",
+                    "fields": {"team_domain": "example", "channel": "general"}
+                }),
+            ),
+            (
+                "gitter",
+                "username=%40Alice",
+                serde_json::json!({
+                    "userid": "@_gitter_alice:example.org",
+                    "protocol": "gitter",
+                    "fields": {"username": "alice"}
+                }),
+                "room=Matrix-Org%2FMatrix-Spec",
+                serde_json::json!({
+                    "alias": "#gitter_matrix-org=2Fmatrix-spec:example.org",
+                    "protocol": "gitter",
+                    "fields": {"room": "matrix-org/matrix-spec"}
+                }),
+            ),
+            (
+                "discord",
+                "user_id=123456789012345678",
+                serde_json::json!({
+                    "userid": "@_discord_123456789012345678:example.org",
+                    "protocol": "discord",
+                    "fields": {"user_id": "123456789012345678"}
+                }),
+                "guild_id=123456789012345678&channel_id=876543210987654321",
+                serde_json::json!({
+                    "alias": "#_discord_123456789012345678_876543210987654321:example.org",
+                    "protocol": "discord",
+                    "fields": {
+                        "guild_id": "123456789012345678",
+                        "channel_id": "876543210987654321"
+                    }
+                }),
+            ),
+        ];
+
+        for (protocol, user_query, user, location_query, location) in cases {
+            let response = query_user_by_protocol(
+                &ctx,
+                get_request(
+                    &format!("/_matrix/client/v3/thirdparty/user/{protocol}?{user_query}"),
+                    Some(TOKEN),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(json_body(response).await, serde_json::json!([user]));
+
+            let response = query_location_by_protocol(
+                &ctx,
+                get_request(
+                    &format!("/_matrix/client/v3/thirdparty/location/{protocol}?{location_query}"),
+                    Some(TOKEN),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(json_body(response).await, serde_json::json!([location]));
+        }
+
+        // Missing built-in fields are an ordinary empty lookup, not a 500.
+        let error = query_location_by_protocol(
+            &ctx,
+            get_request(
+                "/_matrix/client/v3/thirdparty/location/discord?guild_id=123",
+                Some(TOKEN),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+
+        let requests = fake_as.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            requests.is_empty(),
+            "built-ins made AS requests: {requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -1490,7 +1971,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!({}));
+        let body = json_body(response).await;
+        assert!(body["irc"].is_object());
     }
 
     // -- the https network seam -------------------------------------------
@@ -1499,7 +1981,8 @@ mod tests {
     async fn an_https_application_service_url_is_attempted_not_refused() {
         // Synapse's SimpleHttpClient fetches https AS URLs. Calls now go
         // through the async client, so an unreachable https AS is an ordinary
-        // per-AS miss rather than a loud 400: the catalog answers, empty.
+        // per-AS miss rather than a loud 400: the built-in catalog still
+        // answers and the unavailable AS-only protocol is omitted.
         let db = test_db().await;
         seed_user(&db, USER, TOKEN).await;
         seed_as(
@@ -1518,7 +2001,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(json_body(response).await, serde_json::json!({}));
+        let body = json_body(response).await;
+        assert!(body.get("telegram").is_none());
+        assert!(body["irc"].is_object());
     }
 
     #[tokio::test]

@@ -6,10 +6,11 @@
 //! summarised, and children the requesting server cannot peek/join are listed
 //! in `inaccessible_children` so the caller need not try them itself.
 //!
-//! Access is evaluated for the requesting *server*: public/knock join rules,
-//! world-readable history, a joined/invited user on that server, or a user on
-//! that server in a room allowed by restricted join rules. Everything is read
-//! through the repositories; no state survives the call.
+//! Access to local rooms is evaluated for the requesting *server*: public/knock
+//! join rules, world-readable history, a joined/invited user on that server, or
+//! a user on that server in a room allowed by restricted join rules. Nonlocal
+//! children are fetched with this server as the federation origin. Local state
+//! is read through the repositories; no state survives the call.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -413,20 +414,54 @@ pub async fn hierarchy(
         let Ok(child_id) = child_id.parse::<OwnedRoomId>() else {
             continue;
         };
-        // Unknown rooms are omitted entirely; known-but-inaccessible ones are
-        // named so the caller does not retry them.
-        if !hosted_here(ctx, child_id.as_str()).await? {
+        if hosted_here(ctx, child_id.as_str()).await? {
+            if room_accessible(ctx, child_id.as_str(), origin).await? {
+                let (summary, _) = room_entry(ctx, &child_id, suggested_only, false).await?;
+                children.push(
+                    serde_json::to_value(&summary)
+                        .map_err(|error| ApiError::internal_error(error.to_string()))?,
+                );
+            } else {
+                inaccessible_children.push(Value::String(child_id.to_string()));
+            }
             continue;
         }
-        if room_accessible(ctx, child_id.as_str(), origin).await? {
-            let (summary, _) = room_entry(ctx, &child_id, suggested_only, false).await?;
-            children.push(
-                serde_json::to_value(&summary)
-                    .map_err(|error| ApiError::internal_error(error.to_string()))?,
-            );
-        } else {
-            inaccessible_children.push(Value::String(child_id.to_string()));
+
+        // A space can link to children this server does not host. Detail
+        // those over federation too, rather than returning a local-only
+        // subset. Failure is isolated to this child; the requester can still
+        // retry it directly through the via list in `children_state`.
+        let via = value
+            .get("content")
+            .and_then(|content| content.get("via"))
+            .and_then(Value::as_array)
+            .map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let Some(remote) = crate::directory::remote_hierarchy(
+            ctx,
+            &child_id,
+            &via,
+            suggested_only,
+            ctx.config.server_name.as_str(),
+        )
+        .await?
+        else {
+            continue;
+        };
+        let mut summary = serde_json::to_value(remote.room)
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        if let Some(object) = summary.as_object_mut() {
+            // Only the requested root carries child events in this response;
+            // direct-child entries are plain room summaries.
+            object.remove("children_state");
         }
+        children.push(summary);
     }
 
     Ok(json!({
@@ -452,8 +487,13 @@ pub fn stored_event_type(event: &StoredEvent) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use base64::Engine as _;
+    use shitpost_cluster::Cluster;
+    use shitpost_cluster::directory::MemoryDirectory;
+    use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
     use shitpost_core::config::{
         EphemeralConfig, IdpConfig, MediaConfig, RegistrationConfig, ThreepidConfig, TurnConfig,
     };
@@ -529,6 +569,113 @@ mod tests {
             ..Default::default()
         };
         Ctx::new(config, database).await.unwrap()
+    }
+
+    struct TestSigner(ed25519_dalek::SigningKey);
+
+    impl TestSigner {
+        fn new() -> Self {
+            Self(ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]))
+        }
+
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_bytes().to_vec()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FederationSigner for TestSigner {
+        fn key_id(&self) -> String {
+            "ed25519:test".to_owned()
+        }
+
+        async fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            use ed25519_dalek::Signer as _;
+            let signature = self.0.sign(bytes);
+            Ok(Signature {
+                key_id: self.key_id(),
+                signature: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(signature.to_bytes()),
+            })
+        }
+
+        async fn public_key(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(self.public())
+        }
+
+        fn verify_keys(&self) -> Vec<KeyMaterial> {
+            vec![KeyMaterial {
+                key_id: self.key_id(),
+                public_key: self.public(),
+            }]
+        }
+
+        async fn rotate(&self) -> anyhow::Result<KeyMaterial> {
+            Ok(self.verify_keys().remove(0))
+        }
+
+        async fn activate_rotation(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn old_keys(&self) -> Vec<OldKey> {
+            Vec::new()
+        }
+    }
+
+    async fn federated_ctx() -> Ctx {
+        let mut ctx = test_ctx().await;
+        let signer: Arc<dyn FederationSigner> = Arc::new(TestSigner::new());
+        let directory = Arc::new(MemoryDirectory::default());
+        ctx.cluster = Some(Cluster::from_directory(
+            shitpost_core::config::ClusterConfig {
+                federation_insecure: true,
+                ..Default::default()
+            },
+            directory,
+        ));
+        ctx.signer = Some(signer);
+        ctx
+    }
+
+    type SeenRequests = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    async fn spawn_server(
+        responder: impl Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + Clone + 'static,
+    ) -> (String, SeenRequests) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_name = format!("127.0.0.1:{port}");
+        let seen: SeenRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let name = server_name.clone();
+        let app = axum::Router::new().fallback(move |request: http::Request<axum::body::Body>| {
+            let responder = responder.clone();
+            let seen = seen_server.clone();
+            let name = name.clone();
+            async move {
+                let method = request.method().to_string();
+                let uri = request.uri().to_string();
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), uri.clone(), body.clone()));
+                let (status, response) = responder(&name, &method, &uri, &body);
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(response))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::task::yield_now().await;
+        (server_name, seen)
     }
 
     fn split_sql(sql: &str) -> Vec<String> {
@@ -723,6 +870,66 @@ mod tests {
         assert_eq!(value["room"]["children_state"].as_array().unwrap().len(), 1);
         assert_eq!(value["children"].as_array().unwrap().len(), 1);
         assert_eq!(value["inaccessible_children"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn remote_children_are_detailed_best_effort() {
+        let ctx = federated_ctx().await;
+        let (remote, seen) = spawn_server(|name, _method, uri, _body| {
+            if uri.contains("available") && !uri.contains("unavailable") {
+                (
+                    200,
+                    json!({
+                        "room": {
+                            "room_id": format!("!available:{name}"),
+                            "name": "Remote child",
+                            "num_joined_members": 2,
+                            "world_readable": false,
+                            "guest_can_join": false,
+                            "join_rule": "public",
+                            "children_state": []
+                        },
+                        "children": [],
+                        "inaccessible_children": []
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        seed_room(&ctx, "!space:example.org", "public", Some("m.space")).await;
+        let available = format!("!available:{remote}");
+        let unavailable = format!("!unavailable:{remote}");
+        seed_child(
+            &ctx,
+            "!space:example.org",
+            &available,
+            true,
+            json!([remote]),
+        )
+        .await;
+        seed_child(
+            &ctx,
+            "!space:example.org",
+            &unavailable,
+            true,
+            json!([remote]),
+        )
+        .await;
+
+        let value = hierarchy(&ctx, "!space:example.org", "requester.example", false)
+            .await
+            .unwrap();
+        let children = value["children"].as_array().unwrap();
+        assert_eq!(children.len(), 1, "{value}");
+        assert_eq!(children[0]["room_id"], json!(available));
+        assert_eq!(children[0]["name"], json!("Remote child"));
+        assert!(children[0].get("children_state").is_none());
+        assert_eq!(value["room"]["children_state"].as_array().unwrap().len(), 2);
+        assert_eq!(value["inaccessible_children"], json!([]));
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

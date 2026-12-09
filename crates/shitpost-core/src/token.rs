@@ -401,12 +401,13 @@ impl StreamToken {
     /// does the same for pre-receipt_key tokens). Longer tokens are rejected:
     /// Synapse unpacks exactly [`Self::FIELD_COUNT`] names and raises 400.
     ///
-    /// The still-unused slots (`groups_key`, `un_partial_stated_rooms_key`,
-    /// `sticky_events_key`) are read for parse validity and then pinned to 0
+    /// The still-unused slots (`groups_key` and `sticky_events_key`) are read
+    /// for parse validity and then pinned to 0
     /// (`docs/design/RESOLVED.md:streamtoken-out-of-scope-slots`): nothing reads
     /// them, so a non-zero value in a foreign or legacy token must not survive
-    /// into `next_batch` and start gating a comparison. `thread_subscriptions_key`
-    /// is live (MSC4306) and round-trips.
+    /// into `next_batch` and start gating a comparison.
+    /// `un_partial_stated_rooms_key` and `thread_subscriptions_key` are live
+    /// and round-trip.
     pub fn decode(string: &str, instances: &StreamInstances) -> Result<Self, TokenError> {
         let invalid = || TokenError(format!("Invalid stream token {string:?}"));
         let mut parts: Vec<&str> = string.split('_').collect();
@@ -437,7 +438,7 @@ impl StreamToken {
             to_device_key: int(parts[6])?,
             device_list_key: multi(parts[7])?,
             groups_key: reserved(parts[8])?,
-            un_partial_stated_rooms_key: reserved(parts[9])?,
+            un_partial_stated_rooms_key: int(parts[9])?,
             thread_subscriptions_key: int(parts[10])?,
             sticky_events_key: reserved(parts[11])?,
             quarantined_media_key: multi(parts[12])?,
@@ -547,7 +548,7 @@ mod tests {
             // Slots with no stream behind them encode as 0 (RESOLVED.md
             // `streamtoken-out-of-scope-slots`), so they round-trip as 0.
             groups_key: 0,
-            un_partial_stated_rooms_key: 0,
+            un_partial_stated_rooms_key: 8,
             thread_subscriptions_key: 0,
             sticky_events_key: 0,
             quarantined_media_key: MultiWriterStreamToken::default(),
@@ -561,13 +562,14 @@ mod tests {
 
     #[test]
     fn dead_slots_are_pinned_to_zero_and_live_slots_survive_decode() {
-        // A foreign/legacy token may carry non-zero values in the slots with
-        // no stream behind them; those must not survive into `next_batch`.
+        // A foreign/legacy token may carry non-zero values in reserved slots;
+        // those must not survive into `next_batch`.
         let instances = StreamInstances::default();
         let foreign = "s5_1_1_1_1_1_1_1_9_8_7_6_5";
         let token = StreamToken::decode(foreign, &instances).unwrap();
         assert_eq!(token.groups_key, 0);
-        assert_eq!(token.un_partial_stated_rooms_key, 0);
+        // Faster joins: the un-partial-stated-room position is live.
+        assert_eq!(token.un_partial_stated_rooms_key, 8);
         // MSC4306: the thread subscriptions slot is live and survives.
         assert_eq!(token.thread_subscriptions_key, 7);
         assert_eq!(token.sticky_events_key, 0);

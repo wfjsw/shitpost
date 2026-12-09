@@ -22,14 +22,14 @@
 #![allow(clippy::too_many_arguments)] // signatures match the design
 
 use crate::entity::{
-    current_state_delta_stream, current_state_events, event_to_state_groups, state_group_edges,
-    state_groups, state_groups_state,
+    current_state_delta_stream, current_state_events, event_to_state_groups, events,
+    state_group_edges, state_groups, state_groups_state,
 };
 use crate::repo::streams::allocate_ids;
 use ruma::{OwnedEventId, OwnedRoomId};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, Set,
-    Statement, sea_query::OnConflict,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, EntityTrait,
+    QueryFilter, Set, Statement, sea_query::OnConflict,
 };
 use shitpost_core::Result;
 use shitpost_core::RoomStreamToken;
@@ -49,6 +49,336 @@ pub const STATE_GROUP_SEQ: &str = "state_group_id_seq";
 /// chain is this many groups deep, the next group is persisted as a full
 /// snapshot instead of another delta.
 pub const MAX_STATE_DELTA_HOPS: usize = 100;
+
+/// Durable stream positions used by `StreamToken.un_partial_stated_rooms_key`.
+pub const UN_PARTIAL_STATED_ROOM_STREAM: &str = "un_partial_stated_room_stream";
+pub const UN_PARTIAL_STATED_EVENT_STREAM: &str = "un_partial_stated_event_stream";
+pub const UN_PARTIAL_STATED_ROOM_SEQUENCE: &str = "un_partial_stated_room_stream_sequence";
+pub const UN_PARTIAL_STATED_EVENT_SEQUENCE: &str = "un_partial_stated_event_stream_sequence";
+
+/// Restart information for a room joined with omitted membership state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialStateRoom {
+    pub room_id: String,
+    pub device_lists_stream_id: i64,
+    pub join_event_id: Option<String>,
+    pub joined_via: String,
+}
+
+/// Record a faster join and the servers which may serve the omitted state.
+/// Repeating a partial join replaces the server hint set atomically.
+pub async fn stage_partial_state_room_txn(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    joined_via: &str,
+    join_event_id: &str,
+    device_lists_stream_id: i64,
+    servers: &[String],
+) -> Result<(), DbErr> {
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO partial_state_rooms \
+         (room_id, device_lists_stream_id, join_event_id, joined_via) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT (room_id) DO UPDATE SET \
+         device_lists_stream_id = excluded.device_lists_stream_id, \
+         join_event_id = excluded.join_event_id, joined_via = excluded.joined_via",
+        vec![
+            room_id.into(),
+            device_lists_stream_id.into(),
+            join_event_id.into(),
+            joined_via.into(),
+        ],
+    ))
+    .await?;
+    txn.execute_raw(stmt(
+        txn,
+        "DELETE FROM partial_state_rooms_servers WHERE room_id = ?",
+        vec![room_id.into()],
+    ))
+    .await?;
+    let mut servers: Vec<String> = servers
+        .iter()
+        .cloned()
+        .chain(std::iter::once_with(|| joined_via.to_owned()))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    servers.sort();
+    for server in servers {
+        txn.execute_raw(stmt(
+            txn,
+            "INSERT INTO partial_state_rooms_servers (room_id, server_name) VALUES (?, ?)",
+            vec![room_id.into(), server.into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Mark the state snapshots at these events as incomplete. Ids are durable so
+/// a later full DAG can resolve exactly the snapshots which were staged.
+pub async fn stage_partial_state_events_txn(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    event_ids: &[String],
+) -> Result<(), DbErr> {
+    for event_id in event_ids {
+        txn.execute_raw(stmt(
+            txn,
+            "INSERT INTO partial_state_events (room_id, event_id) VALUES (?, ?) \
+             ON CONFLICT (room_id, event_id) DO NOTHING",
+            vec![room_id.into(), event_id.into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn is_partial_state_room(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<bool, DbErr> {
+    Ok(db
+        .query_one_raw(stmt(
+            db,
+            "SELECT 1 FROM partial_state_rooms WHERE room_id = ?",
+            vec![room_id.into()],
+        ))
+        .await?
+        .is_some())
+}
+
+pub async fn is_partial_state_event(
+    db: &impl ConnectionTrait,
+    event_id: &str,
+) -> Result<bool, DbErr> {
+    Ok(db
+        .query_one_raw(stmt(
+            db,
+            "SELECT 1 FROM partial_state_events WHERE event_id = ?",
+            vec![event_id.into()],
+        ))
+        .await?
+        .is_some())
+}
+
+pub async fn get_partial_state_room(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<Option<PartialStateRoom>, DbErr> {
+    let Some(row) = db
+        .query_one_raw(stmt(
+            db,
+            "SELECT room_id, device_lists_stream_id, join_event_id, joined_via \
+             FROM partial_state_rooms WHERE room_id = ?",
+            vec![room_id.into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PartialStateRoom {
+        room_id: row.try_get_by_index(0)?,
+        device_lists_stream_id: row.try_get_by_index(1)?,
+        join_event_id: row.try_get_by_index(2)?,
+        joined_via: row.try_get_by_index(3)?,
+    }))
+}
+
+pub async fn get_partial_state_servers_at_join(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            "SELECT server_name FROM partial_state_rooms_servers \
+             WHERE room_id = ? ORDER BY server_name",
+            vec![room_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect()
+}
+
+pub async fn get_partial_state_event_ids(
+    db: &impl ConnectionTrait,
+    room_id: &str,
+) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            "SELECT event_id FROM partial_state_events WHERE room_id = ? ORDER BY event_id",
+            vec![room_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect()
+}
+
+/// Current committed token for sync's `un_partial_stated_rooms_key`.
+pub async fn get_un_partial_stated_rooms_token(db: &impl ConnectionTrait) -> Result<i64, DbErr> {
+    crate::repo::streams::stream_positions::get_current_token(db, UN_PARTIAL_STATED_ROOM_STREAM)
+        .await
+}
+
+/// Rooms which became fully stated in `(last_id, current_id]`.
+pub async fn get_un_partial_stated_rooms_between(
+    db: &impl ConnectionTrait,
+    last_id: i64,
+    current_id: i64,
+    room_ids: &[String],
+) -> Result<HashSet<String>, DbErr> {
+    if last_id == current_id || room_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let marks = std::iter::repeat_n("?", room_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values = vec![last_id.into(), current_id.into()];
+    values.extend(room_ids.iter().map(sea_orm::Value::from));
+    let rows = db
+        .query_all_raw(stmt(
+            db,
+            &format!(
+                "SELECT DISTINCT room_id FROM un_partial_stated_room_stream \
+                 WHERE ? < stream_id AND stream_id <= ? AND room_id IN ({marks})"
+            ),
+            values,
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect::<Result<_, DbErr>>()
+}
+
+/// Resolve the partial snapshots covered by a newly arrived complete DAG.
+/// Every resolved event gets an un-partial-stated event row. The room row is
+/// cleared, and its sync stream advanced, only after no partial events remain.
+/// Returns the new room stream id, or `None` while the room is still partial.
+pub async fn advance_partial_state_room_txn(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    full_state_event_ids: &[String],
+) -> Result<Option<i64>, DbErr> {
+    if !is_partial_state_room(txn, room_id).await? {
+        return Ok(None);
+    }
+    let mut ids: Vec<String> = full_state_event_ids
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    ids.sort();
+    let mut resolved = Vec::new();
+    for event_id in ids {
+        let row = txn
+            .query_one_raw(stmt(
+                txn,
+                "SELECT 1 FROM partial_state_events AS p \
+                 INNER JOIN events AS e ON e.event_id = p.event_id \
+                 INNER JOIN event_to_state_groups AS g ON g.event_id = p.event_id \
+                 WHERE p.room_id = ? AND p.event_id = ? AND NOT e.outlier",
+                vec![room_id.into(), event_id.as_str().into()],
+            ))
+            .await?;
+        if row.is_some() {
+            resolved.push(event_id);
+        }
+    }
+    if !resolved.is_empty() {
+        let stream_ids = crate::repo::streams::stream_id_alloc::allocate_stream_ids(
+            txn,
+            UN_PARTIAL_STATED_EVENT_SEQUENCE,
+            resolved.len() as u32,
+        )
+        .await?;
+        for (event_id, stream_id) in resolved.iter().zip(&stream_ids) {
+            txn.execute_raw(stmt(
+                txn,
+                "INSERT INTO un_partial_stated_event_stream \
+                 (stream_id, instance_name, event_id, rejection_status_changed) \
+                 VALUES (?, ?, ?, false)",
+                vec![
+                    (*stream_id).into(),
+                    crate::repo::devices::DEFAULT_WRITER_INSTANCE.into(),
+                    event_id.as_str().into(),
+                ],
+            ))
+            .await?;
+            txn.execute_raw(stmt(
+                txn,
+                "DELETE FROM partial_state_events WHERE event_id = ?",
+                vec![event_id.as_str().into()],
+            ))
+            .await?;
+        }
+        if let Some(last) = stream_ids.last() {
+            crate::repo::streams::stream_positions::advance_stream_position(
+                txn,
+                UN_PARTIAL_STATED_EVENT_STREAM,
+                crate::repo::devices::DEFAULT_WRITER_INSTANCE,
+                *last,
+                true,
+            )
+            .await?;
+        }
+    }
+    let remaining = txn
+        .query_one_raw(stmt(
+            txn,
+            "SELECT 1 FROM partial_state_events WHERE room_id = ? LIMIT 1",
+            vec![room_id.into()],
+        ))
+        .await?
+        .is_some();
+    if remaining {
+        return Ok(None);
+    }
+
+    txn.execute_raw(stmt(
+        txn,
+        "DELETE FROM partial_state_rooms_servers WHERE room_id = ?",
+        vec![room_id.into()],
+    ))
+    .await?;
+    txn.execute_raw(stmt(
+        txn,
+        "DELETE FROM partial_state_rooms WHERE room_id = ?",
+        vec![room_id.into()],
+    ))
+    .await?;
+    let stream_id = crate::repo::streams::stream_id_alloc::allocate_stream_ids(
+        txn,
+        UN_PARTIAL_STATED_ROOM_SEQUENCE,
+        1,
+    )
+    .await?[0];
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO un_partial_stated_room_stream (stream_id, instance_name, room_id) \
+         VALUES (?, ?, ?)",
+        vec![
+            stream_id.into(),
+            crate::repo::devices::DEFAULT_WRITER_INSTANCE.into(),
+            room_id.into(),
+        ],
+    ))
+    .await?;
+    crate::repo::streams::stream_positions::advance_stream_position(
+        txn,
+        UN_PARTIAL_STATED_ROOM_STREAM,
+        crate::repo::devices::DEFAULT_WRITER_INSTANCE,
+        stream_id,
+        true,
+    )
+    .await?;
+    Ok(Some(stream_id))
+}
 
 fn stmt(db: &impl ConnectionTrait, sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     crate::repo::sql_stmt(db.get_database_backend(), sql, values)
@@ -634,6 +964,170 @@ async fn membership_deltas_in_window(
     Ok(deltas)
 }
 
+/// Whether an event row exists and is an outlier. Unlike `get_event_json`,
+/// this lets federation reprocess an outlier when its references arrive.
+pub async fn event_outlier(
+    db: &impl ConnectionTrait,
+    event_id: &str,
+) -> Result<Option<bool>, DbErr> {
+    let Some(row) = db
+        .query_one_raw(stmt(
+            db,
+            "SELECT outlier FROM events WHERE event_id = ?",
+            vec![event_id.into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(row.try_get_by_index(0)?))
+}
+
+/// Persist an inbound event whose prev/auth/state references are not all in
+/// the timeline yet. Outliers have no state group and do not move current
+/// state or either DAG frontier; their edges remain available for the later
+/// de-outliering pass. Returns the event stream ordering, or the existing one
+/// when this was a duplicate delivery.
+pub async fn persist_outlier_txn(
+    txn: &DatabaseTransaction,
+    item: &crate::repo::persist::EventToPersist,
+) -> Result<i64, DbErr> {
+    let event = &item.event;
+    let for_update = matches!(
+        txn.get_database_backend(),
+        DatabaseBackend::Postgres | DatabaseBackend::MySql
+    );
+    txn.query_one_raw(stmt(
+        txn,
+        if for_update {
+            "SELECT 1 FROM rooms WHERE room_id = ? FOR UPDATE"
+        } else {
+            "SELECT 1 FROM rooms WHERE room_id = ?"
+        },
+        vec![event.room_id.as_str().into()],
+    ))
+    .await?;
+    if let Some(row) = txn
+        .query_one_raw(stmt(
+            txn,
+            "SELECT stream_ordering FROM events WHERE event_id = ?",
+            vec![event.event_id.as_str().into()],
+        ))
+        .await?
+    {
+        return row.try_get_by_index(0);
+    }
+    let stream_ordering = crate::repo::events::allocate_stream_ids_txn(
+        txn,
+        crate::repo::events::EVENTS_STREAM_SEQ,
+        1,
+    )
+    .await?[0];
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO events \
+         (topological_ordering, event_id, type, room_id, outlier, depth, \
+          origin_server_ts, received_ts, sender, contains_url, instance_name, \
+          stream_ordering, state_key, rejection_reason, soft_failed) \
+         VALUES (?, ?, ?, ?, true, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        vec![
+            item.depth.into(),
+            event.event_id.as_str().into(),
+            event.event_type.as_str().into(),
+            event.room_id.as_str().into(),
+            item.depth.into(),
+            event.origin_server_ts.into(),
+            crate::repo::auth::now_ms().into(),
+            event.sender.as_str().into(),
+            event.content.get("url").is_some().into(),
+            crate::repo::devices::DEFAULT_WRITER_INSTANCE.into(),
+            stream_ordering.into(),
+            event.state_key.as_deref().map_or_else(
+                || sea_orm::Value::from(None::<String>),
+                sea_orm::Value::from,
+            ),
+            item.soft_failed.into(),
+        ],
+    ))
+    .await?;
+    let json = serde_json::to_string(&item.pdu_json)
+        .map_err(|error| DbErr::Custom(format!("pdu_json: {error}")))?;
+    txn.execute_raw(stmt(
+        txn,
+        "INSERT INTO event_json (event_id, room_id, internal_metadata, json, format_version) \
+         VALUES (?, ?, '{}', ?, 2)",
+        vec![
+            event.event_id.as_str().into(),
+            event.room_id.as_str().into(),
+            json.into(),
+        ],
+    ))
+    .await?;
+    let edges: Vec<(String, String, Option<String>, bool)> = item
+        .prev_events
+        .iter()
+        .map(|prev| {
+            (
+                event.event_id.clone(),
+                prev.clone(),
+                Some(event.room_id.clone()),
+                false,
+            )
+        })
+        .collect();
+    crate::repo::rooms::insert_event_edges(txn, &edges).await?;
+    if let Some(prev_state) = &item.prev_state_events {
+        let state_edges: Vec<(String, String, String)> = prev_state
+            .iter()
+            .map(|prev| (event.event_id.clone(), event.room_id.clone(), prev.clone()))
+            .collect();
+        crate::repo::rooms::insert_event_prev_state(txn, &state_edges).await?;
+    }
+    let auth_edges: Vec<(String, String, String)> = item
+        .auth_events
+        .iter()
+        .map(|auth| (event.event_id.clone(), event.room_id.clone(), auth.clone()))
+        .collect();
+    crate::repo::rooms::insert_event_auth_edges(txn, &auth_edges).await?;
+    let inputs = [crate::repo::rooms::ChainCoverInput {
+        event_id: event.event_id.clone(),
+        event_type: event.event_type.clone(),
+        state_key: event.state_key.clone().unwrap_or_default(),
+        auth_event_ids: item.auth_events.clone(),
+    }];
+    let links =
+        crate::repo::rooms::calculate_chain_cover_index_for_events(txn, &event.room_id, &inputs)
+            .await?;
+    crate::repo::rooms::persist_chain_cover_index(txn, &links).await?;
+    Ok(stream_ordering)
+}
+
+/// Remove the two row representations which normal persist re-inserts when
+/// an outlier's references become complete. Edges and chain cover are kept:
+/// their inserts are idempotent and they describe the same signed PDU.
+pub async fn prepare_outlier_for_repersist_txn(
+    txn: &DatabaseTransaction,
+    event_id: &str,
+) -> Result<bool, DbErr> {
+    let deleted = txn
+        .execute_raw(stmt(
+            txn,
+            "DELETE FROM events WHERE event_id = ? AND outlier",
+            vec![event_id.into()],
+        ))
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    txn.execute_raw(stmt(
+        txn,
+        "DELETE FROM event_json WHERE event_id = ?",
+        vec![event_id.into()],
+    ))
+    .await?;
+    Ok(true)
+}
+
 /// Persist a new state group (delta from `prev_group` or full
 /// `current_state_ids`) and map `event_id` -> group. Used on event persist;
 /// the caller supplies the transaction. Mirrors Synapse `store_state_group`:
@@ -909,6 +1403,30 @@ pub async fn get_state_ids_for_event(
     state_for_group(db, group, &filter).await
 }
 
+/// State map after a historical event. State groups hold the state BEFORE
+/// their event, so an unrejected state event must be overlaid onto its group
+/// (Synapse `StateStorageController.get_state_after_event`).
+pub async fn get_state_after_event(
+    db: &impl ConnectionTrait,
+    event_id: &str,
+    filter: StateFilter,
+) -> Result<MutableStateMap<OwnedEventId>, DbErr> {
+    let mut state = get_state_ids_for_event(db, event_id, filter.clone()).await?;
+    let event = events::Entity::find_by_id(event_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(format!("events: {event_id}")))?;
+    if event.rejection_reason.is_none()
+        && let Some(state_key) = event.state_key
+        && filter_wants(&filter, &event.event_type, &state_key)
+    {
+        let event_id = OwnedEventId::try_from(event_id)
+            .map_err(|error| DbErr::Custom(format!("event_id: {error}")))?;
+        state.insert((event.event_type, state_key), event_id);
+    }
+    Ok(state)
+}
+
 /// Batch variant of [`get_state_ids_for_event`] for timeline pagination.
 pub async fn get_state_ids_for_events(
     db: &impl ConnectionTrait,
@@ -1052,6 +1570,7 @@ mod tests {
             include_str!("../migrations/0400_rooms.sql"),
             include_str!("../migrations/0500_events.sql"),
             include_str!("../migrations/0600_state.sql"),
+            include_str!("../migrations/0700_state_dag.sql"),
             include_str!("../migrations/0700_streams.sql"),
             include_str!("../migrations/1900_membership_projection.sql"),
         ] {
@@ -1287,6 +1806,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_after_event_overlays_only_unrejected_state() {
+        let db = test_db().await;
+        db.execute_unprepared(
+            "INSERT INTO events (topological_ordering, event_id, type, room_id, outlier, depth, \
+             stream_ordering, state_key) VALUES (1, '$name', 'm.room.name', '!r:hs', false, 0, \
+             10, '')",
+        )
+        .await
+        .unwrap();
+        let txn = db.begin().await.unwrap();
+        store_state_group(
+            &txn,
+            "$name",
+            "!r:hs",
+            None,
+            None,
+            Some(StateMap::from([(key("m.room.name", ""), eid("before"))])),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        let before = get_state_ids_for_event(&db, "$name", StateFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(before[&key("m.room.name", "")], eid("before"));
+        let after = get_state_after_event(&db, "$name", StateFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(after[&key("m.room.name", "")], eid("name"));
+
+        db.execute_unprepared(
+            "UPDATE events SET rejection_reason = 'rejected' WHERE event_id = '$name'",
+        )
+        .await
+        .unwrap();
+        let rejected = get_state_after_event(&db, "$name", StateFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(rejected[&key("m.room.name", "")], eid("before"));
+
+        let filtered = get_state_after_event(
+            &db,
+            "$name",
+            StateFilter {
+                types: vec![(Some("m.room.topic".to_owned()), None)],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(filtered.is_empty());
+    }
+
+    #[tokio::test]
     async fn long_delta_chains_collapse_to_full_groups() {
         let db = test_db().await;
         let txn = db.begin().await.unwrap();
@@ -1409,5 +1982,96 @@ mod tests {
         let (pos, deltas) = get_all_current_state_deltas(&db, 3, 5, 100).await.unwrap();
         assert_eq!(pos, 5);
         assert!(deltas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_state_is_durable_and_advances_per_event() {
+        let db = test_db().await;
+        for (id, ordering) in [("$one", 1), ("$two", 2)] {
+            insert_event(&db, id, ordering).await;
+            let txn = db.begin().await.unwrap();
+            store_state_group(&txn, id, "!r:hs", None, None, Some(StateMap::new()))
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+        let txn = db.begin().await.unwrap();
+        stage_partial_state_room_txn(
+            &txn,
+            "!r:hs",
+            "remote.example",
+            "$join",
+            41,
+            &["other.example".to_owned()],
+        )
+        .await
+        .unwrap();
+        stage_partial_state_events_txn(&txn, "!r:hs", &["$one".to_owned(), "$two".to_owned()])
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let staged = get_partial_state_room(&db, "!r:hs").await.unwrap().unwrap();
+        assert_eq!(staged.device_lists_stream_id, 41);
+        assert_eq!(staged.join_event_id.as_deref(), Some("$join"));
+        assert_eq!(staged.joined_via, "remote.example");
+        assert_eq!(
+            get_partial_state_servers_at_join(&db, "!r:hs")
+                .await
+                .unwrap(),
+            ["other.example", "remote.example"]
+        );
+        assert_eq!(get_un_partial_stated_rooms_token(&db).await.unwrap(), 0);
+
+        let txn = db.begin().await.unwrap();
+        assert_eq!(
+            advance_partial_state_room_txn(&txn, "!r:hs", &["$one".to_owned()])
+                .await
+                .unwrap(),
+            None
+        );
+        txn.commit().await.unwrap();
+        assert!(is_partial_state_room(&db, "!r:hs").await.unwrap());
+        assert!(!is_partial_state_event(&db, "$one").await.unwrap());
+        assert!(is_partial_state_event(&db, "$two").await.unwrap());
+        assert_eq!(get_un_partial_stated_rooms_token(&db).await.unwrap(), 0);
+
+        let txn = db.begin().await.unwrap();
+        assert_eq!(
+            advance_partial_state_room_txn(&txn, "!r:hs", &["$two".to_owned()])
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        txn.commit().await.unwrap();
+        assert!(!is_partial_state_room(&db, "!r:hs").await.unwrap());
+        assert!(
+            get_partial_state_servers_at_join(&db, "!r:hs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(get_un_partial_stated_rooms_token(&db).await.unwrap(), 1);
+        assert_eq!(
+            get_un_partial_stated_rooms_between(
+                &db,
+                0,
+                1,
+                &["!r:hs".to_owned(), "!other:hs".to_owned()],
+            )
+            .await
+            .unwrap(),
+            HashSet::from(["!r:hs".to_owned()])
+        );
+        let event_streams = db
+            .query_one_raw(stmt(
+                &db,
+                "SELECT COUNT(*) FROM un_partial_stated_event_stream",
+                Vec::new(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event_streams.try_get_by_index::<i64>(0).unwrap(), 2);
     }
 }

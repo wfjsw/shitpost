@@ -947,8 +947,8 @@ pub async fn allocate_stream_ids_txn(
 #[derive(Clone, Debug)]
 pub struct SearchHit {
     pub event: StoredEvent,
-    /// Portable stand-in for `rank(matchinfo(...))` / `ts_rank_cd`: the number
-    /// of query words that prefix-match a token of the indexed value.
+    /// Native `ts_rank_cd` / FTS match rank when the backend provides one;
+    /// otherwise the portable word-prefix score.
     pub rank: f64,
     /// Synapse's `"{origin_server_ts},{stream_ordering}"` pagination token.
     pub pagination_token: String,
@@ -1031,6 +1031,75 @@ pub fn plain_text_topic(event_content: &serde_json::Value) -> Option<String> {
     topic.as_str().map(str::to_owned)
 }
 
+/// The native index available on this connection. The plain `event_search`
+/// table remains the portable fallback and the source of all non-FTS columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDialect {
+    Postgres,
+    SqliteMatchInfo,
+    SqliteBm25,
+    Portable,
+}
+
+struct EventSearchQuery {
+    from_sql: &'static str,
+    where_sql: String,
+    args: Vec<sea_orm::Value>,
+    rank_sql: String,
+    rank_args: Vec<sea_orm::Value>,
+    words: Vec<String>,
+}
+
+/// Detect the optional native index on every call (the repositories keep no
+/// process-local schema cache). Existing installations without the additive
+/// FTS migration retain the portable LIKE path.
+async fn event_search_dialect(db: &impl ConnectionTrait) -> Result<SearchDialect, DbErr> {
+    match db.get_database_backend() {
+        sea_orm::DbBackend::Postgres => {
+            let row = db
+                .query_one_raw(stmt(
+                    db,
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = 'event_search' \
+                     AND column_name = 'vector')",
+                    Vec::new(),
+                ))
+                .await?;
+            let available = row
+                .map(|row| row.try_get_by_index::<bool>(0))
+                .transpose()?
+                .unwrap_or(false);
+            Ok(if available {
+                SearchDialect::Postgres
+            } else {
+                SearchDialect::Portable
+            })
+        }
+        sea_orm::DbBackend::Sqlite => {
+            let row = db
+                .query_one_raw(stmt(
+                    db,
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' \
+                     AND name = 'event_search_fts'",
+                    Vec::new(),
+                ))
+                .await?;
+            let Some(row) = row else {
+                return Ok(SearchDialect::Portable);
+            };
+            let create_sql: String = row.try_get_by_index(0)?;
+            // matchinfo is the FTS3/4 auxiliary function; FTS5 exposes bm25.
+            // Both accept the same MATCH query and are ranked natively.
+            Ok(if create_sql.to_ascii_lowercase().contains("fts5") {
+                SearchDialect::SqliteBm25
+            } else {
+                SearchDialect::SqliteMatchInfo
+            })
+        }
+        _ => Ok(SearchDialect::Portable),
+    }
+}
+
 /// Query tokens for a search term, lowercased like [`searchable_value_for_index`].
 fn search_query_words(search_term: &str) -> Vec<String> {
     search_term
@@ -1041,20 +1110,21 @@ fn search_query_words(search_term: &str) -> Vec<String> {
         .collect()
 }
 
-/// Shared `event_search` clause builder: room set, key set, word prefixes, and
-/// the portable rank expression. Returns `(where_sql, args, rank_sql, words)`.
+/// Shared `event_search` query builder: native match, room set, key set, word
+/// prefixes, and the corresponding native or portable rank expression.
 fn event_search_clauses(
+    dialect: SearchDialect,
     room_ids: &[String],
     keys: &[String],
     search_term: &str,
-) -> (String, Vec<sea_orm::Value>, String, Vec<String>) {
+) -> EventSearchQuery {
     let words = search_query_words(search_term);
     let mut where_parts: Vec<String> = Vec::new();
     let mut args: Vec<sea_orm::Value> = Vec::new();
     // Synapse skips the room filter past 500 rooms and filters afterwards.
     if !room_ids.is_empty() && room_ids.len() < 500 {
         let placeholders = room_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        where_parts.push(format!("room_id IN ({placeholders})"));
+        where_parts.push(format!("s.room_id IN ({placeholders})"));
         for room_id in room_ids {
             args.push(sea_orm::Value::from(room_id.clone()));
         }
@@ -1064,7 +1134,7 @@ fn event_search_clauses(
         // carries more than one indexed field, so match it as a set.
         let placeholders = keys
             .iter()
-            .map(|_| "key LIKE ?")
+            .map(|_| "s.key LIKE ?")
             .collect::<Vec<_>>()
             .join(" OR ");
         where_parts.push(format!("({placeholders})"));
@@ -1072,32 +1142,127 @@ fn event_search_clauses(
             args.push(sea_orm::Value::from(format!("%{key}%")));
         }
     }
-    // Every query word must prefix-match some token of the indexed value.
-    // Tokens are alphanumeric and space-joined, so `word%` covers the first
-    // token and `% word%` every later one (the same cut as
-    // `repo::directory::search_user_dir`).
-    let mut rank_terms: Vec<String> = Vec::new();
-    for word in &words {
-        where_parts.push("(value LIKE ? OR value LIKE ?)".to_owned());
-        args.push(sea_orm::Value::from(format!("{word}%")));
-        args.push(sea_orm::Value::from(format!("% {word}%")));
-        rank_terms.push("(CASE WHEN value LIKE ? THEN 1 ELSE 0 END)".to_owned());
-        rank_terms.push("(CASE WHEN value LIKE ? THEN 1 ELSE 0 END)".to_owned());
+
+    let from_sql;
+    let rank_sql;
+    let mut rank_args = Vec::new();
+    match dialect {
+        SearchDialect::Postgres => {
+            from_sql = "event_search AS s";
+            // `websearch_to_tsquery` turns a hyphenated term into a phrase
+            // (`needle-debug <-> needle <-> debug`), which is not the
+            // portable all-word prefix behavior. Tokenize exactly as the
+            // index does and make each word a prefix lexeme.
+            let ts_query = words
+                .iter()
+                .map(|word| format!("{word}:*"))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            where_parts.push("s.vector @@ to_tsquery('english', ?)".to_owned());
+            args.push(ts_query.clone().into());
+            rank_sql = "ts_rank_cd(s.vector, to_tsquery('english', ?))".to_owned();
+            rank_args.push(ts_query.into());
+        }
+        SearchDialect::SqliteMatchInfo | SearchDialect::SqliteBm25 => {
+            from_sql = "event_search_fts \
+                        CROSS JOIN event_search AS s ON s.event_id = event_search_fts.event_id";
+            // Keep the existing all-word prefix semantics. Tokens contain only
+            // alphanumeric characters, so quoting is sufficient on FTS4/5.
+            let match_query = words
+                .iter()
+                .map(|word| format!("\"{word}\"*"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            where_parts.push("event_search_fts MATCH ?".to_owned());
+            args.push(match_query.into());
+            if dialect == SearchDialect::SqliteMatchInfo {
+                rank_sql = "matchinfo(event_search_fts)".to_owned();
+            } else {
+                // bm25 is lower-is-better; SearchIndexResult is descending rank.
+                rank_sql = "-bm25(event_search_fts)".to_owned();
+            }
+        }
+        SearchDialect::Portable => {
+            from_sql = "event_search AS s";
+            // Every query word must prefix-match some token of the indexed value.
+            // Tokens are alphanumeric and space-joined, so `word%` covers the first
+            // token and `% word%` every later one.
+            let mut rank_terms: Vec<String> = Vec::new();
+            for word in &words {
+                where_parts.push("(s.value LIKE ? OR s.value LIKE ?)".to_owned());
+                args.push(sea_orm::Value::from(format!("{word}%")));
+                args.push(sea_orm::Value::from(format!("% {word}%")));
+                rank_terms.push("(CASE WHEN s.value LIKE ? THEN 1 ELSE 0 END)".to_owned());
+                rank_terms.push("(CASE WHEN s.value LIKE ? THEN 1 ELSE 0 END)".to_owned());
+                rank_args.push(sea_orm::Value::from(format!("{word}%")));
+                rank_args.push(sea_orm::Value::from(format!("% {word}%")));
+            }
+            rank_sql = if rank_terms.is_empty() {
+                "0".to_owned()
+            } else {
+                rank_terms.join(" + ")
+            };
+        }
     }
     if words.is_empty() {
         where_parts.push("1 = 0".to_owned());
     }
-    let rank_sql = if rank_terms.is_empty() {
-        "0".to_owned()
-    } else {
-        rank_terms.join(" + ")
-    };
     let where_sql = if where_parts.is_empty() {
         "1 = 1".to_owned()
     } else {
         where_parts.join(" AND ")
     };
-    (where_sql, args, rank_sql, words)
+    EventSearchQuery {
+        from_sql,
+        where_sql,
+        args,
+        rank_sql,
+        rank_args,
+        words,
+    }
+}
+
+/// Synapse's SQLite `rank(matchinfo(...))` helper (storage/engines/sqlite.py),
+/// evaluated here so no connection-local UDF registration is required.
+fn sqlite_matchinfo_rank(matchinfo: &[u8]) -> f64 {
+    fn word(bytes: &[u8], index: usize) -> Option<u32> {
+        let offset = index.checked_mul(4)?;
+        Some(u32::from_ne_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    }
+
+    let Some(phrases) = word(matchinfo, 0).map(|value| value as usize) else {
+        return 0.0;
+    };
+    let Some(columns) = word(matchinfo, 1).map(|value| value as usize) else {
+        return 0.0;
+    };
+    let mut score = 0.0;
+    for phrase in 0..phrases {
+        for column in 0..columns {
+            let base = 2usize.saturating_add((phrase * columns + column).saturating_mul(3));
+            let hits = word(matchinfo, base).unwrap_or(0);
+            let total = word(matchinfo, base + 1).unwrap_or(0);
+            if hits > 0 && total > 0 {
+                score += f64::from(hits) / f64::from(total);
+            }
+        }
+    }
+    score
+}
+
+fn search_hit_rank(row: &sea_orm::QueryResult, dialect: SearchDialect) -> Result<f64, DbErr> {
+    if dialect == SearchDialect::SqliteMatchInfo {
+        let matchinfo: Vec<u8> = row.try_get_by_index(0)?;
+        return Ok(sqlite_matchinfo_rank(&matchinfo));
+    }
+    Ok(row
+        .try_get_by_index::<i64>(0)
+        .map(|rank| rank as f64)
+        .or_else(|_| row.try_get_by_index::<f64>(0))
+        .or_else(|_| row.try_get_by_index::<f32>(0).map(f64::from))
+        .unwrap_or(0.0))
 }
 
 /// Load the hits' events, dropping redacted, missing, rejected, outlier and
@@ -1152,21 +1317,29 @@ fn needs_room_post_filter(room_ids: &[String]) -> bool {
 async fn search_count(
     db: &impl ConnectionTrait,
     room_ids: &[String],
-    where_sql: &str,
-    args: Vec<sea_orm::Value>,
+    query: &EventSearchQuery,
 ) -> Result<u32, DbErr> {
     if !needs_room_post_filter(room_ids) {
-        let count_sql = format!("SELECT COUNT(*) FROM event_search WHERE {where_sql}");
-        let rows = db.query_all_raw(stmt(db, &count_sql, args)).await?;
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM {} WHERE {}",
+            query.from_sql, query.where_sql
+        );
+        let rows = db
+            .query_all_raw(stmt(db, &count_sql, query.args.clone()))
+            .await?;
         let count: i64 = rows
             .first()
             .map(|row| row.try_get_by_index(0).unwrap_or(0))
             .unwrap_or(0);
         return Ok(count.max(0) as u32);
     }
-    let count_sql =
-        format!("SELECT room_id, COUNT(*) FROM event_search WHERE {where_sql} GROUP BY room_id");
-    let rows = db.query_all_raw(stmt(db, &count_sql, args)).await?;
+    let count_sql = format!(
+        "SELECT s.room_id, COUNT(*) FROM {} WHERE {} GROUP BY s.room_id",
+        query.from_sql, query.where_sql
+    );
+    let rows = db
+        .query_all_raw(stmt(db, &count_sql, query.args.clone()))
+        .await?;
     let wanted: std::collections::HashSet<&str> = room_ids.iter().map(String::as_str).collect();
     let mut count: u64 = 0;
     for row in rows {
@@ -1187,35 +1360,37 @@ pub async fn search_msgs(
     search_term: &str,
     keys: &[String],
 ) -> Result<SearchIndexResult, DbErr> {
-    let (where_sql, args, rank_sql, words) = event_search_clauses(room_ids, keys, search_term);
+    let dialect = event_search_dialect(db).await?;
+    let query = event_search_clauses(dialect, room_ids, keys, search_term);
 
-    // Rank arguments mirror the LIKE pairs pushed inside the WHERE clause.
-    let mut rank_args: Vec<sea_orm::Value> = Vec::new();
-    for word in &words {
-        rank_args.push(sea_orm::Value::from(format!("{word}%")));
-        rank_args.push(sea_orm::Value::from(format!("% {word}%")));
-    }
-
+    // FTS4's matchinfo is a blob, so its Synapse-compatible numeric rank is
+    // computed below and the 500-row cut is applied after that sort. The other
+    // dialects rank numerically in SQL.
+    let order_limit_sql = if dialect == SearchDialect::SqliteMatchInfo {
+        ""
+    } else {
+        "ORDER BY rank DESC LIMIT 500"
+    };
     let sql = format!(
-        "SELECT {rank_sql} AS rank, room_id, event_id, origin_server_ts, stream_ordering \
-         FROM event_search WHERE {where_sql} ORDER BY rank DESC LIMIT 500"
+        "SELECT {} AS rank, s.room_id, s.event_id, s.origin_server_ts, s.stream_ordering \
+         FROM {} WHERE {} {order_limit_sql}",
+        query.rank_sql, query.from_sql, query.where_sql
     );
-    let mut query_args = rank_args.clone();
-    query_args.extend(args.clone());
+    let mut query_args = query.rank_args.clone();
+    query_args.extend(query.args.clone());
     let rows = db.query_all_raw(stmt(db, &sql, query_args)).await?;
     let wanted: HashSet<&str> = room_ids.iter().map(String::as_str).collect();
     let post_filter = needs_room_post_filter(room_ids);
     let mut hits = Vec::new();
     for row in rows {
-        // The rank column is an integer sum of `CASE WHEN` terms on SQLite and
-        // a numeric expression on PostgreSQL; accept either shape.
-        let rank = row
-            .try_get_by_index::<i64>(0)
-            .map(|rank| rank as f64)
-            .or_else(|_| row.try_get_by_index::<f64>(0))
-            .unwrap_or(0.0);
+        let rank = search_hit_rank(&row, dialect)?;
         let room_id: String = row.try_get_by_index(1)?;
-        if post_filter && !wanted.contains(room_id.as_str()) {
+        // FTS4 is capped after the native numeric sort below, exactly where
+        // Synapse applies its SQL LIMIT (before the 500-room post-filter).
+        if dialect != SearchDialect::SqliteMatchInfo
+            && post_filter
+            && !wanted.contains(room_id.as_str())
+        {
             continue;
         }
         hits.push((
@@ -1226,12 +1401,24 @@ pub async fn search_msgs(
             row.try_get_by_index::<i64>(4).unwrap_or(0),
         ));
     }
+    if dialect == SearchDialect::SqliteMatchInfo {
+        hits.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(500);
+        if post_filter {
+            hits.retain(|(_, room_id, _, _, _)| wanted.contains(room_id.as_str()));
+        }
+    }
     let results = load_search_hits(db, hits).await?;
-    let count = search_count(db, room_ids, &where_sql, args).await?;
+    let count = search_count(db, room_ids, &query).await?;
 
     Ok(SearchIndexResult {
         results,
-        highlights: words,
+        highlights: query.words,
         count,
     })
 }
@@ -1247,25 +1434,21 @@ pub async fn search_rooms(
     limit: u32,
     pagination_token: Option<&str>,
 ) -> Result<SearchIndexResult, DbErr> {
-    let (where_sql, mut args, rank_sql, words) = event_search_clauses(room_ids, keys, search_term);
-
-    let mut rank_args: Vec<sea_orm::Value> = Vec::new();
-    for word in &words {
-        rank_args.push(sea_orm::Value::from(format!("{word}%")));
-        rank_args.push(sea_orm::Value::from(format!("% {word}%")));
-    }
+    let dialect = event_search_dialect(db).await?;
+    let query = event_search_clauses(dialect, room_ids, keys, search_term);
 
     // The count clause keeps the base filter only (Synapse's `count_clauses`).
-    let count = search_count(db, room_ids, &where_sql, args.clone()).await?;
+    let count = search_count(db, room_ids, &query).await?;
 
-    let mut where_sql = where_sql;
+    let mut where_sql = query.where_sql.clone();
+    let mut args = query.args.clone();
     if let Some(token) = pagination_token {
         let (ts, stream) = token
             .split_once(',')
             .and_then(|(ts, stream)| Some((ts.parse::<i64>().ok()?, stream.parse::<i64>().ok()?)))
             .ok_or_else(|| DbErr::Custom("Invalid pagination token".to_owned()))?;
         where_sql.push_str(
-            " AND (origin_server_ts < ? OR (origin_server_ts = ? AND stream_ordering < ?))",
+            " AND (s.origin_server_ts < ? OR (s.origin_server_ts = ? AND s.stream_ordering < ?))",
         );
         args.push(sea_orm::Value::from(ts));
         args.push(sea_orm::Value::from(ts));
@@ -1273,11 +1456,12 @@ pub async fn search_rooms(
     }
 
     let sql = format!(
-        "SELECT {rank_sql} AS rank, room_id, event_id, origin_server_ts, stream_ordering \
-         FROM event_search WHERE {where_sql} \
-         ORDER BY origin_server_ts DESC, stream_ordering DESC LIMIT ?"
+        "SELECT {} AS rank, s.room_id, s.event_id, s.origin_server_ts, s.stream_ordering \
+         FROM {} WHERE {} \
+         ORDER BY s.origin_server_ts DESC, s.stream_ordering DESC LIMIT ?",
+        query.rank_sql, query.from_sql, where_sql
     );
-    let mut query_args = rank_args;
+    let mut query_args = query.rank_args.clone();
     query_args.extend(args);
     query_args.push(sea_orm::Value::from(i64::from(limit)));
     let rows = db.query_all_raw(stmt(db, &sql, query_args)).await?;
@@ -1285,11 +1469,7 @@ pub async fn search_rooms(
     let post_filter = needs_room_post_filter(room_ids);
     let mut hits = Vec::new();
     for row in rows {
-        let rank = row
-            .try_get_by_index::<i64>(0)
-            .map(|rank| rank as f64)
-            .or_else(|_| row.try_get_by_index::<f64>(0))
-            .unwrap_or(0.0);
+        let rank = search_hit_rank(&row, dialect)?;
         let room_id: String = row.try_get_by_index(1)?;
         if post_filter && !wanted.contains(room_id.as_str()) {
             continue;
@@ -1306,7 +1486,7 @@ pub async fn search_rooms(
 
     Ok(SearchIndexResult {
         results,
-        highlights: words,
+        highlights: query.words,
         count,
     })
 }
@@ -1434,6 +1614,47 @@ mod tests {
         db
     }
 
+    /// Apply the optional SQLite FTS migration. The repository tests' usual
+    /// semicolon splitter is extended to keep each trigger body intact.
+    async fn apply_native_search(db: &DatabaseConnection, fts5: bool) {
+        let migration = include_str!("../migrations/0520_events_fts.sql.sqlite");
+        let migration = if fts5 {
+            migration.replacen("USING fts4", "USING fts5", 1)
+        } else {
+            migration.to_owned()
+        };
+        let body = migration
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut statements = Vec::new();
+        let mut current = String::new();
+        let mut trigger = false;
+        for part in body.split(';') {
+            current.push_str(part);
+            current.push(';');
+            let trimmed = current.trim();
+            if trimmed.trim_matches(';').trim().is_empty() {
+                current.clear();
+                continue;
+            }
+            if !trigger && trimmed.starts_with("CREATE TRIGGER") {
+                trigger = true;
+            }
+            if !trigger || trimmed.ends_with("END;") {
+                statements.push(trimmed.to_owned());
+                current.clear();
+                trigger = false;
+            }
+        }
+        for statement in statements {
+            db.execute_unprepared(&statement)
+                .await
+                .expect("FTS migration");
+        }
+    }
+
     /// One persisted timeline event, written straight to `events` +
     /// `event_json`. `repo::persist::persist_events_txn` is an unimplemented
     /// seam (open data gap), and the handler tests seed the same way — what is
@@ -1504,6 +1725,25 @@ mod tests {
         ))
         .await
         .expect("event_json row");
+    }
+
+    async fn seed_search_event(
+        db: &DatabaseConnection,
+        n: &str,
+        ts: i64,
+        topo: i64,
+        stream: i64,
+        text: &str,
+    ) {
+        seed_event(db, n, ts, topo, stream).await;
+        let value = searchable_value_for_index(text).replace('\'', "''");
+        db.execute_unprepared(&format!(
+            "INSERT INTO event_search (event_id, room_id, sender, key, value, \
+             origin_server_ts, stream_ordering) \
+             VALUES ('${n}', '!r:hs', '@a:hs', 'content.body', '{value}', {ts}, {stream})"
+        ))
+        .await
+        .expect("event_search row");
     }
 
     async fn insert_redaction(db: &DatabaseConnection, redaction_id: &str, redacts: &str) {
@@ -2297,6 +2537,108 @@ mod tests {
         );
         assert_eq!(searchable_value_for_index(""), "");
         assert_eq!(searchable_value_for_index("  \t...  "), "");
+    }
+
+    #[tokio::test]
+    async fn sqlite_fts4_uses_native_rank_and_recent_cursors() {
+        let db = test_db().await;
+        apply_native_search(&db, false).await;
+        seed_search_event(&db, "repeat", 1000, 1, 1, "needle needle").await;
+        seed_search_event(&db, "single", 2000, 2, 2, "needle elsewhere").await;
+        let rooms = vec!["!r:hs".to_owned()];
+        let keys = vec!["content.body".to_owned()];
+
+        let ranked = search_msgs(&db, &rooms, "needle", &keys).await.unwrap();
+        assert_eq!(ranked.count, 2);
+        assert_eq!(ranked.highlights, ["needle"]);
+        assert_eq!(ranked.results.len(), 2);
+        assert_eq!(ranked.results[0].event.event.event_id().as_str(), "$repeat");
+        assert!(
+            ranked.results[0].rank > ranked.results[1].rank,
+            "matchinfo rewards the repeated term: {:?}",
+            ranked
+                .results
+                .iter()
+                .map(|hit| hit.rank)
+                .collect::<Vec<_>>()
+        );
+
+        let first = search_rooms(&db, &rooms, "needle", &keys, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(first.count, 2);
+        assert_eq!(first.results[0].event.event.event_id().as_str(), "$single");
+        let second = search_rooms(
+            &db,
+            &rooms,
+            "needle",
+            &keys,
+            1,
+            Some(&first.results[0].pagination_token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.results[0].event.event.event_id().as_str(), "$repeat");
+
+        // The canonical-table triggers keep the native index aligned with the
+        // same updates/deletes used by persistence and retention.
+        db.execute_unprepared(
+            "UPDATE event_search SET value = 'needle needle needle' WHERE event_id = '$single'",
+        )
+        .await
+        .unwrap();
+        let updated = search_msgs(&db, &rooms, "needle", &keys).await.unwrap();
+        assert_eq!(
+            updated.results[0].event.event.event_id().as_str(),
+            "$single"
+        );
+        db.execute_unprepared("DELETE FROM event_search WHERE event_id = '$repeat'")
+            .await
+            .unwrap();
+        let deleted = search_msgs(&db, &rooms, "needle", &keys).await.unwrap();
+        assert_eq!(deleted.count, 1);
+        assert_eq!(deleted.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_fts5_uses_native_bm25_rank() {
+        let db = test_db().await;
+        apply_native_search(&db, true).await;
+        seed_search_event(&db, "repeat", 1000, 1, 1, "needle needle").await;
+        seed_search_event(&db, "single", 2000, 2, 2, "needle elsewhere").await;
+
+        let ranked = search_msgs(
+            &db,
+            &["!r:hs".to_owned()],
+            "needle",
+            &["content.body".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ranked.results.len(), 2);
+        assert_eq!(ranked.results[0].event.event.event_id().as_str(), "$repeat");
+        assert!(ranked.results[0].rank > ranked.results[1].rank);
+    }
+
+    #[tokio::test]
+    async fn portable_like_fallback_keeps_search_response_shape() {
+        let db = test_db().await;
+        seed_search_event(&db, "hit", 1000, 1, 1, "Needle elsewhere").await;
+        let result = search_msgs(
+            &db,
+            &["!r:hs".to_owned()],
+            "need",
+            &["content.body".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.count, 1);
+        assert_eq!(result.highlights, ["need"]);
+        assert_eq!(result.results.len(), 1);
+        assert!(result.results[0].rank > 0.0);
+        assert_eq!(result.results[0].pagination_token, "1000,1");
+        assert_eq!(result.results[0].event.event.event_id().as_str(), "$hit");
     }
 
     #[tokio::test]

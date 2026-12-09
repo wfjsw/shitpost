@@ -617,8 +617,10 @@ pub async fn generate_login_token(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
 /// token (with `get_login_token` because `generateLoginToken` is served), and
 /// application-service are the always-present flows. `m.login.sso` is
 /// prepended with every configured provider, which is what Synapse does for
-/// each registered SSO module. LDAP adds no flow of its own: it answers the
-/// password flow.
+/// each registered SSO module. An OIDC issuer also advertises the OAuth/MAS
+/// compatibility flow with its discovered authorization endpoint; SSO remains
+/// available to OAuth-aware legacy clients. LDAP adds no flow of its own: it
+/// answers the password flow.
 pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let _request = parse::<get_login_types::v3::Request>(request, &[])?;
     let mut flows = credentials::login_flows();
@@ -629,6 +631,7 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
         _ => true,
     });
     let providers = sso_providers(ctx);
+    let oauth_flow_index = usize::from(!providers.is_empty());
     if !providers.is_empty() {
         flows.insert(
             0,
@@ -638,6 +641,15 @@ pub async fn get_login_flows(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
                     .into_iter()
                     .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
                     .collect::<Vec<_>>(),
+            }),
+        );
+    }
+    if ctx.config.idp.is_oidc_enabled() {
+        flows.insert(
+            oauth_flow_index,
+            serde_json::json!({
+                "type": "m.login.oauth",
+                "authorization_url": crate::idp::oidc::authorization_url(ctx).await?,
             }),
         );
     }
@@ -963,13 +975,14 @@ pub async fn check_username_availability(
 ///
 /// Synapse: synapse/rest/client/login.py:LoginRestServlet +
 /// handlers/auth.py:validate_login + `_complete_login`. Password,
-/// `m.login.token` (plus 3pid identifiers), and
+/// `m.login.token` (plus 3pid identifiers), `m.login.oauth` (the one-shot
+/// token minted by the OIDC mapping callback), and
 /// `m.login.application_service` are the credential types. Failed attempts
 /// charge a Redis leaky bucket keyed on the canonical account (or the
 /// `(medium, address)` 3pid) — never on the raw identifier spelling.
 pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let raw = request.clone();
-    let body = body_json(&request)?;
+    let mut body = body_json(&request)?;
 
     // No `type` is `M_MISSING_PARAM`: the typed parse would otherwise fail as
     // `M_BAD_JSON`, and since MSC3757 there is no fallback to password
@@ -996,6 +1009,12 @@ pub async fn login(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     }
     match login_type.as_str() {
         "m.login.password" | "m.login.token" => {}
+        "m.login.oauth" if ctx.config.idp.is_oidc_enabled() => {
+            // The OIDC callback has already mapped/provisioned the subject and
+            // minted the one-shot token. Consume that exact credential so the
+            // external-id and IdP-session ids survive into the local session.
+            body["type"] = JsonValue::String("m.login.token".to_owned());
+        }
         "m.login.application_service" => {
             return login_via_appservice(ctx, &raw, &request, &body, should_issue_refresh_token)
                 .await;

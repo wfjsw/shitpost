@@ -216,6 +216,8 @@ async fn prepare(
     prev_state_events: Option<Vec<String>>,
     state: &StateMap<String>,
     outlier: bool,
+    room_version: &str,
+    room_creator: Option<&str>,
 ) -> Result<HistoricalEvent> {
     let sender: ruma::OwnedUserId = spec
         .sender
@@ -265,7 +267,23 @@ async fn prepare(
     // Only the batch state auths the batch (MSC2716 §"state_events_at_start");
     // pass exactly the auth set ruma's state-independent rules expect.
     let auth_state = event_auth::filter_auth_state(rules, &event, state)?;
-    event_auth::check_auth_rules_for_event(ctx, &event, &auth_state, &prev_events, None).await?;
+    let legacy_creator_meta = room_version != "org.matrix.msc2716v3"
+        && event_auth::is_historical_event_type(&event.event_type)
+        && Some(event.sender.as_str()) == room_creator;
+    if legacy_creator_meta {
+        // `check_auth_rules_for_event` also enforces the newer historical
+        // power level for the three MSC2716 type names. Older room versions
+        // instead authorize creator-sent meta events as ordinary custom
+        // non-state events. No type-specific rules distinguish insertion and
+        // batch from m.room.message in those versions.
+        let mut ordinary = event.clone();
+        ordinary.event_type = "m.room.message".to_owned();
+        event_auth::check_auth_rules_for_event(ctx, &ordinary, &auth_state, &prev_events, None)
+            .await?;
+    } else {
+        event_auth::check_auth_rules_for_event(ctx, &event, &auth_state, &prev_events, None)
+            .await?;
+    }
 
     let mut state_after = state.clone();
     if let Some(state_key) = &event.state_key {
@@ -288,6 +306,25 @@ async fn prepare(
         batch_event_id: None,
         batch_id: None,
     })
+}
+
+/// Authorize one synthetic insertion/batch event. MSC2716's dedicated room
+/// version uses the `historical` power level. In older room versions the
+/// events also have their historical meaning when sent by the room creator;
+/// accepting that case is what lets an AS import into an existing room which
+/// predates the new power-level field.
+async fn check_meta_event_auth(
+    ctx: &Ctx,
+    event: &EventBase,
+    state: &StateMap<String>,
+    rules: &RoomVersionRules,
+    room_version: &str,
+    room_creator: Option<&str>,
+) -> Result<()> {
+    if room_version != "org.matrix.msc2716v3" && Some(event.sender.as_str()) == room_creator {
+        return Ok(());
+    }
+    event_auth::check_historical_power_level(ctx, event, state, rules).await
 }
 
 fn next_batch_id() -> String {
@@ -371,15 +408,10 @@ async fn replay_batch(ctx: &Ctx, room_id: &str, batch_id: &str) -> Result<Option
     let base_insertion_event_id = ctx
         .database
         .query_all_raw(query(
-            "SELECT event_id FROM event_edges WHERE room_id = ? AND prev_event_id = ? \
+            "SELECT event_id FROM event_edges WHERE room_id = ? \
              AND event_id IN (SELECT event_id FROM events WHERE room_id = ? AND batch_id = ? \
                               AND type = 'm.room.insertion')",
-            vec![
-                room_id.into(),
-                batch_id.into(),
-                room_id.into(),
-                batch_id.into(),
-            ],
+            vec![room_id.into(), room_id.into(), batch_id.into()],
         ))
         .await
         .map_err(db)?
@@ -434,7 +466,6 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         )
     })?;
     let requested_batch_id = query_param(query, "batch_id").filter(|id| !id.is_empty());
-    let requested_batch_id_present = requested_batch_id.is_some();
 
     // `PUT` is idempotent on the batch id: a retry replays the first answer.
     if request.method() == http::Method::PUT
@@ -471,7 +502,8 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         .await
         .map_err(db)?
         .ok_or_else(|| ApiError::not_found("Room not found"))?;
-    let rules = event_auth::room_version_rules(room.room_version.as_deref().unwrap_or("11"))?;
+    let room_version = room.room_version.as_deref().unwrap_or("11");
+    let rules = event_auth::room_version_rules(room_version)?;
 
     if !repo::room_batch::is_timeline_event(&ctx.database, &room_id, &prev_event_id)
         .await
@@ -481,15 +513,20 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             "prev_event {prev_event_id} does not exist, or is an outlier"
         )));
     }
-    // POST only connects to an existing batch; PUT may open a new chain id,
-    // which is what makes its retry (same `?batch_id`) replay instead of
-    // minting another batch.
+    // POST connects to an existing batch whenever `batch_id` is present. PUT
+    // additionally permits a client-chosen id to open a new chain, which is
+    // what makes its idempotent first request work.
+    let existing_insertion = match &requested_batch_id {
+        Some(batch_id) => {
+            repo::room_batch::insertion_event_for_batch_id(&ctx.database, &room_id, batch_id)
+                .await
+                .map_err(db)?
+        }
+        None => None,
+    };
     if request.method() != http::Method::PUT
-        && let Some(batch_id) = &requested_batch_id
-        && repo::room_batch::insertion_event_for_batch_id(&ctx.database, &room_id, batch_id)
-            .await
-            .map_err(db)?
-            .is_none()
+        && requested_batch_id.is_some()
+        && existing_insertion.is_none()
     {
         return Err(ApiError::invalid_param(
             "No insertion event corresponds to the given ?batch_id",
@@ -514,8 +551,7 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     // floats beside the room, but its state edges start from the live ones
     // (state events in the batch then supersede the tips they name). Outliers
     // carry the same starting set but never move the extremities.
-    let state_dag =
-        shitpost_core::room_version::is_state_dag(room.room_version.as_deref().unwrap_or("11"));
+    let state_dag = shitpost_core::room_version::is_state_dag(room_version);
     let mut state_extremities: Option<Vec<String>> = if state_dag {
         Some(
             repo::rooms::get_state_forward_extremities_for_room(&ctx.database, &room_id)
@@ -544,6 +580,8 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             state_extremities.clone(),
             &batch_state,
             true,
+            room_version,
+            room.creator.as_deref(),
         )
         .await?;
         outlier_prev = vec![prepared_event.event.event_id.clone()];
@@ -563,9 +601,10 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
     let next_batch_id = next_batch_id();
     let batch_id = requested_batch_id.unwrap_or_else(|| next_batch_id.clone());
 
-    // First batch only: a base insertion event hanging off prev_event_id.
+    // A newly opened chain needs a base insertion event hanging off
+    // prev_event_id. Continuations already have that insertion point.
     let mut base_insertion_event_id = None;
-    if !requested_batch_id_present {
+    if existing_insertion.is_none() {
         let spec = NewEvent {
             event_type: "m.room.insertion".to_owned(),
             sender: session.user_id.to_string(),
@@ -586,10 +625,19 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             state_extremities.clone(),
             &batch_state_at_chain,
             false,
+            room_version,
+            room.creator.as_deref(),
         )
         .await?;
-        event_auth::check_historical_power_level(ctx, &base.event, &batch_state_at_chain, &rules)
-            .await?;
+        check_meta_event_auth(
+            ctx,
+            &base.event,
+            &batch_state_at_chain,
+            &rules,
+            room_version,
+            room.creator.as_deref(),
+        )
+        .await?;
         base.insertion_event_id = Some(base.event.event_id.clone());
         base.batch_id = Some(batch_id.clone());
         base_insertion_event_id = Some(base.event.event_id.clone());
@@ -615,10 +663,19 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         state_extremities.clone(),
         &batch_state_at_chain,
         false,
+        room_version,
+        room.creator.as_deref(),
     )
     .await?;
-    event_auth::check_historical_power_level(ctx, &insertion.event, &batch_state_at_chain, &rules)
-        .await?;
+    check_meta_event_auth(
+        ctx,
+        &insertion.event,
+        &batch_state_at_chain,
+        &rules,
+        room_version,
+        room.creator.as_deref(),
+    )
+    .await?;
     let insertion_event_id = insertion.event.event_id.clone();
 
     let last_ts = events
@@ -641,6 +698,8 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
             state_extremities.clone(),
             &chain_state,
             false,
+            room_version,
+            room.creator.as_deref(),
         )
         .await?;
         if let Some(state_key) = &prepared_event.event.state_key {
@@ -674,9 +733,19 @@ pub async fn batch_send(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respon
         state_extremities.clone(),
         &chain_state,
         false,
+        room_version,
+        room.creator.as_deref(),
     )
     .await?;
-    event_auth::check_historical_power_level(ctx, &batch_event.event, &chain_state, &rules).await?;
+    check_meta_event_auth(
+        ctx,
+        &batch_event.event,
+        &chain_state,
+        &rules,
+        room_version,
+        room.creator.as_deref(),
+    )
+    .await?;
     let batch_event_id = batch_event.event.event_id.clone();
     chain.push(batch_event);
 
@@ -1288,6 +1357,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first, second);
+        let base = first["base_insertion_event_id"]
+            .as_str()
+            .expect("a new PUT chain has a base insertion");
+        assert_eq!(prevs(&db, base).await, vec![PREV.to_owned()]);
+        assert_eq!(
+            event_json(&db, base).await["content"]["next_batch_id"],
+            json!("idem")
+        );
         // Nothing was minted twice.
         assert_eq!(
             scalar_i64(
@@ -1470,6 +1547,45 @@ mod tests {
 
         set_historical_level(&db, 100, 100).await;
         call(&ctx, "", "as-token", body()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_room_creator_can_import_without_historical_power_level() {
+        let db = test_db().await;
+        seed_room(&db).await;
+        let ctx = test_ctx(db.clone()).await;
+
+        // Existing room versions give MSC2716's meta events meaning when the
+        // room creator sends them; they do not require the later `historical`
+        // power-level field. Keep ordinary event sending at level zero.
+        db.execute_unprepared(&format!(
+            "UPDATE rooms SET creator = '@as:example.org' WHERE room_id = '{ROOM}'"
+        ))
+        .await
+        .unwrap();
+        let mut create = event_json(&db, "$create").await;
+        create["content"]["creator"] = json!("@as:example.org");
+        db.execute_unprepared(&format!(
+            "UPDATE event_json SET json = '{}' WHERE event_id = '$create'",
+            create.to_string().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+        let mut power_levels = event_json(&db, "$pl").await;
+        let content = power_levels["content"].as_object_mut().unwrap();
+        content.remove("historical");
+        content["users"]["@as:example.org"] = json!(0);
+        db.execute_unprepared(&format!(
+            "UPDATE event_json SET json = '{}' WHERE event_id = '$pl'",
+            power_levels.to_string().replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+
+        let response = call(&ctx, "", "as-token", body()).await.unwrap();
+        assert!(response["base_insertion_event_id"].is_string());
+        assert!(response["insertion_event_id"].is_string());
+        assert!(response["batch_event_id"].is_string());
     }
 
     const DAG_ROOM: &str = "!dag:example.org";

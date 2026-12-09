@@ -116,6 +116,16 @@ async fn fetch_discovery(ctx: &Ctx, issuer: &str) -> Result<Discovery> {
     })
 }
 
+/// The configured issuer's authorization endpoint for the `m.login.oauth`
+/// compatibility flow. This deliberately comes from the same cached discovery
+/// document as the SSO redirect rather than being derived from the issuer.
+pub async fn authorization_url(ctx: &Ctx) -> Result<String> {
+    let issuer = ctx.config.idp.oidc_issuer.as_deref().ok_or_else(|| {
+        ApiError::unrecognized("Legacy authentication is in use on this homeserver.")
+    })?;
+    Ok(fetch_discovery(ctx, issuer).await?.authorization_endpoint)
+}
+
 /// Fetch the JWKS for `uri` through the cache.
 async fn jwks_document(ctx: &Ctx, uri: &str) -> Result<JsonValue> {
     let key = format!("jwks:{uri}");
@@ -747,7 +757,7 @@ mod e2e {
     }
 
     #[tokio::test]
-    async fn happy_login_grants_token_session_and_permission() {
+    async fn happy_oauth_login_grants_token_session_and_permission() {
         let op = start_op(SIGNING_N, SIGNING_KEY).await;
         let ctx = ctx_for(&op, true).await;
         repo::identity::grant_permission(
@@ -775,7 +785,7 @@ mod e2e {
                 &ctx,
                 post_request(
                     "/_matrix/client/v3/login",
-                    &json!({ "type": "m.login.token", "token": token }),
+                    &json!({ "type": "m.login.oauth", "token": token }),
                 ),
             )
             .await
@@ -1056,7 +1066,7 @@ mod e2e {
     }
 
     #[tokio::test]
-    async fn login_flows_advertise_sso_only_when_enabled() {
+    async fn login_flows_advertise_oauth_and_sso_only_when_enabled() {
         let op = start_op(SIGNING_N, SIGNING_KEY).await;
         let mut ctx = ctx_for(&op, true).await;
         ctx.config.idp.oidc_issuer = None;
@@ -1079,6 +1089,7 @@ mod e2e {
             .filter_map(|flow| flow["type"].as_str())
             .collect();
         assert!(!types.contains(&"m.login.sso"));
+        assert!(!types.contains(&"m.login.oauth"));
 
         ctx.config.idp.oidc_issuer = Some(op.issuer.clone());
         let json = ok_json(
@@ -1094,5 +1105,15 @@ mod e2e {
         .await;
         assert_eq!(json["flows"][0]["type"], "m.login.sso");
         assert_eq!(json["flows"][0]["identity_providers"][0]["id"], "oidc");
+        let oauth = json["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|flow| flow["type"] == "m.login.oauth")
+            .expect("OAuth flow");
+        assert_eq!(
+            oauth["authorization_url"],
+            format!("{}/authorize", op.issuer)
+        );
     }
 }

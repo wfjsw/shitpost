@@ -80,17 +80,21 @@ async fn event_stream(ctx: &Ctx, request: HttpRequest<Bytes>, peeking: bool) -> 
         .filter(|limit| *limit > 0)
         .unwrap_or(10);
 
-    // Long-poll on the room's stream position, like /sync. The wait carries
-    // the same `MAX_WAIT` ceiling as `/sync`, so a runaway `timeout=` cannot
-    // pin a worker any longer than the long-poll contract allows.
+    // Long-poll on the same process-local/Redis stream hints as /sync. The
+    // outer timer keeps a short poll short even when the helper's fallback
+    // interval (five seconds with Redis) is longer than the requested wait.
     let wait = Duration::from_millis(timeout).min(super::MAX_WAIT);
-    let deadline = std::time::Instant::now() + wait;
     let mut now = current_token(ctx).await?;
-    if !wait.is_zero() {
-        while from.as_ref() == Some(&now) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            now = current_token(ctx).await?;
+    if !wait.is_zero() && from.as_ref() == Some(&now) {
+        if let Ok(waited) = tokio::time::timeout(
+            wait,
+            super::wait_for_stream_progress(ctx, &from, &now, wait),
+        )
+        .await
+        {
+            waited?;
         }
+        now = current_token(ctx).await?;
     }
 
     let from_key = from
@@ -1219,6 +1223,97 @@ mod tests {
             json!("@alice:example.org")
         );
         assert_eq!(presence[0]["content"]["presence"], json!("online"));
+    }
+
+    /// The token returned by `initialSync` seeds `/events`; a committed event
+    /// hint wakes that long-poll immediately rather than at the old 500 ms tick.
+    #[tokio::test]
+    async fn events_wake_from_an_initial_sync_token_without_polling() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "A").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_event(
+            &db,
+            "$join",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.member",
+            Some("@alice:example.org"),
+            json!({"membership": "join"}),
+            1,
+        )
+        .await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        seed_state_group(&db, 1, "!room:example.org", "$join", &["$join"]).await;
+
+        let response = initial_sync(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/initialSync?limit=1",
+                Some("alice-token"),
+            ),
+        )
+        .await
+        .expect("initialSync");
+        let snapshot = body_json(response).await;
+        assert!(snapshot["rooms"].is_array(), "v1 rooms remain an array");
+        let from = snapshot["end"]
+            .as_str()
+            .expect("initialSync end")
+            .to_owned();
+
+        let started = tokio::time::Instant::now();
+        let waiting = get_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v3/events?from={from}&timeout=2000"),
+                Some("alice-token"),
+            ),
+        );
+        let publish = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            seed_event(
+                &db,
+                "$wake",
+                "!room:example.org",
+                "@alice:example.org",
+                "m.room.message",
+                None,
+                json!({"msgtype": "m.text", "body": "wake"}),
+                1001,
+            )
+            .await;
+            db.execute_unprepared(
+                "UPDATE stream_sequences SET last_id = 1001 \
+                 WHERE stream_name = 'events_stream_seq'",
+            )
+            .await
+            .expect("advance events frontier");
+            seed_state_group(&db, 2, "!room:example.org", "$join", &["$wake"]).await;
+            ctx.notify.publish("events");
+        };
+        let (response, ()) = tokio::join!(waiting, publish);
+        let body = body_json(response.expect("getEvents")).await;
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hint woke the poll in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(body["chunk"].as_array().expect("chunk").len(), 1);
+        assert_eq!(body["chunk"][0]["event_id"], json!("$wake"));
+        assert_ne!(body["end"], json!(from));
     }
 
     /// MSC4140: the sender of a delayed event sees `unsigned.delay_id`

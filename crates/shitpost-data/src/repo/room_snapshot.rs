@@ -406,10 +406,22 @@ async fn restore_impl(
         let Some(rows) = tables.get(*table).and_then(Value::as_array) else {
             continue;
         };
-        let sql = format!(
-            "INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, ?::jsonb) \
+        let sql = if *table == "event_search" {
+            // PostgreSQL generated columns reject every value supplied by
+            // jsonb_populate_record, including NULL. List the base columns so
+            // the restored `vector` is recomputed from the restored `value`.
+            "INSERT INTO event_search \
+             (event_id, room_id, sender, key, value, origin_server_ts, stream_ordering) \
+             SELECT event_id, room_id, sender, key, value, origin_server_ts, stream_ordering \
+             FROM jsonb_populate_record(NULL::event_search, ?::jsonb) \
              ON CONFLICT DO NOTHING"
-        );
+                .to_owned()
+        } else {
+            format!(
+                "INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, ?::jsonb) \
+                 ON CONFLICT DO NOTHING"
+            )
+        };
         for row in rows {
             db.execute_raw(sql_stmt(
                 DbBackend::Postgres,

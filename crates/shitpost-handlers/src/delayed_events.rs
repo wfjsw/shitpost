@@ -103,8 +103,10 @@ async fn authenticate(ctx: &Ctx, request: &HttpRequest<Bytes>) -> Result<Session
     crate::auth::login::authenticate_route(ctx, request).await
 }
 
-/// Delayed events are hidden from users whose switch (global or per-user)
-/// disables MSC4140.
+/// Both stable and unstable delayed-event routes are hidden from users whose
+/// switch (global or per-user) disables MSC4140. A per-user row overrides the
+/// global switch in either direction; a disabled route fails with the stable
+/// scheduling error, `403 M_FORBIDDEN`, on either spelling.
 async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
     if !crate::experimental_features::enabled(
         &ctx.database,
@@ -142,6 +144,10 @@ fn self_region(ctx: &Ctx) -> String {
         .as_ref()
         .map(|cluster| cluster.self_region().to_owned())
         .unwrap_or_default()
+}
+
+fn is_unstable_route(path: &str) -> bool {
+    path.starts_with("/_matrix/client/unstable/org.matrix.msc4140/")
 }
 
 /// `400` oversized-delay error. MSC4140's unstable route carries the
@@ -276,9 +282,8 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         .filter(|delay| *delay > 0)
         .ok_or_else(|| ApiError::bad_json("delay_ms must be a positive integer"))?;
     if delay_ms > ctx.config.delayed_events.max_delay_ms {
-        let unstable = path.contains("/unstable/org.matrix.msc4140/");
         return Err(delay_too_large(
-            unstable,
+            is_unstable_route(&path),
             ctx.config.delayed_events.max_delay_ms,
         ));
     }
@@ -545,7 +550,14 @@ pub async fn update_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Res
                         return empty_action_response();
                     }
                 }
-                _ => return Err(conflict("Delayed event is finalised")),
+                // Restart differs from send/cancel: it never finalises the
+                // row, and every final outcome conflicts with it. A worker
+                // lease is not final, but its timer cannot be reset mid-send.
+                "sent" | "cancelled" | "error" => {
+                    return Err(conflict("Delayed event is finalised"));
+                }
+                "sending" => return Err(conflict("Delayed event is being sent")),
+                _ => return Err(ApiError::internal_error("unknown delayed status")),
             },
         }
     }
@@ -1520,6 +1532,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_user_gate_and_delay_errcodes_follow_the_route_family() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO per_user_experimental_features (user_id, feature, enabled) \
+                 VALUES ('@alice:example.org', 'org.matrix.msc4140', FALSE)",
+            )
+            .await
+            .unwrap();
+        let families = [
+            (
+                "/_matrix/client/v3",
+                "/_matrix/client/v1",
+                "M_DELAY_TOO_LARGE",
+            ),
+            (
+                "/_matrix/client/unstable/org.matrix.msc4140",
+                "/_matrix/client/unstable/org.matrix.msc4140",
+                "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE",
+            ),
+        ];
+
+        for (schedule_base, management_base, _) in families {
+            let schedule = send_delayed_event(
+                &ctx,
+                request(
+                    Method::PUT,
+                    &format!(
+                        "{schedule_base}/rooms/!room:example.org/delayed_event/m.room.message/gated"
+                    ),
+                    "alice-token",
+                    Some(json!({"delay_ms": 100, "content": {"msgtype": "m.text"}})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(schedule.0.status_code, StatusCode::FORBIDDEN);
+            assert_eq!(schedule.errcode().as_str(), "M_FORBIDDEN");
+
+            let action = update_delayed_event(
+                &ctx,
+                request(
+                    Method::POST,
+                    &format!("{management_base}/delayed_events/missing/restart"),
+                    "alice-token",
+                    Some(json!({})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(action.0.status_code, StatusCode::FORBIDDEN);
+            assert_eq!(action.errcode().as_str(), "M_FORBIDDEN");
+
+            let get = get_delayed_event(
+                &ctx,
+                request(
+                    Method::GET,
+                    &format!("{management_base}/delayed_events/missing"),
+                    "alice-token",
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(get.0.status_code, StatusCode::FORBIDDEN);
+            assert_eq!(get.errcode().as_str(), "M_FORBIDDEN");
+        }
+
+        // The same row opts this user back in even with the global switch
+        // off. Reaching delay validation also checks the route-specific code.
+        ctx.config.delayed_events.enabled = false;
+        ctx.database
+            .execute_unprepared(
+                "UPDATE per_user_experimental_features SET enabled = TRUE \
+                 WHERE user_id = '@alice:example.org' AND feature = 'org.matrix.msc4140'",
+            )
+            .await
+            .unwrap();
+        for (schedule_base, management_base, delay_errcode) in families {
+            let delayed = send_delayed_event(
+                &ctx,
+                request(
+                    Method::PUT,
+                    &format!("{schedule_base}/rooms/!room:example.org/delayed_event/m.room.message/enabled"),
+                    "alice-token",
+                    Some(json!({"delay_ms": 10_001, "content": {"msgtype": "m.text"}})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(delayed.0.status_code, StatusCode::BAD_REQUEST);
+            assert!(matches!(&delayed.0.body, ErrorBody::Json(body)
+                if body["errcode"] == delay_errcode));
+
+            let action = update_delayed_event(
+                &ctx,
+                request(
+                    Method::POST,
+                    &format!("{management_base}/delayed_events/missing/restart"),
+                    "alice-token",
+                    Some(json!({})),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(action.0.status_code, StatusCode::NOT_FOUND);
+            assert_eq!(action.errcode().as_str(), "M_NOT_FOUND");
+
+            let get = get_delayed_event(
+                &ctx,
+                request(
+                    Method::GET,
+                    &format!("{management_base}/delayed_events/missing"),
+                    "alice-token",
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(get.0.status_code, StatusCode::NOT_FOUND);
+            assert_eq!(get.errcode().as_str(), "M_NOT_FOUND");
+        }
+    }
+
+    #[tokio::test]
     async fn per_user_cap_is_429_with_retry_after() {
         let ctx = test_ctx(test_db().await).await;
         seed_room_state(&ctx.database).await;
@@ -1597,26 +1735,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_is_idempotent_and_conflicts_with_send() {
+    async fn cancel_is_idempotent_and_conflicts_with_send_and_restart() {
         let ctx = test_ctx(test_db().await).await;
         seed_room_state(&ctx.database).await;
         let id = delay_id(schedule(&ctx, "cancel", 100).await.unwrap()).await;
+        let before = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             status_of(act(&ctx, &id, "cancel").await).await,
             StatusCode::OK
         );
+        let cancelled = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(cancelled.finalised_ts.is_some());
+        assert!(cancelled.event_id.is_none());
+        assert!(cancelled.error_json.is_none());
+        assert_eq!(cancelled.running_since, before.running_since);
+        assert_eq!(cancelled.due_ts, before.due_ts);
+
+        // Retrying cancel is a read-only idempotent success, not a restart.
         assert_eq!(
             status_of(act(&ctx, &id, "cancel").await).await,
             StatusCode::OK
         );
-        assert_eq!(
-            status_of(act(&ctx, &id, "send").await).await,
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            status_of(act(&ctx, &id, "restart").await).await,
-            StatusCode::CONFLICT
-        );
+        let retried = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.finalised_ts, cancelled.finalised_ts);
+        assert_eq!(retried.due_ts, cancelled.due_ts);
+
+        for action in ["send", "restart"] {
+            let error = act(&ctx, &id, action).await.unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::CONFLICT);
+            assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+        }
     }
 
     #[tokio::test]
@@ -1640,6 +1798,10 @@ mod tests {
         assert!(after.due_ts > before.due_ts);
         assert!(after.running_since >= before.running_since);
         assert!(after.due_ts >= after.running_since + 100);
+        assert_eq!(after.status, "scheduled");
+        assert!(after.finalised_ts.is_none());
+        assert_eq!(after.delay_ms, before.delay_ms);
+        assert_eq!(after.content_json, before.content_json);
 
         assert_eq!(
             status_of(act(&ctx, &id, "cancel").await).await,
@@ -1649,6 +1811,44 @@ mod tests {
             status_of(act(&ctx, &id, "restart").await).await,
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_matches_an_error_outcome_while_send_and_restart_conflict() {
+        let ctx = test_ctx(test_db().await).await;
+        seed_room_state(&ctx.database).await;
+        let id = delay_id(schedule(&ctx, "error-actions", 100).await.unwrap()).await;
+        let lease = repo::begin_send(&ctx.database, &id).await.unwrap().unwrap();
+        let error = json!({"errcode": "M_FORBIDDEN", "error": "send failed"});
+        assert!(
+            repo::finish(&ctx.database, &id, lease, "error", None, Some(&error))
+                .await
+                .unwrap()
+        );
+        let before = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // An error is already a cancel-compatible final outcome. Retrying
+        // cancel must not turn it into a fresh user cancellation or restart.
+        assert_eq!(
+            status_of(act(&ctx, &id, "cancel").await).await,
+            StatusCode::OK
+        );
+        let after = repo::get_for_user(&ctx.database, &id, "@alice:example.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, "error");
+        assert_eq!(after.error_json, Some(error.to_string()));
+        assert_eq!(after.finalised_ts, before.finalised_ts);
+        assert_eq!(after.due_ts, before.due_ts);
+        for action in ["send", "restart"] {
+            let error = act(&ctx, &id, action).await.unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::CONFLICT);
+            assert_eq!(error.errcode().as_str(), "M_UNKNOWN");
+        }
     }
 
     #[tokio::test]

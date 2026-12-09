@@ -842,6 +842,39 @@ pub async fn get_e2e_unused_fallback_key_types(
 // lifecycle
 // ---------------------------------------------------------------------------
 
+/// Mark a formerly dehydrated device's identity keys as an ordinary device's
+/// keys, preserving the key row and its original timestamp. Returns whether a
+/// key row was changed. The caller removes the `dehydrated_devices` metadata in
+/// the same transaction; one-time keys, fallback keys, and the to-device
+/// backlog deliberately survive rehydration.
+pub async fn mark_e2e_device_rehydrated(
+    db: &impl ConnectionTrait,
+    user_id: &str,
+    device_id: &str,
+) -> Result<bool, DbErr> {
+    let Some(row) = e2e_device_keys_json::Entity::find()
+        .filter(e2e_device_keys_json::Column::UserId.eq(user_id))
+        .filter(e2e_device_keys_json::Column::DeviceId.eq(device_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let mut keys = dict_from_value(parse_json_text(&row.key_json)?)?;
+    if keys.get("dehydrated").and_then(JsonValue::as_bool) == Some(false) {
+        return Ok(false);
+    }
+    keys.insert("dehydrated".to_owned(), JsonValue::Bool(false));
+    let model = e2e_device_keys_json::ActiveModel {
+        user_id: Set(row.user_id),
+        device_id: Set(row.device_id),
+        key_json: Set(json_text(&dict_value(&keys))?),
+        ..Default::default()
+    };
+    e2e_device_keys_json::Entity::update(model).exec(db).await?;
+    Ok(true)
+}
+
 /// Delete the device keys, one-time keys, and fallback keys of one device
 /// (device deletion / account deactivation), plus the `dehydrated_devices`
 /// row when this device was the user's dehydrated device. Call inside the

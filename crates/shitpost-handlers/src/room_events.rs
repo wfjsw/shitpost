@@ -40,6 +40,7 @@ use ruma::serde::Raw;
 use serde_json::{Value, json};
 use shitpost_core::types::{Session, StoredEvent};
 use shitpost_core::{ApiError, Result, RoomStreamToken, StreamInstances, StreamToken, TokenError};
+use shitpost_data::sea_orm::ConnectionTrait;
 use std::collections::{HashMap, HashSet};
 
 use crate::{Ctx, event_auth, message, visibility};
@@ -711,7 +712,8 @@ fn filter_to_sql(
 /// MSC2326 `labels` / `not_labels` out of the request, which ruma's
 /// `RoomEventFilter` drops (it has no such fields). Synapse reads the
 /// `org.matrix.labels` / `org.matrix.not_labels` spellings
-/// (`api/filtering.py:349-350`); the spec-flavoured spellings are accepted too.
+/// (`api/filtering.py:349-350`); bare `labels` / `not_labels` keys are ignored,
+/// matching Synapse.
 ///
 /// This is Synapse `Filter`'s labels pair (`api/filtering.py:349-350`), so it
 /// is the shared [`crate::sync::filter::LabelRule`].
@@ -1123,7 +1125,8 @@ async fn relate_page(
     let chunk = serialize_events(ctx, session.user_id.as_str(), &filtered, false).await?;
 
     let mut response = get_relating_events::v1::Response::new(chunk);
-    // The fixed bound the recursive query walks (Synapse relations.py:166).
+    // Keep Synapse's advertised minimum depth for wire compatibility; the
+    // traversal itself now continues through the complete reachable graph.
     if recurse {
         response.recursion_depth = Some(3u32.into());
     }
@@ -2232,13 +2235,29 @@ pub async fn redact_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
     deny_guest(&session)?;
     // The CS API body *is* the redaction's content, so a client-supplied
     // `redacts` is visible here before ruma narrows the request to `reason`.
-    let client_redacts = serde_json::from_slice::<Value>(request.body())
-        .ok()
-        .and_then(|body| {
-            body.get("redacts")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned)
-        });
+    let body_value = serde_json::from_slice::<Value>(request.body()).unwrap_or(Value::Null);
+    let client_redacts = body_value
+        .get("redacts")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let with_rel_types = body_value
+        .get("with_rel_types")
+        .or_else(|| body_value.get("org.matrix.msc3912.with_relations"))
+        .map(|value| {
+            let values = value.as_array().ok_or_else(|| {
+                ApiError::invalid_param("with_rel_types must be an array of strings")
+            })?;
+            values
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        ApiError::invalid_param("with_rel_types must be an array of strings")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let path = request.uri().path().to_owned();
     let request = parse_request::<redact_event::v3::Request>(
         request,
@@ -2353,33 +2372,100 @@ pub async fn redact_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Resp
             content.insert("redacts".to_owned(), json!(event_id));
         }
 
-        message::plan_client_event(
-            ctx,
-            &message::ClientEventRequest {
-                room_id,
-                sender,
-                device_id,
-                event_type: "m.room.redaction".to_owned(),
-                state_key: None,
-                content: Value::Object(content),
-                txn_id: Some(txn_id),
-                origin_server_ts: None,
-                // Rooms before v11 carry the target as the top-level
-                // `redacts` PDU field (checked in `message::build_pdu_json`
-                // against `rules.redaction.content_field_redacts`).
-                redacts: Some(event_id),
-                sticky_duration_ms: None,
-            },
-        )
-        .await
+        let mut plans = Vec::new();
+        plans.push(
+            message::plan_client_event(
+                ctx,
+                &message::ClientEventRequest {
+                    room_id: room_id.clone(),
+                    sender: sender.clone(),
+                    device_id: device_id.clone(),
+                    event_type: "m.room.redaction".to_owned(),
+                    state_key: None,
+                    content: Value::Object(content.clone()),
+                    txn_id: Some(txn_id),
+                    origin_server_ts: None,
+                    redacts: Some(event_id.clone()),
+                    sticky_duration_ms: None,
+                },
+            )
+            .await?,
+        );
+        // MSC3912: redact direct relations matching the requested types.
+        if !with_rel_types.is_empty() {
+            let mut args: Vec<shitpost_data::sea_orm::Value> = vec![event_id.clone().into()];
+            let wildcard = with_rel_types.iter().any(|value| value == "*");
+            let type_clause = if wildcard {
+                String::new()
+            } else {
+                let marks = with_rel_types
+                    .iter()
+                    .map(|value| {
+                        args.push(value.as_str().into());
+                        "?"
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" AND relation_type IN ({marks})")
+            };
+            let related = ctx
+                .database
+                .query_all_raw(shitpost_data::repo::sql_stmt(
+                    ctx.database.get_database_backend(),
+                    format!(
+                        "SELECT event_id FROM event_relations WHERE relates_to_id = ?{type_clause}"
+                    ),
+                    args,
+                ))
+                .await
+                .map_err(db)?;
+            for row in related {
+                let related_id: String = row.try_get_by_index(0).map_err(db)?;
+                if related_id == event_id {
+                    continue;
+                }
+                let mut related_content = serde_json::Map::new();
+                if let Some(reason) = &reason {
+                    related_content.insert("reason".to_owned(), json!(reason));
+                }
+                if rules.redaction.content_field_redacts {
+                    related_content.insert("redacts".to_owned(), json!(related_id));
+                }
+                let plan = message::plan_client_event(
+                    ctx,
+                    &message::ClientEventRequest {
+                        room_id: room_id.clone(),
+                        sender: sender.clone(),
+                        device_id: device_id.clone(),
+                        event_type: "m.room.redaction".to_owned(),
+                        state_key: None,
+                        content: Value::Object(related_content),
+                        txn_id: None,
+                        origin_server_ts: None,
+                        redacts: Some(related_id),
+                        sticky_duration_ms: None,
+                    },
+                )
+                .await;
+                // Insufficient permission on one related event is not fatal.
+                if let Ok(plan) = plan {
+                    plans.push(plan);
+                }
+            }
+        }
+        Ok::<_, ApiError>(plans)
     };
     let (status, body) =
-        crate::auth::txn::fetch_or_execute(ctx, &key, "PUT", &path, prepare, |db_txn, plan| {
+        crate::auth::txn::fetch_or_execute(ctx, &key, "PUT", &path, prepare, |db_txn, plans| {
             Box::pin(async move {
-                let result = message::persist_planned_client_event(db_txn, plan).await?;
-                let event_id = result
-                    .event_ids
-                    .first()
+                let mut first_event_id = None;
+                for plan in plans {
+                    let result = message::persist_planned_client_event(db_txn, plan).await?;
+                    if first_event_id.is_none() {
+                        first_event_id = result.event_ids.first().cloned();
+                    }
+                }
+                let event_id = first_event_id
                     .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?;
                 Ok((200, json!({ "event_id": event_id })))
             })
@@ -2555,9 +2641,8 @@ mod tests {
     use shitpost_cluster::Cluster;
     use shitpost_cluster::directory::MemoryDirectory;
     use shitpost_cluster::signer::{FederationSigner, KeyMaterial, OldKey, Signature};
-    use shitpost_data::sea_orm::{
-        ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
-    };
+    use shitpost_data::sea_orm::ConnectionTrait;
+    use shitpost_data::sea_orm::{ConnectOptions, Database, DatabaseConnection, TransactionTrait};
     use std::sync::{Arc, Mutex};
 
     async fn test_db() -> DatabaseConnection {
@@ -4204,7 +4289,7 @@ mod tests {
         assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
     }
 
-    /// `$m1` with a two-level reply chain hanging off it, all from Alice.
+    /// `$m1` with a six-event reply chain hanging off it, all from Alice.
     async fn seed_relation_chain(ctx: &Ctx) {
         standard_seed(&ctx.database).await;
         for (id, body, topo, stream) in [
@@ -4213,6 +4298,7 @@ mod tests {
             ("$deep", "deep", 22, 22),
             ("$beyond", "beyond", 23, 23),
             ("$past_bound", "past bound", 24, 24),
+            ("$unbounded", "unbounded", 25, 25),
         ] {
             seed_event(
                 &ctx.database,
@@ -4234,6 +4320,7 @@ mod tests {
             ("$deep", "$indirect"),
             ("$beyond", "$deep"),
             ("$past_bound", "$beyond"),
+            ("$unbounded", "$past_bound"),
         ] {
             ctx.database
                 .execute_unprepared(&format!(
@@ -4277,7 +4364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relation_pages_recurse_to_the_bound_and_report_the_depth() {
+    async fn relation_pages_recurse_through_the_complete_chain_and_report_the_depth() {
         let ctx = test_ctx(test_db().await).await;
         seed_relation_chain(&ctx).await;
 
@@ -4285,7 +4372,7 @@ mod tests {
             &ctx,
             request(
                 http::Method::GET,
-                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?recurse=true",
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1?recurse=true&limit=10",
                 Some("alice-token"),
                 None,
             ),
@@ -4294,11 +4381,18 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         let body = body_json(response).await;
-        // Direct plus the four recursive levels; the default direction is
-        // backwards, so the newest lands first.
+        // Backwards order puts the newest, deepest event first. $unbounded is
+        // the sixth row and was discarded by the former depth <= 3 walk.
         assert_eq!(
             chunk_ids(&body),
-            ["$past_bound", "$beyond", "$deep", "$indirect", "$direct"]
+            [
+                "$unbounded",
+                "$past_bound",
+                "$beyond",
+                "$deep",
+                "$indirect",
+                "$direct"
+            ]
         );
         assert_eq!(body["recursion_depth"], json!(3));
 
@@ -4307,7 +4401,7 @@ mod tests {
             &ctx,
             request(
                 http::Method::GET,
-                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1/m.in_reply_to?recurse=true",
+                "/_matrix/client/v1/rooms/!room:example.org/relations/$m1/m.in_reply_to?recurse=true&limit=10",
                 Some("alice-token"),
                 None,
             ),
@@ -4317,7 +4411,14 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(
             chunk_ids(&body),
-            ["$past_bound", "$beyond", "$deep", "$indirect", "$direct"]
+            [
+                "$unbounded",
+                "$past_bound",
+                "$beyond",
+                "$deep",
+                "$indirect",
+                "$direct"
+            ]
         );
 
         // `recurse=false` explicitly stays direct-only and omits the depth.
@@ -4357,7 +4458,7 @@ mod tests {
         .await
         .unwrap();
         let body = body_json(response).await;
-        assert_eq!(chunk_ids(&body), ["$past_bound"]);
+        assert_eq!(chunk_ids(&body), ["$unbounded"]);
         let prev = body["prev_batch"].as_str().expect("prev_batch").to_owned();
         assert!(body.get("next_batch").is_some());
 
@@ -4377,7 +4478,7 @@ mod tests {
         .await
         .unwrap();
         let body = body_json(response).await;
-        assert_eq!(chunk_ids(&body), ["$past_bound"]);
+        assert_eq!(chunk_ids(&body), ["$unbounded"]);
     }
 
     // -- send / redact ----------------------------------------------------
@@ -4408,6 +4509,85 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(body_json(response).await, json!({"event_id": "$m1"}));
+    }
+
+    /// MSC3912: a redaction may also redact direct related events; permission
+    /// failures on one related event do not abort the main redaction.
+    #[tokio::test]
+    async fn redaction_with_rel_types_redacts_related_events() {
+        let ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        seed_event(
+            &ctx.database,
+            "$edit",
+            "!room:example.org",
+            "@alice:example.org",
+            "m.room.message",
+            None,
+            json!({
+                "body": "* edited",
+                "msgtype": "m.text",
+                "m.new_content": {"body": "edited", "msgtype": "m.text"},
+                "m.relates_to": {"event_id": "$m1", "rel_type": "m.replace"}
+            }),
+            1010,
+            22,
+            22,
+        )
+        .await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO stream_sequences (stream_name, last_id) \
+                 VALUES ('events_stream_seq', 22) ON CONFLICT (stream_name) DO UPDATE SET last_id = 22",
+            )
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO event_relations (event_id, relates_to_id, relation_type) \
+                 VALUES ('$edit', '$m1', 'm.replace')",
+            )
+            .await
+            .unwrap();
+        let response = redact_event(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/rooms/!room:example.org/redact/$m1/redact-rel",
+                Some("alice-token"),
+                Some(json!({"with_rel_types": ["m.replace"]})),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let count: i64 = ctx
+            .database
+            .query_one_raw(shitpost_data::repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT COUNT(*) FROM events WHERE room_id = '!room:example.org' \
+                 AND type = 'm.room.redaction'",
+                [],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(count, 2);
+        let related_redaction: String = ctx
+            .database
+            .query_one_raw(shitpost_data::repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT redacts FROM redactions WHERE redacts = '$edit' LIMIT 1",
+                [],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(related_redaction, "$edit");
     }
 
     #[tokio::test]
@@ -5001,13 +5181,9 @@ mod tests {
         // Synapse stream.py:536-538 pushes ONLY the positive `labels` clause
         // into SQL ("applying the not_labels filter via a SQL query is
         // non-trivial") and leaves `not_labels` to `Filter.check_fields`
-        // after the query (pagination.py:686) — so it must not reach the SQL,
-        // where a `NOT EXISTS` would shrink the row count behind `LIMIT` and
-        // move the page's `end` token off Synapse's.
-        assert!(
-            sql.not_labels.is_empty(),
-            "not_labels is a post-filter, not a SQL clause"
-        );
+        // after the query (pagination.py:686). RoomEventFilterSql therefore
+        // has no negative-label field at all: NOT EXISTS would shrink the row
+        // count behind LIMIT and move the page's end token off Synapse's.
         // The clause must be non-empty so the pagination query actually
         // restricts (Synapse `stream.py:filter_to_clause`).
         let (clause, _args) = sql.to_sql();

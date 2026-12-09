@@ -123,19 +123,25 @@ fn ruma_response<T: ruma::api::OutgoingResponse>(response: T) -> Result<Response
 
 /// Parse one `device_data` object and validate its algorithm-tagged shape.
 ///
-/// The settled `m.dehydration.v2` algorithm name is normalised onto the
-/// unstable spelling ruma's enum knows before validation.
+/// The settled `m.dehydration.v1.olm` and `m.dehydration.v2` algorithm names
+/// are normalised onto the unstable spellings ruma's enum knows before
+/// validation.
 fn parse_device_data<T>(raw: &Raw<T>) -> Result<JsonValue> {
     let mut value: JsonValue = raw
         .deserialize_as()
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
-    if let Some(object) = value.as_object_mut()
-        && object.get("algorithm").and_then(JsonValue::as_str) == Some("m.dehydration.v2")
-    {
-        object.insert(
-            "algorithm".to_owned(),
-            JsonValue::String("org.matrix.msc3814.v2".to_owned()),
-        );
+    if let Some(object) = value.as_object_mut() {
+        let unstable = match object.get("algorithm").and_then(JsonValue::as_str) {
+            Some("m.dehydration.v1.olm") => Some("org.matrix.msc3814.v1.olm"),
+            Some("m.dehydration.v2") => Some("org.matrix.msc3814.v2"),
+            _ => None,
+        };
+        if let Some(unstable) = unstable {
+            object.insert(
+                "algorithm".to_owned(),
+                JsonValue::String(unstable.to_owned()),
+            );
+        }
     }
     let _: DehydratedDeviceData = serde_json::from_value(value.clone())
         .map_err(|error| ApiError::bad_json(error.to_string()))?;
@@ -382,15 +388,17 @@ pub async fn get_dehydrated_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Re
         .ok_or_else(|| ApiError::not_found("No dehydrated device"))?;
     let mut device_data: JsonValue = serde_json::from_str(&row.device_data)
         .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    // Storage normalises the algorithm to ruma's unstable spelling; the
-    // settled MSC name is what the client wrote and reads back.
-    if let Some(object) = device_data.as_object_mut()
-        && object.get("algorithm").and_then(JsonValue::as_str) == Some("org.matrix.msc3814.v2")
-    {
-        object.insert(
-            "algorithm".to_owned(),
-            JsonValue::String("m.dehydration.v2".to_owned()),
-        );
+    // Storage normalises algorithms to ruma's unstable spellings; the settled
+    // MSC names are what clients wrote and read back.
+    if let Some(object) = device_data.as_object_mut() {
+        let stable = match object.get("algorithm").and_then(JsonValue::as_str) {
+            Some("org.matrix.msc3814.v1.olm") => Some("m.dehydration.v1.olm"),
+            Some("org.matrix.msc3814.v2") => Some("m.dehydration.v2"),
+            _ => None,
+        };
+        if let Some(stable) = stable {
+            object.insert("algorithm".to_owned(), JsonValue::String(stable.to_owned()));
+        }
     }
     let device_data = Raw::<DehydratedDeviceData>::from_json(
         to_raw_value(&device_data).map_err(|error| ApiError::internal_error(error.to_string()))?,
@@ -973,6 +981,181 @@ mod tests {
         .await
         .unwrap();
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn put_maps_the_stable_v1_algorithm_both_ways() {
+        let ctx = test_ctx().await;
+        let (key, key_id) = seed_self_signing(&ctx).await;
+        let device = device_id();
+        let mut body = put_body(&device, &key, &key_id);
+        body["device_data"] = json!({
+            "algorithm": "m.dehydration.v1.olm",
+            "device_pickle": "pickle",
+        });
+
+        put_dehydrated_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                Some(body),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let user: ruma::OwnedUserId = USER.try_into().unwrap();
+        let stored = dehydrated_repo::get_dehydrated_device(&ctx.database, &user)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_data: JsonValue = serde_json::from_str(&stored.device_data).unwrap();
+        assert_eq!(stored_data["algorithm"], json!("org.matrix.msc3814.v1.olm"));
+
+        let metadata = body_json(
+            get_dehydrated_device(
+                &ctx,
+                request(
+                    http::Method::GET,
+                    "/_matrix/client/v3/dehydrated_device",
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            metadata["device_data"]["algorithm"],
+            json!("m.dehydration.v1.olm")
+        );
+        assert_eq!(metadata["device_data"]["device_pickle"], "pickle");
+    }
+
+    #[tokio::test]
+    async fn login_rehydrates_only_the_matching_device_and_preserves_its_state() {
+        let ctx = test_ctx().await;
+        let (key, key_id) = seed_self_signing(&ctx).await;
+        let device = device_id();
+        put_dehydrated_device(
+            &ctx,
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/dehydrated_device",
+                Some(put_body(&device, &key, &key_id)),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let user: ruma::OwnedUserId = USER.try_into().unwrap();
+        let mut messages = BTreeMap::new();
+        messages.insert(
+            OwnedDeviceId::from(device.as_str()),
+            json_dict(&json!({"type": "m.test", "sender": USER, "content": {"n": 1}})).unwrap(),
+        );
+        let mut per_user = BTreeMap::new();
+        per_user.insert(user.clone(), messages);
+        let txn = ctx.database.begin().await.unwrap();
+        to_device::add_local_messages_from_client_to_device_inbox(&txn, &per_user, "master")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        // An ordinary login under another ID must not consume the dehydrated
+        // device before its owner chooses to restore it.
+        let other = crate::auth::login::issue_session(
+            &ctx,
+            &user,
+            Some(&OwnedDeviceId::from("OTHER")),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.device_id, "OTHER");
+        assert!(
+            dehydrated_repo::get_dehydrated_device(&ctx.database, &user)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let issued = crate::auth::login::issue_session(
+            &ctx,
+            &user,
+            Some(&OwnedDeviceId::from(device.as_str())),
+            Some("rehydrated"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(issued.device_id, device);
+        let token = auth_repo::get_user_by_access_token(&ctx.database, &issued.access_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.user_id, USER);
+        assert_eq!(token.device_id.as_deref(), Some(device.as_str()));
+        assert!(
+            dehydrated_repo::get_dehydrated_device(&ctx.database, &user)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            devices::get_device(&ctx.database, &user, &OwnedDeviceId::from(device.as_str()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let stored = keys_repo::get_e2e_device_keys_for_cs_api(
+            &ctx.database,
+            [(USER.to_owned(), Some(device.clone()))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored.get(&(USER.to_owned(), device.clone())).unwrap()["dehydrated"],
+            json!(false)
+        );
+        assert!(
+            keys_repo::get_e2e_one_time_keys(
+                &ctx.database,
+                USER,
+                &device,
+                "signed_curve25519",
+                ["AAAAHQ"],
+            )
+            .await
+            .unwrap()
+            .contains_key("AAAAHQ")
+        );
+        assert_eq!(
+            keys_repo::get_e2e_unused_fallback_key_types(&ctx.database, USER, &device)
+                .await
+                .unwrap(),
+            vec!["signed_curve25519".to_owned()]
+        );
+
+        // Rehydration adopts the existing device; unlike PUT replacement and
+        // DELETE it must not throw away messages which the client has not read.
+        let (events, _) = dehydrated_repo::get_events(
+            &ctx.database,
+            &user,
+            &OwnedDeviceId::from(device.as_str()),
+            0,
+            i64::MAX,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["content"]["n"], 1);
     }
 
     #[tokio::test]

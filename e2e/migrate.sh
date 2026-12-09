@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS e2e_schema_migrations (
 );
 SQL
 
-for file in /migrations/*.sql; do
+# Shell glob order is deterministic: portable migrations first, then native
+# PostgreSQL additions. SQLite-only `.sql.sqlite` files stay off this runner.
+for file in /migrations/*.sql /migrations/*.sql.postgres; do
     name=$(basename "$file")
     if [ "$(psql -tAc "SELECT 1 FROM e2e_schema_migrations WHERE filename = '$name'")" = "1" ]; then
         echo "skipping $file (already applied)"

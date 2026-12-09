@@ -18,10 +18,10 @@ async fn run() -> anyhow::Result<()> {
     let database = shitpost_data::connect_from_env().await?;
     let ctx = Ctx::new(config, database).await?;
     let state = ServiceState::new(SERVICE, ctx);
-    shitpost_handlers::rooms::background::run(
-        state.ctx().database.clone(),
-        state.ctx().config.server_name.to_string(),
-    )
-    .await;
+    let database = state.ctx().database.clone();
+    let server_name = state.ctx().config.server_name.to_string();
+    tokio::spawn(async move {
+        shitpost_handlers::rooms::background::run(database, server_name).await;
+    });
     OperationServer::new(SERVICE).serve(state, routes()).await
 }

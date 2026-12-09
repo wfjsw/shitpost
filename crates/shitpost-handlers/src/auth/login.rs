@@ -1246,59 +1246,54 @@ pub async fn issue_session(
         ),
     };
 
-    repo::devices::store_device(
-        &ctx.database,
-        user_id,
-        &device_id,
-        initial_device_display_name,
-    )
-    .await
-    .map_err(db_err)?;
+    // Keep the device, rehydration, and token writes atomic. A login which
+    // explicitly reuses the dehydrated device's ID adopts that ordinary device
+    // rather than creating a replacement: its keys and to-device backlog stay
+    // intact, while the one-shot dehydration metadata is retired.
+    let txn = ctx.database.begin().await.map_err(db_err)?;
+    repo::devices::store_device(&txn, user_id, &device_id, initial_device_display_name)
+        .await
+        .map_err(db_err)?;
+    if let Some(dehydrated) = repo::dehydrated_devices::get_dehydrated_device(&txn, user_id)
+        .await
+        .map_err(db_err)?
+        && dehydrated.device_id == device_id.as_str()
+    {
+        repo::keys::mark_e2e_device_rehydrated(&txn, user_id.as_str(), device_id.as_str())
+            .await
+            .map_err(db_err)?;
+        repo::dehydrated_devices::delete_dehydrated_device_by_device_id(
+            &txn,
+            user_id.as_str(),
+            device_id.as_str(),
+        )
+        .await
+        .map_err(db_err)?;
+    }
 
     // Minted through `repo::auth::add_access_token_to_user`, which allocates
     // `access_tokens.id` from the `auth_id_seq` bump (`shitpost_access_token::
     // issue` leaves the id unset and the column is NOT NULL — see the report's
     // access-token gap). The token string is opaque random either way, and
-    // the row is what gives it power.
-    if !should_issue_refresh_token {
-        let access_token = mint_bearer(ctx, &ctx.database, user_id, TokenKind::Access, 24).await?;
-        repo::auth::add_access_token_to_user(
-            &ctx.database,
+    // the row is what gives it power. Refreshable sessions write both rows in
+    // the same transaction, so a crash cannot leave an access token whose
+    // refresh token was never written.
+    let (refresh_token, refresh_token_id) = if should_issue_refresh_token {
+        let refresh_token = mint_bearer(ctx, &txn, user_id, TokenKind::Refresh, 24).await?;
+        let refresh_token_id = repo::auth::add_refresh_token_to_user(
+            &txn,
             user_id.as_str(),
-            &access_token,
-            Some(device_id.as_str()),
-            None,
+            device_id.as_str(),
+            &refresh_token,
             None,
             None,
         )
         .await
         .map_err(db_err)?;
-        return Ok(IssuedSession {
-            device_id,
-            access_token,
-            valid_until_ms: None,
-            refresh_token: None,
-        });
-    }
-
-    // Refresh-token pair. One transaction so a crash cannot leave an access
-    // token whose refresh token was never written.
-    let txn = ctx
-        .database
-        .begin()
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let refresh_token = mint_bearer(ctx, &txn, user_id, TokenKind::Refresh, 24).await?;
-    let refresh_token_id = repo::auth::add_refresh_token_to_user(
-        &txn,
-        user_id.as_str(),
-        device_id.as_str(),
-        &refresh_token,
-        None,
-        None,
-    )
-    .await
-    .map_err(db_err)?;
+        (Some(refresh_token), Some(refresh_token_id))
+    } else {
+        (None, None)
+    };
     let access_token = mint_bearer(ctx, &txn, user_id, TokenKind::Access, 24).await?;
     repo::auth::add_access_token_to_user(
         &txn,
@@ -1307,18 +1302,16 @@ pub async fn issue_session(
         Some(device_id.as_str()),
         None,
         None,
-        Some(refresh_token_id),
+        refresh_token_id,
     )
     .await
     .map_err(db_err)?;
-    txn.commit()
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    txn.commit().await.map_err(db_err)?;
     Ok(IssuedSession {
         device_id,
         access_token,
         valid_until_ms: None,
-        refresh_token: Some(refresh_token),
+        refresh_token,
     })
 }
 

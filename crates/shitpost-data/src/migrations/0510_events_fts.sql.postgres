@@ -1,0 +1,12 @@
+-- 0510_events_fts.sql.postgres — native PostgreSQL event full-text search.
+--
+-- Applied after 0500_events.sql by the PostgreSQL migration runner. Keeping
+-- the generated column additive preserves the portable `value` column and the
+-- existing SeaORM writer. The explicit configuration makes the expression
+-- immutable and matches websearch_to_tsquery('english', ...) in repo/events.rs.
+
+ALTER TABLE event_search
+    ADD COLUMN vector tsvector
+    GENERATED ALWAYS AS (to_tsvector('english', coalesce(value, ''))) STORED;
+
+CREATE INDEX event_search_fts_idx ON event_search USING gin (vector);

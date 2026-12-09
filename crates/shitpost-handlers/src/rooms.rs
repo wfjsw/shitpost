@@ -178,14 +178,10 @@ pub async fn get_room_summary(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
     } else {
         None
     };
-    if summary.is_none()
-        && shitpost_data::repo::rooms::get_room(&ctx.database, &room_id)
-            .await
-            .map_err(db)?
-            .is_none()
-    {
-        // Unknown locally: ask the room's server (and the `via` servers) for
-        // its summary.
+    if summary.is_none() {
+        // A room can be known locally without being accessible to this
+        // requester (or fully hosted here). Ask the room's server and the
+        // `via` servers before declaring it missing.
         summary = space::fetch_remote_room_entry(ctx, &room_id, &via).await?;
     }
     let Some(mut summary) = summary else {
@@ -378,8 +374,10 @@ pub async fn get_joined_members_by_room(
 /// `?at=`) -> handlers/message.py:get_state_events with a member-only state
 /// filter. With `at`, membership is served as of the last event at or before
 /// the token's room position and gated by `_user_can_see_state_at_event`
-/// (the documented use: membership as of a `/sync` `since` token). Without
-/// `at`, the current member set.
+/// (the documented use: membership as of a `/sync` `since` token). That
+/// explicit snapshot takes precedence over the requester's current membership;
+/// without `at`, a joined caller gets the live set and a departed caller gets
+/// the set frozen at their departure.
 pub async fn get_members_by_room(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let request = parse_request::<ruma::api::client::membership::get_member_events::v3::Request>(
@@ -2950,6 +2948,20 @@ mod tests {
             ],
         )
         .await;
+        // An explicit `at` before Alice's departure must select this earlier
+        // snapshot, not the departure snapshot used by the no-`at` branch.
+        seed_state_snapshot(
+            &ctx.database,
+            2,
+            "!room:example.org",
+            "$joinb",
+            &[
+                ("m.room.create", "", "$create"),
+                ("m.room.member", "@alice:example.org", "$joina"),
+                ("m.room.member", "@bob:example.org", "$joinb"),
+            ],
+        )
+        .await;
         // `seed_event` keeps `current_state_events` current, so the live set
         // (the larger one the bug used to serve) already includes Carol.
 
@@ -2975,6 +2987,33 @@ mod tests {
             members,
             vec!["@alice:example.org", "@bob:example.org"],
             "Carol joined after Alice left and must not appear in Alice's member set"
+        );
+
+        // `at` has precedence over Alice's current LEAVE membership: at Bob's
+        // join Alice is still joined, and the departure event is not imposed
+        // on the historical snapshot.
+        let response = get_members_by_room(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!(
+                    "/_matrix/client/v3/rooms/!room:example.org/members?at={}",
+                    stream_token_at(3)
+                ),
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .expect("historical members for departed user");
+        let body = body_json(response).await;
+        let chunk = body["chunk"].as_array().expect("chunk");
+        assert_eq!(chunk.len(), 2, "Carol is not in the historical set");
+        assert!(
+            chunk
+                .iter()
+                .all(|event| event["content"]["membership"] == json!("join")),
+            "Alice's later leave must not replace her historical join: {chunk:?}"
         );
     }
 
@@ -5233,6 +5272,82 @@ mod tests {
         let calls = seen.lock().unwrap().clone();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].1.contains("/_matrix/federation/v1/hierarchy/"));
+    }
+
+    /// A known room whose local state does not grant access still gets the
+    /// remote fallback; federation is not only for a missing `rooms` row.
+    #[tokio::test]
+    async fn get_room_summary_falls_back_when_known_room_is_not_locally_accessible() {
+        let db = test_db().await;
+        let ctx = federated_ctx(db.clone()).await;
+        let (remote, seen) = spawn_stub(|method, uri, _body| {
+            if method == "GET" && uri.contains("/_matrix/federation/v1/hierarchy/") {
+                (
+                    200,
+                    json!({
+                        "room": {
+                            "room_id": "!known:remote.invalid",
+                            "name": "Restricted remotely",
+                            "num_joined_members": 4,
+                            "world_readable": false,
+                            "join_rule": "restricted",
+                            "allowed_room_ids": ["!members:example.org"]
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, json!({"errcode": "M_NOT_FOUND"}).to_string())
+            }
+        })
+        .await;
+        let room_id = format!("!known:{remote}");
+        seed_room(&db, &room_id, "@alice:example.org", "11").await;
+        seed_event(
+            &db,
+            "$known-create",
+            &room_id,
+            "@alice:example.org",
+            "m.room.create",
+            Some(""),
+            json!({"creator": "@alice:example.org", "room_version": "11"}),
+            1,
+        )
+        .await;
+        seed_event(
+            &db,
+            "$known-rules",
+            &room_id,
+            "@alice:example.org",
+            "m.room.join_rules",
+            Some(""),
+            json!({
+                "join_rule": "restricted",
+                "allow": [{
+                    "type": "m.room_membership",
+                    "room_id": "!members:example.org"
+                }]
+            }),
+            2,
+        )
+        .await;
+
+        let response = get_room_summary(
+            &ctx,
+            request(
+                http::Method::GET,
+                &format!("/_matrix/client/v1/room_summary/{room_id}?via={remote}"),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("known remote summary");
+        let body = body_json(response).await;
+        assert_eq!(body["room_id"], json!(room_id));
+        assert_eq!(body["name"], json!("Restricted remotely"));
+        assert_eq!(body["allowed_room_ids"], json!(["!members:example.org"]));
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// An unknown remote alias is resolved through the federation directory.

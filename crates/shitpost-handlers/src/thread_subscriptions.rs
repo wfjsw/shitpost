@@ -29,7 +29,9 @@ use crate::room_membership;
 
 const MAX_BODY: usize = 64 * 1024;
 
-/// The endpoints 404 while MSC4306 is disabled for this user.
+/// The endpoints are unrecognized while MSC4306 is disabled for this user,
+/// just as they are when Synapse has not registered the servlet. This is
+/// distinct from an enabled subscription whose thread is absent (`M_NOT_FOUND`).
 async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
     if !crate::experimental_features::enabled(
         &ctx.database,
@@ -39,7 +41,7 @@ async fn ensure_enabled(ctx: &Ctx, user_id: &str) -> Result<()> {
     )
     .await?
     {
-        return Err(not_found());
+        return Err(ApiError::unrecognized("Thread subscriptions are disabled"));
     }
     Ok(())
 }
@@ -523,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_endpoint_404s_while_disabled() {
+    async fn every_endpoint_is_unrecognized_while_disabled() {
         let mut ctx = test_ctx().await;
         seed(&ctx).await;
         ctx.config.msc4306_enabled = false;
@@ -545,8 +547,22 @@ mod tests {
                     StatusCode::NOT_FOUND,
                     "{method} {path}"
                 );
-                assert_eq!(errcode(&error), "M_NOT_FOUND");
+                assert_eq!(errcode(&error), "M_UNRECOGNIZED");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_missing_thread_is_not_an_unrecognized_route() {
+        let ctx = test_ctx().await;
+        seed(&ctx).await;
+        for path in [stable_path(), unstable_path()] {
+            let missing = path.replace(ROOT, "$missing:example.org");
+            let error = get_thread_subscription(&ctx, request("GET", &missing, None))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0.status_code, StatusCode::NOT_FOUND);
+            assert_eq!(errcode(&error), "M_NOT_FOUND", "{path}");
         }
     }
 

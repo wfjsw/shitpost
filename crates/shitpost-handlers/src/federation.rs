@@ -19,7 +19,7 @@ use shitpost_core::types::{
 };
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo;
-use shitpost_data::sea_orm::{ConnectionTrait, TransactionTrait};
+use shitpost_data::sea_orm::{ConnectionTrait, DatabaseTransaction, TransactionTrait};
 
 use crate::{Ctx, event_auth, federation_acl, message};
 
@@ -317,13 +317,22 @@ async fn process_pdu(
         None if create => format!("!{}", event_id.trim_start_matches('$')),
         None => return Err(ApiError::bad_json("missing room_id")),
     };
-    if repo::events::get_event_json(&ctx.database, &event_id)
+    let existing_outlier = repo::state::event_outlier(&ctx.database, &event_id)
         .await
-        .map_err(db)?
-        .is_some()
-    {
+        .map_err(db)?;
+    if existing_outlier == Some(false) {
+        if shitpost_core::room_version::is_state_dag(&room_version)
+            && repo::state::is_partial_state_room(&ctx.database, &room_id)
+                .await
+                .map_err(db)?
+        {
+            let txn = ctx.database.begin().await.map_err(db)?;
+            advance_partial_state_for_dag(&txn, &room_id, &event_id).await?;
+            txn.commit().await.map_err(db)?;
+        }
         return Ok(event_id);
     }
+    let was_outlier = existing_outlier == Some(true);
 
     // The room row must exist before auth: `check_auth_rules_for_event` reads
     // the room version from it, and the create's own bootstrap needs the row.
@@ -349,8 +358,9 @@ async fn process_pdu(
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect::<Vec<_>>();
     // MSC4242: state events before this event. The list is authoritative and
-    // every referenced event must be locally known; a message event may not
-    // name one. The state DAG is walked back to the create event before auth.
+    // every referenced event must be locally known before the event can join
+    // the timeline. Otherwise it is staged as an outlier and retried when the
+    // missing DAG nodes arrive.
     let state_dag = shitpost_core::room_version::is_state_dag(&room_version);
     let mut prev_state_events: Option<Vec<String>> = None;
     if state_dag {
@@ -384,30 +394,60 @@ async fn process_pdu(
                 ));
             }
             fetch_missing_state_events(ctx, &room_id, &sender_server, &listed, depth).await?;
-            validate_prev_state_events(&ctx.database, &room_id, &listed).await?;
         }
         prev_state_events = Some(listed);
     }
-    let (state_before, state_group) = match &prev_state_events {
-        Some(state_tips) if !state_tips.is_empty() => {
-            message::state_before_at_tips(ctx, &rules, state_tips).await?
-        }
-        Some(_) => (StateMap::new(), None),
-        None if prev_events.is_empty() => {
-            // A PDU may arrive without prev_events (e.g. a test client or a
-            // synthetic message). It still becomes a forward extremity, so it
-            // must carry a state group; use the current tips as its state
-            // basis instead of leaving the event unmapped.
-            let tips = repo::rooms::get_forward_extremities_for_room(&ctx.database, &room_id)
-                .await
-                .map_err(db)?;
-            if tips.is_empty() {
-                (StateMap::new(), None)
-            } else {
-                message::state_before_at_tips(ctx, &rules, &tips).await?
+    let supplied_auth_events: Vec<String> = if state_dag {
+        Vec::new()
+    } else {
+        pdu["auth_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let referenced: Vec<&String> = match &prev_state_events {
+        Some(ids) => ids.iter().collect(),
+        None => prev_events.iter().chain(&supplied_auth_events).collect(),
+    };
+    let referenced_ids: Vec<String> = referenced.iter().map(|id| (*id).clone()).collect();
+    let known = repo::events::have_events_in_timeline(&ctx.database, &referenced_ids)
+        .await
+        .map_err(db)?;
+    let outlier = !create && referenced.iter().any(|id| !known.contains(*id));
+    if state_dag && !outlier {
+        validate_prev_state_events(
+            &ctx.database,
+            &room_id,
+            prev_state_events.as_deref().unwrap_or_default(),
+        )
+        .await?;
+    }
+    let (state_before, state_group) = if outlier {
+        (StateMap::new(), None)
+    } else {
+        match &prev_state_events {
+            Some(state_tips) if !state_tips.is_empty() => {
+                message::state_before_at_tips(ctx, &rules, state_tips).await?
             }
+            Some(_) => (StateMap::new(), None),
+            None if prev_events.is_empty() => {
+                // A PDU may arrive without prev_events (e.g. a test client or a
+                // synthetic message). It still becomes a forward extremity, so it
+                // must carry a state group; use the current tips as its state
+                // basis instead of leaving the event unmapped.
+                let tips = repo::rooms::get_forward_extremities_for_room(&ctx.database, &room_id)
+                    .await
+                    .map_err(db)?;
+                if tips.is_empty() {
+                    (StateMap::new(), None)
+                } else {
+                    message::state_before_at_tips(ctx, &rules, &tips).await?
+                }
+            }
+            None => message::state_before_at_tips(ctx, &rules, &prev_events).await?,
         }
-        None => message::state_before_at_tips(ctx, &rules, &prev_events).await?,
     };
     let content = pdu["content"].clone();
     let event = EventBase {
@@ -435,14 +475,9 @@ async fn process_pdu(
             .cloned()
             .collect()
     } else {
-        pdu["auth_events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
+        supplied_auth_events
     };
-    if !skip_auth {
+    if !skip_auth && !outlier {
         let auth_state = event_auth::filter_auth_state(&rules, &event, &state_before)?;
         if let Err(error) = event_auth::check_auth_rules_for_event(
             ctx,
@@ -473,6 +508,10 @@ async fn process_pdu(
                 sticky_duration_ms,
             };
             if let Ok(txn) = ctx.database.begin().await {
+                if was_outlier {
+                    let _ =
+                        repo::state::prepare_outlier_for_repersist_txn(&txn, &event.event_id).await;
+                }
                 let _ = shitpost_data::repo::persist::persist_rejected_event_txn(
                     &txn,
                     &item,
@@ -518,9 +557,35 @@ async fn process_pdu(
         sticky_duration_ms,
     };
     let region = ctx.cluster.as_ref().map(|cluster| cluster.self_region());
-    repo::persist::persist_events_txn_region(&txn, &[item], region)
-        .await
-        .map_err(db)?;
+    if outlier {
+        repo::state::persist_outlier_txn(&txn, &item)
+            .await
+            .map_err(db)?;
+    } else {
+        if was_outlier {
+            repo::state::prepare_outlier_for_repersist_txn(&txn, &event_id)
+                .await
+                .map_err(db)?;
+        }
+        repo::persist::persist_events_txn_region(&txn, &[item], region)
+            .await
+            .map_err(db)?;
+        if repo::state::is_partial_state_room(&txn, &room_id)
+            .await
+            .map_err(db)?
+        {
+            repo::state::stage_partial_state_events_txn(
+                &txn,
+                &room_id,
+                std::slice::from_ref(&event_id),
+            )
+            .await
+            .map_err(db)?;
+        }
+        if state_dag {
+            advance_partial_state_for_dag(&txn, &room_id, &event_id).await?;
+        }
+    }
     txn.commit().await.map_err(db)?;
     Ok(event_id)
 }
@@ -531,9 +596,75 @@ fn state_dag_only_state_event(state_dag: bool, state_key: Option<&str>) -> bool 
     state_dag && state_key.is_some()
 }
 
+/// A newly de-outliered event can complete the state DAG promised by a faster
+/// join. Walk through the arrived nodes and resolve only the durable partial
+/// snapshots they cover; the repository clears the room when none remain.
+async fn advance_partial_state_for_dag(
+    txn: &DatabaseTransaction,
+    room_id: &str,
+    root: &str,
+) -> Result<()> {
+    if !repo::state::is_partial_state_room(txn, room_id)
+        .await
+        .map_err(db)?
+    {
+        return Ok(());
+    }
+    let partial: BTreeSet<String> = repo::state::get_partial_state_event_ids(txn, room_id)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .collect();
+    let mut stack = vec![root.to_owned()];
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    let mut reached_create = false;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(row) = txn
+            .query_one_raw(repo::sql_stmt(
+                txn.get_database_backend(),
+                "SELECT type, outlier, rejection_reason FROM events \
+                 WHERE event_id = ? AND room_id = ?",
+                vec![id.as_str().into(), room_id.into()],
+            ))
+            .await
+            .map_err(db)?
+        else {
+            return Ok(());
+        };
+        let event_type: String = row.try_get("", "type").map_err(db)?;
+        let outlier: bool = row.try_get("", "outlier").map_err(db)?;
+        let rejected: Option<String> = row.try_get("", "rejection_reason").map_err(db)?;
+        if outlier || rejected.is_some() {
+            return Ok(());
+        }
+        if partial.contains(&id) {
+            resolved.push(id.clone());
+        }
+        if event_type == "m.room.create" {
+            reached_create = true;
+        }
+        stack.extend(
+            repo::rooms::get_prev_state_events_for_event(txn, &id)
+                .await
+                .map_err(db)?,
+        );
+    }
+    if reached_create {
+        repo::state::advance_partial_state_room_txn(txn, room_id, &resolved)
+            .await
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// Walk `/get_missing_events` (`state_dag: true`) until every id in `wanted`
-/// is stored. A sender that cannot provide the subgraph is faulty and the
-/// `/send` transaction is rejected.
+/// is in the timeline. A sender which cannot provide the whole subgraph leaves
+/// the referring event as an outlier rather than inventing an incomplete state
+/// snapshot; a later delivery retries it.
 async fn fetch_missing_state_events(
     ctx: &Ctx,
     room_id: &str,
@@ -541,27 +672,22 @@ async fn fetch_missing_state_events(
     wanted: &[String],
     depth: usize,
 ) -> Result<()> {
-    let mut missing = Vec::new();
-    for id in wanted {
-        if repo::events::get_event_json(&ctx.database, id)
-            .await
-            .map_err(db)?
-            .is_none()
-        {
-            missing.push(id.clone());
-        }
-    }
+    let known = repo::events::have_events_in_timeline(&ctx.database, wanted)
+        .await
+        .map_err(db)?;
+    let missing: Vec<String> = wanted
+        .iter()
+        .filter(|id| !known.contains(*id))
+        .cloned()
+        .collect();
     if missing.is_empty() {
         return Ok(());
     }
     let Some(signer) = ctx.signer.as_ref() else {
-        return Err(ApiError::not_found(format!(
-            "unknown prev_state_event {}",
-            missing[0]
-        )));
+        return Ok(());
     };
     let Some(cluster) = ctx.cluster.as_ref() else {
-        return Err(ApiError::internal_error("no cluster"));
+        return Ok(());
     };
     let uri = format!(
         "/_matrix/federation/v1/get_missing_events/{}?state_dag=true",
@@ -591,25 +717,14 @@ async fn fetch_missing_state_events(
         let Some(id) = event["event_id"].as_str().map(str::to_owned) else {
             continue;
         };
-        if repo::events::get_event_json(&ctx.database, &id)
+        if repo::state::event_outlier(&ctx.database, &id)
             .await
             .map_err(db)?
-            .is_some()
+            == Some(false)
         {
             continue;
         }
         Box::pin(process_pdu(ctx, event, Some(&version), true, depth + 1)).await?;
-    }
-    for id in &missing {
-        if repo::events::get_event_json(&ctx.database, id)
-            .await
-            .map_err(db)?
-            .is_none()
-        {
-            return Err(ApiError::not_found(format!(
-                "prev_state_event {id} is not available"
-            )));
-        }
     }
     let _ = cluster;
     Ok(())
@@ -1016,6 +1131,17 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
             )
             .await
             .map_err(db)?;
+            repo::devices::record_device_list_federation_update(
+                &txn,
+                origin,
+                &user,
+                &device,
+                stream,
+                &content,
+                ctx.config.server_name.as_str(),
+            )
+            .await
+            .map_err(db)?;
             txn.commit().await.map_err(db)?;
             Ok(())
         }
@@ -1031,6 +1157,10 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
             let event_type = content["type"]
                 .as_str()
                 .ok_or_else(|| ApiError::bad_json("EDU missing type"))?;
+            let message_id = content["message_id"]
+                .as_str()
+                .filter(|message_id| !message_id.is_empty())
+                .ok_or_else(|| ApiError::bad_json("EDU missing message_id"))?;
             let Some(messages) = content["messages"].as_object() else {
                 return Ok(());
             };
@@ -1061,19 +1191,21 @@ async fn handle_edu(ctx: &Ctx, origin: &str, edu: &Value) -> Result<()> {
                         .insert(OwnedDeviceId::from(device.as_str()), message);
                 }
             }
-            if by_user.is_empty() {
-                return Ok(());
-            }
             let txn = ctx.database.begin().await.map_err(db)?;
-            repo::to_device::add_local_messages_from_client_to_device_inbox(
+            let delivered = repo::devices::add_messages_from_remote_to_device_inbox(
                 &txn,
+                origin,
+                message_id,
                 &by_user,
                 ctx.config.server_name.as_str(),
+                repo::auth::now_ms(),
             )
             .await
             .map_err(db)?;
             txn.commit().await.map_err(db)?;
-            ctx.notify.publish("to_device");
+            if delivered.is_some() {
+                ctx.notify.publish("to_device");
+            }
             Ok(())
         }
         "m.receipt" => {
@@ -2443,6 +2575,127 @@ pub async fn send_join(
     Ok(response)
 }
 
+/// Persist a client-side MSC4242 `/send_join` response in causal order and
+/// stage its partial snapshots durably. The response may arrive in any order;
+/// unknown external references become outliers instead of fabricated state.
+pub async fn persist_send_join_response(
+    ctx: &Ctx,
+    origin: &str,
+    room_id: &str,
+    version: &str,
+    join_event: Value,
+    response: &Value,
+) -> Result<(String, i64)> {
+    let rules = event_auth::room_version_rules(version)?;
+    check_room(room_id, &join_event)?;
+    let events = response["state_dag"]
+        .as_array()
+        .ok_or_else(|| ApiError::bad_json("send_join response has no state_dag"))?;
+    let mut pending = BTreeMap::<String, Value>::new();
+    for pdu in events {
+        let id = match pdu["event_id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => format!("${}", message::reference_hash_for_pdu(pdu, &rules)?),
+        };
+        if event_room_id(pdu, &id).as_deref() != Some(room_id) {
+            return Err(ApiError::bad_json(format!(
+                "state_dag event {id} belongs to another room"
+            )));
+        }
+        pending.insert(id, pdu.clone());
+    }
+    let response_ids: BTreeSet<String> = pending.keys().cloned().collect();
+    while !pending.is_empty() {
+        let ready: Vec<String> = pending
+            .iter()
+            .filter(|(_, pdu)| {
+                pdu["prev_state_events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .all(|prev| !pending.contains_key(prev))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ready.is_empty() {
+            return Err(ApiError::bad_json("state_dag contains a cycle"));
+        }
+        for id in ready {
+            let pdu = pending.remove(&id).expect("ready id came from pending");
+            let stored = process_pdu(ctx, pdu, Some(version), false, 0).await?;
+            if stored != id {
+                return Err(ApiError::bad_json(format!(
+                    "state_dag event id {id} hashes to {stored}"
+                )));
+            }
+            if repo::state::event_outlier(&ctx.database, &id)
+                .await
+                .map_err(db)?
+                != Some(false)
+            {
+                return Err(ApiError::bad_json(format!(
+                    "state_dag is not connected at {id}"
+                )));
+            }
+        }
+    }
+
+    let stored = process_pdu(ctx, join_event, Some(version), false, 0).await?;
+    let partial = response["members_omitted"].as_bool().unwrap_or(false);
+    if partial {
+        let mut partial_ids: Vec<String> = response["partial_state_event_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some(unknown) = partial_ids
+            .iter()
+            .find(|id| **id != stored && !response_ids.contains(*id))
+        {
+            return Err(ApiError::bad_json(format!(
+                "partial_state_event_ids names unknown event {unknown}"
+            )));
+        }
+        partial_ids.push(stored.clone());
+        partial_ids.sort();
+        partial_ids.dedup();
+        let servers: Vec<String> = response["servers_in_room"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let device_lists_stream_id =
+            repo::streams::stream_id_alloc::get_max_allocated(&ctx.database, "device_lists_stream")
+                .await
+                .map_err(db)?;
+        let txn = ctx.database.begin().await.map_err(db)?;
+        repo::state::stage_partial_state_room_txn(
+            &txn,
+            room_id,
+            origin,
+            &stored,
+            device_lists_stream_id,
+            &servers,
+        )
+        .await
+        .map_err(db)?;
+        repo::state::stage_partial_state_events_txn(&txn, room_id, &partial_ids)
+            .await
+            .map_err(db)?;
+        txn.commit().await.map_err(db)?;
+    }
+    let event = repo::events::get_event(&ctx.database, &stored)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| ApiError::internal_error("persisted join event is missing"))?;
+    Ok((stored, event.stream_ordering))
+}
+
 /// MSC4242 `/send_join` body: the whole state DAG replaces
 /// `state`/`auth_chain`/`servers_in_room`. The join must sit on the complete
 /// DAG (checked before this runs); `omit_members` adds the partial-join
@@ -3030,12 +3283,15 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_state_dag.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/0701_federation_staging.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../shitpost-data/src/migrations/1010_device_federation.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),
             include_str!("../../shitpost-data/src/migrations/1400_directory.sql"),
             include_str!("../../shitpost-data/src/migrations/2100_federation.sql"),
@@ -3899,6 +4155,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbound_direct_to_device_is_deduped_by_origin_and_message_id() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let alice: OwnedUserId = "@alice:example.org".parse().unwrap();
+        repo::devices::store_device(&ctx.database, &alice, &OwnedDeviceId::from("PHONE"), None)
+            .await
+            .unwrap();
+        let edu = json!({
+            "edu_type": "m.direct_to_device",
+            "content": {
+                "sender": "@bob:origin.org",
+                "type": "m.room.encrypted",
+                "message_id": "message-1",
+                "messages": {
+                    "@alice:example.org": {"PHONE": {"ciphertext": "x"}}
+                }
+            }
+        });
+
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+
+        for table in ["device_federation_inbox", "device_inbox"] {
+            let row = ctx
+                .database
+                .query_one_raw(repo::sql_stmt(
+                    ctx.database.get_database_backend(),
+                    format!("SELECT COUNT(*) FROM {table}"),
+                    vec![],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 1, "{table}");
+        }
+        assert_eq!(
+            repo::devices::get_device_federation_position(&ctx.database)
+                .await
+                .unwrap(),
+            1
+        );
+        let row = ctx
+            .database
+            .query_one_raw(repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT message_json FROM device_inbox",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let message: Value =
+            serde_json::from_str(&row.try_get_by_index::<String>(0).unwrap()).unwrap();
+        assert_eq!(message["sender"], "@bob:origin.org");
+        assert_eq!(message["content"]["ciphertext"], "x");
+    }
+
+    #[tokio::test]
+    async fn inbound_device_list_update_is_journaled_once() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let edu = json!({
+            "edu_type": "m.device_list_update",
+            "content": {
+                "user_id": "@bob:origin.org",
+                "device_id": "PHONE",
+                "stream_id": 7,
+                "keys": {"device_id": "PHONE"},
+                "deleted": false,
+            }
+        });
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+        handle_edu(&ctx, "origin.org", &edu).await.unwrap();
+
+        let row = ctx
+            .database
+            .query_one_raw(repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT stream_id, COUNT(*) FROM device_federation_stream \
+                 WHERE origin = 'origin.org' AND user_id = '@bob:origin.org'",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 7);
+        assert_eq!(row.try_get_by_index::<i64>(1).unwrap(), 1);
+        let row = ctx
+            .database
+            .query_one_raw(repo::sql_stmt(
+                ctx.database.get_database_backend(),
+                "SELECT stream_id FROM device_federation_last_update \
+                 WHERE origin = 'origin.org' AND user_id = '@bob:origin.org'",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 7);
+    }
+
+    #[tokio::test]
     async fn send_join_returns_pre_join_state_and_signature() {
         let (ctx, _) = test_ctx(test_db().await).await;
         seed_public_room(&ctx, "!r:example.org", "$anchor").await;
@@ -4414,6 +4770,313 @@ mod tests {
                 .await
                 .unwrap_err();
         assert_eq!(wire_errcode(&error), "M_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn unknown_legacy_prev_event_is_deoutliered_on_redelivery() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let room = "!legacy:example.org";
+        seed_room(&ctx, room, "10").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO stream_sequences (stream_name, last_id) \
+                 VALUES ('events_stream_seq', 1000000)",
+            )
+            .await
+            .unwrap();
+        let message = json!({
+            "type": "m.room.message",
+            "room_id": room,
+            "sender": "@sender:example.org",
+            "content": {"msgtype": "m.text", "body": "staged"},
+            "origin_server_ts": 2,
+            "depth": 2,
+            "prev_events": ["$prev"],
+            "auth_events": [],
+        });
+        let (event_id, pdu) = signed_pdu(&ctx, message, "10").await;
+        process_pdu(&ctx, pdu.clone(), None, true, 0).await.unwrap();
+        assert_eq!(
+            repo::state::event_outlier(&ctx.database, &event_id)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            repo::rooms::get_forward_extremities_for_room(&ctx.database, room)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        seed_state(
+            &ctx,
+            room,
+            "$prev",
+            "@sender:example.org",
+            "m.room.message",
+            "",
+            json!({"body": "previous"}),
+        )
+        .await;
+        ctx.database
+            .execute_unprepared("UPDATE events SET state_key = NULL WHERE event_id = '$prev'")
+            .await
+            .unwrap();
+        seed_snapshot(&ctx, "$prev", room, &[]).await;
+        process_pdu(&ctx, pdu, None, true, 0).await.unwrap();
+        assert_eq!(
+            repo::state::event_outlier(&ctx.database, &event_id)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            repo::rooms::get_forward_extremities_for_room(&ctx.database, room)
+                .await
+                .unwrap(),
+            [event_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_state_parent_stages_outlier_and_full_dag_unpartials_room() {
+        let (mut ctx, _) = test_ctx(test_db().await).await;
+        let room = "!dag:example.org";
+        seed_room(&ctx, room, "org.matrix.msc4242").await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO stream_sequences (stream_name, last_id) \
+                 VALUES ('events_stream_seq', 1000000)",
+            )
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO stream_sequences (stream_name, last_id) \
+                 VALUES ('state_group_id_seq', 1000000)",
+            )
+            .await
+            .unwrap();
+        let topic = json!({
+            "type": "m.room.topic",
+            "room_id": room,
+            "sender": "@creator:example.org",
+            "state_key": "",
+            "content": {"topic": "staged"},
+            "origin_server_ts": 2,
+            "depth": 2,
+            "prev_events": [],
+            "prev_state_events": ["$create"],
+        });
+        let (event_id, pdu) = signed_pdu(&ctx, topic, "org.matrix.msc4242").await;
+        // No outbound signer means get_missing_events cannot fill the gap;
+        // this is deterministic outlier staging rather than an HTTP error.
+        ctx.signer = None;
+        assert_eq!(
+            process_pdu(&ctx, pdu.clone(), None, true, 0).await.unwrap(),
+            event_id
+        );
+        assert_eq!(
+            repo::state::event_outlier(&ctx.database, &event_id)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            repo::state::get_current_state_event_id(&ctx.database, room, "m.room.topic", "")
+                .await
+                .unwrap()
+                .is_none(),
+            "an outlier must not pretend to be current state"
+        );
+        assert!(
+            repo::rooms::get_state_forward_extremities_for_room(&ctx.database, room)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an outlier must not move the state DAG"
+        );
+
+        let txn = ctx.database.begin().await.unwrap();
+        repo::state::stage_partial_state_room_txn(&txn, room, "origin.org", &event_id, 7, &[])
+            .await
+            .unwrap();
+        repo::state::stage_partial_state_events_txn(&txn, room, std::slice::from_ref(&event_id))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        seed_dag_event(
+            &ctx,
+            room,
+            "$create",
+            "m.room.create",
+            Some(""),
+            json!({"room_version": "org.matrix.msc4242"}),
+            1,
+            &[],
+            false,
+            false,
+        )
+        .await;
+        seed_snapshot(&ctx, "$create", room, &[("m.room.create", "", "$create")]).await;
+
+        // Re-delivery now has the full DAG: replace the outlier, build its
+        // state group, and advance the durable partial-state markers.
+        assert_eq!(
+            process_pdu(&ctx, pdu, None, true, 0).await.unwrap(),
+            event_id
+        );
+        assert_eq!(
+            repo::state::event_outlier(&ctx.database, &event_id)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            repo::state::get_current_state_event_id(&ctx.database, room, "m.room.topic", "")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(|id| id.as_str()),
+            Some(event_id.as_str())
+        );
+        assert!(
+            !repo::state::is_partial_state_room(&ctx.database, room)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo::state::is_partial_state_event(&ctx.database, &event_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo::state::get_un_partial_stated_rooms_token(&ctx.database)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo::rooms::get_state_forward_extremities_for_room(&ctx.database, room)
+                .await
+                .unwrap(),
+            [event_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_send_join_stages_and_full_response_unpartials() {
+        let (ctx, _) = test_ctx(test_db().await).await;
+        let create = json!({
+            "type": "m.room.create",
+            "sender": "@creator:example.org",
+            "state_key": "",
+            "content": {"room_version": "org.matrix.msc4242"},
+            "origin_server_ts": 1,
+            "depth": 1,
+            "prev_events": [],
+            "prev_state_events": [],
+        });
+        let (create_id, create) = signed_pdu(&ctx, create, "org.matrix.msc4242").await;
+        let room = format!("!{}", create_id.trim_start_matches('$'));
+        let creator_member = json!({
+            "type": "m.room.member",
+            "room_id": room,
+            "sender": "@creator:example.org",
+            "state_key": "@creator:example.org",
+            "content": {"membership": "join"},
+            "origin_server_ts": 2,
+            "depth": 2,
+            "prev_events": [create_id],
+            "prev_state_events": [create_id],
+        });
+        let (creator_member_id, creator_member) =
+            signed_pdu(&ctx, creator_member, "org.matrix.msc4242").await;
+        let join_rules = json!({
+            "type": "m.room.join_rules",
+            "room_id": room,
+            "sender": "@creator:example.org",
+            "state_key": "",
+            "content": {"join_rule": "public"},
+            "origin_server_ts": 3,
+            "depth": 3,
+            "prev_events": [],
+            "prev_state_events": [creator_member_id],
+        });
+        let (join_rules_id, join_rules) = signed_pdu(&ctx, join_rules, "org.matrix.msc4242").await;
+        let join = json!({
+            "type": "m.room.member",
+            "room_id": room,
+            "sender": "@creator:example.org",
+            "state_key": "@creator:example.org",
+            "content": {"membership": "join"},
+            "origin_server_ts": 4,
+            "depth": 4,
+            "prev_events": [],
+            "prev_state_events": [join_rules_id],
+        });
+        let (join_id, join) = signed_pdu(&ctx, join, "org.matrix.msc4242").await;
+        let partial_response = json!({
+            "state_dag": [create, creator_member, join_rules],
+            "members_omitted": true,
+            "partial_state_event_ids": [create_id],
+            "servers_in_room": ["origin.org"],
+        });
+        let (stored, stream) = persist_send_join_response(
+            &ctx,
+            "origin.org",
+            &room,
+            "org.matrix.msc4242",
+            join.clone(),
+            &partial_response,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, join_id);
+        assert!(stream > 0);
+        assert!(
+            repo::state::is_partial_state_room(&ctx.database, &room)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo::state::get_partial_state_event_ids(&ctx.database, &room)
+                .await
+                .unwrap(),
+            {
+                let mut ids = vec![create_id.clone(), join_id.clone()];
+                ids.sort();
+                ids
+            }
+        );
+
+        let full_response = json!({
+            "state_dag": [create, creator_member, join_rules],
+            "members_omitted": false,
+        });
+        persist_send_join_response(
+            &ctx,
+            "origin.org",
+            &room,
+            "org.matrix.msc4242",
+            join,
+            &full_response,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !repo::state::is_partial_state_room(&ctx.database, &room)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo::state::get_un_partial_stated_rooms_token(&ctx.database)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

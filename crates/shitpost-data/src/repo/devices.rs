@@ -25,7 +25,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, Set, Value, sea_query::OnConflict,
 };
 use shitpost_core::types::{DeviceRow, JsonDict};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Logical stream name for the local device-list stream (Synapse
 /// `MultiWriterIdGenerator(stream_name="device_lists_stream")`). Used as the
@@ -1093,6 +1093,166 @@ pub async fn get_users_whose_devices_are_cached(
         .collect())
 }
 
+/// Read the durable high-water mark written by the federation to-device paths.
+/// The shared `to_device` sequence remains the id allocator; this singleton is
+/// the restart-stable federation position exposed to queue consumers.
+pub async fn get_device_federation_position(conn: &impl ConnectionTrait) -> Result<i64, DbErr> {
+    let row = conn
+        .query_one_raw(crate::repo::sql_stmt(
+            conn.get_database_backend(),
+            "SELECT stream_id FROM device_federation_position",
+            vec![],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("device_federation_position is not seeded".to_owned()))?;
+    row.try_get::<i64>("", "stream_id")
+}
+
+/// Advance the federation to-device high-water mark without ever moving it
+/// backwards. Called in the same transaction as the inbox/outbox write.
+pub async fn advance_device_federation_position(
+    txn: &DatabaseTransaction,
+    stream_id: i64,
+) -> Result<(), DbErr> {
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "UPDATE device_federation_position \
+         SET stream_id = CASE WHEN stream_id < ? THEN ? ELSE stream_id END",
+        vec![stream_id.into(), stream_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Synapse `add_remote_messages_from_client_to_device_inbox`: queue one EDU
+/// JSON object per destination. All destinations in a client batch share one
+/// id from the `to_device` stream. The caller mirrors those EDUs into the
+/// generic regional `federation_outbox` in the same transaction for delivery.
+pub async fn add_remote_messages_from_client_to_device_inbox(
+    txn: &DatabaseTransaction,
+    remote_messages_by_destination: &BTreeMap<String, JsonDict>,
+    writer_instance: &str,
+    queued_ts: i64,
+) -> Result<i64, DbErr> {
+    if remote_messages_by_destination.is_empty() {
+        return crate::repo::streams::stream_id_alloc::get_max_allocated(
+            txn,
+            crate::repo::to_device::TO_DEVICE_STREAM,
+        )
+        .await;
+    }
+    let stream_id = crate::repo::streams::stream_id_alloc::allocate_stream_ids(
+        txn,
+        crate::repo::to_device::TO_DEVICE_STREAM,
+        1,
+    )
+    .await?
+    .first()
+    .copied()
+    .ok_or_else(|| DbErr::Custom("to_device sequence returned no id".to_owned()))?;
+
+    for (destination, edu) in remote_messages_by_destination {
+        let messages_json = serde_json::to_string(edu).map_err(|e| DbErr::Json(e.to_string()))?;
+        txn.execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "INSERT INTO device_federation_outbox \
+             (destination, stream_id, queued_ts, messages_json, instance_name) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (destination, stream_id) DO NOTHING",
+            vec![
+                destination.clone().into(),
+                stream_id.into(),
+                queued_ts.into(),
+                messages_json.into(),
+                writer_instance.into(),
+            ],
+        ))
+        .await?;
+    }
+    advance_device_federation_position(txn, stream_id).await?;
+    Ok(stream_id)
+}
+
+/// Synapse `add_messages_from_remote_to_device_inbox`: dedupe an inbound EDU
+/// by `(origin, message_id)` and atomically append its local device inbox rows.
+/// `Ok(None)` is a replay; `Ok(Some(stream_id))` is the first delivery.
+pub async fn add_messages_from_remote_to_device_inbox(
+    txn: &DatabaseTransaction,
+    origin: &str,
+    message_id: &str,
+    local_messages_by_user_then_device: &BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, JsonDict>>,
+    writer_instance: &str,
+    received_ts: i64,
+) -> Result<Option<i64>, DbErr> {
+    let inserted = txn
+        .execute_raw(crate::repo::sql_stmt(
+            txn.get_database_backend(),
+            "INSERT INTO device_federation_inbox \
+             (origin, message_id, received_ts, instance_name) \
+             VALUES (?, ?, ?, ?) ON CONFLICT (origin, message_id) DO NOTHING",
+            vec![
+                origin.into(),
+                message_id.into(),
+                received_ts.into(),
+                writer_instance.into(),
+            ],
+        ))
+        .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    let stream_id = crate::repo::to_device::add_local_messages_from_client_to_device_inbox(
+        txn,
+        local_messages_by_user_then_device,
+        writer_instance,
+    )
+    .await?;
+    advance_device_federation_position(txn, stream_id).await?;
+    Ok(Some(stream_id))
+}
+
+/// Journal one inbound or outbound `m.device_list_update` and its per-user
+/// high-water mark. Remote stream ids are scoped by `origin`, so identical ids
+/// from two servers cannot overwrite one another.
+pub async fn record_device_list_federation_update(
+    txn: &DatabaseTransaction,
+    origin: &str,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    stream_id: i64,
+    content: &JsonDict,
+    instance_name: &str,
+) -> Result<(), DbErr> {
+    let message_json = serde_json::to_string(content).map_err(|e| DbErr::Json(e.to_string()))?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "INSERT INTO device_federation_stream \
+         (origin, stream_id, user_id, device_id, message_json, instance_name) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (origin, stream_id, user_id, device_id) DO NOTHING",
+        vec![
+            origin.into(),
+            stream_id.into(),
+            user_id.as_str().into(),
+            device_id.as_str().into(),
+            message_json.into(),
+            instance_name.into(),
+        ],
+    ))
+    .await?;
+    txn.execute_raw(crate::repo::sql_stmt(
+        txn.get_database_backend(),
+        "INSERT INTO device_federation_last_update (origin, user_id, stream_id) \
+         VALUES (?, ?, ?) ON CONFLICT (origin, user_id) DO UPDATE SET \
+         stream_id = excluded.stream_id \
+         WHERE excluded.stream_id > device_federation_last_update.stream_id",
+        vec![origin.into(), user_id.as_str().into(), stream_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,6 +1359,17 @@ mod tests {
         )
         .await
         .expect("seed stream_sequences");
+
+        for file in [
+            include_str!("../migrations/1000_to_device.sql"),
+            include_str!("../migrations/1010_device_federation.sql"),
+        ] {
+            for stmt in sql_statements(file) {
+                db.execute_unprepared(&stmt)
+                    .await
+                    .expect("device federation DDL");
+            }
+        }
 
         db
     }
@@ -1770,5 +1941,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached, HashSet::from([u1.clone()]), "u2 is still stale");
+    }
+
+    #[tokio::test]
+    async fn federation_outbox_uses_the_shared_to_device_stream_and_position() {
+        let db = test_db().await;
+        let edu = serde_json::json!({
+            "sender": "@alice:example.org",
+            "type": "m.room.encrypted",
+            "message_id": "message-1",
+            "messages": {"@bob:remote.example": {"PHONE": {"ciphertext": "x"}}},
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let messages = BTreeMap::from([("remote.example".to_owned(), edu.clone())]);
+        let txn = db.begin().await.unwrap();
+        let stream_id =
+            add_remote_messages_from_client_to_device_inbox(&txn, &messages, "device-writer", 1234)
+                .await
+                .unwrap();
+        txn.commit().await.unwrap();
+
+        assert_eq!(stream_id, 1);
+        assert_eq!(get_device_federation_position(&db).await.unwrap(), 1);
+        let row = db
+            .query_one_raw(crate::repo::sql_stmt(
+                db.get_database_backend(),
+                "SELECT destination, stream_id, queued_ts, messages_json, instance_name \
+                 FROM device_federation_outbox",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<String>(0).unwrap(), "remote.example");
+        assert_eq!(row.try_get_by_index::<i64>(1).unwrap(), stream_id);
+        assert_eq!(row.try_get_by_index::<i64>(2).unwrap(), 1234);
+        let stored: serde_json::Value =
+            serde_json::from_str(&row.try_get_by_index::<String>(3).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::Value::Object(edu));
+        assert_eq!(row.try_get_by_index::<String>(4).unwrap(), "device-writer");
+    }
+
+    #[tokio::test]
+    async fn federation_inbox_dedupes_before_writing_local_messages() {
+        let db = test_db().await;
+        let alice = uid("@alice:example.org");
+        store_device(&db, &alice, &did("PHONE"), None)
+            .await
+            .unwrap();
+        let message = serde_json::json!({
+            "type": "m.room.encrypted",
+            "sender": "@bob:remote.example",
+            "content": {"ciphertext": "x"},
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let messages = BTreeMap::from([(alice, BTreeMap::from([(did("PHONE"), message)]))]);
+
+        for expected in [Some(1), None] {
+            let txn = db.begin().await.unwrap();
+            let inserted = add_messages_from_remote_to_device_inbox(
+                &txn,
+                "remote.example",
+                "message-1",
+                &messages,
+                "device-writer",
+                1234,
+            )
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            assert_eq!(inserted, expected);
+        }
+
+        assert_eq!(get_device_federation_position(&db).await.unwrap(), 1);
+        for table in ["device_federation_inbox", "device_inbox"] {
+            let row = db
+                .query_one_raw(crate::repo::sql_stmt(
+                    db.get_database_backend(),
+                    format!("SELECT COUNT(*) FROM {table}"),
+                    vec![],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 1, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn device_list_federation_journal_is_origin_scoped_and_monotonic() {
+        let db = test_db().await;
+        let remote = uid("@bob:remote.example");
+        let content = serde_json::json!({"deleted": false})
+            .as_object()
+            .cloned()
+            .unwrap();
+        for (origin, stream_id) in [("remote.example", 8), ("other.example", 3)] {
+            let txn = db.begin().await.unwrap();
+            record_device_list_federation_update(
+                &txn,
+                origin,
+                &remote,
+                &did("PHONE"),
+                stream_id,
+                &content,
+                "device-writer",
+            )
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+        }
+        // An older replay cannot move the user's position backwards.
+        let txn = db.begin().await.unwrap();
+        record_device_list_federation_update(
+            &txn,
+            "remote.example",
+            &remote,
+            &did("PHONE"),
+            7,
+            &content,
+            "device-writer",
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        let rows = db
+            .query_all_raw(crate::repo::sql_stmt(
+                db.get_database_backend(),
+                "SELECT origin, stream_id FROM device_federation_last_update ORDER BY origin",
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let positions: Vec<(String, i64)> = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get_by_index(0).unwrap(),
+                    row.try_get_by_index(1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                ("other.example".to_owned(), 3),
+                ("remote.example".to_owned(), 8)
+            ]
+        );
     }
 }

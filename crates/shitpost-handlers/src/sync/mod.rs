@@ -944,14 +944,14 @@ async fn generate_rooms(
             continue;
         }
         let entry = generate_invited_room(ctx, user_id, &room_id).await?;
-        if !entry.is_empty() {
-            rooms.invite.insert(
-                room_id.parse().map_err(|error| {
-                    ApiError::internal_error(format!("room_id {room_id}: {error}"))
-                })?,
-                entry,
-            );
-        }
+        // `InvitedSyncResult.__bool__` is unconditionally true: an empty
+        // stripped state is still a room entry, not a reason to drop it.
+        rooms.invite.insert(
+            room_id
+                .parse()
+                .map_err(|error| ApiError::internal_error(format!("room_id {room_id}: {error}")))?,
+            entry,
+        );
     }
 
     let knocked = shitpost_data::repo::rooms::get_rooms_for_local_user_where_membership_is(
@@ -966,14 +966,13 @@ async fn generate_rooms(
             continue;
         }
         let entry = generate_knocked_room(ctx, user_id, &room_id).await?;
-        if !entry.is_empty() {
-            rooms.knock.insert(
-                room_id.parse().map_err(|error| {
-                    ApiError::internal_error(format!("room_id {room_id}: {error}"))
-                })?,
-                entry,
-            );
-        }
+        // Knocks have the same unconditional emission rule as invites.
+        rooms.knock.insert(
+            room_id
+                .parse()
+                .map_err(|error| ApiError::internal_error(format!("room_id {room_id}: {error}")))?,
+            entry,
+        );
     }
 
     // Leave/ban. Synapse's two paths both run unconditionally here and gate
@@ -1377,14 +1376,11 @@ fn left_room_has_updates(entry: &LeftRoom) -> bool {
 }
 
 /// Synapse `_generate_sync_entry_for_invite` / `encode_invited`: the stripped
-/// invite state. A local-only server has no remote `invite_room_state` body,
-/// so the stripped state is derived from the room's canonical state exactly as
-/// Synapse's `_get_room_summary` builds it for the invitee.
+/// invite state. The original `unsigned.invite_room_state` is preferred; a
+/// locally-created invite has none, so its stripped state is derived from the
+/// room's canonical state exactly as Synapse's `_get_room_summary` builds it.
 async fn generate_invited_room(ctx: &Ctx, user_id: &str, room_id: &str) -> Result<InvitedRoom> {
     let events = stripped_state(ctx, room_id, user_id).await?;
-    if events.is_empty() {
-        return Ok(InvitedRoom::new());
-    }
     Ok(InvitedRoom::from(InviteState::from(events)))
 }
 
@@ -1484,38 +1480,7 @@ async fn stripped_state(
         ("m.room.create", ""),
         ("m.room.topic", ""),
     ];
-    let mut out = Vec::new();
-    for (event_type, state_key) in STRIPPED {
-        let Some(event_id) = shitpost_data::repo::state::get_current_state_event_id(
-            &ctx.database,
-            room_id,
-            event_type,
-            state_key,
-        )
-        .await
-        .map_err(db)?
-        else {
-            continue;
-        };
-        let Some(stored) = shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
-            .await
-            .map_err(db)?
-        else {
-            continue;
-        };
-        let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
-        out.push(raw_of(&stripped_view(&json))?);
-    }
-    // Synapse `encode_invited` / `encode_knocked` always append the invite /
-    // knock membership event itself LAST, after the `invite_room_state` /
-    // `knock_room_state` list (rest/client/sync.py:461-462
-    // `invited_state.append(invite)` and 506-513 `knocked_state.append(knock)`,
-    // and MSC4319's `strip_event(room.invite)` in the same slot). Without that
-    // trailing member entry a room carrying none of the five prejoin types
-    // produced an empty list, `generate_invited_room` early-bailed and the
-    // invite was dropped from `rooms.invite` entirely — while Synapse reports
-    // every invite unconditionally (`InvitedSyncResult.__bool__` returns
-    // `True`, handlers/sync.py:193-196) and the client always sees who sent it.
+
     let membership = shitpost_data::repo::rooms::get_local_current_membership_for_user_in_room(
         &ctx.database,
         member_user_id,
@@ -1523,27 +1488,110 @@ async fn stripped_state(
     )
     .await
     .map_err(db)?;
-    if let Some((event_id, membership)) = membership {
-        let stripped =
-            match shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
+    // Read the membership body once: it supplies both the original stripped
+    // state from federation and the member event appended below. In
+    // particular, an explicitly empty stripped-state array is authoritative;
+    // it must not be confused with an absent field and rebuilt from CURRENT
+    // state, which may have changed since the invite/knock.
+    let membership_json = match &membership {
+        Some((event_id, _)) => {
+            shitpost_data::repo::events::get_event_json(&ctx.database, event_id.as_str())
                 .await
                 .map_err(db)?
-            {
-                Some(stored) => {
-                    let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
-                    stripped_view(&json)
+                .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        }
+        None => None,
+    };
+    let stored_state = membership_json.as_ref().and_then(|json| {
+        let field = match membership
+            .as_ref()
+            .map(|(_, membership)| membership.as_str())
+        {
+            Some("invite") => "invite_room_state",
+            Some("knock") => "knock_room_state",
+            _ => return None,
+        };
+        json.get("unsigned")?.get(field)?.as_array()
+    });
+
+    let mut out = if let Some(stripped) = stored_state {
+        stripped
+            .iter()
+            .map(|event| raw_of(&stripped_view(event)))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        // Without an unsigned snapshot, use the membership event's state
+        // group (state BEFORE the invite/knock) rather than current state.
+        // Only old fixtures / outliers without a group need the current-state
+        // fallback. This keeps later renames and setting changes out of an
+        // older invite's stripped state too.
+        let state_at_membership = match &membership {
+            Some((event_id, _)) => {
+                let filter = shitpost_core::types::StateFilter {
+                    types: STRIPPED
+                        .iter()
+                        .map(|(event_type, state_key)| {
+                            (
+                                Some((*event_type).to_owned()),
+                                Some((*state_key).to_owned()),
+                            )
+                        })
+                        .collect(),
+                };
+                match shitpost_data::repo::state::get_state_ids_for_event(
+                    &ctx.database,
+                    event_id,
+                    filter,
+                )
+                .await
+                {
+                    Ok(ids) => Some(ids),
+                    Err(shitpost_data::sea_orm::DbErr::RecordNotFound(_)) => None,
+                    Err(error) => return Err(db(error)),
                 }
-                // The membership row outlived its event body: still emit the
-                // stripped member entry so the invite/knock is never dropped.
-                None => json!({
-                    "content": { "membership": membership },
-                    "sender": member_user_id,
-                    "state_key": member_user_id,
-                    "type": "m.room.member",
-                    "origin_server_ts": 0,
-                }),
+            }
+            None => None,
+        };
+        let mut out = Vec::new();
+        for (event_type, state_key) in STRIPPED {
+            let event_id = match &state_at_membership {
+                Some(ids) => ids
+                    .get(&(event_type.to_owned(), state_key.to_owned()))
+                    .cloned(),
+                None => shitpost_data::repo::state::get_current_state_event_id(
+                    &ctx.database,
+                    room_id,
+                    event_type,
+                    state_key,
+                )
+                .await
+                .map_err(db)?,
             };
-        out.push(raw_of(&stripped)?);
+            let Some(event_id) = event_id else {
+                continue;
+            };
+            let Some(stored) =
+                shitpost_data::repo::events::get_event(&ctx.database, event_id.as_str())
+                    .await
+                    .map_err(db)?
+            else {
+                continue;
+            };
+            let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
+            out.push(raw_of(&stripped_view(&json))?);
+        }
+        out
+    };
+
+    // Synapse `encode_invited` / `encode_knocked` always append the invite /
+    // knock membership event itself LAST, after the `invite_room_state` /
+    // `knock_room_state` list (rest/client/sync.py:461-462
+    // `invited_state.append(invite)` and 506-513 `knocked_state.append(knock)`,
+    // and MSC4319's `strip_event(room.invite)` in the same slot). If the
+    // projection outlived an unavailable event body there is no member event
+    // to append; the valid empty stripped-state default still emits the room.
+    if let Some(json) = &membership_json {
+        out.push(raw_of(&stripped_view(json))?);
     }
     Ok(out)
 }
@@ -2049,7 +2097,7 @@ async fn state_ids_after_event(
     event_id: &str,
 ) -> Result<BTreeMap<(String, String), String>> {
     use shitpost_data::sea_orm::DbErr;
-    match shitpost_data::repo::state::get_state_ids_for_event(
+    match shitpost_data::repo::state::get_state_after_event(
         &ctx.database,
         event_id,
         Default::default(),
@@ -3983,10 +4031,11 @@ pub async fn set_read_marker(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 /// `handlers/devicemessage.py:DeviceMessageHandler.send_device_messages`.
 ///
 /// The txnId is idempotent per `(requester_key, txn_id)` through the durable
-/// `http_txn_id` cache (RESOLVED.md `sendtodevice-idempotency`): the inbox
-/// inserts and the cache row share one database transaction, so a client retry
+/// `http_txn_id` cache (RESOLVED.md `sendtodevice-idempotency`): the local
+/// inbox and remote outbox inserts and the cache row share one database
+/// transaction, so a client retry
 /// of the same txnId replays the stored `(200, {})` instead of inserting the
-/// `device_inbox` rows again.
+/// inbox/outbox rows again.
 pub async fn send_to_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
     let path = request.uri().path().to_owned();
@@ -4004,6 +4053,14 @@ pub async fn send_to_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         ),
         txn_id: parsed.txn_id.to_string(),
     };
+    let sender = session.user_id.to_string();
+    let event_type = parsed.event_type.to_string();
+    let local_server_name = ctx.config.server_name.to_string();
+    let region = ctx
+        .cluster
+        .as_ref()
+        .map(|cluster| cluster.self_region().to_owned())
+        .unwrap_or_default();
 
     // `messages` is `{user => {device => content}}`; `DeviceIdOrAllDevices` is
     // either a concrete device or the `*` wildcard Synapse expands. Building
@@ -4055,17 +4112,92 @@ pub async fn send_to_device(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Re
         prepare,
         |db_txn, repo_shape| {
             Box::pin(async move {
-                // One to-device stream id for the whole batch, inside the same
-                // transaction as the cache row (Synapse
-                // `send_device_messages` allocates the stream id in the inbox
-                // write).
-                shitpost_data::repo::to_device::add_local_messages_from_client_to_device_inbox(
-                    db_txn,
-                    &repo_shape,
-                    shitpost_data::repo::ephemeral::INSTANCE_NAME,
-                )
-                .await
-                .map_err(db)?;
+                let mut local = BTreeMap::new();
+                let mut remote: BTreeMap<
+                    String,
+                    BTreeMap<
+                        OwnedUserId,
+                        BTreeMap<OwnedDeviceId, shitpost_core::types::JsonDict>,
+                    >,
+                > = BTreeMap::new();
+                for (user, devices) in repo_shape {
+                    let destination = user.server_name().to_string();
+                    if destination == local_server_name {
+                        local.insert(user, devices);
+                    } else {
+                        remote.entry(destination).or_default().insert(user, devices);
+                    }
+                }
+
+                if !local.is_empty() {
+                    // One to-device stream id for the local batch, inside the
+                    // same transaction as the HTTP idempotency cache row.
+                    let stream_id = shitpost_data::repo::to_device::add_local_messages_from_client_to_device_inbox(
+                        db_txn,
+                        &local,
+                        shitpost_data::repo::ephemeral::INSTANCE_NAME,
+                    )
+                    .await
+                    .map_err(db)?;
+                    shitpost_data::repo::devices::advance_device_federation_position(
+                        db_txn,
+                        stream_id,
+                    )
+                    .await
+                    .map_err(db)?;
+                }
+
+                if !remote.is_empty() {
+                    let message_id = crate::auth::login::random_token(db_txn, 32)
+                        .await
+                        .map_err(db)?;
+                    let mut outbound = BTreeMap::new();
+                    for (destination, users) in remote {
+                        let messages = users
+                            .into_iter()
+                            .map(|(user, devices)| {
+                                let devices = devices
+                                    .into_iter()
+                                    .map(|(device, content)| {
+                                        (device.to_string(), Value::Object(content))
+                                    })
+                                    .collect();
+                                (user.to_string(), Value::Object(devices))
+                            })
+                            .collect::<Map<String, Value>>();
+                        let edu = json!({
+                            "sender": sender,
+                            "type": event_type,
+                            "message_id": message_id,
+                            "messages": messages,
+                        });
+                        outbound.insert(
+                            destination,
+                            edu.as_object().cloned().expect("to-device EDU is an object"),
+                        );
+                    }
+                    let stream_id = shitpost_data::repo::devices::add_remote_messages_from_client_to_device_inbox(
+                        db_txn,
+                        &outbound,
+                        shitpost_data::repo::ephemeral::INSTANCE_NAME,
+                        shitpost_data::repo::auth::now_ms(),
+                    )
+                    .await
+                    .map_err(db)?;
+                    let id = format!("edu-direct-to-device-{stream_id}");
+                    for (destination, edu) in &outbound {
+                        shitpost_data::repo::federation_outbox::enqueue_edu(
+                            db_txn,
+                            &region,
+                            destination,
+                            &id,
+                            "m.direct_to_device",
+                            &Value::Object(edu.clone()),
+                        )
+                        .await
+                        .map_err(db)?;
+                    }
+                }
                 Ok((200, json!({})))
             })
         },
@@ -4660,6 +4792,8 @@ mod tests {
             include_str!("../../../shitpost-data/src/migrations/0800_ephemeral.sql"),
             include_str!("../../../shitpost-data/src/migrations/0900_account_data.sql"),
             include_str!("../../../shitpost-data/src/migrations/1000_to_device.sql"),
+            include_str!("../../../shitpost-data/src/migrations/1010_device_federation.sql"),
+            include_str!("../../../shitpost-data/src/migrations/2200_federation_outbox.sql"),
             include_str!("../../../shitpost-data/src/migrations/1200_media.sql"),
             include_str!("../../../shitpost-data/src/migrations/1300_push.sql"),
             include_str!("../../../shitpost-data/src/migrations/1500_appservice.sql"),
@@ -4881,6 +5015,78 @@ mod tests {
         .expect("second txn");
         assert_eq!(third.status(), http::StatusCode::OK);
         assert_eq!(inbox_row_count(&db).await, 2);
+    }
+
+    #[tokio::test]
+    async fn send_to_device_queues_remote_users_in_both_durable_outboxes() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        let body = json!({
+            "messages": {
+                "@bob:remote.example": {
+                    "BOBDEV": { "session_id": "s1", "ciphertext": "x" }
+                }
+            }
+        });
+        let make_request = || {
+            request(
+                http::Method::PUT,
+                "/_matrix/client/v3/sendToDevice/m.room.encrypted/remote-txn",
+                Some("alice-token"),
+                Some(body.clone()),
+            )
+        };
+
+        send_to_device(&ctx, make_request()).await.unwrap();
+        // The HTTP transaction replay must not allocate another outbox row.
+        send_to_device(&ctx, make_request()).await.unwrap();
+        assert_eq!(inbox_row_count(&db).await, 0);
+
+        let row = db
+            .query_one_raw(shitpost_data::repo::sql_stmt(
+                db.get_database_backend(),
+                "SELECT stream_id, messages_json FROM device_federation_outbox \
+                 WHERE destination = 'remote.example'",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let stream_id = row.try_get_by_index::<i64>(0).unwrap();
+        let edu: Value = serde_json::from_str(&row.try_get_by_index::<String>(1).unwrap()).unwrap();
+        assert_eq!(edu["sender"], "@alice:example.org");
+        assert_eq!(edu["type"], "m.room.encrypted");
+        assert_eq!(edu["message_id"].as_str().unwrap().len(), 32);
+        assert_eq!(
+            edu["messages"]["@bob:remote.example"]["BOBDEV"],
+            json!({"session_id": "s1", "ciphertext": "x"})
+        );
+        assert_eq!(
+            shitpost_data::repo::devices::get_device_federation_position(&db)
+                .await
+                .unwrap(),
+            stream_id
+        );
+
+        let row = db
+            .query_one_raw(shitpost_data::repo::sql_stmt(
+                db.get_database_backend(),
+                "SELECT edu_type, payload_json, COUNT(*) FROM federation_outbox \
+                 WHERE destination = 'remote.example'",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get_by_index::<String>(0).unwrap(),
+            "m.direct_to_device"
+        );
+        let queued: Value =
+            serde_json::from_str(&row.try_get_by_index::<String>(1).unwrap()).unwrap();
+        assert_eq!(queued, edu);
+        assert_eq!(row.try_get_by_index::<i64>(2).unwrap(), 1);
     }
 
     /// Synapse `rest/client/notifications.py:131`: `next_token` is the
@@ -5494,6 +5700,47 @@ mod tests {
         );
         assert!(matches!(after, State::After(_)));
         let _ = before;
+    }
+
+    /// A state group is the state BEFORE its event. `state_after` must overlay
+    /// the unrejected state event at the batch end rather than returning only
+    /// the group's pre-event ids.
+    #[tokio::test]
+    async fn full_state_after_includes_the_state_event_at_batch_end() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_event_row(
+            &db,
+            "$name",
+            "m.room.name",
+            Some(""),
+            10,
+            json!({"name": "at batch end"}),
+        )
+        .await;
+        // The snapshot deliberately has no name: only the state-AFTER read
+        // overlays `$name` onto its pre-event state group.
+        seed_state_group(&db, "$name", state_of(&[])).await;
+
+        let state = compute_state_delta(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            None,
+            &[],
+            false,
+            &RoomStreamToken::live(10),
+            &RoomStreamToken::live(10),
+            true,
+            true,
+        )
+        .await
+        .expect("state_after");
+        assert!(matches!(state, State::After(_)));
+        assert_eq!(state_ids(&state), vec!["$name".to_owned()]);
     }
 
     /// Synapse `_compute_state_delta_for_full_sync` (sync.py:1303-1331) takes
@@ -9797,6 +10044,75 @@ mod tests {
         assert_eq!(ids, expected, "the page is the 10 pinned events");
     }
 
+    /// Negative labels use the same bounded over-fetch loop as positive ones:
+    /// a newest raw window full of excluded events must not produce an empty
+    /// timeline while older unlabelled events are available.
+    #[tokio::test]
+    async fn timeline_not_labels_over_fetch_fills_the_page_from_older_events() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_room(&db, "!room:example.org", "@alice:example.org").await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$join",
+            "join",
+            1,
+        )
+        .await;
+        // The ten oldest events survive; the newest twenty are all excluded.
+        for stream in 1..=30 {
+            let id = format!("$e{stream}");
+            seed_event_row(
+                &db,
+                &id,
+                "m.room.message",
+                None,
+                stream,
+                json!({ "msgtype": "m.text", "body": id }),
+            )
+            .await;
+        }
+        for stream in 11..=30 {
+            db.execute_unprepared(&format!(
+                "INSERT INTO event_labels (event_id, label, room_id, topological_ordering) \
+                 VALUES ('$e{stream}', 'muted', '!room:example.org', {stream})"
+            ))
+            .await
+            .unwrap();
+        }
+
+        let raw = json!({
+            "room": { "timeline": { "limit": 10, "org.matrix.not_labels": ["muted"] } }
+        });
+        let filter = FilterCollection::from_raw(FilterDefinition::default(), &raw);
+        let (timeline, _chunk) = load_filtered_recents(
+            &ctx,
+            "@alice:example.org",
+            "!room:example.org",
+            &filter,
+            Some(RoomStreamToken::live(0)),
+            RoomStreamToken::live(30),
+            false,
+        )
+        .await
+        .expect("timeline");
+
+        let ids: Vec<String> = timeline
+            .events
+            .iter()
+            .map(|raw| {
+                let value: Value = serde_json::from_str(raw.json().get()).expect("event json");
+                value["event_id"].as_str().expect("event_id").to_owned()
+            })
+            .collect();
+        let expected: Vec<String> = (1..=10).map(|s| format!("$e{s}")).collect();
+        assert_eq!(ids, expected, "the page is the ten unmuted events");
+        assert!(!timeline.limited, "the retry reached the lower token bound");
+    }
+
     /// Synapse derives `limited` from the RAW window only
     /// (`timeline_limit < len(potential_recents)`, handlers/sync.py:686-693,
     /// then `or newly_joined_room or gap_token is not None`, sync.py:888-891).
@@ -10093,6 +10409,27 @@ mod tests {
              without running the retry loop; without the helper the 5-page \
              retry loop leaves limited=true on this non-exhausted window"
         );
+    }
+
+    /// The blocks-all gate returns BEFORE reading storage. Dropping the table
+    /// distinguishes that short-circuit from merely fetching every blob and
+    /// filtering each one to the same empty response.
+    #[tokio::test]
+    async fn global_account_data_blocks_all_before_reading_storage() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        db.execute_unprepared("DROP TABLE account_data")
+            .await
+            .unwrap();
+        let raw = json!({ "account_data": { "types": [] } });
+        let definition: FilterDefinition =
+            serde_json::from_value(raw.clone()).expect("filter definition");
+        let filter = FilterCollection::from_raw(definition, &raw);
+
+        let data = generate_global_account_data(&ctx, "@alice:example.org", &filter, None, false)
+            .await
+            .expect("the short-circuit must not query the dropped account_data table");
+        assert!(data.events.is_empty());
     }
 
     /// Synapse gates the global account-data block on
@@ -10792,6 +11129,63 @@ mod tests {
         );
     }
 
+    /// Empty stripped state is a valid default, not an empty room result:
+    /// Synapse's invited/knocked sync results are truthy even when their event
+    /// arrays are empty. Missing membership bodies make that edge concrete.
+    #[tokio::test]
+    async fn empty_stripped_state_still_emits_invite_and_knock_entries() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!invite:example.org", "@bob:example.org").await;
+        seed_room(&db, "!knock:example.org", "@bob:example.org").await;
+        seed_membership(
+            &db,
+            "!invite:example.org",
+            "@alice:example.org",
+            "$invite",
+            "invite",
+            2,
+        )
+        .await;
+        seed_membership(
+            &db,
+            "!knock:example.org",
+            "@alice:example.org",
+            "$knock",
+            "knock",
+            3,
+        )
+        .await;
+        // No current prejoin state and no event_json bodies: both stripped
+        // arrays are genuinely empty, so ruma's `is_empty()` gates would drop
+        // both entries even though Synapse emits them.
+        let now = StreamToken {
+            room_key: RoomStreamToken::live(30),
+            ..Default::default()
+        };
+        let (rooms, _, _) = generate_rooms(
+            &ctx,
+            "@alice:example.org",
+            &FilterCollection::new(FilterDefinition::default()),
+            None,
+            &now,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("rooms");
+
+        let invite_id: OwnedRoomId = "!invite:example.org".parse().unwrap();
+        let invite = rooms.invite.get(&invite_id).expect("empty invite emitted");
+        assert!(invite.invite_state.events.is_empty());
+        let knock_id: OwnedRoomId = "!knock:example.org".parse().unwrap();
+        let knock = rooms.knock.get(&knock_id).expect("empty knock emitted");
+        assert!(knock.knock_state.events.is_empty());
+    }
+
     /// Synapse `encode_invited` (rest/client/sync.py:457-462) always appends
     /// the invite membership event to `invite_state.events`, so an invite to a
     /// room carrying none of the five prejoin state types still comes back,
@@ -10885,6 +11279,210 @@ mod tests {
                 .and_then(Value::as_str),
             Some("invite")
         );
+    }
+
+    /// A local invite has no federation `unsigned` snapshot. Its state group
+    /// still pins stripped state to the invite, so later current-state changes
+    /// do not rewrite history.
+    #[tokio::test]
+    async fn local_prejoin_state_uses_the_membership_state_group() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+        seed_room(&db, "!room:example.org", "@bob:example.org").await;
+        seed_event_row(
+            &db,
+            "$before",
+            "m.room.name",
+            Some(""),
+            5,
+            json!({"name": "at invite"}),
+        )
+        .await;
+        seed_event_row_in(
+            &db,
+            "!room:example.org",
+            "@bob:example.org",
+            "$invite",
+            "m.room.member",
+            Some("@alice:example.org"),
+            10,
+            json!({"membership": "invite"}),
+        )
+        .await;
+        seed_state_group(&db, "$invite", state_of(&[("m.room.name", "", "$before")])).await;
+        seed_membership(
+            &db,
+            "!room:example.org",
+            "@alice:example.org",
+            "$invite",
+            "invite",
+            10,
+        )
+        .await;
+        seed_event_row(
+            &db,
+            "$current",
+            "m.room.name",
+            Some(""),
+            20,
+            json!({"name": "current"}),
+        )
+        .await;
+        db.execute_unprepared(
+            "INSERT INTO current_state_events \
+             (event_id, room_id, type, state_key, event_stream_ordering) \
+             VALUES ('$current', '!room:example.org', 'm.room.name', '', 20)",
+        )
+        .await
+        .unwrap();
+
+        let invite = generate_invited_room(&ctx, "@alice:example.org", "!room:example.org")
+            .await
+            .expect("invite");
+        let events: Vec<Value> = invite
+            .invite_state
+            .events
+            .iter()
+            .map(|raw| serde_json::from_str(raw.json().get()).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["content"]["name"], json!("at invite"));
+        assert_eq!(events[1]["content"]["membership"], json!("invite"));
+    }
+
+    /// Federation's stripped state is a snapshot carried by the membership
+    /// event. Prefer it over the room's current state (including an explicitly
+    /// empty snapshot), then append the membership event itself last.
+    #[tokio::test]
+    async fn stored_prejoin_state_is_not_rebuilt_from_current_state() {
+        let db = test_db().await;
+        let ctx = test_ctx(db.clone()).await;
+        seed_user(&db, "@alice:example.org", "alice-token", "ALICEDEV").await;
+        seed_user(&db, "@bob:example.org", "bob-token", "BOBDEV").await;
+
+        for (index, room_id, event_id, membership, stripped) in [
+            (
+                0_i64,
+                "!stored-invite:example.org",
+                "$stored-invite",
+                "invite",
+                json!([{
+                    "type": "m.room.name",
+                    "state_key": "",
+                    "sender": "@bob:example.org",
+                    "origin_server_ts": 999,
+                    "content": {"name": "at invite"}
+                }]),
+            ),
+            (
+                1_i64,
+                "!stored-knock:example.org",
+                "$stored-knock",
+                "knock",
+                json!([]),
+            ),
+        ] {
+            let stream = index * 10 + 2;
+            seed_room(&db, room_id, "@bob:example.org").await;
+            seed_membership(
+                &db,
+                room_id,
+                "@alice:example.org",
+                event_id,
+                membership,
+                stream,
+            )
+            .await;
+            seed_event_row_in(
+                &db,
+                room_id,
+                "@bob:example.org",
+                event_id,
+                "m.room.member",
+                Some("@alice:example.org"),
+                stream,
+                json!({"membership": membership}),
+            )
+            .await;
+            let field = if membership == "invite" {
+                "invite_room_state"
+            } else {
+                "knock_room_state"
+            };
+            let body = json!({
+                "event_id": event_id,
+                "room_id": room_id,
+                "sender": "@bob:example.org",
+                "type": "m.room.member",
+                "state_key": "@alice:example.org",
+                "origin_server_ts": 1000,
+                "content": {"membership": membership},
+                "unsigned": {(field): stripped}
+            });
+            db.execute_unprepared(&format!(
+                "UPDATE event_json SET json = '{}' WHERE event_id = '{event_id}'",
+                body.to_string().replace('\'', "''")
+            ))
+            .await
+            .unwrap();
+
+            // This newer current-state event must not replace the snapshot.
+            let current_id = format!("{event_id}-current");
+            seed_event_row_in(
+                &db,
+                room_id,
+                "@bob:example.org",
+                &current_id,
+                "m.room.name",
+                Some(""),
+                stream + 1,
+                json!({"name": "current"}),
+            )
+            .await;
+            db.execute_unprepared(&format!(
+                "INSERT INTO current_state_events \
+                 (event_id, room_id, type, state_key, event_stream_ordering) \
+                 VALUES ('{current_id}', '{room_id}', 'm.room.name', '', {})",
+                stream + 1
+            ))
+            .await
+            .unwrap();
+        }
+
+        let invite =
+            generate_invited_room(&ctx, "@alice:example.org", "!stored-invite:example.org")
+                .await
+                .expect("invite");
+        let invite_events: Vec<Value> = invite
+            .invite_state
+            .events
+            .iter()
+            .map(|raw| serde_json::from_str(raw.json().get()).unwrap())
+            .collect();
+        assert_eq!(invite_events.len(), 2);
+        assert_eq!(invite_events[0]["content"]["name"], json!("at invite"));
+        assert_eq!(invite_events[0]["origin_server_ts"], json!(999));
+        assert_eq!(invite_events[1]["type"], json!("m.room.member"));
+        assert_eq!(invite_events[1]["content"]["membership"], json!("invite"));
+
+        let knock = generate_knocked_room(&ctx, "@alice:example.org", "!stored-knock:example.org")
+            .await
+            .expect("knock");
+        let knock_events: Vec<Value> = knock
+            .knock_state
+            .events
+            .iter()
+            .map(|raw| serde_json::from_str(raw.json().get()).unwrap())
+            .collect();
+        assert_eq!(
+            knock_events.len(),
+            1,
+            "the stored empty array is authoritative; current state must not be added"
+        );
+        assert_eq!(knock_events[0]["type"], json!("m.room.member"));
+        assert_eq!(knock_events[0]["content"]["membership"], json!("knock"));
     }
 
     /// Synapse `config/api.py:_DEFAULT_PREJOIN_STATE_TYPES_AND_STATE_KEYS`

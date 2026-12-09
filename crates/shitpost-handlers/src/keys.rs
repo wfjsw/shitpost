@@ -508,7 +508,7 @@ fn json_dict(value: &JsonValue) -> Result<JsonDict> {
 
 /// Synapse `DeviceHandler.notify_device_update`: poke the device-list stream
 /// for every room the user is joined to, so `/keys/changes` and `/sync` see
-/// the change. Federation pokes are out of scope.
+/// the change, then journal and queue the same update for remote residents.
 pub(crate) async fn notify_device_update(
     ctx: &Ctx,
     txn: &DatabaseTransaction,
@@ -562,6 +562,19 @@ pub(crate) async fn notify_device_update(
             "keys": key,
             "deleted": deleted,
         });
+        devices::record_device_list_federation_update(
+            txn,
+            ctx.config.server_name.as_str(),
+            user_id,
+            device,
+            stream,
+            content
+                .as_object()
+                .expect("device-list content is an object"),
+            devices::DEFAULT_WRITER_INSTANCE,
+        )
+        .await
+        .map_err(db_error)?;
         let id = format!("edu-{}-{}-{}", user_id, device, stream);
         for destination in &destinations {
             shitpost_data::repo::federation_outbox::enqueue_edu(
@@ -2996,6 +3009,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
+            include_str!("../../shitpost-data/src/migrations/1010_device_federation.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),
             include_str!("../../shitpost-data/src/migrations/1100_keys.sql"),

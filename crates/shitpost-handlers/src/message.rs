@@ -2357,7 +2357,7 @@ async fn state_before_at_tips_v1(
     rules: &RoomVersionRules,
     maps: Vec<RumaStateMap<ruma::OwnedEventId>>,
 ) -> Result<(StateMap<String>, Option<i64>)> {
-    let (unconflicted, conflicted) = separate_state_sets(&maps);
+    let (mut unconflicted, conflicted) = separate_state_sets(&maps);
 
     let mut pdus: std::collections::HashMap<String, StoredPdu> = Default::default();
     let mut conflicted_events: std::collections::BTreeMap<
@@ -2367,17 +2367,29 @@ async fn state_before_at_tips_v1(
     for (key, ids) in conflicted {
         let mut events = Vec::with_capacity(ids.len());
         for id in ids {
-            let body = shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
-                .await
-                .map_err(db)?
-                .ok_or_else(|| {
-                    ApiError::internal_error(format!("state resolution: event {id} missing"))
-                })?;
+            // Synapse's state_map_factory may omit an event it no longer has.
+            // A single surviving event is unconflicted; if none survive, the
+            // key is absent from the resolved state.
+            let Some(body) =
+                shitpost_data::repo::events::get_event_json(&ctx.database, id.as_str())
+                    .await
+                    .map_err(db)?
+            else {
+                continue;
+            };
             let pdu = stored_pdu_from_json(id.as_str(), &body)?;
             pdus.insert(id.to_string(), pdu.clone());
             events.push(pdu);
         }
-        conflicted_events.insert(key, events);
+        match events.len() {
+            0 => {}
+            1 => {
+                unconflicted.insert(key, events.pop().expect("one event").id);
+            }
+            _ => {
+                conflicted_events.insert(key, events);
+            }
+        }
     }
 
     // The auth state comes from the unconflicted map, restricted to the auth
@@ -2591,14 +2603,22 @@ fn resolve_state_v1(
         StateEventType::RoomJoinRules,
         StateEventType::RoomMember,
     ] {
+        // Synapse resolves every key in a class against the same auth state,
+        // then calls auth_events.update(resolved_state) before starting the
+        // next class. In particular, one membership conflict must not leak
+        // into the auth checks for another membership conflict.
+        let mut phase_resolved: RumaStateMap<ruma::OwnedEventId> = Default::default();
         for (key, events) in conflicted {
             if key.0 != phase {
                 continue;
             }
             let id = resolve_auth_events(rules, events, &auth, pdus)?;
-            auth.insert(key.clone(), id.clone());
-            resolved.insert(key.clone(), id);
+            phase_resolved.insert(key.clone(), id);
         }
+        for (key, id) in &phase_resolved {
+            auth.insert(key.clone(), id.clone());
+        }
+        resolved.extend(phase_resolved);
     }
     for (key, events) in conflicted {
         if resolved.contains_key(key) {
@@ -3710,30 +3730,155 @@ mod tests {
         );
     }
 
-    /// Version 2 has never used v1: its conflict resolves through ruma's v2
-    /// algorithm and still keeps the unconflicted state.
-    #[tokio::test]
-    async fn conflicting_state_in_version_two_uses_v2() {
-        let ctx = conflict_fixture("2").await;
-        let rules = event_auth::room_version_rules("2").unwrap();
-        assert!(rules.state_res.v2_rules().is_some());
-        let (state, group) =
-            state_before_at_tips(&ctx, &rules, &["$tipA".to_owned(), "$tipB".to_owned()])
-                .await
-                .expect("version 2 conflict must resolve");
-        assert!(group.is_none());
-        assert_eq!(
-            state.get(&("m.room.create".to_owned(), String::new())),
-            Some(&"$create".to_owned())
+    /// All membership conflicts in Synapse v1 are resolved against the auth
+    /// state captured after join-rules resolution. Alice's winning join must
+    /// therefore not authenticate Bob's deeper ban until the next phase.
+    #[test]
+    fn version_one_membership_conflicts_share_phase_start_auth_state() {
+        let rules = event_auth::room_version_rules("1").unwrap();
+        let pdu =
+            |id: &str, event_type: &str, state_key: &str, content: Value, depth: i64| StoredPdu {
+                id: id.parse().unwrap(),
+                room_id: Some("!room:example.org".parse().unwrap()),
+                sender: "@alice:example.org".parse().unwrap(),
+                origin_server_ts: ruma::MilliSecondsSinceUnixEpoch::from_system_time(
+                    std::time::UNIX_EPOCH,
+                )
+                .unwrap(),
+                depth,
+                event_type: TimelineEventType::from(event_type.to_owned()),
+                content: serde_json::value::to_raw_value(&content).unwrap(),
+                state_key: Some(state_key.to_owned()),
+                prev_events: Vec::new(),
+                auth_events: Vec::new(),
+                redacts: None,
+            };
+        let create = pdu(
+            "$create",
+            "m.room.create",
+            "",
+            json!({"creator": "@alice:example.org", "room_version": "1"}),
+            1,
         );
-        assert!(
-            matches!(
+        let power = pdu(
+            "$power",
+            "m.room.power_levels",
+            "",
+            json!({"users": {"@alice:example.org": 100}}),
+            2,
+        );
+        let join_rules = pdu(
+            "$joinRules",
+            "m.room.join_rules",
+            "",
+            json!({"join_rule": "public"}),
+            3,
+        );
+        let join_a1 = pdu(
+            "$joinA1",
+            "m.room.member",
+            "@alice:example.org",
+            json!({"membership": "join"}),
+            10,
+        );
+        let join_a2 = pdu(
+            "$joinA2",
+            "m.room.member",
+            "@alice:example.org",
+            json!({"membership": "join"}),
+            20,
+        );
+        let ban_b1 = pdu(
+            "$banB1",
+            "m.room.member",
+            "@bob:example.org",
+            json!({"membership": "ban"}),
+            10,
+        );
+        let ban_b2 = pdu(
+            "$banB2",
+            "m.room.member",
+            "@bob:example.org",
+            json!({"membership": "ban"}),
+            20,
+        );
+        let pdus = [
+            &create,
+            &power,
+            &join_rules,
+            &join_a1,
+            &join_a2,
+            &ban_b1,
+            &ban_b2,
+        ]
+        .into_iter()
+        .map(|event| (event.id.to_string(), event.clone()))
+        .collect();
+        let unconflicted = RumaStateMap::from([
+            (
+                (StateEventType::RoomCreate, String::new()),
+                create.id.clone(),
+            ),
+            (
+                (StateEventType::RoomPowerLevels, String::new()),
+                power.id.clone(),
+            ),
+            (
+                (StateEventType::RoomJoinRules, String::new()),
+                join_rules.id.clone(),
+            ),
+        ]);
+        let alice_key = (StateEventType::RoomMember, "@alice:example.org".to_owned());
+        let bob_key = (StateEventType::RoomMember, "@bob:example.org".to_owned());
+        let conflicted = std::collections::BTreeMap::from([
+            (alice_key.clone(), vec![join_a1, join_a2]),
+            (bob_key.clone(), vec![ban_b1, ban_b2]),
+        ]);
+
+        let resolved = resolve_state_v1(
+            &rules,
+            unconflicted.clone(),
+            &conflicted,
+            unconflicted,
+            &pdus,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved.get(&alice_key).map(|id| id.as_str()),
+            Some("$joinA2")
+        );
+        assert_eq!(
+            resolved.get(&bob_key).map(|id| id.as_str()),
+            Some("$banB1"),
+            "Bob's deeper ban must not see Alice's same-phase resolved join"
+        );
+    }
+
+    /// Versions 2–5 use the original v2 algorithm: mainline position, then
+    /// timestamp and event id, decides this pair rather than v1 depth.
+    #[tokio::test]
+    async fn conflicting_state_in_versions_two_through_five_uses_v2() {
+        for version in ["2", "3", "4", "5"] {
+            let ctx = conflict_fixture(version).await;
+            let rules = event_auth::room_version_rules(version).unwrap();
+            assert!(rules.state_res.v2_rules().is_some());
+            let (state, group) =
+                state_before_at_tips(&ctx, &rules, &["$tipA".to_owned(), "$tipB".to_owned()])
+                    .await
+                    .expect("version 2–5 conflict must resolve");
+            assert!(group.is_none());
+            assert_eq!(
+                state.get(&("m.room.create".to_owned(), String::new())),
+                Some(&"$create".to_owned())
+            );
+            assert_eq!(
                 state
                     .get(&("m.room.topic".to_owned(), String::new()))
                     .map(String::as_str),
-                Some("$topicA" | "$topicB")
-            ),
-            "one fork's topic must win"
-        );
+                Some("$topicB"),
+                "version {version} must apply both equal-mainline topics in event-id order"
+            );
+        }
     }
 }

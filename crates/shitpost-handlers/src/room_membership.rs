@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use shitpost_core::config::{InviteRule, InviteRulesConfig};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
+use shitpost_data::repo;
 use shitpost_data::sea_orm::TransactionTrait;
 use shitpost_ephemeral::RateLimit;
 
@@ -951,6 +952,17 @@ async fn remote_membership_on(
     if let Some(event) = answer.get("event") {
         pdu = event.clone();
     }
+    if membership == "join" && answer.get("state_dag").is_some() {
+        return crate::federation::persist_send_join_response(
+            ctx,
+            host.as_str(),
+            &request.room_id,
+            version,
+            pdu,
+            &answer,
+        )
+        .await;
+    }
     let (state, chain) = match membership {
         "join" => (
             answer["state"].as_array().cloned().unwrap_or_default(),
@@ -986,7 +998,7 @@ async fn remote_membership_on(
     // A stripped reply has no event id of its own; the computed one must be
     // in the stored body.
     pdu["event_id"] = json!(event_id);
-    persist_remote_membership(
+    let result = persist_remote_membership(
         ctx,
         &request.room_id,
         version,
@@ -996,7 +1008,61 @@ async fn remote_membership_on(
         &state,
         &chain,
     )
-    .await
+    .await?;
+    if membership == "join" {
+        let partial = answer["members_omitted"].as_bool().unwrap_or(false);
+        let was_partial = repo::state::is_partial_state_room(&ctx.database, &request.room_id)
+            .await
+            .map_err(db)?;
+        if partial || was_partial {
+            let mut partial_ids: Vec<String> = answer["partial_state_event_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            partial_ids.push(event_id.clone());
+            partial_ids.sort();
+            partial_ids.dedup();
+            let servers: Vec<String> = answer["servers_in_room"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let txn = ctx.database.begin().await.map_err(db)?;
+            if partial {
+                let device_lists_stream_id =
+                    repo::streams::stream_id_alloc::get_max_allocated(&txn, "device_lists_stream")
+                        .await
+                        .map_err(db)?;
+                repo::state::stage_partial_state_room_txn(
+                    &txn,
+                    &request.room_id,
+                    host.as_str(),
+                    &event_id,
+                    device_lists_stream_id,
+                    &servers,
+                )
+                .await
+                .map_err(db)?;
+                repo::state::stage_partial_state_events_txn(&txn, &request.room_id, &partial_ids)
+                    .await
+                    .map_err(db)?;
+            } else {
+                let staged = repo::state::get_partial_state_event_ids(&txn, &request.room_id)
+                    .await
+                    .map_err(db)?;
+                repo::state::advance_partial_state_room_txn(&txn, &request.room_id, &staged)
+                    .await
+                    .map_err(db)?;
+            }
+            txn.commit().await.map_err(db)?;
+        }
+    }
+    Ok(result)
 }
 
 /// Persist the resident's state/auth chain as outliers, then the local
@@ -2140,6 +2206,7 @@ mod tests {
             include_str!("../../shitpost-data/src/migrations/2900_batch_import.sql"),
             include_str!("../../shitpost-data/src/migrations/2400_event_soft_failed.sql"),
             include_str!("../../shitpost-data/src/migrations/0600_state.sql"),
+            include_str!("../../shitpost-data/src/migrations/0700_state_dag.sql"),
             include_str!("../../shitpost-data/src/migrations/0700_streams.sql"),
             include_str!("../../shitpost-data/src/migrations/1900_membership_projection.sql"),
             include_str!("../../shitpost-data/src/migrations/2700_thread_subscriptions.sql"),

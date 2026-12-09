@@ -11,7 +11,9 @@ This document is the contract between layers. Anything not derivable from the co
 In scope: the 166 client-server operations, the server-server API, and these MSC surfaces:
 simplified sliding sync (MSC4186), delayed events including membership (MSC4140), dehydrated devices
 (MSC3814), thread subscriptions (MSC4306), historical batch import (MSC2716), state DAGs
-(MSC4242), and sticky events (MSC4354). Server notices and per-user experimental-feature overrides are supported. Federation
+(MSC4242), sticky events (MSC4354), unredacted reads (MSC2815), relation filters (MSC3874),
+related redactions (MSC3912), invite rules (MSC4155), and OAuth capabilities (MSC3861). CAS SSO is
+supported alongside OIDC/SAML. Server notices and per-user experimental-feature overrides are supported. Federation
 includes remote device keys, remote-alias membership, remote leave/reject/rescind and full appservice
 ephemeral fan-out. Room versions 1–12 are accepted; v12 create PDUs derive their room id from the event id for federation state/event gates;
 version 1 uses the implemented state-resolution v1 algorithm, 2+ use v2. Application-service URLs may

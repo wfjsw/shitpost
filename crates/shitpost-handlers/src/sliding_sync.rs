@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shitpost_core::types::{StateFilter, StoredEvent};
 use shitpost_core::{ApiError, Result, RoomStreamToken, StreamToken};
+use shitpost_data::sea_orm::TransactionTrait;
 
 use crate::Ctx;
 use crate::message::{UnsignedExtras, wire_stored};
@@ -68,7 +69,7 @@ struct Request {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct ListConfig {
-    timeline_limit: u32,
+    timeline_limit: u64,
     required_state: RequiredStateRequest,
     #[serde(default)]
     range: Option<[i64; 2]>,
@@ -78,7 +79,7 @@ struct ListConfig {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct RoomSubscription {
-    timeline_limit: u32,
+    timeline_limit: u64,
     required_state: RequiredStateRequest,
 }
 
@@ -134,7 +135,20 @@ struct RoomFilter {
 struct ToDeviceExtension {
     enabled: bool,
     limit: Option<u64>,
-    since: Option<i64>,
+    since: Option<String>,
+}
+
+impl ToDeviceExtension {
+    fn since_pos(&self) -> Result<Option<i64>> {
+        self.since
+            .as_deref()
+            .map(|since| {
+                since.parse::<i64>().map_err(|_| {
+                    ApiError::invalid_param("to_device extension: invalid `since` token")
+                })
+            })
+            .transpose()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -306,8 +320,8 @@ fn validate_list_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn timeline_limit(limit: u32) -> u32 {
-    limit.min(MAX_TIMELINE_LIMIT)
+fn timeline_limit(limit: u64) -> u32 {
+    limit.min(u64::from(MAX_TIMELINE_LIMIT)) as u32
 }
 
 /// The combined config of one room across every list and subscription that
@@ -316,7 +330,7 @@ fn timeline_limit(limit: u32) -> u32 {
 #[derive(Clone, Debug, Default)]
 struct Selection {
     lists: BTreeSet<String>,
-    timeline_limit: u32,
+    timeline_limit: u64,
     required_state: Vec<RequiredState>,
     exclude: Vec<RequiredState>,
     lazy: bool,
@@ -401,14 +415,14 @@ fn encode_pos(connection_id: &str, generation: i64) -> String {
 
 fn decode_pos(pos: &str) -> Option<Pos> {
     let mut parts = pos.split('.');
-    let connection_id = parts.next()?.to_owned();
+    let connection_id = parts.next()?;
     let generation = parts.next()?.parse().ok()?;
-    parts.next()?;
-    if connection_id.is_empty() {
+    let random = parts.next()?;
+    if connection_id.is_empty() || random.is_empty() || parts.next().is_some() {
         return None;
     }
     Some(Pos {
-        connection_id,
+        connection_id: connection_id.to_owned(),
         generation,
     })
 }
@@ -461,8 +475,13 @@ pub(crate) async fn pos_to_stream_token(
     {
         return Err(unknown_pos());
     }
+    let snapshot =
+        shitpost_data::repo::sliding_sync::get_snapshot(&ctx.database, &parsed.connection_id, pos)
+            .await
+            .map_err(crate::sync::db)?
+            .ok_or_else(unknown_pos)?;
     Ok(StreamToken {
-        room_key: RoomStreamToken::live(connection.frontier),
+        room_key: RoomStreamToken::live(snapshot.frontier),
         ..Default::default()
     })
 }
@@ -526,6 +545,7 @@ async fn resolve_connection(
         if connection.user_id != user_id
             || connection.device_id != device_id
             || connection.generation != pos.generation
+            || connection.conn_id != request.conn_id.as_deref().unwrap_or_default()
             || connection.expires_ts <= now
         {
             return Err(unknown_pos());
@@ -533,13 +553,18 @@ async fn resolve_connection(
         return Ok(connection);
     }
 
-    // An initial request with a `conn_id` reuses that connection: only one is
-    // allowed per `conn_id`, so re-syncing on the same connection must not
-    // leave the old one to expire on its own.
+    // An initial request starts a new connection for its `conn_id`: only one
+    // generation is live per key, and positions from the replaced generation
+    // become unknown rather than silently sharing a new baseline.
     let conn_id = request.conn_id.clone().unwrap_or_default();
     if let Some(connection) = connection_for_conn_id(ctx, user_id, device_id, &conn_id, now).await?
     {
-        return Ok(connection);
+        shitpost_data::repo::sliding_sync::delete_connection(
+            &ctx.database,
+            &connection.connection_id,
+        )
+        .await
+        .map_err(crate::sync::db)?;
     }
 
     let max_connections = ctx.config.sliding_sync.max_connections;
@@ -787,6 +812,12 @@ async fn long_poll(
             .map_err(crate::sync::db);
     }
     let wants_to_device = to_device.is_some_and(|extension| extension.enabled);
+    let to_device_from = match to_device {
+        Some(extension) if extension.enabled => {
+            extension.since_pos()?.unwrap_or(connection.to_device_pos)
+        }
+        _ => connection.to_device_pos,
+    };
     let mut hint = ctx.notify.subscribe();
     loop {
         let frontier = shitpost_data::repo::events::current_events_stream_token(&ctx.database)
@@ -796,8 +827,7 @@ async fn long_poll(
             shitpost_data::repo::to_device::get_to_device_stream_token(&ctx.database)
                 .await
                 .map_err(crate::sync::db)?;
-        if frontier != connection.frontier
-            || (wants_to_device && to_device_token > connection.to_device_pos)
+        if frontier != connection.frontier || (wants_to_device && to_device_token > to_device_from)
         {
             return Ok(frontier);
         }
@@ -1078,10 +1108,7 @@ async fn generate(
     if let Some(extension) = to_device
         && extension.enabled
     {
-        let from = extension
-            .since
-            .unwrap_or(connection.to_device_pos)
-            .max(connection.to_device_pos);
+        let from = extension.since_pos()?.unwrap_or(connection.to_device_pos);
         let to = shitpost_data::repo::to_device::get_to_device_stream_token(&ctx.database)
             .await
             .map_err(crate::sync::db)?;
@@ -1093,6 +1120,18 @@ async fn generate(
             user_id.parse::<ruma::OwnedUserId>(),
             Ok::<_, ()>(ruma::OwnedDeviceId::from(connection.device_id.as_str())),
         ) {
+            // An explicit since acknowledges everything through that token.
+            // Unlike the sliding pos fallback, it may move backwards to retry
+            // a lost response without being clamped to the latest cursor.
+            if extension.since.is_some() {
+                let txn = ctx.database.begin().await.map_err(crate::sync::db)?;
+                shitpost_data::repo::to_device::delete_messages_for_device(
+                    &txn, &user, &device, from,
+                )
+                .await
+                .map_err(crate::sync::db)?;
+                txn.commit().await.map_err(crate::sync::db)?;
+            }
             shitpost_data::repo::to_device::get_messages_for_device(
                 &ctx.database,
                 &user,
@@ -2114,10 +2153,43 @@ mod tests {
         let error = call(&ctx, TOKEN, body(Some([2, 1]))).await.unwrap_err();
         assert_eq!(errcode(error), "M_INVALID_PARAM");
 
+        let mut subscriptions = serde_json::Map::new();
+        for index in 0..101 {
+            subscriptions.insert(
+                format!("!r{index}:example.org"),
+                json!({ "timeline_limit": 1, "required_state": {} }),
+            );
+        }
+        let error = call(&ctx, TOKEN, json!({ "room_subscriptions": subscriptions }))
+            .await
+            .unwrap_err();
+        assert_eq!(errcode(error), "M_INVALID_PARAM");
+
         let error = call(&ctx, TOKEN, json!({ "set_presence": "nap" }))
             .await
             .unwrap_err();
         assert_eq!(errcode(error), "M_INVALID_PARAM");
+    }
+
+    #[tokio::test]
+    async fn wide_timeline_limits_are_capped_not_rejected() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        for stream in 2..=105 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let request = json!({
+            "lists": { "a": {
+                "timeline_limit": u64::MAX,
+                "required_state": {},
+            }},
+        });
+        let value = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        let room = &value["rooms"]["!a:example.org"];
+        assert_eq!(room["timeline"].as_array().unwrap().len(), 100);
+        assert_eq!(room["limited"], true);
     }
 
     #[tokio::test]
@@ -2263,7 +2335,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn to_device_extension_delivers_and_advances() {
+    async fn to_device_extension_delivers_resumes_and_acknowledges() {
         let ctx = test_ctx().await;
         seed_user(&ctx, USER, DEVICE, TOKEN).await;
         ctx.database
@@ -2290,15 +2362,72 @@ mod tests {
         );
         assert_eq!(first["extensions"]["to_device"]["next_batch"], "1");
 
+        // `since` is a string token independent of the sliding pos. Retrying
+        // from zero must replay the unacknowledged event even though the
+        // connection's fallback cursor has already advanced to one.
         request["pos"] = first["pos"].clone();
-        let second = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        request["extensions"]["to_device"]["since"] = json!("0");
+        let second = read(call(&ctx, TOKEN, request.clone()).await.unwrap()).await;
         assert_eq!(
             second["extensions"]["to_device"]["events"]
                 .as_array()
                 .unwrap()
                 .len(),
+            1
+        );
+
+        // Acknowledging next_batch deletes the event permanently, so an older
+        // since cannot resurrect it later.
+        request["pos"] = second["pos"].clone();
+        request["extensions"]["to_device"]["since"] =
+            second["extensions"]["to_device"]["next_batch"].clone();
+        let third = read(call(&ctx, TOKEN, request.clone()).await.unwrap()).await;
+        assert_eq!(
+            third["extensions"]["to_device"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
             0
         );
+        request["pos"] = third["pos"].clone();
+        request["extensions"]["to_device"]["since"] = json!("0");
+        let fourth = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        assert_eq!(
+            fourth["extensions"]["to_device"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn to_device_limit_is_capped_at_five_hundred() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        ctx.database
+            .execute_unprepared(
+                "WITH RECURSIVE seq(stream_id) AS ( \
+                   SELECT 1 UNION ALL SELECT stream_id + 1 FROM seq WHERE stream_id < 501 \
+                 ) \
+                 INSERT INTO device_inbox (user_id, device_id, stream_id, message_json) \
+                 SELECT '@alice:example.org', 'ALICE', stream_id, \
+                 '{\"type\":\"m.test\",\"sender\":\"@alice:example.org\",\"content\":{}}' FROM seq",
+            )
+            .await
+            .unwrap();
+        ctx.database
+            .execute_unprepared(
+                "UPDATE stream_sequences SET last_id = 501 WHERE stream_name = 'to_device'",
+            )
+            .await
+            .unwrap();
+        let mut request = body(None);
+        request["extensions"] = json!({ "to_device": { "enabled": true, "limit": u64::MAX } });
+        let response = read(call(&ctx, TOKEN, request).await.unwrap()).await;
+        let extension = &response["extensions"]["to_device"];
+        assert_eq!(extension["events"].as_array().unwrap().len(), 500);
+        assert_eq!(extension["next_batch"], "500");
     }
 
     #[tokio::test]
@@ -2443,6 +2572,40 @@ mod tests {
         assert_eq!(next["chunk"].as_array().unwrap().len(), 5);
     }
 
+    /// Every pos resolves to its own response snapshot, even after the same
+    /// connection has advanced and minted another pos.
+    #[tokio::test]
+    async fn older_pos_resolves_to_its_own_snapshot() {
+        let ctx = test_ctx().await;
+        seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        seed_room(&ctx, "!a:example.org", "A").await;
+        seed_membership(&ctx, "!a:example.org", USER, "join", USER, 1).await;
+        for stream in 2..=10 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let first = read(call(&ctx, TOKEN, body(None)).await.unwrap()).await;
+        let old_pos = first["pos"].as_str().unwrap().to_owned();
+        for stream in 11..=15 {
+            seed_message(&ctx, "!a:example.org", stream).await;
+        }
+        let mut next = body(None);
+        next["pos"] = first["pos"].clone();
+        let second = read(call(&ctx, TOKEN, next).await.unwrap()).await;
+
+        let old = pos_to_stream_token(&ctx, USER, DEVICE, &old_pos)
+            .await
+            .unwrap();
+        assert_eq!(old.room_key.stream, 10);
+        let current = pos_to_stream_token(&ctx, USER, DEVICE, second["pos"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(current.room_key.stream, 15);
+        let error = pos_to_stream_token(&ctx, USER, DEVICE, &format!("{old_pos}.extra"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.errcode().as_str(), "M_UNKNOWN_POS");
+    }
+
     /// The same `pos` decodes in `/relations`, and the returned token
     /// round-trips.
     #[tokio::test]
@@ -2581,9 +2744,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conn_id_keeps_a_single_connection() {
-        let ctx = test_ctx().await;
+    async fn conn_id_restarts_a_single_connection_and_enforces_cap() {
+        let mut ctx = test_ctx().await;
         seed_user(&ctx, USER, DEVICE, TOKEN).await;
+        ctx.config.sliding_sync.max_connections = 1;
         let mut first = body(None);
         first["conn_id"] = json!("main");
         let first = read(call(&ctx, TOKEN, first).await.unwrap()).await;
@@ -2599,12 +2763,50 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert_eq!(connection(&first), connection(&second));
+        // A request without pos is a new sync loop, not a reuse of the old
+        // baseline. The old generation's positions cease to be valid.
+        assert_ne!(connection(&first), connection(&second));
         let live =
             shitpost_data::repo::sliding_sync::count_connections(&ctx.database, USER, DEVICE)
                 .await
                 .unwrap();
         assert_eq!(live, 1);
+
+        let mut old = body(None);
+        old["conn_id"] = json!("main");
+        old["pos"] = first["pos"].clone();
+        assert_eq!(
+            errcode(call(&ctx, TOKEN, old).await.unwrap_err()),
+            "M_UNKNOWN_POS"
+        );
+        let mut wrong_conn = body(None);
+        wrong_conn["conn_id"] = json!("other");
+        wrong_conn["pos"] = second["pos"].clone();
+        assert_eq!(
+            errcode(call(&ctx, TOKEN, wrong_conn).await.unwrap_err()),
+            "M_UNKNOWN_POS"
+        );
+
+        // A distinct conn_id at max_connections=1 evicts the previous loop.
+        let mut third = body(None);
+        third["conn_id"] = json!("other");
+        let third = read(call(&ctx, TOKEN, third).await.unwrap()).await;
+        let live =
+            shitpost_data::repo::sliding_sync::count_connections(&ctx.database, USER, DEVICE)
+                .await
+                .unwrap();
+        assert_eq!(live, 1);
+        let mut evicted = body(None);
+        evicted["conn_id"] = json!("main");
+        evicted["pos"] = second["pos"].clone();
+        assert_eq!(
+            errcode(call(&ctx, TOKEN, evicted).await.unwrap_err()),
+            "M_UNKNOWN_POS"
+        );
+        let mut current = body(None);
+        current["conn_id"] = json!("other");
+        current["pos"] = third["pos"].clone();
+        call(&ctx, TOKEN, current).await.unwrap();
     }
 
     #[tokio::test]

@@ -33,13 +33,12 @@
 --     send idempotency keys on (room_id, user_id, device_id, txn_id) exactly
 --     as delta/74/05. No FOREIGN KEYs (our schema has none, Synapse parity
 --     for every other table); cascade deletes are explicit repository calls.
---   * event_search is BACKEND-SPLIT in Synapse (PG tsvector+GIN / SQLite
---     fts4). The portable DDL below is the plain-table equivalent (same call
---     as 1400_directory.sql user_directory_search): one `value TEXT` column
---     holding the indexed text of the `key` field, matched with portable
---     word-prefix SQL in repo/events.rs. A future backend-specific migration
---     may add `vector tsvector` + GIN on PostgreSQL without changing the
---     repository API.
+--   * event_search keeps a portable plain-table representation on every
+--     backend. 0510_events_fts.sql.postgres adds a generated tsvector + GIN on
+--     PostgreSQL; 0520_events_fts.sql.sqlite adds an FTS4 auxiliary index and
+--     synchronization triggers on SQLite. repo/events.rs detects either index,
+--     uses FTS4/FTS5-compatible MATCH ranking, and otherwise retains portable
+--     word-prefix LIKE matching over `value` (including MySQL/MariaDB).
 --
 -- MultiWriter stream ids: events.stream_ordering and the backfill negatives
 -- come from the `events_stream_seq` / `events_backfill_stream_seq` rows of
@@ -141,8 +140,7 @@ CREATE UNIQUE INDEX event_search_event_id_idx ON event_search (event_id);
 
 CREATE INDEX event_search_ev_ridx ON event_search (room_id);
 
--- PostgreSQL only (backend branch — do not emit on SQLite/MySQL):
--- CREATE INDEX event_search_fts_idx ON event_search USING gin (vector);
+-- PostgreSQL's generated vector and GIN live in 0510_events_fts.sql.postgres.
 
 CREATE TABLE event_txn_id_device_id (
     event_id TEXT NOT NULL,

@@ -1551,8 +1551,8 @@ fn enqueue_children(
 }
 
 /// One remote space summary fetched over signed `/hierarchy`.
-struct RemoteHierarchy {
-    room: SpaceHierarchyRoomsChunk,
+pub(crate) struct RemoteHierarchy {
+    pub(crate) room: SpaceHierarchyRoomsChunk,
     children_state: Vec<Raw<HierarchySpaceChildEvent>>,
     /// Summaries for direct children, supplied by the responder.
     children: BTreeMap<String, JsonValue>,
@@ -1591,7 +1591,7 @@ fn remote_room_from_summary(mut room: JsonValue) -> Option<SpaceHierarchyRoomsCh
 /// each is tried in turn. `None` means nobody could detail the room (404 or a
 /// transport failure), in which case it is omitted like any other room the
 /// responder cannot describe.
-async fn remote_hierarchy(
+pub(crate) async fn remote_hierarchy(
     ctx: &Ctx,
     room_id: &RoomId,
     via: &[String],
@@ -2465,6 +2465,24 @@ pub async fn query_public_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
         .map(axum::body::Body::from))
 }
 
+/// MSC2326 labels on `search_categories.room_events.filter`, which ruma's
+/// `RoomEventFilter` does not model. Keep the raw-body rule independent from
+/// the typed filter so internal room fan-in can preserve it too.
+type SearchLabelFilter = crate::sync::filter::LabelRule;
+
+fn search_label_filter(body: &JsonValue) -> Result<SearchLabelFilter> {
+    let Some(filter) = body
+        .get("search_categories")
+        .and_then(|categories| categories.get("room_events"))
+        .and_then(|room_events| room_events.get("filter"))
+    else {
+        return Ok(SearchLabelFilter::default());
+    };
+    crate::sync::filter::validate_labels_value(filter)?;
+    let (labels, not_labels) = crate::sync::filter::labels_from_value(filter);
+    Ok(SearchLabelFilter { labels, not_labels })
+}
+
 /// `POST /_matrix/client/v3/search` — search
 ///
 /// Synapse: synapse/rest/client/room.py:SearchRestServlet +
@@ -2478,18 +2496,22 @@ pub async fn query_public_rooms(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
 /// same way, and `next_batch` continues a recent-ordering cursor.
 pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = require_session(ctx, &request, false).await?;
+    let raw_body = serde_json::from_slice::<JsonValue>(request.body()).ok();
+    let raw_room_events = raw_body.as_ref().and_then(|body| {
+        body.get("search_categories")
+            .and_then(|categories| categories.get("room_events"))
+    });
     // Synapse decides "context requested" from the *presence* of the
     // `event_context` key (`room_cat.get("event_context", None)`); ruma
     // collapses absent and default into one value, so the raw body decides.
-    let wants_context = serde_json::from_slice::<JsonValue>(request.body())
-        .ok()
-        .and_then(|body| {
-            body.get("search_categories")
-                .and_then(|categories| categories.get("room_events"))
-                .and_then(|room_events| room_events.get("event_context"))
-                .cloned()
-        })
+    let wants_context = raw_room_events
+        .and_then(|room_events| room_events.get("event_context"))
         .is_some();
+    let label_filter = raw_body
+        .as_ref()
+        .map(search_label_filter)
+        .transpose()?
+        .unwrap_or_default();
     let (parts, body) = request.into_parts();
     let request = search_events::v3::Request::try_from_http_request(
         http::Request::from_parts(parts, body.as_ref()),
@@ -2653,11 +2675,19 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
     let mut collected: Vec<SearchHitResult> = Vec::new();
     let mut count: u64 = 0;
     let mut highlights: Vec<String> = Vec::new();
+    let mut internal_filter = serde_json::to_value(&criteria.filter)
+        .map_err(|error| ApiError::internal_error(format!("search filter: {error}")))?;
+    if let Some(labels) = &label_filter.labels {
+        internal_filter["org.matrix.labels"] = json!(labels);
+    }
+    if !label_filter.not_labels.is_empty() {
+        internal_filter["org.matrix.not_labels"] = json!(label_filter.not_labels);
+    }
     for (room_id, placement) in remote_rooms {
         let body = json!({
             "search_term": criteria.search_term,
             "keys": keys,
-            "filter": criteria.filter,
+            "filter": internal_filter,
             "limit": limit,
             "order_by": order_by,
             "batch_group": batch_group,
@@ -2719,6 +2749,7 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
                 &criteria.search_term,
                 &keys,
                 &event_filter,
+                &label_filter,
                 limit,
                 group_keys.clone(),
             )
@@ -2731,6 +2762,7 @@ pub async fn search(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> 
                 &criteria.search_term,
                 &keys,
                 &event_filter,
+                &label_filter,
                 limit,
                 &batch_group,
                 &batch_group_key,
@@ -2939,9 +2971,12 @@ pub async fn internal_search_room(
                 .collect()
         })
         .unwrap_or_else(|| vec!["content.body".to_owned()]);
+    let raw_filter = body.get("filter").cloned().unwrap_or(JsonValue::Null);
     let filter: ruma::api::client::filter::RoomEventFilter =
-        serde_json::from_value(body.get("filter").cloned().unwrap_or(JsonValue::Null))
-            .unwrap_or_default();
+        serde_json::from_value(raw_filter.clone()).unwrap_or_default();
+    crate::sync::filter::validate_labels_value(&raw_filter)?;
+    let (labels, not_labels) = crate::sync::filter::labels_from_value(&raw_filter);
+    let label_filter = SearchLabelFilter { labels, not_labels };
     let limit = body["limit"].as_u64().unwrap_or(10) as usize;
     let order_recent = body["order_by"].as_str() == Some("recent");
     let batch_group = body["batch_group"].as_str().unwrap_or_default();
@@ -2956,6 +2991,7 @@ pub async fn internal_search_room(
             &term,
             &keys,
             &filter,
+            &label_filter,
             limit,
             batch_group,
             batch_group_key,
@@ -2971,6 +3007,7 @@ pub async fn internal_search_room(
             &term,
             &keys,
             &filter,
+            &label_filter,
             limit,
             Vec::new(),
         )
@@ -3084,6 +3121,7 @@ async fn search_by_rank(
     search_term: &str,
     keys: &[String],
     filter: &ruma::api::client::filter::RoomEventFilter,
+    labels: &SearchLabelFilter,
     limit: usize,
     group_keys: Vec<&str>,
 ) -> Result<SearchPage> {
@@ -3095,7 +3133,7 @@ async fn search_by_rank(
         .into_iter()
         .map(|hit| (hit.event, hit.rank))
         .collect();
-    let (allowed, rank_map) = gate_and_rank(ctx, session, hits, filter, limit).await?;
+    let (allowed, rank_map) = gate_and_rank(ctx, session, hits, filter, labels, limit).await?;
     let mut room_events = search_events::v3::ResultRoomEvents::new();
     room_events.count = Some(index.count.into());
     room_events.highlights = index.highlights;
@@ -3118,6 +3156,7 @@ async fn search_by_recent(
     search_term: &str,
     keys: &[String],
     filter: &ruma::api::client::filter::RoomEventFilter,
+    labels: &SearchLabelFilter,
     limit: usize,
     batch_group: &str,
     batch_group_key: &str,
@@ -3164,6 +3203,7 @@ async fn search_by_recent(
                 .map(|hit| (hit.event.clone(), hit.rank))
                 .collect(),
             filter,
+            labels,
             limit,
         )
         .await?;
@@ -3210,6 +3250,7 @@ async fn gate_and_rank(
     session: &Session,
     hits: Vec<(StoredEvent, f64)>,
     filter: &ruma::api::client::filter::RoomEventFilter,
+    labels: &SearchLabelFilter,
     limit: usize,
 ) -> Result<(Vec<(StoredEvent, f64)>, BTreeMap<String, f64>)> {
     let mut rank_map = BTreeMap::new();
@@ -3218,6 +3259,7 @@ async fn gate_and_rank(
     }
     let events: Vec<StoredEvent> = hits.iter().map(|(event, _)| event.clone()).collect();
     let events = apply_room_event_filter(events, filter);
+    let events = apply_search_label_filter(ctx, labels, events).await?;
     let events = crate::visibility::filter_events_for_client(
         ctx,
         session.user_id.as_str(),
@@ -3244,6 +3286,37 @@ async fn gate_and_rank(
     });
     allowed.truncate(limit);
     Ok((allowed, rank_map))
+}
+
+/// Apply the same durable-label rule as `/messages` before the page limit.
+/// In particular, `not_labels` must remove a hit before the recent cursor is
+/// selected, without changing the opaque cursor of the raw SQL page.
+async fn apply_search_label_filter(
+    ctx: &Ctx,
+    labels: &SearchLabelFilter,
+    events: Vec<StoredEvent>,
+) -> Result<Vec<StoredEvent>> {
+    if labels.labels.is_none() && labels.not_labels.is_empty() {
+        return Ok(events);
+    }
+    if labels
+        .labels
+        .as_deref()
+        .is_some_and(|allowed| allowed.is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        let event_labels =
+            events_repo::get_labels_for_event(&ctx.database, event.event.event_id().as_str())
+                .await
+                .map_err(db)?;
+        if labels.matches(&event_labels) {
+            out.push(event);
+        }
+    }
+    Ok(out)
 }
 
 /// Synapse `Filter.filter` reduced to the `RoomEventFilter` fields that
@@ -5099,6 +5172,106 @@ mod tests {
         assert_eq!(room_events["count"], json!(1));
         assert_eq!(
             room_events["results"][0]["result"]["event_id"],
+            json!("$msg10:example.org")
+        );
+    }
+
+    #[tokio::test]
+    async fn search_not_labels_filters_rank_and_recent_pagination() {
+        let ctx = test_ctx().await;
+        let alice = user_id!("@alice:example.org");
+        let token = login(&ctx, alice).await;
+        seed_room(&ctx, "!r:example.org", alice, "public").await;
+        seed_message(&ctx, "!r:example.org", alice, "hello oldest", 10).await;
+        seed_message(&ctx, "!r:example.org", alice, "hello middle", 11).await;
+        seed_message(&ctx, "!r:example.org", alice, "hello newest", 12).await;
+        ctx.database
+            .execute_unprepared(
+                "INSERT INTO event_labels (event_id, label, room_id, topological_ordering) \
+                 VALUES ('$msg12:example.org', 'spam', '!r:example.org', 1012)",
+            )
+            .await
+            .unwrap();
+
+        let (status, page) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(json!({"search_categories": {"room_events": {
+                        "search_term": "hello",
+                        "filter": {"org.matrix.not_labels": ["spam"]},
+                    }}})),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let ranked = &page["search_categories"]["room_events"];
+        assert_eq!(ranked["count"], json!(3));
+        assert_eq!(ranked["results"].as_array().unwrap().len(), 2);
+        assert!(
+            ranked["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|result| result["result"]["event_id"] != "$msg12:example.org")
+        );
+
+        let recent_body = || {
+            json!({"search_categories": {"room_events": {
+                "search_term": "hello",
+                "order_by": "recent",
+                "filter": {"limit": 1, "org.matrix.not_labels": ["spam"]},
+            }}})
+        };
+        let (status, page) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    "/_matrix/client/v3/search",
+                    Some(&token),
+                    Some(recent_body()),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let first = &page["search_categories"]["room_events"];
+        assert_eq!(first["count"], json!(3));
+        assert_eq!(first["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            first["results"][0]["result"]["event_id"],
+            json!("$msg11:example.org")
+        );
+        let next = first["next_batch"].as_str().unwrap();
+
+        let (status, page) = response_json(
+            search(
+                &ctx,
+                request(
+                    http::Method::POST,
+                    &format!("/_matrix/client/v3/search?next_batch={next}"),
+                    Some(&token),
+                    Some(recent_body()),
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        let second = &page["search_categories"]["room_events"];
+        assert_eq!(second["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            second["results"][0]["result"]["event_id"],
             json!("$msg10:example.org")
         );
     }

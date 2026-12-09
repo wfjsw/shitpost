@@ -1,0 +1,36 @@
+-- 0520_events_fts.sql.sqlite — native SQLite event full-text search.
+--
+-- The base event_search table remains the canonical row store (and LIKE
+-- fallback), so SeaORM upserts and retention/room deletes need no special FTS
+-- writer. The auxiliary FTS table works with the same MATCH query under FTS4
+-- or FTS5; this migration chooses FTS4, as Synapse does. repo/events.rs uses
+-- matchinfo ranking for FTS4 and bm25 when an installation chooses FTS5.
+
+CREATE VIRTUAL TABLE event_search_fts USING fts4 (
+    event_id UNINDEXED,
+    value
+);
+
+INSERT INTO event_search_fts (event_id, value)
+SELECT event_id, coalesce(value, '') FROM event_search;
+
+CREATE TRIGGER event_search_fts_after_insert
+AFTER INSERT ON event_search
+BEGIN
+    INSERT INTO event_search_fts (event_id, value)
+    VALUES (new.event_id, coalesce(new.value, ''));
+END;
+
+CREATE TRIGGER event_search_fts_after_delete
+AFTER DELETE ON event_search
+BEGIN
+    DELETE FROM event_search_fts WHERE event_id = old.event_id;
+END;
+
+CREATE TRIGGER event_search_fts_after_update
+AFTER UPDATE OF event_id, value ON event_search
+BEGIN
+    DELETE FROM event_search_fts WHERE event_id = old.event_id;
+    INSERT INTO event_search_fts (event_id, value)
+    VALUES (new.event_id, coalesce(new.value, ''));
+END;

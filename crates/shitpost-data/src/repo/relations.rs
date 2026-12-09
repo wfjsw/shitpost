@@ -92,11 +92,13 @@ fn pagination_clause(forward: bool, from: Option<TopoBound>, to: Option<TopoBoun
 /// `RelationsWorkerStore.get_relations_for_event` (relations.py:163-289),
 /// including the recursive variant.
 ///
-/// With `recurse` the SQL follows the relation chain down to a fixed depth
-/// (`depth <= 3`, Synapse's bound) before the filters and the page are
-/// applied, so indirect relations share the page and its ordering with the
-/// direct ones. The walk is bounded by that depth alone, which keeps cyclic
-/// relation graphs from looping.
+/// With `recurse` the SQL follows the complete relation graph before the
+/// filters and the page are applied, so indirect relations share the page and
+/// its ordering with the direct ones. `UNION` (rather than `UNION ALL`)
+/// doubles as the visited set: every reachable event is emitted once and a
+/// cycle terminates when it produces an already-seen row. Thus traversal work
+/// is bounded by the reachable relation graph, not an arbitrary depth, while
+/// the existing `limit + 1` lookahead still bounds the returned page.
 ///
 /// `from_token`/`to_token` are `(topological, stream)` pairs; `None` in the
 /// topological slot means the token is live (stream-only bound). Returns the
@@ -136,24 +138,21 @@ pub async fn get_relations_for_event(
         }
         args.push((limit + 1).into());
         // Synapse joins `events` inside the recursion so every step is an
-        // index probe; the depth column bounds the walk.
+        // index probe. UNION is the visited set, including on cyclic graphs.
         (
             format!(
                 "WITH RECURSIVE related_events AS (
                      SELECT er.event_id, er.relation_type, ev.room_id, ev.sender,
-                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed,
-                         0 AS depth
+                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed
                      FROM event_relations er
                      INNER JOIN events ev ON ev.event_id = er.event_id
                      WHERE er.relates_to_id = ?
-                     UNION ALL
+                     UNION
                      SELECT er.event_id, er.relation_type, ev.room_id, ev.sender,
-                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed,
-                         r.depth + 1
+                         ev.topological_ordering, ev.stream_ordering, ev.type, ev.soft_failed
                      FROM related_events r
                      INNER JOIN event_relations er ON er.relates_to_id = r.event_id
                      INNER JOIN events ev ON ev.event_id = er.event_id
-                     WHERE r.depth <= 3
                  )
                  SELECT event_id, relation_type, sender, topological_ordering, stream_ordering
                  FROM related_events
@@ -717,16 +716,14 @@ pub struct RoomEventFilterSql {
     /// `Filter.labels` (MSC2326): keep only events carrying one of these
     /// labels. Pushed into the query as an OR-clause over the
     /// `event_labels` LEFT JOIN Synapse adds (stream.py:2305-2330).
-    pub labels: Option<Vec<String>>,
-    /// `Filter.not_labels`: drop events carrying any of these labels.
     ///
-    /// Synapse applies this in `Filter.check_fields` (application layer,
-    /// stream.py:536-542 leaves it out of `filter_to_clause` because "via a
-    /// SQL query is non-trivial"). The port folds it into the same WHERE as a
-    /// `NOT EXISTS (event_labels ...)` — the same result set as the post
-    /// filter, and the only place it can live given the handler reads this
-    /// struct. See the data-gate summary for the recorded deviation.
-    pub not_labels: Vec<String>,
+    /// `not_labels` deliberately is NOT represented here. Synapse applies it
+    /// in `Filter.check_fields` AFTER the raw page and its next token have
+    /// been picked (stream.py:536-542, pagination.py:686); folding it into
+    /// this SQL would instead fill the page with later matching rows and move
+    /// the token. The handler owns that post-filter for /messages, /context
+    /// and the other topological pagination callers.
+    pub labels: Option<Vec<String>>,
 }
 
 impl RoomEventFilterSql {
@@ -736,8 +733,7 @@ impl RoomEventFilterSql {
     ///
     /// The `labels` OR-clause reads the `label` column of the
     /// `event_labels` LEFT JOIN the caller must add (see
-    /// [`paginate_room_events_by_topological_ordering`]); `not_labels` is
-    /// self-contained.
+    /// [`paginate_room_events_by_topological_ordering`]).
     pub fn to_sql(&self) -> (String, Vec<Value>) {
         let mut parts: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
@@ -802,20 +798,8 @@ impl RoomEventFilterSql {
             parts.push(format!("({marks})"));
             args.extend(labels.iter().map(|t| t.as_str().into()));
         }
-        // `not_labels`: NOT EXISTS over `event_labels` — see the struct field
-        // docs for why this is SQL here and a post-filter in Synapse.
-        if !self.not_labels.is_empty() {
-            let mut marks = Vec::with_capacity(self.not_labels.len());
-            for label in &self.not_labels {
-                marks.push("?");
-                args.push(label.as_str().into());
-            }
-            parts.push(format!(
-                "NOT EXISTS (SELECT 1 FROM event_labels AS nl \
-                 WHERE nl.event_id = events.event_id AND nl.label IN ({}))",
-                marks.join(", ")
-            ));
-        }
+        // `not_labels` is intentionally absent: it is a post-filter in the
+        // handler so the raw page's LIMIT and pagination token stay aligned.
         (parts.join(" AND "), args)
     }
 }
@@ -1281,10 +1265,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relations_for_event_recurse_follows_the_chain_to_the_bound() {
+    async fn relations_for_event_recurse_follows_the_complete_chain() {
         let db = test_db().await;
         seed_msg(&db, "$p", 1, 1, "@alice:hs", "m.room.message").await;
-        // $a..$f: a five-level chain hanging off $p.
+        // $a..$f: six events hanging off $p. $f is at recursive depth 5,
+        // beyond the old depth <= 3 cutoff (which emitted only five rows).
         for (id, topo, stream) in [
             ("$a", 2, 20),
             ("$b", 3, 21),
@@ -1308,23 +1293,33 @@ mod tests {
             .unwrap();
         assert_eq!(ids_of(&rows), ["$a"]);
 
-        // Recursion reaches depth 4 (`depth <= 3`), so $f at depth 5 is out.
+        // No fixed relation depth drops the tail of the chain.
         let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, true)
             .await
             .unwrap();
-        assert_eq!(ids_of(&rows), ["$a", "$b", "$c", "$d", "$e"]);
+        assert_eq!(ids_of(&rows), ["$a", "$b", "$c", "$d", "$e", "$f"]);
 
-        // The page and its lookahead span the whole recursive set.
+        // The page and its lookahead span the whole recursive set, including
+        // rows beyond the old depth cutoff, without skipping or repeating a
+        // position when the token is resumed.
         let (rows, next) =
             get_relations_for_event(&db, "$p", None, None, 2, true, None, None, true)
                 .await
                 .unwrap();
         assert_eq!(ids_of(&rows), ["$a", "$b"]);
         assert_eq!(next, Some((Some(3), 21)));
-        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, next, None, true)
-            .await
-            .unwrap();
-        assert_eq!(ids_of(&rows), ["$c", "$d", "$e"]);
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 2, true, next, None, true)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&rows), ["$c", "$d"]);
+        assert_eq!(next, Some((Some(5), 23)));
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 2, true, next, None, true)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&rows), ["$e", "$f"]);
+        assert_eq!(next, None);
     }
 
     #[tokio::test]
@@ -1366,13 +1361,14 @@ mod tests {
         seed_relation(&db, "$a", "$p", "m.in_reply_to", None).await;
         seed_relation(&db, "$p", "$a", "m.in_reply_to", None).await;
 
-        // The depth bound ends the walk after five rows instead of looping.
-        let (rows, _) = get_relations_for_event(&db, "$p", None, None, 10, true, None, None, true)
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows.iter().filter(|row| row.event_id == "$p").count(), 2);
-        assert_eq!(rows.iter().filter(|row| row.event_id == "$a").count(), 3);
+        // UNION's visited-set semantics end the walk as soon as either event
+        // repeats, rather than relying on a depth cutoff or looping forever.
+        let (rows, next) =
+            get_relations_for_event(&db, "$p", None, None, 10, true, None, None, true)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&rows), ["$p", "$a"]);
+        assert_eq!(next, None);
     }
 
     // -- thread summaries / participation ----------------------------------
@@ -2237,13 +2233,8 @@ mod tests {
         };
         assert_eq!(run(&db, &f).await, ["$msg_alice", "$msg_bob"]);
 
-        // `not_labels` drops events carrying any listed label (Synapse
-        // `Filter.check_fields`; folded into SQL here).
-        let f = RoomEventFilterSql {
-            not_labels: vec!["pin".to_owned()],
-            ..Default::default()
-        };
-        assert_eq!(run(&db, &f).await, ["$member", "$reaction", "$with_url"]);
+        // Negative labels are applied by the handler after this raw page is
+        // picked; see messages_not_labels_post_filters_after_the_page_is_picked.
     }
 
     #[tokio::test]

@@ -449,6 +449,9 @@ pub async fn get_capabilities(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<
         "m.get_login_token".to_owned(),
         json!({ "enabled": get_login_token_enabled(&ctx.config) }),
     );
+    if ctx.config.idp.is_oidc_enabled() {
+        capabilities.insert("org.matrix.msc3861".to_owned(), json!({ "enabled": true }));
+    }
     // Synapse `m.profile_fields` (`capabilities.py:95-104`): enabled, with the
     // fields the older capabilities disable listed as `disallowed`.
     let mut disallowed = Vec::new();
@@ -1112,6 +1115,25 @@ mod tests {
         ctx.config.media.url_preview_enabled = true;
         let capabilities = caps(&ctx).await;
         assert_eq!(capabilities["m.preview_url"]["enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn oauth_capability_is_advertised_only_with_an_issuer() {
+        let mut ctx = test_ctx(test_db().await).await;
+        seed_user(&ctx, "@alice:example.org", "DEV", "tok-a").await;
+        async fn caps(ctx: &Ctx) -> JsonValue {
+            let request = request("/_matrix/client/v3/capabilities", Some("tok-a"));
+            let body = json_body(get_capabilities(ctx, request).await.unwrap()).await;
+            body["capabilities"].clone()
+        }
+
+        assert!(caps(&ctx).await.get("org.matrix.msc3861").is_none());
+
+        ctx.config.idp.oidc_issuer = Some("https://mas.example".to_owned());
+        assert_eq!(
+            caps(&ctx).await["org.matrix.msc3861"],
+            json!({ "enabled": true })
+        );
     }
 
     #[tokio::test]
