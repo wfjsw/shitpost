@@ -530,6 +530,7 @@ COUNT=$(curl -sS --max-time "$TIMEOUT" "$BASE/_matrix/client/v3/rooms/$ROOM/mess
     || no "federation dedupe ($status, copies $COUNT)"
 
 OUTBOUND="outbound-$(date +%s%N)"
+plain_attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
 status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
     -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/outbound" \
     -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
@@ -543,12 +544,16 @@ for _ in $(seq 1 20); do
     fi
     sleep 0.5
 done
-[ "$status" = "200" ] && [ -n "$seen" ] && ok "outbound event reached remote" \
-    || no "outbound event ($status, seen ${seen:-no})"
+plain_attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
+[ "$status" = "200" ] && [ -n "$seen" ] \
+    && [ "${plain_attempts_after:-0}" = "${plain_attempts_before:-0}" ] \
+    && ok "outbound event reached remote" \
+    || no "outbound event ($status, seen ${seen:-no}, attempts ${plain_attempts_before:-0}->${plain_attempts_after:-0})"
 
 SPLIT_A="split-a-$(date +%s%N)"
 SPLIT_B="split-b-$(date +%s%N)"
 split_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .split_413)
+split_attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
 status_a=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
     -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/split-a" \
     -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
@@ -565,8 +570,10 @@ for _ in $(seq 1 40); do
     sleep 0.5
 done
 split_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .split_413)
+split_attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
 [ "$status_a" = "200" ] && [ "$status_b" = "200" ] && [ -n "$seen" ] \
     && [ "${split_after:-0}" -gt "${split_before:-0}" ] \
+    && [ "${split_attempts_after:-0}" = "${split_attempts_before:-0}" ] \
     && ok "outbound 413 splits and drains" || no "outbound split ($status_a/$status_b, got ${count:-0}, 413 ${split_before:-0}->${split_after:-0})"
 
 RETRY_PDU="retry-pdu-$(date +%s%N)"

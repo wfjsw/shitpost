@@ -28,18 +28,60 @@ def canonical(value):
 
 
 REFERENCE_KEYS = (
-    "type", "room_id", "sender", "state_key", "content", "hashes", "depth",
-    "prev_events", "auth_events", "prev_state_events", "origin_server_ts", "redacts",
+    "event_id", "type", "room_id", "sender", "state_key", "hashes", "depth",
+    "prev_events", "auth_events", "origin_server_ts",
 )
+PRE11_KEYS = ("origin", "membership", "prev_state", "redacts")
 
 
-def reference_id(pdu):
-    redacted = {}
-    for key in REFERENCE_KEYS:
-        if key in pdu:
-            redacted[key] = {} if key == "content" else pdu[key]
-    digest = hashlib.sha256(canonical(redacted)).digest()
-    return "$" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+def retained_content(pdu, version):
+    content = pdu.get("content")
+    if not isinstance(content, dict):
+        return {}
+    kind = pdu.get("type")
+    if kind == "m.room.member":
+        keys = ["membership"]
+        if version >= 9:
+            keys.append("join_authorised_via_users_server")
+        if version >= 11:
+            keys.append("third_party_invite")
+    elif kind == "m.room.create":
+        return content if version >= 11 else {"creator": content.get("creator")}
+    elif kind == "m.room.join_rules":
+        keys = ("join_rule", "allow")
+    elif kind == "m.room.power_levels":
+        keys = [
+            "users", "users_default", "events", "events_default", "state_default",
+            "ban", "kick", "redact",
+        ]
+        if version >= 11:
+            keys.append("invite")
+    elif kind == "m.room.history_visibility":
+        keys = ("history_visibility",)
+    elif kind == "m.room.aliases":
+        return content if version < 6 else {}
+    elif kind == "m.room.redaction":
+        keys = ("redacts",) if version >= 11 else ()
+    else:
+        return {}
+    out = {key: content[key] for key in keys if key in content}
+    invite = out.get("third_party_invite")
+    if isinstance(invite, dict) and "signed" in invite:
+        out["third_party_invite"] = {"signed": invite["signed"]}
+    return out
+
+
+def reference_ids(pdu):
+    ids = []
+    for version in (5, 10, 11):
+        redacted = {}
+        for key in REFERENCE_KEYS + (PRE11_KEYS if version < 11 else ()):
+            if key in pdu:
+                redacted[key] = retained_content(pdu, version) if key == "content" else pdu[key]
+        digest = hashlib.sha256(canonical(redacted)).digest()
+        for alphabet in (base64.urlsafe_b64encode, base64.b64encode):
+            ids.append("$" + alphabet(digest).decode().rstrip("="))
+    return list(dict.fromkeys(ids))
 
 
 def sign(value):
@@ -243,7 +285,11 @@ class Handler(BaseHTTPRequestHandler):
                 digest = base64.b64encode(hashlib.sha256(canonical(base)).digest()).decode().rstrip("=")
                 if digest != pdu["hashes"]["sha256"]:
                     return self.send_json(400, {"errcode": "M_BAD_JSON"})
-                event_id = reference_id(pdu)
+                if pdu.get("event_id"):
+                    event_keys = [pdu["event_id"]]
+                else:
+                    event_keys = reference_ids(pdu)
+                event_id = event_keys[0]
                 content = pdu.get("content", {})
                 if content.get("test_500"):
                     failures = ATTEMPTS.get(event_id, 0)
@@ -254,7 +300,8 @@ class Handler(BaseHTTPRequestHandler):
                     failures = ATTEMPTS.get(event_id, 0)
                     if failures < int(content["test_pdu_error"]):
                         ATTEMPTS[event_id] = failures + 1
-                        results[event_id] = {"error": "M_UNKNOWN"}
+                        for key in event_keys:
+                            results[key] = {"error": "M_UNKNOWN"}
                         continue
                 if content.get("test_malformed_200"):
                     failures = ATTEMPTS.get(event_id, 0)
@@ -266,7 +313,8 @@ class Handler(BaseHTTPRequestHandler):
                     if failures < int(content["test_missing_pdu"]):
                         ATTEMPTS[event_id] = failures + 1
                         return self.send_json(200, {"pdus": {}})
-                results[event_id] = {}
+                for key in event_keys:
+                    results[key] = {}
             RECEIVED.extend(value.get("pdus", []))
             RECEIVED_EDUS.extend(value.get("edus", []))
             return self.send_json(200, {"pdus": results})

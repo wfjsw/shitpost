@@ -208,6 +208,9 @@ pub async fn renew(
 ) -> Result<(), DbErr> {
     let lease = now_ms() + lease_ms;
     for row in rows.iter_mut() {
+        if row.lease.saturating_sub(now_ms()) > lease_ms / 2 {
+            continue;
+        }
         let result = db
             .execute_raw(sql_stmt(
                 db.get_database_backend(),

@@ -908,6 +908,11 @@ async fn remote_membership_on(
     pdu["content"] = content;
     pdu["origin_server_ts"] = json!(shitpost_data::repo::auth::now_ms());
 
+    // The event id is an advisory field for old room versions but the content
+    // hash and signature must cover the same body the receiver sees.
+    let event_id = format!("${}", message::reference_hash_for_pdu(&pdu, &rules)?);
+    pdu["event_id"] = json!(event_id.clone());
+
     // The template's content hash covers the pre-filled content; refresh it
     // over what we are about to sign.
     let canonical: ruma::canonical_json::CanonicalJsonObject = serde_json::from_value(pdu.clone())
@@ -917,7 +922,6 @@ async fn remote_membership_on(
     pdu["hashes"] = json!({
         "sha256": base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash.as_bytes()),
     });
-    let event_id = format!("${}", message::reference_hash_for_pdu(&pdu, &rules)?);
     crate::federation::sign_pdu(ctx, &mut pdu, &rules).await?;
 
     let (send_uri, body) = match membership {

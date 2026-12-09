@@ -25,8 +25,8 @@ fn server_parts(server: &str) -> (&str, u16) {
     }
     if let Some((host, port)) = server.rsplit_once(':')
         && !host.is_empty()
-        && !host.contains(':')
         && let Ok(port) = port.parse()
+        && (!host.contains(':') || host.parse::<std::net::Ipv6Addr>().is_ok())
     {
         return (host, port);
     }
@@ -173,6 +173,7 @@ impl ClusterConfig {
                 .transpose()?
                 .unwrap_or(600),
             federation_insecure: parse_bool("SHITPOST_FEDERATION_INSECURE")?,
+            standby_region: optional("SHITPOST_CLUSTER_STANDBY_REGION")?,
             signer: SignerConfig {
                 kind: optional("SHITPOST_FEDERATION_SIGNER")?
                     .map(|value| SignerKind::parse(&value))
@@ -256,6 +257,17 @@ impl ClusterConfig {
         }
         if !self.region_urls.contains_key(&region) {
             anyhow::bail!("SHITPOST_CLUSTER_REGION_URLS has no entry for {region}");
+        }
+        if let Some(target) = &self.standby_region {
+            if !valid_region(target) {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION: invalid region {target}");
+            }
+            if target == &region {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION must name another region");
+            }
+            if !self.region_urls.contains_key(target) {
+                anyhow::bail!("SHITPOST_CLUSTER_STANDBY_REGION has no URL for {target}");
+            }
         }
         for (name, value) in [
             (
@@ -402,6 +414,11 @@ mod tests {
         config.federation_allowlist = vec!["example.org:8449".into()];
         assert!(config.federation_allowed("example.org:8449"));
         assert!(!config.federation_allowed("example.org"));
+        config.federation_allowlist = vec!["[::1]:8448".into()];
+        assert!(config.federation_allowed("[::1]:8448"));
+        assert!(config.federation_allowed("::1:8448"));
+        assert!(config.federation_allowed("::1"));
+        assert!(!config.federation_allowed("[::1]:8449"));
         config.federation_allowlist.clear();
         assert!(config.federation_allowed("anything.example"));
     }

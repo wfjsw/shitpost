@@ -12,6 +12,7 @@ use axum::{
 };
 use http::StatusCode;
 use ruma::directory::{Filter, RoomNetwork};
+use shitpost_data::sea_orm::ConnectionTrait;
 // END HAND imports
 
 fn main() -> anyhow::Result<()> {

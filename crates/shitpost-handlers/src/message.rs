@@ -1305,6 +1305,9 @@ async fn prepare_client_event(
     // Sign the outgoing PDU before it is stored: remote servers verify the
     // signature and content hash on the event body itself.
     let mut pdu_json = built.pdu_json.clone();
+    if rules.signatures.check_event_id_server {
+        pdu_json["event_id"] = json!(event.event_id);
+    }
     if let Some(signer) = &ctx.signer {
         let mut canonical: ruma::canonical_json::CanonicalJsonObject =
             serde_json::from_value(pdu_json.clone())
@@ -3436,6 +3439,27 @@ mod tests {
         let pdu = build_pdu_json(&create, &[], Some(&[]), &[], 1, 1000, &legacy).unwrap();
         assert_eq!(pdu["prev_state_events"], json!([]));
         assert!(pdu.get("auth_events").is_none());
+    }
+
+    #[test]
+    fn reference_hash_ignores_the_event_id() {
+        let rules = event_auth::room_version_rules("12").unwrap();
+        let pdu = json!({
+            "type": "m.room.message",
+            "room_id": "!room:example.org",
+            "sender": "@alice:example.org",
+            "content": {"msgtype": "m.text", "body": "x"},
+            "depth": 1,
+            "prev_events": [],
+            "prev_state_events": [],
+            "origin_server_ts": 1000,
+        });
+        let mut with_id = pdu.clone();
+        with_id["event_id"] = json!("$advisory");
+        assert_eq!(
+            reference_hash_for_pdu(&pdu, &rules).unwrap(),
+            reference_hash_for_pdu(&with_id, &rules).unwrap()
+        );
     }
 
     /// MSC4242 create events have no `room_id` (the create event id is the

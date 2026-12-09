@@ -240,6 +240,7 @@ struct Route {
     /// not the transport target.
     host: String,
     port: u16,
+    target: Option<(String, u16)>,
     host_header: String,
     sni: bool,
     addrs: Vec<SocketAddr>,
@@ -252,6 +253,7 @@ impl Route {
             sni: ip_literal(&host).is_none(),
             host,
             port: port.unwrap_or(DEFAULT_PORT),
+            target: None,
             host_header: server.to_owned(),
             addrs: Vec::new(),
         }
@@ -348,6 +350,7 @@ impl FederationVerifier {
                 }))
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()
         });
@@ -445,6 +448,7 @@ impl FederationVerifier {
                 Route {
                     host,
                     port,
+                    target: None,
                     host_header: server.to_owned(),
                     sni: false,
                     addrs: vec![SocketAddr::new(ip, port)],
@@ -459,6 +463,7 @@ impl FederationVerifier {
                 Route {
                     host,
                     port,
+                    target: None,
                     host_header: server.to_owned(),
                     sni: true,
                     addrs,
@@ -475,6 +480,7 @@ impl FederationVerifier {
                     Route {
                         host,
                         port,
+                        target: None,
                         host_header: delegated,
                         sni: false,
                         addrs: vec![SocketAddr::new(ip, port)],
@@ -488,6 +494,7 @@ impl FederationVerifier {
                     Route {
                         host,
                         port,
+                        target: None,
                         host_header: delegated,
                         sni: true,
                         addrs,
@@ -518,6 +525,7 @@ impl FederationVerifier {
                     Route {
                         host: name.to_owned(),
                         port: DEFAULT_PORT,
+                        target: None,
                         host_header: host_header.to_owned(),
                         sni: true,
                         addrs,
@@ -531,6 +539,7 @@ impl FederationVerifier {
             Route {
                 host: name.to_owned(),
                 port,
+                target: Some((target.clone(), port)),
                 host_header: host_header.to_owned(),
                 sni: true,
                 addrs,
@@ -685,9 +694,19 @@ impl FederationVerifier {
         destination: &str,
         uri: &str,
     ) -> Result<String, VerifyError> {
+        Ok(self.destination_route(destination, uri).await?.0)
+    }
+
+    /// URL and the SRV target the transport actually connects to, when one
+    /// replaced the queried name.
+    pub async fn destination_route(
+        &self,
+        destination: &str,
+        uri: &str,
+    ) -> Result<(String, Option<(String, u16)>), VerifyError> {
         let route = self.route(destination).await?;
         let scheme = if self.insecure { "http" } else { "https" };
-        Ok(route.url(scheme, uri))
+        Ok((route.url(scheme, uri), route.target.clone()))
     }
 
     pub async fn post(
@@ -744,11 +763,8 @@ impl FederationVerifier {
             .await
             .map_err(|error| VerifyError::Upstream(error.to_string()))?;
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| VerifyError::Upstream(error.to_string()))?;
-        Ok((status, bytes.to_vec()))
+        let bytes = read_bounded(response).await?;
+        Ok((status, bytes))
     }
 
     /// Signed federation GET. `accept` is forwarded for media negotiation.
@@ -1589,6 +1605,7 @@ mod tests {
             Route {
                 host: "origin.example".into(),
                 port,
+                target: None,
                 host_header: "origin.example".into(),
                 sni: true,
                 addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
@@ -1606,6 +1623,7 @@ mod tests {
             Route {
                 host: "127.0.0.1".into(),
                 port,
+                target: None,
                 host_header: "origin.example".into(),
                 sni: true,
                 addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],

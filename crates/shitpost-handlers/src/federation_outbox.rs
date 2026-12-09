@@ -98,7 +98,12 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| ctx.http.clone());
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| ctx.http.clone())
+        });
     let verifier = FederationVerifier::new(
         client,
         cluster.directory().clone(),
@@ -110,6 +115,9 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
         if !cluster.config().federation_allowed(&destination) {
             tracing::debug!(%destination, "outbound destination not allowlisted");
             for chunk in rows.chunks_mut(BATCH) {
+                for _ in chunk.iter() {
+                    crate::metrics::outbox_failed();
+                }
                 if let Err(error) =
                     shitpost_data::repo::federation_outbox::renew(&ctx.database, chunk, LEASE_MS)
                         .await
@@ -220,8 +228,8 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
             };
-            let url = match verifier.destination_url(&destination, &uri).await {
-                Ok(url) => url,
+            let (url, srv_target) = match verifier.destination_route(&destination, &uri).await {
+                Ok(route) => route,
                 Err(error) => {
                     tracing::warn!(%error, %destination, "resolve outbound destination");
                     for row in &rows {
@@ -230,9 +238,15 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
             };
-            let resolved = reqwest::Url::parse(&url)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned));
+            let resolved = reqwest::Url::parse(&url).ok().and_then(|url| {
+                let host = url.host_str()?;
+                let host = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
+                } else {
+                    host.to_owned()
+                };
+                Some(format!("{}:{}", host, url.port().unwrap_or(8448)))
+            });
             match resolved {
                 Some(host) if cluster.config().federation_allowed(&host) => {}
                 Some(host) => {
@@ -252,6 +266,27 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                     tracing::warn!(%destination, url = %url, "resolved route has no host");
                     for row in &rows {
                         retire_or_fail(ctx, row, false).await;
+                    }
+                    continue;
+                }
+            }
+            if let Some((target, port)) = srv_target {
+                let target = if target.contains(':') && !target.starts_with('[') {
+                    format!("[{target}]")
+                } else {
+                    target
+                };
+                let host = format!("{target}:{port}");
+                if !cluster.config().federation_allowed(&host) {
+                    tracing::debug!(%destination, %host, "SRV target not allowlisted");
+                    if let Err(error) = shitpost_data::repo::federation_outbox::renew(
+                        &ctx.database,
+                        &mut rows,
+                        LEASE_MS,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, %destination, "renew SRV lease");
                     }
                     continue;
                 }
