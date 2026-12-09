@@ -267,7 +267,8 @@ Registration is served by the edge's region and homes the new user there.
 ### S2S inbound
 
 Any edge may receive any request. It verifies the `X-Matrix` signature against
-the origin's keys, then:
+the origin's keys. The owning shard then enforces the room ACL before endpoint
+work; the edge does not read room state. Routing:
 
 - room-scoped, room exists locally (`/send`, `/state`, `/state_ids`,
   `/backfill`, `/event`, `/event_auth`, `/get_missing_events`,
@@ -405,8 +406,9 @@ sends its `Host`, and validates its certificate. The
 `origin`/`destination` **inside the signed request and the `X-Matrix` header
 stay the pre-delegation server names** (`example.org`), per the server-server
 spec. Ingress therefore verifies the signed `destination` against the external
-`server_name`, never against the `Host` header. The delegated host is pure
-transport; the shared external key and external identity still sign. Remote servers cache `m.server`; a moved
+`server_name`, never against the `Host` header. The ingress is private: the
+edge is the only public federation listener, so verification and rate limits
+cannot be bypassed. The delegated host is pure transport; the shared external key and external identity still sign. Remote servers cache `m.server`; a moved
 placement or home is still reachable because the old target proxies.
 
 Auto-discovery is only required at login; clients typically keep `base_url`
@@ -546,8 +548,10 @@ shape already allow it.
   job and follows the cache window in "Federation signing".
 - The directory accepts writes only from cluster nodes; users cannot pin
   placements.
-- Federation ingress keys are cached per origin with a bounded size; a miss
-  triggers one key fetch, never an unbounded request per PDU.
+- Federation ingress keys use a 1,024-entry, oldest-expiry cache; rate-limit
+  windows use a separate 4,096-entry namespace. Expired entries are pruned on
+  write. A miss triggers one coalesced key fetch, never an unbounded request
+  per PDU.
 - Remote rate limits are counters sharded by origin in the global ephemeral
   store, so an origin cannot multiply its budget by choosing edges.
 - Media object URLs are hash-addressed but still go through the authenticated

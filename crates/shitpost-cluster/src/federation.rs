@@ -915,7 +915,10 @@ impl FederationVerifier {
             .json::<Value>()
             .await
             .map_err(|error| VerifyError::Upstream(format!("key document: {error}")))?;
-        if doc["server_name"].as_str() != Some(origin) {
+        if doc["server_name"]
+            .as_str()
+            .is_none_or(|name| !name.eq_ignore_ascii_case(origin))
+        {
             return Err(VerifyError::Unauthorized("key document server_name".into()));
         }
         let now = now_ms();
@@ -1054,7 +1057,9 @@ impl FederationVerifier {
         header: &str,
     ) -> Result<String, VerifyError> {
         let parsed = parse_x_matrix(header)?;
-        if !valid_server_name(&parsed.origin) {
+        let signed_origin = parsed.origin;
+        let origin = signed_origin.to_ascii_lowercase();
+        if !valid_server_name(&origin) {
             return Err(VerifyError::Malformed("bad origin".into()));
         }
         if !valid_server_name(&parsed.destination) {
@@ -1066,14 +1071,19 @@ impl FederationVerifier {
                 parsed.destination
             )));
         }
-        if !self.allowlist.is_empty() && !self.allowlist.iter().any(|s| s == &parsed.origin) {
-            return Err(VerifyError::NotAllowed(parsed.origin));
+        if !self.allowlist.is_empty()
+            && !self
+                .allowlist
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&origin))
+        {
+            return Err(VerifyError::NotAllowed(origin));
         }
         let mut value = json!({
             "method": method,
             "uri": uri,
-            "origin": parsed.origin.clone(),
-            "destination": parsed.destination.clone(),
+            "origin": signed_origin,
+            "destination": parsed.destination,
         });
         if !body.is_empty() {
             let content: Value = serde_json::from_slice(body)
@@ -1085,15 +1095,15 @@ impl FederationVerifier {
         let payload = to_canonical_json_string_for_signing(&canonical)
             .map_err(|error| VerifyError::Malformed(error.to_string()))?
             .into_bytes();
-        let mut doc = self.keys(&parsed.origin, None).await?;
+        let mut doc = self.keys(&origin, None).await?;
         if !verify_request_with_doc(&doc, &parsed.key, &payload, &parsed.sig) {
             // A missing key after a rotation is not a verdict on the request.
-            doc = self.keys_with(&parsed.origin, None, true).await?;
+            doc = self.keys_with(&origin, None, true).await?;
         }
         if !verify_request_with_doc(&doc, &parsed.key, &payload, &parsed.sig) {
             return Err(VerifyError::Unauthorized("bad signature".into()));
         }
-        Ok(parsed.origin)
+        Ok(origin)
     }
 }
 
@@ -1394,6 +1404,62 @@ mod tests {
                 .await
                 .unwrap(),
             origin
+        );
+    }
+
+    #[tokio::test]
+    async fn allowlist_matches_server_names_case_insensitively() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let origin = key_server(
+            current_doc("ed25519:1", &signing, now_ms() + 3_600_000),
+            "ed25519:1",
+            &signing,
+        )
+        .await;
+        let header = signed_header(&origin, "ed25519:1", &signing, "example.org", None);
+        let allowed = verifier(&origin, vec![origin.to_ascii_uppercase()]);
+        assert_eq!(
+            allowed
+                .verify("GET", "/_matrix/federation/v1/version", b"", &header)
+                .await
+                .unwrap(),
+            origin
+        );
+        let denied = verifier(&origin, vec!["other.example".into()]);
+        assert!(matches!(
+            denied
+                .verify("GET", "/_matrix/federation/v1/version", b"", &header)
+                .await,
+            Err(VerifyError::NotAllowed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn origin_is_canonicalised_for_cache_and_return() {
+        let signing = SigningKey::generate(&mut rand_core::OsRng);
+        let mut doc = current_doc("ed25519:1", &signing, now_ms() + 3_600_000);
+        doc["server_name"] = json!("example.org");
+        let checker = verifier("example.org", Vec::new());
+        checker
+            .directory
+            .put_remote_key("example.org", doc, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let header = signed_header("EXAMPLE.ORG", "ed25519:1", &signing, "example.org", None);
+        assert_eq!(
+            checker
+                .verify("GET", "/_matrix/federation/v1/version", b"", &header)
+                .await
+                .unwrap(),
+            "example.org"
+        );
+        assert!(
+            checker
+                .directory
+                .get_remote_key("example.org")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

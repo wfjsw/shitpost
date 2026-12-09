@@ -542,8 +542,9 @@ not pre-v1.19 shapes. Bodyless requests omit `content` from the signed object an
 every request signs/verifies `destination`; PUT outbound events are retried by
 method, not silently downgraded to POST. Discovery parses delegation strictly,
 keeps the original `Host` with the delegated SNI, supports IP literals and
-caches well-known/SRV for its TTL. Inbound checks the server ACL before routing;
-transactions enforce 50 PDU / 100 EDU limits and typed EDUs.
+caches well-known/SRV for its TTL. Inbound routes then checks the server ACL at
+the owning shard before endpoint work; transactions enforce 50 PDU / 100 EDU
+limits and typed EDUs.
 
 Contracts use the spec shapes: `state`/`state_ids` with `auth_chain*`,
 `make_join`/`make_knock` version negotiation with `omit_members` and restricted

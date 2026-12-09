@@ -1,6 +1,7 @@
 //! Placement directory: etcd in production, an in-memory map in tests.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,12 @@ const REGISTRATION_PREFIX: &str = "/registrations/";
 const APPSERVICE_PREFIX: &str = "/appservices/";
 const APPSERVICE_TOKEN_PREFIX: &str = "/appservice-tokens/";
 const FEDERATION_KEY_PREFIX: &str = "/federation-keys/";
+const FEDERATION_COUNTER_PREFIX: &str = "/federation-counters/";
+const FEDERATION_KEY_CAP: usize = 1024;
+const FEDERATION_COUNTER_CAP: usize = 4096;
+const FEDERATION_KEY_PRUNE_EVERY: usize = 32;
+const FEDERATION_PRUNE_BATCH: usize = 64;
+const LEGACY_CACHE_GRACE_MS: i64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
@@ -175,8 +182,64 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+fn cache_class(key: &str) -> (&'static str, usize, bool) {
+    if key.starts_with("rate-limit:") {
+        (FEDERATION_COUNTER_PREFIX, FEDERATION_COUNTER_CAP, true)
+    } else {
+        (FEDERATION_KEY_PREFIX, FEDERATION_KEY_CAP, false)
+    }
+}
+
+/// Drop expired entries and keep one slot for `keep` when its class is full.
+/// The oldest expiry goes first; `keep` is never evicted.
+fn prune_federation_key_map(keys: &mut BTreeMap<String, (Value, i64)>, keep: &str) {
+    let now = now_ms();
+    let (_, cap, counter) = cache_class(keep);
+    keys.retain(|server, (_, expiry)| {
+        *expiry > now || server == keep || server.starts_with("rate-limit:") != counter
+    });
+    while !keys.contains_key(keep) {
+        let matching = keys
+            .keys()
+            .filter(|server| server.starts_with("rate-limit:") == counter)
+            .count();
+        if matching < cap {
+            break;
+        }
+        let victim = keys
+            .iter()
+            .filter(|(server, _)| server.starts_with("rate-limit:") == counter)
+            .min_by_key(|(_, (_, expiry))| *expiry)
+            .map(|(server, _)| server.clone());
+        let Some(victim) = victim else {
+            break;
+        };
+        keys.remove(&victim);
+    }
+}
+
 fn key_b64(value: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(value)
+}
+
+/// Cache values carry their own expiry so the count cap can evict the oldest
+/// entry without asking etcd for lease metadata. Old raw documents still read
+/// as valid until their lease expires.
+fn cached_key_value(doc: &Value, expires: i64) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &json!({"v": 2, "expires": expires, "doc": doc}),
+    )?)
+}
+
+fn cached_key_doc(raw: &[u8]) -> Result<(Value, i64)> {
+    let value: Value = serde_json::from_slice(raw)?;
+    if value.get("v").and_then(Value::as_u64) == Some(2)
+        && let Some(expires) = value.get("expires").and_then(Value::as_i64)
+        && value.get("doc").is_some()
+    {
+        return Ok((value["doc"].clone(), expires));
+    }
+    Ok((value, now_ms().saturating_add(LEGACY_CACHE_GRACE_MS)))
 }
 
 fn value_b64(value: &[u8]) -> String {
@@ -197,7 +260,8 @@ pub struct EtcdDirectory {
     auth: Mutex<Option<String>>,
     user: Option<String>,
     password: Option<String>,
-    next: std::sync::atomic::AtomicUsize,
+    next: AtomicUsize,
+    federation_key_writes: AtomicUsize,
     streams: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -224,6 +288,7 @@ impl EtcdDirectory {
             user: config.user.clone(),
             password: config.password.clone(),
             next: Default::default(),
+            federation_key_writes: Default::default(),
             streams: Mutex::new(BTreeMap::new()),
         });
         if directory.user.is_some() {
@@ -287,9 +352,21 @@ impl EtcdDirectory {
     }
 
     async fn range(&self, key: &str, prefix: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.range_limit(key, prefix, 0).await
+    }
+
+    async fn range_limit(
+        &self,
+        key: &str,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut body = json!({"key": key_b64(key)});
         if prefix {
             body["range_end"] = Value::String(key_b64(&prefix_end(key)));
+        }
+        if limit > 0 {
+            body["limit"] = json!(limit);
         }
         let response = self.post("/v3/kv/range", body, true).await?;
         let mut out = Vec::new();
@@ -412,6 +489,58 @@ impl EtcdDirectory {
             .into_iter()
             .next()
             .map(|(_, value)| value))
+    }
+
+    async fn prune_federation_cache(&self, prefix: &str, cap: usize, keep: &str) -> Result<()> {
+        let keep_key = format!("{prefix}{keep}");
+        let mut entries = self
+            .range_limit(prefix, true, cap + FEDERATION_PRUNE_BATCH)
+            .await?;
+        if !entries.iter().any(|(key, _)| key == keep_key.as_bytes())
+            && let Some(raw) = self.get(&keep_key).await?
+        {
+            entries.push((keep_key.clone().into_bytes(), raw));
+        }
+        let now = now_ms();
+        let mut budget = FEDERATION_PRUNE_BATCH;
+        let mut alive = Vec::new();
+        for (raw_key, raw) in entries {
+            let key = String::from_utf8_lossy(&raw_key).into_owned();
+            let server = key[prefix.len()..].to_owned();
+            let expires = cached_key_doc(&raw)
+                .map(|(_, expires)| expires)
+                .unwrap_or(now.saturating_add(LEGACY_CACHE_GRACE_MS));
+            if expires <= now && server != keep {
+                if budget > 0 {
+                    let _ = self.delete_raw(&key, &raw).await;
+                    budget -= 1;
+                }
+                continue;
+            }
+            alive.push((server, expires, key, raw));
+        }
+        if alive.len() > cap {
+            // `keep` sorts last so it survives this pass.
+            alive.sort_by_key(|(server, expires, _, _)| (*server == keep, *expires));
+            let excess = (alive.len() - cap).min(budget);
+            for (_, _, key, raw) in alive.into_iter().take(excess) {
+                let _ = self.delete_raw(&key, &raw).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn maybe_prune_federation_keys(&self, keep: &str) {
+        // A full prefix scan per write is too expensive on the hot rate-limit
+        // path. Prune on the first write of a process, then every Nth write;
+        // the soft cap can overshoot between passes.
+        let writes = self.federation_key_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if writes == 1 || writes.is_multiple_of(FEDERATION_KEY_PRUNE_EVERY) {
+            let (prefix, cap, _) = cache_class(keep);
+            if let Err(error) = self.prune_federation_cache(prefix, cap, keep).await {
+                tracing::warn!(%error, "federation cache prune");
+            }
+        }
     }
 }
 
@@ -544,32 +673,40 @@ impl Directory for EtcdDirectory {
     }
 
     async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()> {
-        let key = format!("{FEDERATION_KEY_PREFIX}{server}");
+        let (prefix, _, _) = cache_class(server);
+        let key = format!("{prefix}{server}");
+        let expires = now_ms().saturating_add(ttl.as_millis() as i64);
+        let payload = cached_key_value(&value, expires)?;
+        let lease_seconds = ttl.as_millis().div_ceil(1000).max(1) as u64;
         let lease: Value = self
-            .post(
-                "/v3/lease/grant",
-                json!({"TTL": ttl.as_secs().max(1)}),
-                true,
-            )
+            .post("/v3/lease/grant", json!({"TTL": lease_seconds}), true)
             .await?;
         self.post(
             "/v3/kv/put",
             json!({
                 "key": key_b64(&key),
-                "value": value_b64(&serde_json::to_vec(&value)?),
+                "value": value_b64(&payload),
                 "lease": lease["ID"].as_str().unwrap_or_default()
             }),
             true,
         )
         .await?;
+        self.maybe_prune_federation_keys(server).await;
         Ok(())
     }
 
     async fn get_remote_key(&self, server: &str) -> Result<Option<Value>> {
-        self.get(&format!("{FEDERATION_KEY_PREFIX}{server}"))
-            .await?
-            .map(|bytes| serde_json::from_slice(&bytes).context("remote key JSON"))
-            .transpose()
+        let (prefix, _, _) = cache_class(server);
+        let key = format!("{prefix}{server}");
+        let Some(raw) = self.get(&key).await? else {
+            return Ok(None);
+        };
+        let (doc, expires) = cached_key_doc(&raw)?;
+        if expires <= now_ms() {
+            let _ = self.delete_raw(&key, &raw).await;
+            return Ok(None);
+        }
+        Ok(Some(doc))
     }
 
     async fn cas_remote_key(
@@ -579,44 +716,73 @@ impl Directory for EtcdDirectory {
         value: Value,
         ttl: Duration,
     ) -> Result<bool> {
-        let key = format!("{FEDERATION_KEY_PREFIX}{server}");
-        let lease: Value = self
-            .post(
-                "/v3/lease/grant",
-                json!({"TTL": ttl.as_secs().max(1)}),
-                true,
-            )
-            .await?;
+        let (prefix, _, _) = cache_class(server);
+        let key = format!("{prefix}{server}");
+        let current = self.get(&key).await?;
         let compare = match expected {
-            Some(expected) => json!({
-                "key": key_b64(&key),
-                "target": "VALUE",
-                "result": "EQUAL",
-                "value": value_b64(&serde_json::to_vec(expected)?)
-            }),
-            None => json!({
-                "key": key_b64(&key),
-                "target": "CREATE",
-                "result": "EQUAL",
-                "create_revision": "0"
-            }),
+            Some(expected) => {
+                let Some(raw) = &current else {
+                    return Ok(false);
+                };
+                let (doc, _) = cached_key_doc(raw)?;
+                if &doc != expected {
+                    return Ok(false);
+                }
+                json!({
+                    "key": key_b64(&key),
+                    "target": "VALUE",
+                    "result": "EQUAL",
+                    "value": value_b64(raw)
+                })
+            }
+            None => {
+                if current.is_some() {
+                    return Ok(false);
+                }
+                json!({
+                    "key": key_b64(&key),
+                    "target": "CREATE",
+                    "result": "EQUAL",
+                    "create_revision": "0"
+                })
+            }
         };
-        let response = self
+        let expires = now_ms().saturating_add(ttl.as_millis() as i64);
+        let payload = cached_key_value(&value, expires)?;
+        let lease_seconds = ttl.as_millis().div_ceil(1000).max(1) as u64;
+        let lease: Value = self
+            .post("/v3/lease/grant", json!({"TTL": lease_seconds}), true)
+            .await?;
+        let response = match self
             .post(
                 "/v3/kv/txn",
                 json!({
                     "compare": [compare],
                     "success": [{"request_put": {
                         "key": key_b64(&key),
-                        "value": value_b64(&serde_json::to_vec(&value)?),
+                        "value": value_b64(&payload),
                         "lease": lease["ID"].as_str().unwrap_or_default()
                     }}],
                     "failure": []
                 }),
                 true,
             )
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = self
+                    .post(
+                        "/v3/lease/revoke",
+                        json!({"ID": lease["ID"].as_str().unwrap_or_default()}),
+                        true,
+                    )
+                    .await;
+                return Err(error);
+            }
+        };
         if response["succeeded"].as_bool() == Some(true) {
+            self.maybe_prune_federation_keys(server).await;
             return Ok(true);
         }
         let _ = self
@@ -1399,7 +1565,9 @@ impl Directory for MemoryDirectory {
     }
 
     async fn put_remote_key(&self, server: &str, value: Value, ttl: Duration) -> Result<()> {
-        self.federation_keys.lock().unwrap().insert(
+        let mut keys = self.federation_keys.lock().unwrap();
+        prune_federation_key_map(&mut keys, server);
+        keys.insert(
             server.to_owned(),
             (value, now_ms().saturating_add(ttl.as_millis() as i64)),
         );
@@ -1433,6 +1601,7 @@ impl Directory for MemoryDirectory {
         if current.as_ref() != expected {
             return Ok(false);
         }
+        prune_federation_key_map(&mut keys, server);
         keys.insert(
             server.to_owned(),
             (value, now_ms().saturating_add(ttl.as_millis() as i64)),
@@ -1613,6 +1782,87 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn federation_key_cache_prunes_expired_and_caps() {
+        let directory = MemoryDirectory::default();
+        directory
+            .put_remote_key("expired", json!({"expired": true}), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(directory.get_remote_key("expired").await.unwrap().is_none());
+
+        for index in 0..FEDERATION_KEY_CAP + 8 {
+            directory
+                .put_remote_key(
+                    &format!("s{index:04}"),
+                    json!({"index": index}),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            directory.federation_keys.lock().unwrap().len() <= FEDERATION_KEY_CAP,
+            "cache stayed at or below the cap"
+        );
+        assert!(
+            directory.get_remote_key("s0000").await.unwrap().is_none(),
+            "oldest entry was evicted"
+        );
+        assert!(
+            directory
+                .get_remote_key(&format!("s{:04}", FEDERATION_KEY_CAP + 7))
+                .await
+                .unwrap()
+                .is_some(),
+            "newest entry survived"
+        );
+    }
+
+    #[tokio::test]
+    async fn federation_key_cache_keeps_the_touched_entry() {
+        let directory = MemoryDirectory::default();
+        for index in 0..FEDERATION_KEY_CAP {
+            directory
+                .put_remote_key(
+                    &format!("s{index:04}"),
+                    json!({"index": index}),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
+        directory
+            .put_remote_key("s0000", json!({"touched": true}), Duration::ZERO)
+            .await
+            .unwrap();
+        let keys = directory.federation_keys.lock().unwrap();
+        assert!(
+            keys.contains_key("s0000"),
+            "the expired entry being written is retained"
+        );
+        assert!(
+            keys.contains_key("s0001"),
+            "another entry is the eviction victim"
+        );
+        assert!(keys.len() <= FEDERATION_KEY_CAP, "cache stayed bounded");
+    }
+
+    #[test]
+    fn cached_key_envelope_round_trips_and_reads_legacy_docs() {
+        let doc = json!({"server_name": "x.example"});
+        let raw = cached_key_value(&doc, 123).unwrap();
+        let (parsed, expires) = cached_key_doc(&raw).unwrap();
+        assert_eq!(parsed, doc);
+        assert_eq!(expires, 123);
+
+        let legacy = serde_json::to_vec(&doc).unwrap();
+        let (parsed, expires) = cached_key_doc(&legacy).unwrap();
+        assert_eq!(parsed, doc);
+        let now = now_ms();
+        assert!(expires > now && expires <= now + LEGACY_CACHE_GRACE_MS);
     }
 
     #[tokio::test]

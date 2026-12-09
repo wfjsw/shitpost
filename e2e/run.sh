@@ -3,6 +3,11 @@
 # and always tears the project down.
 set -uo pipefail
 
+# Two runs share the compose project, so one run's failover drill stops the
+# other's target containers mid-request. Serialize them.
+exec 9>/tmp/shitpost-e2e.lock
+flock 9
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
@@ -202,12 +207,18 @@ fi
 
 if [ "$code" = "200" ] && [ "$FAIL" -eq 0 ]; then
     echo "--- wait for target edge ---"
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 120); do
         health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-edge-1 2>/dev/null || true)
-        [ "$health" = "healthy" ] && break
+        directory_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-directory-1 2>/dev/null || true)
+        ingress_health=$(docker inspect -f '{{.State.Health.Status}}' shitpost-e2e-b-ingress-1 2>/dev/null || true)
+        [ "$health" = "healthy" ] && [ "$directory_health" = "healthy" ] \
+            && [ "$ingress_health" = "healthy" ] && break
         sleep 1
     done
-    [ "$health" = "healthy" ] && ok "target edge healthy" || no "target edge ($health)"
+    [ "$health" = "healthy" ] && [ "$directory_health" = "healthy" ] \
+        && [ "$ingress_health" = "healthy" ] \
+        && ok "target services healthy" \
+        || no "target services ($health/$directory_health/$ingress_health)"
     echo "--- user migration flow ---"
     migration_log=$(mktemp)
     docker run --rm --network shitpost-e2e_default \

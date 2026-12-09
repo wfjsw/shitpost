@@ -131,7 +131,7 @@ impl ClusterConfig {
                         .split(',')
                         .map(str::trim)
                         .filter(|server| !server.is_empty())
-                        .map(str::to_owned)
+                        .map(str::to_ascii_lowercase)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -199,7 +199,7 @@ impl ClusterConfig {
             || self
                 .federation_allowlist
                 .iter()
-                .any(|server| server == origin)
+                .any(|server| server.eq_ignore_ascii_case(origin))
     }
 
     fn validate(&mut self) -> anyhow::Result<()> {
@@ -358,6 +358,17 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn federation_allowlist_is_case_insensitive() {
+        let mut config = config();
+        config.federation_allowlist = vec!["EXAMPLE.ORG".into()];
+        assert!(config.federation_allowed("example.org"));
+        assert!(config.federation_allowed("Example.Org"));
+        assert!(!config.federation_allowed("other.example"));
+        config.federation_allowlist.clear();
+        assert!(config.federation_allowed("anything.example"));
     }
 
     #[test]

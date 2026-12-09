@@ -14,14 +14,22 @@ Other `/_matrix/federation/*` requests are verified at the edge before any
 routing:
 
 1. Parse `X-Matrix` as RFC 9110 auth-params (`origin`, `key`, `sig`).
-2. Check the signed `origin`, then the allowlist (when configured), then the
-   room/server ACL (`m.room.server_acl`, with the room version's defaults).
+2. Check the signed `origin`, then the allowlist (when configured). Routing
+   follows; the owning shard enforces the room/server ACL (`m.room.server_acl`,
+   with the room version's defaults) before endpoint work.
 3. Fetch `https://<origin>/_matrix/key/v2/server` through well-known or SRV,
    verify the notary response, and take `verify_keys[key]`, or an
-   `old_verify_keys[key]` whose `expired_ts` still covers the event. Cache
-   bounded by origin for at most the document's `valid_until_ts`, capped at
-   now + 7 days.
-4. Rebuild the signed object as canonical JSON:
+   `old_verify_keys[key]` whose `expired_ts` still covers the event. The
+   origin is lowercased for identity, cache and rate-limit keys; the signed
+   bytes keep the header spelling. Cache at most the document's
+   `valid_until_ts`, capped at now + 7 days, in a 1,024-entry key cache.
+   Rate-limit windows use a separate 4,096-entry namespace. Both prune
+   expired entries and evict the oldest expiry, never the entry being
+   written. Etcd prunes on the first write and every 32nd write, deleting at
+   most 64 entries per pass: a soft per-process cap that can overshoot
+   between passes.
+4. Rebuild the signed object as canonical JSON with the header's original
+   `origin` spelling:
    `{"method","uri","origin","destination","content"}`, where `uri` is path
    plus query and `content` is the parsed body. A bodyless request omits
    `content`; a request with an empty JSON object signs `{}` and sends it.
@@ -117,7 +125,8 @@ by event id.
 
 - A region outage still returns 502; no fence takeover.
 - The key cache is in etcd, so every edge/process shares the same bounded
-  entry and a key-fetch storm cannot be multiplied by edges.
+  cache and a key-fetch storm cannot be multiplied by edges. Key documents
+  and rate-limit counters have separate caps.
 - The endpoint table is hand-mounted on the directory service; the C/S catalog
   remains C/S-only.
 - `old_verify_keys` authenticate events, never HTTP requests.

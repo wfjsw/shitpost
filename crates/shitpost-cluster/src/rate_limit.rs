@@ -96,8 +96,13 @@ impl OriginRateLimit {
         let now = now_ms();
         let window_ms = self.window.as_millis() as i64;
         // The directory has no atomic increment, so CAS the whole window.
-        // Contention retries; a burst cannot pass on one stale count.
-        for _ in 0..16 {
+        // Contention retries; a burst cannot pass on one stale count. After
+        // repeated collisions, refuse with a short retry rather than letting
+        // uncharged requests through.
+        for attempt in 0..32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_micros(200 * attempt as u64)).await;
+            }
             let stored = self.directory.get_remote_key(&key).await?;
             let mut expected = stored.clone();
             let mut window = match stored {
@@ -145,11 +150,12 @@ impl OriginRateLimit {
                 });
             }
         }
-        // A persistently contended window should not turn into a 500.
+        // A persistently contended window should not turn into a 500 or a
+        // free request.
         Ok(Verdict {
-            allowed: true,
+            allowed: false,
             remaining: 0,
-            retry_after: None,
+            retry_after: Some(Duration::from_millis(50)),
         })
     }
 

@@ -1,6 +1,6 @@
 # Research: inbound federation
 
-Status: research only. Matrix v1.19; branch `master` at `29efcf9`.
+Status: research complete; hardening implemented. Matrix v1.19; branch `master` at `3e1104d`.
 
 ## Verdict
 
@@ -46,7 +46,7 @@ HTTP.
 
 ## Gaps
 
-### P1 — key cache count is not actually bounded
+### P1 — key cache count was not bounded (fixed)
 
 The ADR says the key cache is bounded. Etcd entries expire by lease, but
 `MemoryDirectory.federation_keys` is a `BTreeMap` that only removes an entry
@@ -55,12 +55,14 @@ stays forever. The etcd side has no count cap either; TTL limits age, not
 cardinality (`directory.rs:546-570`). A remote churn can grow process memory
 and etcd key counts.
 
-Work: prune expired entries on `put_remote_key`/`cas_remote_key`, cap the map
-(e.g. 1,024 oldest-expiry eviction), and add a directory GC sweep for
-`/federation-keys/` beyond the cap. Test memory pruning/cap and CAS against an
-evicted entry.
+Fix: separate 1,024 key and 4,096 counter namespaces; expired-entry prune and
+oldest-expiry eviction in both memory and etcd. Etcd yields a soft per-process
+cap: prune on first write/every 32nd write, at most 64 deletes and a limited
+range per pass, so a request never waits on a whole backlog. The entry being
+written is protected; legacy raw documents get a 60 s grace. Tests cover prune,
+cap and the expired kept entry.
 
-### P1 — allowlist comparison is case-sensitive
+### P1 — allowlist comparison was case-sensitive (fixed)
 
 Server names are case-insensitive, but `FederationVerifier::verify` compares
 `self.allowlist.iter().any(|s| s == &parsed.origin)` (`federation.rs:1069`)
@@ -69,27 +71,29 @@ and `ClusterConfig::federation_allowed` does the same (`cluster.rs:197-203`).
 it (`federation.rs:89-175`). `Example.org` in config plus `example.org` in a
 header is a false deny, and vice versa.
 
-Work: compare with `eq_ignore_ascii_case` in both sites, normalize on config
-load, and test mixed-case allow/deny plus outbound use.
+Fix: entries are lowercased at config load, compared with
+`eq_ignore_ascii_case` in both the verifier and the config helper, and the
+signed origin is lowercased for cache/rate keys while the canonical signature
+keeps the header spelling. Tests cover mixed-case allow/deny and canonical
+origin return.
 
-### P2 — the ADR places ACL at the wrong layer
+### P2 — ACL layer wording (fixed)
 
 `adr-federation.md` step 2 says ACL is checked before routing at the edge.
 The edge has no room state; the deny is actually evaluated in the directory
 after placement (`federation.rs:1082`, `1240`, `1382`; `federation_acl.rs`).
 The behaviour is safe, but the document misstates the trust boundary.
 
-Work: document "route, then ACL at the owning shard" or add an internal
-pre-routing ACL check if the extra hop is worth it. Prefer the document fix.
+Fix: ADR, clustering and RESOLVED now say route first, ACL at the owning shard
+before endpoint work.
 
-### P2 — a directly exposed ingress bypasses verification and limits
+### P2 — direct ingress exposure (documented)
 
 Edge-only checks (rate limit, body cap, metrics) disappear if the ingress is
 published. The ADR notes this, but deployment does not enforce it.
 
-Work: document ingress as private-only and add an e2e negative that hits the
-ingress with a bad `X-Matrix` only if the ingress is exposed; otherwise keep
-the edge as the only public listener.
+Fix: ingress is documented as private-only; direct exposure bypasses edge
+verification and limits.
 
 ### P3 — the e2e remote is a fake HTTP peer
 
@@ -120,10 +124,10 @@ would bound repeated failures; not required for correctness.
 - Second hop is marked, hop≥1 is terminal, repeated hops 508.
 - Request bodies are capped at the edge and upstream reads.
 - `stream_positions`, transaction claims and key leases outlive a region hop.
+- Rate-limit CAS exhaustion denies with a short retry instead of passing free.
 
-## Recommended order
+## Remaining order
 
-1. Key cache prune/cap + GC.
-2. Case-insensitive allowlist + tests.
-3. ADR/ingress wording.
-4. Security review and full federation e2e.
+1. Optional short negative key cache.
+2. Security review and full federation e2e.
+3. Commit inbound hardening.
