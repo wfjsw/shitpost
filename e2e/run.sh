@@ -28,7 +28,7 @@ export DOCKER_BUILDKIT=0
 
 PROJECT=shitpost-e2e
 export COMPOSE_PROFILES="${COMPOSE_PROFILES:-b-full}"
-COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml)
+COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml --profile b-full)
 compose() { "${COMPOSE[@]}" "$@" 9>&-; }
 FAIL=0
 
@@ -162,6 +162,12 @@ fi
 echo "--- up ---"
 if ! compose up -d --no-build; then
     echo "--- retry compose up ---"
+    # First retry lets compose create the backends that were missing on the
+    # failed pass. Only then restart the front proxies: they resolve upstream
+    # IPs when they start, so restarting before those containers exist leaves
+    # them pointing at the previous addresses.
+    compose up -d --no-build >/dev/null 2>&1 || true
+    compose restart nginx ingress b-ingress c-ingress c-nginx >/dev/null 2>&1 || true
     if compose up -d --no-build; then
         ok "compose up (retry)"
     else
