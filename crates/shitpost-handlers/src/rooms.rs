@@ -258,7 +258,18 @@ async fn resolve_summary_room_id(
 /// synapse/handlers/events.py:EventHandler.get_event.
 pub async fn get_one_room_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    let include_unredacted_content = crate::room_events::include_unredacted_content(&request);
+    let room_id_for_unredacted = path_args(
+        "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
+        request.uri().path(),
+    )?
+    .remove(0);
+    let include_unredacted_content = crate::room_events::include_unredacted_content(
+        ctx,
+        &request,
+        session.user_id.as_str(),
+        &room_id_for_unredacted,
+    )
+    .await?;
     let request = parse_request::<ruma::api::client::room::get_room_event::v3::Request>(
         request,
         "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
@@ -5130,8 +5141,12 @@ mod tests {
     #[tokio::test]
     async fn one_room_event_includes_unredacted_content_only_when_requested() {
         let db = test_db().await;
-        let ctx = test_ctx(db.clone()).await;
+        let mut ctx = test_ctx(db.clone()).await;
+        ctx.config.msc2815_enabled = true;
         seed_user(&db, "@alice:example.org", "alice-token").await;
+        shitpost_data::repo::accounts::set_server_admin(&db, "@alice:example.org", true)
+            .await
+            .unwrap();
         seed_room(&db, "!room:example.org", "@alice:example.org", "10").await;
         seed_event(
             &db,

@@ -20,8 +20,16 @@ async fn run() -> anyhow::Result<()> {
     let state = ServiceState::new(SERVICE, ctx);
     let database = state.ctx().database.clone();
     let server_name = state.ctx().config.server_name.to_string();
+    let retention_enabled = state.ctx().config.media.retention_purge_enabled;
+    let retention_interval = state.ctx().config.media.retention_purge_interval_secs;
     tokio::spawn(async move {
-        shitpost_handlers::rooms::background::run(database, server_name).await;
+        shitpost_handlers::rooms::background::run(
+            database,
+            server_name,
+            retention_enabled,
+            retention_interval,
+        )
+        .await;
     });
     OperationServer::new(SERVICE).serve(state, routes()).await
 }

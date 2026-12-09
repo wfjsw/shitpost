@@ -182,6 +182,8 @@ pub struct Config {
     /// MSC4354 sticky events (default off): accept sticky durations and emit
     /// the sticky sync section.
     pub msc4354_enabled: bool,
+    /// MSC2815 unredacted-content reads (default off while unstable).
+    pub msc2815_enabled: bool,
     /// MSC4155 per-user invite filtering (default off, as in Synapse).
     pub msc4155_enabled: bool,
     /// Synapse `registration.require_auth_for_profile_requests`: profile
@@ -240,6 +242,7 @@ impl Default for Config {
             msc3848_enabled: false,
             msc4277_enabled: false,
             msc4354_enabled: false,
+            msc2815_enabled: false,
             msc4155_enabled: false,
             require_auth_for_profile_requests: false,
             limit_profile_requests_to_users_who_share_rooms: false,
@@ -304,6 +307,7 @@ impl Config {
             msc3848_enabled: optional_t("SHITPOST_MSC3848_ENABLED")?.unwrap_or(false),
             msc4277_enabled: optional_t("SHITPOST_MSC4277_ENABLED")?.unwrap_or(false),
             msc4354_enabled: optional_t("SHITPOST_MSC4354_ENABLED")?.unwrap_or(false),
+            msc2815_enabled: optional_t("SHITPOST_MSC2815_ENABLED")?.unwrap_or(false),
             msc4155_enabled: optional_t("SHITPOST_MSC4155_ENABLED")?.unwrap_or(false),
             require_auth_for_profile_requests: optional_t(
                 "SHITPOST_REQUIRE_AUTH_FOR_PROFILE_REQUESTS",
@@ -360,6 +364,12 @@ pub struct MediaConfig {
     /// Synapse `media_store_path` (default `media_store`): the root of the
     /// media filesystem that holds content bytes.
     pub media_store_path: PathBuf,
+    /// Whether the irreversible MSC1763 purge worker is enabled (Synapse
+    /// `retention.enabled`, default false).
+    pub retention_purge_enabled: bool,
+    /// Retention purge interval in seconds (Synapse `purge_job_interval`,
+    /// default daily).
+    pub retention_purge_interval_secs: u64,
     /// Synapse `media_retention.local_media_lifetime` (default unset).
     pub local_media_lifetime: Option<Duration>,
     /// Synapse `media_retention.remote_media_lifetime` (default unset).
@@ -380,6 +390,8 @@ impl Default for MediaConfig {
             media_upload_limits: Vec::new(),
             thumbnail_sizes: default_thumbnail_sizes(),
             media_store_path: PathBuf::from("media_store"),
+            retention_purge_enabled: false,
+            retention_purge_interval_secs: 24 * 60 * 60,
             local_media_lifetime: None,
             remote_media_lifetime: None,
         }
@@ -421,6 +433,11 @@ impl MediaConfig {
             media_store_path: optional("SHITPOST_MEDIA_STORE_PATH")?
                 .map(PathBuf::from)
                 .unwrap_or(default.media_store_path),
+            retention_purge_enabled: optional_t("SHITPOST_RETENTION_PURGE_ENABLED")?
+                .unwrap_or(default.retention_purge_enabled),
+            retention_purge_interval_secs: optional_t("SHITPOST_RETENTION_PURGE_INTERVAL_SECS")?
+                .unwrap_or(default.retention_purge_interval_secs)
+                .max(1),
             local_media_lifetime: optional_t("SHITPOST_LOCAL_MEDIA_LIFETIME_SECS")?
                 .map(Duration::from_secs),
             remote_media_lifetime: optional_t("SHITPOST_REMOTE_MEDIA_LIFETIME_SECS")?

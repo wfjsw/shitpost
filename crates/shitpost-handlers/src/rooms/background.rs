@@ -54,10 +54,6 @@ const LOCK_KEY: &str = "";
 /// Retention uses its own lease so a long purge does not block the stats fold.
 const RETENTION_LOCK_NAME: &str = "room_retention";
 const RETENTION_LOCK_KEY: &str = "";
-/// Synapse's default retention purge job runs daily. A missed run is harmless:
-/// the next pass reads the live policy and the same expired candidates again.
-const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// Synapse `StorageControllers.get_current_state_deltas` clips each window at
 /// 100 rows (`storage/controllers/state.py:664`).
 const BATCH_LIMIT: usize = 100;
@@ -66,22 +62,30 @@ const BATCH_LIMIT: usize = 100;
 ///
 /// Never returns except on a programming fault; per-pass failures are logged
 /// and retried after each loop's poll interval.
-pub async fn run(database: DatabaseConnection, server_name: String) {
+pub async fn run(
+    database: DatabaseConnection,
+    server_name: String,
+    retention_purge_enabled: bool,
+    retention_purge_interval_secs: u64,
+) {
     let instance_name = instance_name();
     let retention_database = database.clone();
     let retention_instance = instance_name.clone();
-    tokio::spawn(async move {
-        loop {
-            match process_retention_pass(&retention_database, &retention_instance).await {
-                Ok(0) => {}
-                Ok(purged) => tracing::info!(purged, "room retention purge finished a pass"),
-                Err(error) => {
-                    tracing::warn!(%error, "room retention purge pass failed; will retry");
+    if retention_purge_enabled {
+        let interval = Duration::from_secs(retention_purge_interval_secs.max(1));
+        tokio::spawn(async move {
+            loop {
+                match process_retention_pass(&retention_database, &retention_instance).await {
+                    Ok(0) => {}
+                    Ok(purged) => tracing::info!(purged, "room retention purge finished a pass"),
+                    Err(error) => {
+                        tracing::warn!(%error, "room retention purge pass failed; will retry");
+                    }
                 }
+                tokio::time::sleep(interval).await;
             }
-            tokio::time::sleep(RETENTION_POLL_INTERVAL).await;
-        }
-    });
+        });
+    }
 
     tracing::info!(instance = %instance_name, "room stats consumer starting");
     loop {
@@ -144,6 +148,19 @@ pub async fn process_pass(
 /// The advisory lease is only a scheduler. Each room is purged in its own
 /// transaction, so a crash leaves completed rooms purged and the remaining
 /// rooms for the next pass.
+/// Apply the configuration gate without changing the worker's lease or SQL.
+/// The test covers disabled no-op behavior explicitly.
+pub async fn process_retention_pass_if_enabled(
+    database: &DatabaseConnection,
+    instance_name: &str,
+    enabled: bool,
+) -> Result<usize> {
+    if !enabled {
+        return Ok(0);
+    }
+    process_retention_pass(database, instance_name).await
+}
+
 pub async fn process_retention_pass(
     database: &DatabaseConnection,
     instance_name: &str,
@@ -812,6 +829,30 @@ mod tests {
     /// expired non-state event and its JSON disappear, while unexpired events,
     /// state events and the DAG's forward tip survive. A second pass is a
     /// no-op, so the worker can safely retry after a crash.
+    #[tokio::test]
+    async fn retention_disabled_is_a_noop() {
+        let db = test_db().await;
+        let room_id = "!retention-off:example.org";
+        let now = 1_000_000_000i64;
+        set_live_retention(&db, room_id, "$ret", Some(1_000), Some(5_000)).await;
+        seed_event_at(
+            &db,
+            "$expired",
+            room_id,
+            "m.room.message",
+            None,
+            json!({"body": "x"}),
+            now - 6_000,
+            1,
+        )
+        .await;
+        let purged = process_retention_pass_if_enabled(&db, "test-retention", false)
+            .await
+            .expect("disabled retention pass");
+        assert_eq!(purged, 0);
+        assert!(row_exists(&db, "events", "$expired").await);
+    }
+
     #[tokio::test]
     async fn retention_purges_expired_events_and_preserves_live_dag_rows() {
         let db = test_db().await;

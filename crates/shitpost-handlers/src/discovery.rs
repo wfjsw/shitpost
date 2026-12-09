@@ -163,6 +163,9 @@ async fn unstable_features(ctx: &Ctx, user_id: Option<&str>) -> Result<BTreeMap<
     if ctx.config.msc4354_enabled {
         features.insert("org.matrix.msc4354".to_owned(), true);
     }
+    if ctx.config.msc2815_enabled {
+        features.insert("org.matrix.msc2815".to_owned(), true);
+    }
     // MSC3814 dehydrated devices are only useful with key backup, so the
     // advertisement follows the switch that serves them.
     if ctx.config.dehydrated_devices_enabled {

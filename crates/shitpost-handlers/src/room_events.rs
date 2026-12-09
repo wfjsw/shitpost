@@ -237,9 +237,46 @@ fn event_json(event: &StoredEvent) -> Result<Value> {
     message::wire_stored(event, &Default::default())
 }
 
-/// MSC2815's opt-in flag, which ruma's request types do not model yet.
-pub(crate) fn include_unredacted_content(request: &HttpRequest<Bytes>) -> bool {
-    query_param(request, "include_unredacted_content") == Some("true")
+/// MSC2815's opt-in flag, including its unstable name. The experimental flag
+/// is advertised in `/versions`; when enabled, only server admins and users
+/// with the room's redact power level may reveal original content.
+pub(crate) async fn include_unredacted_content(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    user_id: &str,
+    room_id: &str,
+) -> Result<bool> {
+    let requested = query_param(request, "include_unredacted_content") == Some("true")
+        || query_param(request, "org.matrix.msc2815.include_unredacted_content") == Some("true");
+    if !requested {
+        return Ok(false);
+    }
+    if !ctx.config.msc2815_enabled {
+        return Err(ApiError::unrecognized(
+            "include_unredacted_content is not enabled on this server",
+        ));
+    }
+    if shitpost_data::repo::accounts::is_server_admin(&ctx.database, user_id).await? {
+        return Ok(true);
+    }
+    let state = shitpost_data::repo::state::get_current_state_ids(
+        &ctx.database,
+        room_id,
+        Default::default(),
+    )
+    .await
+    .map_err(db)?
+    .into_iter()
+    .map(|((event_type, state_key), event_id)| ((event_type, state_key), event_id.to_string()))
+    .collect::<shitpost_core::types::StateMap<_>>();
+    let user_level = event_auth::user_power_level(ctx, user_id, &state).await?;
+    let redact_level = event_auth::named_power_level(ctx, "redact", 50, &state).await?;
+    if user_level < redact_level {
+        return Err(ApiError::forbidden(
+            "You do not have permission to read unredacted content",
+        ));
+    }
+    Ok(true)
 }
 
 /// Restore the original content of a redacted event from its stored PDU.
@@ -1500,7 +1537,18 @@ pub async fn delete_room_tag(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<R
 /// synapse/handlers/room.py:RoomContextHandler.get_event_context.
 pub async fn get_event_context(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    let include_unredacted_content = include_unredacted_content(&request);
+    let room_id_for_unredacted = path_args(
+        "/_matrix/client/v3/rooms/{room_id}/context/{event_id}",
+        request.uri().path(),
+    )?
+    .remove(0);
+    let include_unredacted_content = include_unredacted_content(
+        ctx,
+        &request,
+        session.user_id.as_str(),
+        &room_id_for_unredacted,
+    )
+    .await?;
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
     let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
@@ -1709,7 +1757,18 @@ async fn state_for_event(
 /// synapse/handlers/pagination.py:get_messages (minus federation backfill).
 pub async fn get_room_events(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Response> {
     let session = authenticate(ctx, &request).await?;
-    let include_unredacted_content = include_unredacted_content(&request);
+    let room_id_for_unredacted = path_args(
+        "/_matrix/client/v3/rooms/{room_id}/messages",
+        request.uri().path(),
+    )?
+    .remove(0);
+    let include_unredacted_content = include_unredacted_content(
+        ctx,
+        &request,
+        session.user_id.as_str(),
+        &room_id_for_unredacted,
+    )
+    .await?;
     // ruma's `RoomEventFilter` drops MSC2326 labels; read them off the query
     // before the typed parse throws them away.
     let label_filter = label_filter_from_query(request.uri().query().unwrap_or(""))?;
@@ -3587,8 +3646,59 @@ mod tests {
     }
 
     #[tokio::test]
+    /// The unstable flag is default-off, and redact-capable authority is
+    /// required even after it is enabled. The unstable query name is accepted.
+    async fn unredacted_content_requires_feature_and_redact_authority() {
+        let mut ctx = test_ctx(test_db().await).await;
+        standard_seed(&ctx.database).await;
+        mark_redacted_preserving_event_json(&ctx.database, "$m2").await;
+        let error = get_room_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/messages?include_unredacted_content=true",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode().as_str(), "M_UNRECOGNIZED");
+
+        ctx.config.msc2815_enabled = true;
+        let response = get_room_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/messages?dir=b&org.matrix.msc2815.include_unredacted_content=true",
+                Some("alice-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        // Bob is a normal user (PL0), below the room's redact level 50.
+        let error = get_room_events(
+            &ctx,
+            request(
+                http::Method::GET,
+                "/_matrix/client/v3/rooms/!room:example.org/messages?include_unredacted_content=true",
+                Some("bob-token"),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0.status_code, http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn messages_include_unredacted_content_only_when_requested() {
-        let ctx = test_ctx(test_db().await).await;
+        let mut ctx = test_ctx(test_db().await).await;
+        ctx.config.msc2815_enabled = true;
         standard_seed(&ctx.database).await;
         mark_redacted_preserving_event_json(&ctx.database, "$m2").await;
 
@@ -3943,7 +4053,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_includes_unredacted_content_only_when_requested() {
-        let ctx = test_ctx(test_db().await).await;
+        let mut ctx = test_ctx(test_db().await).await;
+        ctx.config.msc2815_enabled = true;
         standard_seed(&ctx.database).await;
         mark_redacted_preserving_event_json(&ctx.database, "$m2").await;
 
