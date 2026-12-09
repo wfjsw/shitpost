@@ -916,6 +916,7 @@ async fn store_content(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip(ctx), level = "debug")]
 async fn update_media_placement(ctx: &Ctx, media_id: &str) -> Result<()> {
     let Some(cluster) = &ctx.cluster else {
         return Ok(());

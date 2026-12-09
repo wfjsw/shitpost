@@ -609,6 +609,7 @@ async fn writable_region(edge: &Edge) -> String {
         .unwrap_or_else(|| edge.health.nearest())
 }
 
+#[tracing::instrument(skip(edge, headers, body), level = "debug")]
 async fn route(
     edge: &Edge,
     headers: &HeaderMap,
@@ -1144,16 +1145,62 @@ async fn federation_query_keys(
 async fn federation_metrics(
     State(state): State<EdgeState>,
 ) -> ([(axum::http::HeaderName, &'static str); 1], String) {
-    let region = state
-        .as_ref()
-        .map(|edge| edge.cluster.self_region().to_owned())
-        .unwrap_or_else(|| "local".to_owned());
+    let Some(edge) = state else {
+        return (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4",
+            )],
+            shitpost_handlers::metrics::edge_metrics("local"),
+        );
+    };
+    let region = edge.cluster.self_region().to_owned();
+    let healthy = edge.health.healthy();
+    let regions: Vec<String> = edge.cluster.config().region_urls.keys().cloned().collect();
+    let mut promotions = Vec::with_capacity(regions.len());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default();
+    for source in &regions {
+        let journal = edge
+            .cluster
+            .directory()
+            .get_promotion(source)
+            .await
+            .ok()
+            .flatten();
+        let state = journal
+            .as_ref()
+            .and_then(|journal| journal["state"].as_str())
+            .map(str::to_owned);
+        let rpo = journal
+            .as_ref()
+            .and_then(|journal| journal["rpo_ms"].as_i64())
+            .unwrap_or(0);
+        let updated = journal
+            .as_ref()
+            .and_then(|journal| journal["updated_at"].as_i64())
+            .unwrap_or(0);
+        let age = if updated > 0 {
+            (now - updated).max(0) / 1000
+        } else {
+            0
+        };
+        promotions.push((source.clone(), state, rpo, age));
+    }
+    let mut output = shitpost_handlers::metrics::edge_metrics(&region);
+    output.push_str(&shitpost_handlers::metrics::cluster_metrics(
+        &healthy,
+        &regions,
+        &promotions,
+    ));
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        shitpost_handlers::metrics::edge_metrics(&region),
+        output,
     )
 }
 
@@ -1648,6 +1695,7 @@ async fn serve_tls(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    shitpost_http::init_tracing()?;
     let config = Config::from_env("SHITPOST_BIND", "0.0.0.0:8008")?;
     let listen_addr: SocketAddr = config.listen_addr;
     let tls = config.cluster.edge_tls;

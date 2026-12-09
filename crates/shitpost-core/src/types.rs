@@ -545,7 +545,7 @@ pub struct PushRuleStreamRow {
 }
 
 /// One notification row for GET /notifications.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserPushAction {
     pub room_id: String,
     pub event_id: String,
@@ -565,7 +565,7 @@ pub struct RoomNotifCounts {
 }
 
 /// One HTTP-pusher delivery candidate in an event stream range.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HttpPushAction {
     pub room_id: String,
     pub event_id: String,

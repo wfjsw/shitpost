@@ -4343,6 +4343,7 @@ dependencies = [
  "shitpost-cluster",
  "shitpost-core",
  "shitpost-handlers",
+ "shitpost-http",
  "tokio",
  "tower",
  "tower-http",

@@ -1112,12 +1112,57 @@ async fn metrics(State(state): State<ServiceState>) -> Response {
         .as_ref()
         .map(|cluster| cluster.self_region())
         .unwrap_or("local");
+    let mut output = shitpost_handlers::metrics::outbox_metrics(state.ctx(), region).await;
+    if let Some(cluster) = state.ctx().cluster.as_ref() {
+        let healthy = cluster
+            .directory()
+            .healthy_regions()
+            .await
+            .unwrap_or_default();
+        let regions: Vec<String> = cluster.config().region_urls.keys().cloned().collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default();
+        let mut promotions = Vec::with_capacity(regions.len());
+        for source in &regions {
+            let journal = cluster
+                .directory()
+                .get_promotion(source)
+                .await
+                .ok()
+                .flatten();
+            let state = journal
+                .as_ref()
+                .and_then(|journal| journal["state"].as_str())
+                .map(str::to_owned);
+            let rpo = journal
+                .as_ref()
+                .and_then(|journal| journal["rpo_ms"].as_i64())
+                .unwrap_or(0);
+            let updated = journal
+                .as_ref()
+                .and_then(|journal| journal["updated_at"].as_i64())
+                .unwrap_or(0);
+            let age = if updated > 0 {
+                (now - updated).max(0) / 1000
+            } else {
+                0
+            };
+            promotions.push((source.clone(), state, rpo, age));
+        }
+        output.push_str(&shitpost_handlers::metrics::cluster_metrics(
+            &healthy,
+            &regions,
+            &promotions,
+        ));
+    }
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        shitpost_handlers::metrics::outbox_metrics(state.ctx(), region).await,
+        output,
     )
         .into_response()
 }

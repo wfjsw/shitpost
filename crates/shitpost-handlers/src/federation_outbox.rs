@@ -74,6 +74,7 @@ async fn retire_or_fail(
     }
 }
 
+#[tracing::instrument(skip(ctx), level = "debug")]
 pub async fn drain_once(ctx: &Ctx) -> Result<()> {
     let Some(cluster) = &ctx.cluster else {
         return Ok(());

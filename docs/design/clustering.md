@@ -543,6 +543,19 @@ writer, replay lag bounds RPO, and the promotion journal resumes partial
 transitions. The old primary must be rebuilt as a replica before failback;
 there is no mythical lossless rollback to stale rows.
 
+## Observability
+
+Every edge and directory exposes `/metrics`. The edge publishes verified,
+rejected and rate-limited federation counters plus the local region health and
+promotion gauges. The directory publishes outbox backlog, oldest-row age,
+sent/failed counters and the same cluster gauges. Services initialise tracing
+once; federation drain, promotion and media placement carry debug spans.
+
+`operations/alerts/shitpost.rules.yaml` ships the scrape-side rules: unhealthy
+regions, a stuck promotion, outbox backlog or age, a high rejection ratio and
+edge/directory scrape loss. The e2e health, directory-outage and promotion
+drills exercise the failure paths those rules observe.
+
 ## Security
 
 - Internal hops authenticate node certificates. The bearer token is validated

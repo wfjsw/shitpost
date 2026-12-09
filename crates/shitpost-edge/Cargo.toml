@@ -24,6 +24,7 @@ ruma.workspace = true
 serde_json.workspace = true
 shitpost-cluster.workspace = true
 shitpost-core.workspace = true
+shitpost-http.workspace = true
 shitpost-handlers.workspace = true
 tokio = { workspace = true, features = ["time", "signal", "net", "sync"] }
 tower.workspace = true

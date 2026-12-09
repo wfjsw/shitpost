@@ -156,6 +156,7 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
     Ok(status)
 }
 
+#[tracing::instrument(skip(ctx), level = "debug")]
 pub async fn target_promote(ctx: &Ctx, source: &str) -> Result<Value> {
     let status = target_prepare(ctx, source).await?;
     if status["in_recovery"].as_bool().unwrap_or(false) {
@@ -297,6 +298,7 @@ pub async fn status(ctx: &Ctx, source: &str) -> Result<Value> {
     }))
 }
 
+#[tracing::instrument(skip(ctx), level = "debug")]
 pub async fn promote(ctx: &Ctx, source: &str, target: &str, force: bool) -> Result<Value> {
     let cluster = ctx
         .cluster

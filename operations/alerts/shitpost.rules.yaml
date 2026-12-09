@@ -1,0 +1,68 @@
+groups:
+  - name: shitpost-cluster
+    rules:
+      - alert: ShitpostRegionUnhealthy
+        expr: shitpost_region_healthy == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Region {{ $labels.region }} is unhealthy"
+          description: "Edge health consensus has marked the region down for 3 minutes."
+
+      - alert: ShitpostPromotionStuck
+        expr: shitpost_promotion_state{state="promoting"} == 1 and shitpost_promotion_age_seconds > 300
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Region promotion {{ $labels.source }} is stuck"
+          description: "The promotion journal has not advanced for five minutes."
+
+      - alert: ShitpostOutboxBacklog
+        expr: sum(shitpost_outbox_pending) > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Federation outbox backlog"
+          description: "More than 1000 outbox rows are pending for ten minutes."
+
+      - alert: ShitpostOutboxOldest
+        expr: shitpost_outbox_oldest_age_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Federation outbox is not draining"
+          description: "The oldest pending outbox row is older than ten minutes."
+
+      - alert: ShitpostFederationRejections
+        expr: |
+          sum(rate(shitpost_federation_rejected_total[5m]))
+          / clamp_min(sum(rate(shitpost_federation_requests_total[5m])), 1)
+          > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High federation rejection rate"
+          description: "More than 20% of verified federation requests are rejected."
+
+      - alert: ShitpostEdgeDown
+        expr: up{job="shitpost-edge"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Edge {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape the edge for one minute."
+
+      - alert: ShitpostDirectoryDown
+        expr: up{job="shitpost-directory"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Directory {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape the directory for one minute."
