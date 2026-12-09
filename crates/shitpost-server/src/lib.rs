@@ -359,5 +359,4 @@ mod tests {
         headers.insert("x-shitpost-assertion", "signed".parse().unwrap());
         assert!(internal_hop(&headers));
     }
-
 }

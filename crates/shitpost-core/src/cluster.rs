@@ -277,7 +277,7 @@ impl ClusterConfig {
             if !valid_region(source) {
                 anyhow::bail!("SHITPOST_CLUSTER_STANDBY_FOR: invalid region {source}");
             }
-            if source == &region {
+            if source == &region && self.standby_region.as_deref() == Some(region.as_str()) {
                 anyhow::bail!("SHITPOST_CLUSTER_STANDBY_FOR must name another region");
             }
             if !self.region_urls.contains_key(source) {
@@ -431,6 +431,17 @@ mod tests {
     fn standby_region_may_be_the_own_region() {
         let mut config = config();
         config.region = Some("c".into());
+        config
+            .region_urls
+            .insert("c".into(), "https://c.invalid".into());
+        config.standby_for = Some("fra1".into());
+        config.standby_region = Some("c".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn standby_source_may_be_primary_region() {
+        let mut config = config();
         config
             .region_urls
             .insert("c".into(), "https://c.invalid".into());
