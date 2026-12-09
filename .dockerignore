@@ -1,4 +1,5 @@
 # Build context is the repo root; keep target/ and history out of it.
 target
+.rmp-target
 .git
 e2e/.env
