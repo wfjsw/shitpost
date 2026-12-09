@@ -678,7 +678,6 @@ services:
       retries: 30
 
   b-push:
-    profiles: ["b-full"]
     <<: *service
     command: ["/usr/local/bin/shitpost-client-server-push"]
     environment:
@@ -752,7 +751,6 @@ services:
       retries: 30
 
   b-sync:
-    profiles: ["b-full"]
     <<: *service
     command: ["/usr/local/bin/shitpost-client-server-sync"]
     environment:
@@ -814,11 +812,21 @@ services:
     ports: ["127.0.0.1:18081:8080"]
     depends_on:
       b-account: {condition: service_healthy}
+      b-appservice: {condition: service_healthy}
       b-authentication: {condition: service_healthy}
       b-directory: {condition: service_healthy}
       b-discovery: {condition: service_healthy}
+      b-keys: {condition: service_healthy}
+      b-media: {condition: service_healthy}
+      b-moderation: {condition: service_healthy}
+      b-profile: {condition: service_healthy}
+      b-room-membership: {condition: service_healthy}
       b-room-events: {condition: service_healthy}
       b-rooms: {condition: service_healthy}
+      b-sync: {condition: service_healthy}
+      b-push: {condition: service_healthy}
+      b-third-party: {condition: service_healthy}
+      b-voip: {condition: service_healthy}
     volumes:
       - ../operations/client-server/nginx.conf:/etc/nginx/template.conf:ro
       - ./nginx/entrypoint-b.sh:/entrypoint.sh:ro
@@ -920,8 +928,15 @@ services:
       - -c
       - |
         set -e
-        for i in $(seq 1 90); do
+        for i in $(seq 1 60); do
           count=$(psql -tAc "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'standby_c' AND state = 'streaming'")
+          [ "$$count" = "1" ] && break
+          sleep 1
+        done
+        psql -c "ALTER SYSTEM SET synchronous_standby_names = 'standby_c'"
+        psql -c "SELECT pg_reload_conf();"
+        for i in $(seq 1 90); do
+          count=$(psql -tAc "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'standby_c' AND sync_state = 'sync'")
           [ "$$count" = "1" ] && exit 0
           sleep 1
         done
@@ -1031,6 +1046,22 @@ services:
     image: nginx:alpine
     restart: "no"
     depends_on:
+      account: {condition: service_healthy}
+      appservice: {condition: service_healthy}
+      authentication: {condition: service_healthy}
+      directory: {condition: service_healthy}
+      discovery: {condition: service_healthy}
+      keys: {condition: service_healthy}
+      media: {condition: service_healthy}
+      moderation: {condition: service_healthy}
+      profile: {condition: service_healthy}
+      push: {condition: service_healthy}
+      room-events: {condition: service_healthy}
+      room-membership: {condition: service_healthy}
+      rooms: {condition: service_healthy}
+      sync: {condition: service_healthy}
+      third-party: {condition: service_healthy}
+      voip: {condition: service_healthy}
       c-authentication: {condition: service_healthy}
       c-directory: {condition: service_healthy}
       c-room-events: {condition: service_healthy}

@@ -742,10 +742,24 @@ pub async fn authenticate_token(
         return Ok(session);
     }
 
-    let lookup = repo::auth::get_user_by_access_token(&ctx.database, token)
+    let Some(lookup) = repo::auth::get_user_by_access_token(&ctx.database, token)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| ApiError::unknown_token(false))?;
+    else {
+        // Tokens live in their home region. A placement-routed endpoint (media)
+        // can see a token from another home, so ask that home's whoami.
+        if let Some(session) = remote_token_session(ctx, token).await? {
+            if session.is_guest && !options.allow_guest {
+                return Err(ApiError::new(
+                    http::StatusCode::FORBIDDEN,
+                    ruma::api::error::ErrorKind::GuestAccessForbidden,
+                    "Guest access not allowed",
+                ));
+            }
+            return Ok(session);
+        }
+        return Err(ApiError::unknown_token(false));
+    };
 
     if !options.allow_expired
         && let Some(valid_until_ms) = lookup.valid_until_ms
@@ -797,6 +811,59 @@ pub async fn authenticate_token(
         appservice_id: None,
         is_guest: lookup.is_guest,
     })
+}
+
+/// Validate a token at the region encoded in its prefix. The home's whoami
+/// applies its own lock/expiry/guest gates; a 401/403 is an unknown token here.
+async fn remote_token_session(ctx: &Ctx, token: &str) -> Result<Option<Session>> {
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(None);
+    };
+    let Some(region) = cluster.region_for_token(token) else {
+        return Ok(None);
+    };
+    if region == cluster.self_region() {
+        return Ok(None);
+    }
+    let Some(base) = cluster.region_urls().get(&region) else {
+        return Ok(None);
+    };
+    let response = ctx
+        .internal
+        .get(format!(
+            "{}/_matrix/client/v3/account/whoami",
+            base.trim_end_matches('/')
+        ))
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(http::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("token home: {error}")))?;
+    match response.status() {
+        http::StatusCode::OK => {}
+        http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => return Ok(None),
+        status => {
+            return Err(ApiError::internal_error(format!(
+                "token home {status}: {}",
+                response.text().await.unwrap_or_default()
+            )));
+        }
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("token home JSON: {error}")))?;
+    let user_id = value["user_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal_error("token home returned no user_id"))?
+        .parse()
+        .map_err(|_| ApiError::internal_error("token home returned a bad user_id"))?;
+    Ok(Some(Session {
+        user_id,
+        device_id: value["device_id"].as_str().map(Into::into),
+        appservice_id: None,
+        is_guest: value["is_guest"].as_bool().unwrap_or(false),
+    }))
 }
 
 /// Synapse `UserLockedError` (`api/errors.py:323`): `401 M_USER_LOCKED` with

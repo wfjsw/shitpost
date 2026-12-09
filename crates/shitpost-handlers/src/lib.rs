@@ -19,6 +19,7 @@ use http::Request as HttpRequest;
 use axum::response::Response;
 use shitpost_core::{ApiError, Config, GeneratedEndpoint, Result};
 use shitpost_data::DatabaseConnection;
+use shitpost_data::prelude::ConnectionTrait;
 use shitpost_ephemeral::{Cache, Notify, Temp};
 
 pub mod account;
@@ -111,6 +112,23 @@ fn internal_client(
         builder = builder.identity(reqwest::Identity::from_pem(&pem)?);
     }
     Ok(builder.build()?)
+}
+
+/// Whether this shard is a PostgreSQL hot standby. Workers that use
+/// `SELECT FOR UPDATE` should pause until promotion makes it writable.
+pub async fn in_recovery(ctx: &Ctx) -> Result<bool> {
+    let row = ctx
+        .database
+        .query_one_raw(shitpost_data::repo::sql_stmt(
+            shitpost_data::sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_is_in_recovery()",
+            Vec::new(),
+        ))
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(row
+        .and_then(|row| row.try_get_by_index::<bool>(0).ok())
+        .unwrap_or(false))
 }
 
 /// The stream-writer map tokens encode against. Local names are allocated in

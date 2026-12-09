@@ -108,6 +108,7 @@ DOCUMENT["signatures"] = {NAME: {KEY_ID: sign(DOCUMENT)}}
 
 RECEIVED = []
 RECEIVED_EDUS = []
+PUSHES = []
 ATTEMPTS = {}
 SPLIT_413 = 0
 OUR_KEY = None
@@ -193,6 +194,8 @@ class Handler(BaseHTTPRequestHandler):
                 "total": sum(ATTEMPTS.values()),
                 "split_413": SPLIT_413,
             })
+        elif parsed.path == "/pushes":
+            self.send_json(200, {"pushes": PUSHES})
         elif parsed.path == "/_matrix/federation/v1/query/profile":
             user = query.get("user_id", [""])[0]
             field = query.get("field", [None])[0]
@@ -232,6 +235,9 @@ class Handler(BaseHTTPRequestHandler):
             value = json.loads(self.rfile.read(length))
         except Exception:
             return self.send_json(400, {"errcode": "M_NOT_JSON"})
+        if self.path == "/_matrix/push/v1/notify":
+            PUSHES.append(value)
+            return self.send_json(200, {"rejected": []})
         if self.path == "/_matrix/federation/v1/publicRooms":
             return self.send_json(200, {"chunk": [{"room_id": "!remote:remote:8448", "name": "Remote room", "num_joined_members": 1, "world_readable": True, "guest_can_join": False}], "total_room_count_estimate": 1})
         if self.path == "/_matrix/federation/v1/user/keys/query":

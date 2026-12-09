@@ -135,20 +135,25 @@ async fn deliver_pusher(ctx: &Ctx, pusher: &PusherConfig) -> Result<(), DbErr> {
         }
     }
 
-    let max_stream_ordering =
-        repo::streams::stream_positions::get_current_token(&ctx.database, "events").await?;
     let last_stream_ordering = pusher.last_stream_ordering.unwrap_or(0);
-    let actions = repo::push::get_unread_push_actions_for_user_in_range_for_http(
-        &ctx.database,
+    let entries = crate::push::fanin::for_user(
+        ctx,
         &pusher.user_name,
-        last_stream_ordering,
-        max_stream_ordering,
+        None,
         ACTION_BATCH,
+        false,
+        last_stream_ordering,
     )
-    .await?;
+    .await
+    .map_err(|error| shitpost_data::sea_orm::DbErr::Custom(error.to_string()))?;
+    let actions = entries
+        .iter()
+        .map(|entry| crate::push::fanin::http_action(entry, &pusher.user_name))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| shitpost_data::sea_orm::DbErr::Custom(error.to_string()))?;
 
-    for action in &actions {
-        if process_one(ctx, pusher, action, now).await? {
+    for (action, event) in &actions {
+        if process_one(ctx, pusher, action, event, now).await? {
             // Delivered (or given up on): the cursor moves.
             let pusher_still_exists = repo::push::update_pusher_last_stream_ordering_and_success(
                 &ctx.database,
@@ -211,6 +216,7 @@ async fn process_one(
     ctx: &Ctx,
     pusher: &PusherConfig,
     action: &HttpPushAction,
+    event: &shitpost_core::types::StoredEvent,
     now: i64,
 ) -> Result<bool, DbErr> {
     // Only `notify` actions produce a push (Synapse's first check).
@@ -224,18 +230,14 @@ async fn process_one(
     let tweaks = tweaks_for_actions(&action.actions);
     let badge = get_badge_count(ctx, &pusher.user_name).await?;
 
-    let Some(event) = repo::events::get_event(&ctx.database, &action.event_id).await? else {
-        // Redacted away since the action was staged (Synapse: "It's been
-        // redacted") — done with it.
-        return Ok(true);
-    };
+    // Redaction is already reflected in the event returned by fan-in.
 
     let delivered = if pusher.kind == "email" {
-        dispatch_email_event(ctx, pusher, &event, badge)
+        dispatch_email_event(ctx, pusher, event, badge)
             .await
             .map(|()| Vec::new())
     } else {
-        dispatch_push_event(ctx, pusher, &event, &tweaks, badge).await
+        dispatch_push_event(ctx, pusher, event, &tweaks, badge).await
     };
 
     match delivered {

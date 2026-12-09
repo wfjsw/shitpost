@@ -10,7 +10,12 @@ use shitpost_cluster::directory::{Placement, PlacementKind, PlacementState};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
 use shitpost_data::sea_orm::{ConnectionTrait, DbBackend};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
+
+static LAST_HEALTHY_RPO_MS: AtomicI64 = AtomicI64::new(0);
 
 use crate::Ctx;
 use crate::internal::{ASSERTION, AssertionTarget, FENCE, HOP, REGION, assertion, session};
@@ -102,8 +107,11 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
             DbBackend::Postgres,
             "SELECT pg_is_in_recovery(), \
              COALESCE(pg_last_wal_replay_lsn()::text, ''), \
-             COALESCE((SELECT EXTRACT(EPOCH FROM (now() - latest_end_time)) * 1000 \
-                       FROM pg_stat_wal_receiver), 0)::float8",
+             pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn(), \
+             pg_last_wal_receive_lsn() IS NOT NULL, \
+             CASE WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0 \
+                  ELSE COALESCE((SELECT EXTRACT(EPOCH FROM (now() - latest_end_time)) * 1000 \
+                                  FROM pg_stat_wal_receiver), 0)::float8 END",
             Vec::new(),
         ))
         .await
@@ -111,7 +119,9 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
         .ok_or_else(|| ApiError::internal_error("replica status returned no row"))?;
     let in_recovery: bool = row.try_get_by_index(0).map_err(db)?;
     let replay_lsn: String = row.try_get_by_index(1).map_err(db)?;
-    let rpo_ms: f64 = row.try_get_by_index(2).map_err(db)?;
+    let caught_up: Option<bool> = row.try_get_by_index(2).map_err(db)?;
+    let streamed: bool = row.try_get_by_index(3).map_err(db)?;
+    let rpo_ms: f64 = row.try_get_by_index(4).map_err(db)?;
     let max_rpo_ms = ctx
         .cluster
         .as_ref()
@@ -121,6 +131,8 @@ async fn target_status(ctx: &Ctx, source: &str) -> Result<Value> {
         "source": source,
         "target": self_region(ctx)?,
         "in_recovery": in_recovery,
+        "caught_up": caught_up.unwrap_or(false),
+        "streamed": streamed,
         "replay_lsn": replay_lsn,
         "rpo_ms": rpo_ms as i64,
         "max_rpo_ms": max_rpo_ms,
@@ -137,7 +149,15 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
             "Region is not this standby's source.",
         ));
     }
-    let status = target_status(ctx, source).await?;
+    let mut status = target_status(ctx, source).await?;
+    if !cluster
+        .healthy_regions()
+        .await
+        .iter()
+        .any(|region| region == source)
+    {
+        status["rpo_ms"] = json!(LAST_HEALTHY_RPO_MS.load(Ordering::Relaxed));
+    }
     let journal = cluster
         .directory()
         .get_promotion(source)
@@ -148,6 +168,12 @@ pub async fn target_prepare(ctx: &Ctx, source: &str) -> Result<Value> {
         .is_some_and(|journal| matches!(journal["state"].as_str(), Some("promoting" | "done")));
     if !status["in_recovery"].as_bool().unwrap_or(false) && !active {
         return Err(conflict("Target is not a physical replica."));
+    }
+    if status["in_recovery"].as_bool().unwrap_or(false)
+        && (!status["streamed"].as_bool().unwrap_or(false)
+            || !status["caught_up"].as_bool().unwrap_or(false))
+    {
+        return Err(conflict("Replica has not replayed all received WAL."));
     }
     let rpo = status["rpo_ms"].as_i64().unwrap_or(i64::MAX);
     if rpo > status["max_rpo_ms"].as_i64().unwrap_or(1000) {
@@ -440,6 +466,8 @@ pub async fn run(ctx: Arc<Ctx>) {
     };
     let target = self_region(&ctx).unwrap_or_default().to_owned();
     let mut failures = 0u32;
+    let mut source_seen_healthy = false;
+    let started = tokio::time::Instant::now();
     loop {
         let source_healthy = match ctx.cluster.as_ref() {
             Some(cluster) => cluster
@@ -449,7 +477,17 @@ pub async fn run(ctx: Arc<Ctx>) {
                 .any(|region| region == &source),
             None => false,
         };
-        if !source_healthy {
+        if source_healthy {
+            source_seen_healthy = true;
+            if let Ok(status) = target_status(&ctx, &source).await {
+                LAST_HEALTHY_RPO_MS
+                    .store(status["rpo_ms"].as_i64().unwrap_or(0), Ordering::Relaxed);
+            }
+        }
+        if source_seen_healthy
+            && !source_healthy
+            && started.elapsed() >= std::time::Duration::from_secs(30)
+        {
             match promote(&ctx, &source, &target, false).await {
                 Ok(_) => failures = 0,
                 Err(error) => {

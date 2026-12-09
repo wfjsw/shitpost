@@ -1120,6 +1120,57 @@ pub async fn internal_projection(
     Ok(serde_json::json!({ "rows": rows }))
 }
 
+/// Internal seed: record one membership event into this home's projection.
+pub async fn internal_seed_projection(
+    ctx: &Ctx,
+    request: &HttpRequest<Bytes>,
+    room_id: &str,
+) -> Result<serde_json::Value> {
+    let session = crate::internal::session(ctx, request)
+        .await?
+        .ok_or_else(|| ApiError::unknown_token(false))?;
+    let value: serde_json::Value = serde_json::from_slice(request.body())
+        .map_err(|error| ApiError::bad_json(error.to_string()))?;
+    let event = &value["event"];
+    let event_id = event["event_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_json("projection seed has no event_id"))?;
+    if event["room_id"].as_str() != Some(room_id) {
+        return Err(ApiError::bad_json("projection seed room mismatch"));
+    }
+    let user_id = event["state_key"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_json("projection seed has no state_key"))?;
+    if session.user_id.as_str() != user_id {
+        return Err(ApiError::unknown_token(false));
+    }
+    let membership = event["content"]["membership"].as_str().unwrap_or("leave");
+    let stream_ordering = value["stream_ordering"].as_i64().unwrap_or(0);
+    let region = value["region"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            ctx.cluster
+                .as_ref()
+                .map(|cluster| cluster.self_region().to_owned())
+        })
+        .unwrap_or_default();
+    let event_json = event.to_string();
+    let position = shitpost_data::repo::membership_projection::record(
+        &ctx.database,
+        event_id,
+        room_id,
+        user_id,
+        membership,
+        stream_ordering,
+        &event_json,
+        &region,
+    )
+    .await
+    .map_err(db)?;
+    Ok(serde_json::json!({ "position": position }))
+}
+
 /// Internal fan-in: newest wakeup position for one user/room.
 pub async fn internal_wakeups(
     ctx: &Ctx,
@@ -4572,15 +4623,15 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
         })?),
         None => None,
     };
-    let rows = shitpost_data::repo::push::get_push_actions_for_user(
-        &ctx.database,
+    let rows = crate::push::fanin::for_user(
+        ctx,
         &user_id,
         before,
         limit as i64,
         only == Some("highlight"),
+        0,
     )
-    .await
-    .map_err(db)?;
+    .await?;
 
     // Synapse `get_notifications`: the per-room latest `m.read` /
     // `m.read.private` receipt decides the `read` flag. An event at or below
@@ -4598,35 +4649,34 @@ pub async fn get_notifications(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result
     // ask for the next page with `from=`.
     let mut next_token: Option<String> = None;
     for row in rows {
-        next_token = Some(row.stream_ordering.to_string());
-        let stored = shitpost_data::repo::events::get_event(&ctx.database, &row.event_id)
-            .await
-            .map_err(db)?;
-        let Some(stored) = stored else { continue };
-        let json = crate::message::wire_stored(&stored, &UnsignedExtras::new())?;
-        let mut sync_json = json;
+        next_token = Some(row.action.stream_ordering.to_string());
+        let mut sync_json = row.event;
         if let Some(object) = sync_json.as_object_mut() {
             object.remove("room_id");
         }
         let event: Raw<ruma::events::AnySyncTimelineEvent> = raw_of(&sync_json)?;
-        let read = receipts.get(&row.room_id).is_some_and(|receipt| {
+        let read = receipts.get(&row.action.room_id).is_some_and(|receipt| {
             (receipt.topological_ordering, receipt.stream_ordering)
-                >= (row.topological_ordering, row.stream_ordering)
+                >= (row.action.topological_ordering, row.action.stream_ordering)
         });
-        let profile_tag = row.profile_tag.clone();
+        let profile_tag = row.action.profile_tag.clone();
         let mut notification = get_notifications::v3::Notification::new(
-            row.actions
+            row.action
+                .actions
                 .into_iter()
                 .map(|action| serde_json::from_value(action).unwrap_or(ruma::push::Action::Notify))
                 .collect(),
             event,
             read,
-            row.room_id
+            row.action
+                .room_id
                 .parse()
                 .map_err(|error| ApiError::internal_error(format!("room_id: {error}")))?,
             ruma::MilliSecondsSinceUnixEpoch::from_system_time(
                 std::time::UNIX_EPOCH
-                    + std::time::Duration::from_millis(row.received_ts.unwrap_or(0).max(0) as u64),
+                    + std::time::Duration::from_millis(
+                        row.action.received_ts.unwrap_or(0).max(0) as u64
+                    ),
             )
             .unwrap_or_else(|| {
                 ruma::MilliSecondsSinceUnixEpoch::from_system_time(std::time::UNIX_EPOCH).unwrap()

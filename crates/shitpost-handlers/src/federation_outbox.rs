@@ -82,6 +82,9 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
     let Some(signer) = &ctx.signer else {
         return Ok(());
     };
+    if crate::in_recovery(ctx).await? {
+        return Ok(());
+    }
     let region = cluster.self_region();
     let rows =
         shitpost_data::repo::federation_outbox::claim(&ctx.database, region, CLAIM, LEASE_MS)
@@ -256,7 +259,10 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
             match resolved {
                 Some(host) if cluster.config().federation_allowed(&host) => {}
                 Some(host) => {
-                    tracing::debug!(%destination, %host, "resolved route not allowlisted");
+                    tracing::warn!(%destination, %host, "resolved route not allowlisted");
+                    for _ in &rows {
+                        crate::metrics::outbox_failed();
+                    }
                     if let Err(error) = shitpost_data::repo::federation_outbox::renew(
                         &ctx.database,
                         &mut rows,
@@ -284,7 +290,10 @@ pub async fn drain_once(ctx: &Ctx) -> Result<()> {
                 };
                 let host = format!("{target}:{port}");
                 if !cluster.config().federation_allowed(&host) {
-                    tracing::debug!(%destination, %host, "SRV target not allowlisted");
+                    tracing::warn!(%destination, %host, "SRV target not allowlisted");
+                    for _ in &rows {
+                        crate::metrics::outbox_failed();
+                    }
                     if let Err(error) = shitpost_data::repo::federation_outbox::renew(
                         &ctx.database,
                         &mut rows,

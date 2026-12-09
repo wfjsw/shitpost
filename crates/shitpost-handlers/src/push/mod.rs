@@ -32,6 +32,7 @@ pub mod bulk;
 pub mod clientformat;
 pub mod delivery;
 pub mod evaluator;
+pub mod fanin;
 pub mod rotate;
 
 use axum::response::Response;
@@ -1167,11 +1168,10 @@ pub async fn post_pusher(ctx: &Ctx, request: HttpRequest<Bytes>) -> Result<Respo
             // MSC3881: `enabled` defaults to true; an update keeps the
             // existing device (one device can toggle another's pusher) and a
             // body `device_id` wins over the session's.
-            let enabled = msc3881
-                && content
-                    .get("org.matrix.msc3881.enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+            let enabled = content
+                .get("org.matrix.msc3881.enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let requested_device = msc3881
                 .then(|| {
                     content
@@ -1327,7 +1327,9 @@ fn validate_http_pusher_data(data: &Value) -> Result<()> {
     };
     let secure = url
         .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
         .map(|(_, rest)| rest)
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .is_some_and(|host| !host.is_empty());
@@ -2262,6 +2264,11 @@ mod tests {
         assert!(pushers[0].get("device_id").is_none());
         assert!(pushers[0].get("org.matrix.msc3881.enabled").is_none());
         assert!(pushers[0].get("org.matrix.msc3881.device_id").is_none());
+        // Enabled defaults on even when MSC3881 is disabled.
+        let enabled = repo::push::get_enabled_pushers(&ctx.database)
+            .await
+            .unwrap();
+        assert_eq!(enabled.len(), 1);
     }
 
     #[tokio::test]
@@ -2416,10 +2423,6 @@ mod tests {
             ),
             (
                 "push.example.org/_matrix/push/v1/notify",
-                "'url' must be an HTTPS URL",
-            ),
-            (
-                "http://push.example.org/_matrix/push/v1/notify",
                 "'url' must be an HTTPS URL",
             ),
             (

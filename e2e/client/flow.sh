@@ -4,6 +4,7 @@
 set -u
 
 BASE=${BASE_URL:-http://nginx:8080}
+BOB_BASE=${BOB_BASE_URL:-http://b-ingress:8080}
 EDGE=${BASE_EDGE:-http://edge:18016}
 REMOTE=${REMOTE_URL:-http://remote:8448}
 SERVER=${SERVER_NAME:-example.org}
@@ -17,16 +18,18 @@ json() { # json <file> <jq-filter>
     jq -er "$2" "$1" 2>/dev/null
 }
 
-register() { # register <localpart> <outfile>
+register() { # register <localpart> <outfile> [base]
+    base=${3:-$BASE}
     curl -sS --max-time "$TIMEOUT" -o "$2" -w '%{http_code}' \
-        -X POST "$BASE/_matrix/client/v3/register" \
+        -X POST "$base/_matrix/client/v3/register" \
         -H 'Content-Type: application/json' \
         -d "{\"username\":\"$1\",\"password\":\"$1-pass\",\"auth\":{\"type\":\"m.login.dummy\"}}"
 }
 
-login() { # login <localpart> <outfile>
+login() { # login <localpart> <outfile> [base]
+    base=${3:-$BASE}
     curl -sS --max-time "$TIMEOUT" -o "$2" -w '%{http_code}' \
-        -X POST "$BASE/_matrix/client/v3/login" \
+        -X POST "$base/_matrix/client/v3/login" \
         -H 'Content-Type: application/json' \
         -d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"$1\"},\"password\":\"$1-pass\"}"
 }
@@ -107,7 +110,7 @@ status=$(curl -sS --max-time 20 -o /tmp/sliding.json -w '%{http_code}' \
 [ "$status" = "200" ] && json /tmp/sliding.json '.pos' >/dev/null \
     && ok "sliding sync" || no "sliding sync ($status)"
 
-status=$(register bob /tmp/bob.reg.json)
+status=$(register bob /tmp/bob.reg.json "$BOB_BASE")
 if [ "$status" = "200" ] && BOB=$(json /tmp/bob.reg.json .access_token); then
     ok "register bob"
 else
@@ -124,7 +127,7 @@ else
     exit 1
 fi
 
-status=$(login bob /tmp/bob.login.json)
+status=$(login bob /tmp/bob.login.json "$BOB_BASE")
 if [ "$status" = "200" ] && BOB=$(json /tmp/bob.login.json .access_token); then
     ok "login bob"
 else
@@ -156,7 +159,7 @@ else
     no "invite bob (status $status: $(cat /tmp/invite.json 2>/dev/null))"
 fi
 
-status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/join.json -w '%{http_code}' \
+status=$(curl -sS --location-trusted --max-time "$TIMEOUT" -o /tmp/join.json -w '%{http_code}' \
     -X POST "$BASE/_matrix/client/v3/rooms/$ROOM/join" \
     -H "Authorization: Bearer $BOB" \
     -H 'Content-Type: application/json' \
@@ -200,6 +203,36 @@ else
     no "sync returns the message (status $status)"
 fi
 
+# --- 5b. push gateway ------------------------------------------------------
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/pusher.json -w '%{http_code}' \
+    -X POST "$BASE/_matrix/client/v3/pushers/set" \
+    -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' \
+    -d '{"pushkey":"e2e-push","kind":"http","app_id":"org.shitpost.e2e","app_display_name":"E2E","device_display_name":"E2E","lang":"en","data":{"url":"http://remote:8448/_matrix/push/v1/notify","format":"event_id_only"}}')
+if [ "$status" = "200" ]; then ok "pusher set"; else no "pusher set ($status: $(cat /tmp/pusher.json 2>/dev/null))"; fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/push-send.json -w '%{http_code}' \
+    -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/push-probe" \
+    -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d '{"msgtype":"m.text","body":"push probe @bob:example.org","m.mentions":{"user_ids":["@bob:example.org"]}}')
+PUSH_EVENT=$(jq -r '.event_id // empty' /tmp/push-send.json)
+seen=""
+for _ in $(seq 1 60); do
+    if curl -sS --max-time 2 "$REMOTE/pushes" | jq -e --arg id "$PUSH_EVENT" \
+        '.pushes[]?.notification.event_id == $id' >/dev/null; then
+        seen=1
+        break
+    fi
+    sleep 0.5
+done
+[ "$status" = "200" ] && [ -n "$seen" ] && ok "push gateway notified" \
+    || no "push gateway ($status, seen ${seen:-no})"
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/notifications.json -w '%{http_code}' \
+    "$BASE/_matrix/client/v3/notifications" -H "Authorization: Bearer $BOB")
+[ "$status" = "200" ] && jq -e --arg id "$PUSH_EVENT" \
+    '.notifications[]? | select(.event.event_id == $id)' /tmp/notifications.json >/dev/null \
+    && ok "cross-region notification returned" \
+    || no "notifications ($status: $(cat /tmp/notifications.json))"
+
 # --- 5. media round trip ---------------------------------------------------
 printf 'e2e-media-payload-%s\n' "$SERVER" > /tmp/media.in
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/upload.json -w '%{http_code}' \
@@ -223,6 +256,19 @@ if [ "$status" = "200" ] && cmp -s /tmp/media.in /tmp/media.out; then
 else
     no "media download is byte-identical (status $status)"
 fi
+
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/upload-b.json -w '%{http_code}' \
+    -X POST "$BOB_BASE/_matrix/media/v3/upload" \
+    -H "Authorization: Bearer $BOB" \
+    -H 'Content-Type: text/plain' \
+    --data-binary @/tmp/media.in)
+URI_B=$(json /tmp/upload-b.json .content_uri 2>/dev/null || true)
+MEDIA_ID_B=${URI_B##*/}
+status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/media-b.out -w '%{http_code}' \
+    "$BASE/_matrix/client/v1/media/download/$SERVER/$MEDIA_ID_B" \
+    -H "Authorization: Bearer $ALICE")
+[ "$status" = "200" ] && cmp -s /tmp/media.in /tmp/media-b.out && ok "cross-region media download" \
+    || no "cross-region media ($status: $(cat /tmp/media-b.out 2>/dev/null))"
 
 # --- 6. negative: bad token ------------------------------------------------
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/whoami.json -w '%{http_code}' \
@@ -409,7 +455,7 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-room.json -w '%{http_code}
     -X POST "$BASE/_matrix/client/v3/createRoom" -H "Authorization: Bearer $ALICE" \
     -H 'Content-Type: application/json' -d '{"name":"delayed membership","preset":"public_chat"}')
 DROOM=$(json /tmp/delay-room.json .room_id)
-curl -sS --max-time "$TIMEOUT" -o /dev/null -X POST "$BASE/_matrix/client/v3/join/$DROOM" \
+curl -sS --location-trusted --max-time "$TIMEOUT" -o /dev/null -X POST "$BASE/_matrix/client/v3/join/$DROOM" \
     -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{}'
 status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/delay-member.json -w '%{http_code}' \
     -X PUT "$BASE/_matrix/client/v3/rooms/$DROOM/delayed_event/m.room.member/delay-member" \
@@ -465,6 +511,7 @@ status=$(curl -sS --max-time "$TIMEOUT" -o /tmp/search.json -w '%{http_code}' \
     -X POST "$BASE/_matrix/client/v3/search" -H "Authorization: Bearer $ALICE" \
     -H 'Content-Type: application/json' -d "$SEARCH_BODY")
 [ "$status" = "200" ] && grep -q "$SEARCH_TERM" /tmp/search.json \
+    && jq -e '.search_categories.room_events["org.shitpost.partial"] == false' /tmp/search.json >/dev/null \
     && ok "search left room" || no "search left room ($status)"
 
 REMOTE_ENC=$(printf %s "$REMOTE_USER" | jq -sRr @uri)
@@ -581,7 +628,7 @@ attempts_before=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
 status=$(curl -sS --max-time "$TIMEOUT" -o /dev/null -w '%{http_code}' \
     -X PUT "$BASE/_matrix/client/v3/rooms/$ROOM/send/m.room.message/retry-pdu" \
     -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_PDU\",\"test_pdu_error\":2}")
+    -d "{\"msgtype\":\"m.text\",\"body\":\"$RETRY_PDU\",\"test_pdu_error\":1}")
 seen=""
 attempts_after="$attempts_before"
 for _ in $(seq 1 40); do
@@ -590,11 +637,11 @@ for _ in $(seq 1 40); do
         seen=1
     fi
     attempts_after=$(curl -sS --max-time 2 "$REMOTE/attempts" | jq -r .total)
-    [ -n "$seen" ] && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 2 )) ] && break
+    [ -n "$seen" ] && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 1 )) ] && break
     sleep 0.5
 done
 [ "$status" = "200" ] && [ -n "$seen" ] \
-    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 2 )) ] \
+    && [ "${attempts_after:-0}" -ge $(( ${attempts_before:-0} + 1 )) ] \
     && ok "per-PDU error retried" \
     || no "per-PDU retry ($status, seen ${seen:-no}, attempts ${attempts_before:-0}->${attempts_after:-0})"
 

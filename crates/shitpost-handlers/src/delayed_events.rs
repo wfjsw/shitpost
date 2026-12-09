@@ -27,7 +27,6 @@ use serde_json::{Map, Value, json};
 use shitpost_core::types::Session;
 use shitpost_core::{ApiError, Result};
 use shitpost_data::repo::delayed_events as repo;
-use shitpost_data::repo::rooms;
 
 use crate::message::ClientEventRequest;
 use crate::{Ctx, event_auth, internal, message};
@@ -351,9 +350,10 @@ pub async fn send_delayed_event(ctx: &Ctx, request: HttpRequest<Bytes>) -> Resul
     // Scheduling-time membership check (MSC4140 SHOULD); the authoritative
     // auth check runs at send time against the then-current state.
     let joined =
-        rooms::check_local_user_in_room(&ctx.database, session.user_id.as_str(), room_id.as_str())
-            .await
-            .map_err(db)?;
+        crate::membership_projection::membership(ctx, session.user_id.as_str(), room_id.as_str())
+            .await?
+            .as_deref()
+            == Some("join");
     if !joined {
         return Err(ApiError::forbidden("User not in room"));
     }
@@ -820,6 +820,9 @@ pub fn spawn(ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
 }
 
 async fn drain_once(ctx: &Ctx, region: &str) -> Result<()> {
+    if crate::in_recovery(ctx).await? {
+        return Ok(());
+    }
     let rows = repo::claim(&ctx.database, region, BATCH)
         .await
         .map_err(db)?;
@@ -861,9 +864,10 @@ async fn finish_error(ctx: &Ctx, row: &repo::DelayedEventRow, error: &ApiError) 
 /// rate-limit failure finalises as `error` and is not retried), deliver, then
 /// finalise.
 async fn finalise_due(ctx: &Ctx, row: &repo::DelayedEventRow) -> Result<()> {
-    let joined = rooms::check_local_user_in_room(&ctx.database, &row.user_id, &row.room_id)
-        .await
-        .map_err(db)?;
+    let joined = crate::membership_projection::membership(ctx, &row.user_id, &row.room_id)
+        .await?
+        .as_deref()
+        == Some("join");
     if !joined {
         return finish_error(ctx, row, &ApiError::forbidden("User not in room")).await;
     }

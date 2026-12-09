@@ -97,6 +97,27 @@ async fn internal_projection(
     }
 }
 
+async fn seed_projection(
+    State(state): State<ServiceState>,
+    Path(room_id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) => {
+            return shitpost_http::error_response(shitpost_core::ApiError::bad_json(
+                error.to_string(),
+            ));
+        }
+    };
+    let request = http::Request::from_parts(parts, body);
+    match shitpost_handlers::sync::internal_seed_projection(state.ctx(), &request, &room_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => shitpost_http::error_response(error),
+    }
+}
+
 async fn internal_wakeups(
     State(state): State<ServiceState>,
     Path(room_id): Path<String>,
@@ -142,7 +163,10 @@ async fn run() -> anyhow::Result<()> {
     let router: Router<ServiceState> = routes()
         .route("/_internal/sync/room/{room_id}", get(internal_sync_room))
         .route("/_internal/wakeups/{room_id}", get(internal_wakeups))
-        .route("/_internal/projection/{room_id}", get(internal_projection));
+        .route(
+            "/_internal/projection/{room_id}",
+            get(internal_projection).post(seed_projection),
+        );
     // END HAND startup
     OperationServer::new(SERVICE).serve(state, router).await
 }

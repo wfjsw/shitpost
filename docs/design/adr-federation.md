@@ -115,7 +115,9 @@ claimed with a 120 s lease and processed in 50-row chunks per destination. The
 whole claimed set is renewed with each chunk, and failure/renewal writes are
 conditional on the lease, so a slow destination cannot let unrelated chunks
 expire. The sender checks the allowlist before resolving and again on the
-resolved host; redirects are not followed. Each chunk is signed at send time
+resolved host; redirects are not followed. Allowlists must therefore include
+well-known/SRV delegation targets; a listed destination delegating outside the
+list is deferred (leased, no attempt) and logs a warning. Each chunk is signed at send time
 with `origin=server_name` and the remote `destination`, then resolved with
 well-known/SRV. A `2xx` retires only PDUs whose response carries an entry
 without `error`; a missing entry, unparseable body or missing `pdus` object is

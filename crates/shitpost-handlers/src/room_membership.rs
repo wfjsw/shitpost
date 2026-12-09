@@ -583,6 +583,15 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
                     .as_ref()
                     == Some(&content);
                 if same_sender && same_membership && same_content {
+                    seed_member_home(
+                        ctx,
+                        &request.room_id,
+                        &request.target,
+                        old_event.as_str(),
+                        stored.stream_ordering,
+                        old_membership,
+                    )
+                    .await?;
                     return Ok((old_event.to_string(), stored.stream_ordering));
                 }
             }
@@ -666,7 +675,76 @@ pub async fn update_membership(ctx: &Ctx, request: &MembershipRequest) -> Result
         .cloned()
         .ok_or_else(|| ApiError::internal_error("persist returned no event id"))?;
     let stream_ordering = result.stream_orderings.first().copied().unwrap_or(0);
+    seed_member_home(
+        ctx,
+        &request.room_id,
+        &request.target,
+        &event_id,
+        stream_ordering,
+        membership,
+    )
+    .await?;
     Ok((event_id, stream_ordering))
+}
+
+/// Keep a remote member's home projection in step with the placement.
+async fn seed_member_home(
+    ctx: &Ctx,
+    room_id: &str,
+    user_id: &str,
+    event_id: &str,
+    stream_ordering: i64,
+    membership: &str,
+) -> Result<()> {
+    let Some(cluster) = &ctx.cluster else {
+        return Ok(());
+    };
+    let Some(home) = cluster
+        .directory()
+        .get_user(user_id)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    if home.region == cluster.self_region() {
+        return Ok(());
+    }
+    let Some(room) = cluster
+        .directory()
+        .get_room(room_id)
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    let Some(body) = shitpost_data::repo::events::get_event_json(&ctx.database, event_id)
+        .await
+        .map_err(db)?
+    else {
+        return Ok(());
+    };
+    let mut event: Value =
+        serde_json::from_str(&body).map_err(|error| ApiError::internal_error(error.to_string()))?;
+    event["event_id"] = json!(event_id);
+    event["room_id"] = json!(room_id);
+    event["state_key"] = json!(user_id);
+    if let Some(content) = event.get_mut("content").and_then(Value::as_object_mut) {
+        content.insert("membership".to_owned(), json!(membership));
+    } else {
+        event["content"] = json!({"membership": membership});
+    }
+    crate::internal::call_seed_projection(
+        ctx,
+        &home.region,
+        room_id,
+        room.fence,
+        user_id,
+        &event,
+        stream_ordering,
+    )
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -908,10 +986,10 @@ async fn remote_membership_on(
     pdu["content"] = content;
     pdu["origin_server_ts"] = json!(shitpost_data::repo::auth::now_ms());
 
-    // The event id is an advisory field for old room versions but the content
-    // hash and signature must cover the same body the receiver sees.
     let event_id = format!("${}", message::reference_hash_for_pdu(&pdu, &rules)?);
-    pdu["event_id"] = json!(event_id.clone());
+    if rules.signatures.check_event_id_server {
+        pdu["event_id"] = json!(event_id.clone());
+    }
 
     // The template's content hash covers the pre-filled content; refresh it
     // over what we are about to sign.
@@ -999,9 +1077,6 @@ async fn remote_membership_on(
                 ApiError::internal_error(format!("remote event signature: {error}"))
             })?;
     }
-    // A stripped reply has no event id of its own; the computed one must be
-    // in the stored body.
-    pdu["event_id"] = json!(event_id);
     let result = persist_remote_membership(
         ctx,
         &request.room_id,
@@ -2571,7 +2646,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let stored: Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(stored["event_id"], member.as_str());
+        // v3+ PDUs carry their id outside the event body.
+        assert!(stored.get("event_id").is_none());
         assert_eq!(stored["content"]["membership"], "join");
     }
 
@@ -2751,7 +2827,7 @@ mod tests {
             .unwrap()
             .expect("stored event");
         let stored: Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(stored["event_id"], member.as_str());
+        assert!(stored.get("event_id").is_none());
         assert_eq!(stored["content"]["membership"], "leave");
     }
 

@@ -2,6 +2,7 @@
 # Correctness gate. Runs the whole CS flow against real binaries through nginx
 # and always tears the project down.
 set -uo pipefail
+export COMPOSE_PROFILES=b-full
 
 # Two runs share the compose project, so one run's failover drill stops the
 # other's target containers mid-request. Serialize them.
@@ -26,6 +27,7 @@ export DOCKER_CONFIG="$DOCKER_CFG"
 export DOCKER_BUILDKIT=0
 
 PROJECT=shitpost-e2e
+export COMPOSE_PROFILES="${COMPOSE_PROFILES:-b-full}"
 COMPOSE=(docker compose -p "$PROJECT" -f compose.yaml)
 compose() { "${COMPOSE[@]}" "$@" 9>&-; }
 FAIL=0
@@ -125,7 +127,7 @@ compose --profile client --profile migration down "${down_flags[@]}" 2>/dev/null
 docker network rm "${PROJECT}_default" >/dev/null 2>&1 || true
 # `down -v` can race an exiting migrate container on some Docker versions;
 # remove the named volumes again and wait until they are really gone.
-docker volume rm -f shitpost-e2e_pgdata shitpost-e2e_pgdata-b shitpost-e2e_media >/dev/null 2>&1 || true
+docker volume rm -f shitpost-e2e_pgdata shitpost-e2e_pgdata-b shitpost-e2e_pgdata-c shitpost-e2e_media >/dev/null 2>&1 || true
 for _ in $(seq 1 50); do
     docker volume ls -q | grep -q "^${PROJECT}_" || break
     sleep 0.2
@@ -186,6 +188,18 @@ else
     no "GET /versions via nginx (last status: ${code:-none})"
     compose logs --no-color --tail 100 || true
 fi
+
+echo "--- wait for regional versions ---"
+for port in 18081 18082; do
+    rcode=""
+    for _ in $(seq 1 180); do
+        rcode=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+            "http://127.0.0.1:$port/_matrix/client/versions" || true)
+        [ "$rcode" = "200" ] && break
+        sleep 1
+    done
+    [ "$rcode" = "200" ] && ok "GET /versions via $port" || no "versions via $port ($rcode)"
+done
 
 if [ "$code" = "200" ]; then
     echo "--- CS flow ---"
@@ -256,8 +270,19 @@ fi
 
 echo "--- metrics ---"
 status=$(curl -sS --max-time 5 -o /tmp/metrics -w '%{http_code}' http://127.0.0.1:18080/metrics)
-[ "$status" = "200" ] && grep -q 'shitpost_federation_requests_total' /tmp/metrics \
+[ "$status" = "200" ] \
+    && grep -q 'shitpost_federation_requests_total' /tmp/metrics \
+    && grep -q 'shitpost_region_healthy{region="local"} 1' /tmp/metrics \
+    && grep -q 'shitpost_promotion_state' /tmp/metrics \
     && ok "metrics exposed" || no "metrics ($status)"
+dir_metrics=$(compose exec -T directory curl -sS --max-time 5 \
+    http://127.0.0.1:18003/metrics 2>/dev/null || true)
+if printf '%s' "$dir_metrics" | grep -q 'shitpost_outbox_oldest_age_seconds' \
+    && printf '%s' "$dir_metrics" | grep -q 'shitpost_region_healthy'; then
+    ok "directory metrics exposed"
+else
+    no "directory metrics"
+fi
 
 echo "--- failover drill ---"
 compose stop b-edge b-directory >/dev/null 2>&1
@@ -381,6 +406,10 @@ NEW_REGION=$(docker exec shitpost-e2e-etcd-1 etcdctl get \
     "/placements/room/$(jq -r .room_id /tmp/failover-new-room)" | tail -1 | jq -r .region)
 [ "$status" = "200" ] && [ "$NEW_REGION" = "c" ] && ok "promoted region accepts writes" \
     || no "standby write ($status, region $NEW_REGION: $(cat /tmp/failover-new-room))"
+cmetrics=$(compose exec -T c-edge curl -sS --max-time 5 \
+    http://127.0.0.1:18016/metrics 2>/dev/null || true)
+printf '%s' "$cmetrics" | grep -q 'shitpost_promotion_state{source="local",state="done"} 1' \
+    && ok "promotion metric published" || no "promotion metric"
 compose start postgres edge ingress >/dev/null 2>&1
 
 if [ "$FAIL" -eq 0 ]; then

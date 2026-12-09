@@ -140,6 +140,13 @@ fn room_from_endpoint(endpoint: &GeneratedEndpoint, path: &str) -> Option<String
                                 .decode_utf8_lossy()
                                 .into_owned(),
                         );
+                    } else if *spec_segment == "{roomIdOrAlias}" {
+                        // A bare room id is placement-routed like `{roomId}`;
+                        // an alias stays with the home, which resolves it.
+                        let value = percent_decode_str(actual_segment).decode_utf8_lossy();
+                        if value.starts_with('!') {
+                            room = Some(value.into_owned());
+                        }
                     }
                 } else if spec_segment != actual_segment {
                     matched = false;
@@ -445,6 +452,70 @@ pub(crate) async fn call_push_actions(
         .json()
         .await
         .map_err(|error| ApiError::internal_error(format!("push fan-in JSON: {error}")))
+}
+
+/// Seed one membership event into a member's home projection.
+pub(crate) async fn call_seed_projection(
+    ctx: &Ctx,
+    region: &str,
+    room_id: &str,
+    fence: i64,
+    user_id: &str,
+    event: &serde_json::Value,
+    stream_ordering: i64,
+) -> Result<()> {
+    let cluster = ctx
+        .cluster
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_error("no cluster"))?;
+    let base = cluster
+        .region_urls()
+        .get(region)
+        .ok_or_else(|| ApiError::internal_error(format!("no url for region {region}")))?;
+    let session = Session::user(
+        user_id
+            .parse()
+            .map_err(|_| ApiError::unknown_token(false))?,
+        "".into(),
+    );
+    let encoded =
+        percent_encoding::utf8_percent_encode(room_id, percent_encoding::NON_ALPHANUMERIC);
+    let uri = format!("/_internal/projection/{encoded}");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "event": event,
+        "stream_ordering": stream_ordering,
+        "region": cluster.self_region(),
+    }))
+    .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let assertion = assertion(
+        ctx,
+        &session,
+        AssertionTarget::new(room_id, fence, region),
+        &Method::POST,
+        &uri,
+        &body,
+    )
+    .await?;
+    let response = ctx
+        .internal
+        .post(format!("{}{uri}", base.trim_end_matches('/')))
+        .header(ASSERTION, assertion)
+        .header(FENCE, fence.to_string())
+        .header(REGION, cluster.self_region())
+        .header(HOP, "1")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| ApiError::internal_error(format!("projection seed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal_error(format!(
+            "projection seed {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        )));
+    }
+    Ok(())
 }
 
 /// Fetch wakeup positions for one room from its placement. Returns the newest

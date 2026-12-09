@@ -192,6 +192,12 @@ async fn stale_user_redirect(
         return next.run(request).await;
     }
     let path = request.uri().path().to_owned();
+    // Media is placed by media id, not by the caller's home. The edge already
+    // chose the placement; redirecting to the token's home would lose the
+    // cross-region copy.
+    if path.contains("/media/download/") || path.contains("/media/thumbnail/") {
+        return next.run(request).await;
+    }
     let Some(cluster) = &ctx.cluster else {
         return next.run(request).await;
     };
@@ -261,8 +267,9 @@ async fn stale_user_redirect(
     {
         target = Some(placement.region);
     }
+    let is_hop = parts.headers.contains_key("x-shitpost-hop");
     let request = axum::extract::Request::from_parts(parts, body);
-    let Some(target) = target else {
+    let Some(target) = (if is_hop { None } else { target }) else {
         return next.run(request).await;
     };
     let Some(base) = cluster.region_urls().get(&target) else {
